@@ -4,6 +4,7 @@ on:
     paths:
       - 'client/src/**'
       - 'functions/src/**'
+      - 'functions/test/**'
       - '.github/workflows/production-fix-check.yml'
   workflow_dispatch:
 permissions:
@@ -29,6 +30,8 @@ jobs:
       - name: Compile Firebase Functions
         working-directory: functions
         run: npm run build
+      - name: Project finance tests
+        run: node --test functions/test/projectFinance.test.cjs
       - name: Realtime transport usage audit
         run: |
           echo "=== Event socket consumers ==="
