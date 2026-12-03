@@ -109,10 +109,25 @@ export interface PortalBid {
   // Lifecycle
   status: 'received' | 'awarded' | 'declined' | 'expired';
   submittedViaPortal: true;
+  // Simple-bids layer (Dec 2026): how the bid arrived. 'portal' = the full
+  // SubBidSubmissionForm; 'simple' = SimpleBidForm (?simple=1); 'email' =
+  // GmailBidImporter; 'manual' = RecordManualBidModal. The board groups by
+  // trade regardless of source; this field is only a badge/filter.
+  submissionMethod?: 'portal' | 'simple' | 'email' | 'manual';
+  submittedByUid?: string;
+  submittedByName?: string;
   submittedAt: any;
   awardedAt?: any;
+  awardedByUserId?: string;
   declinedAt?: any;
   declinedReason?: string;
+  // Client visibility + confirmation (simple award flow). Awarded bids are
+  // flagged visibleToClient by the simple board after award; the client
+  // confirms in the client portal (ClientBidConfirm). Firestore rules let
+  // the owning client read visible bids and touch ONLY these two fields.
+  visibleToClient?: boolean;
+  clientConfirmedAt?: any;
+  clientConfirmedBy?: string;
 }
 
 // Estimate conversion config for the Award flow

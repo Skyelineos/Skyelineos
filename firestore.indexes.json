@@ -577,6 +577,20 @@
       "queryScope": "COLLECTION",
       "fields": [
         {
+          "fieldPath": "projectId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "visibleToClient",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "bids",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
           "fieldPath": "subContactId",
           "order": "ASCENDING"
         },

@@ -1,12 +1,15 @@
+import { useState } from 'react';
 import { useRoute } from 'wouter';
 import { ProjectLayout } from '@/components/layout/ProjectLayout';
 import { PortalBidsPanel } from '@/components/bidding/PortalBidsPanel';
+import { SimpleBidBoard } from '@/components/bidding/SimpleBidBoard';
 import { AddendaManager } from '@/components/bidding/AddendaManager';
 import { SsotCurationPanel } from '@/components/bidding/SsotCurationPanel';
 import { BidSetGatePanel } from '@/components/bidding/BidSetGatePanel';
 import { BidCoveragePanel } from '@/components/bidding/BidCoveragePanel';
 import { BidSolicitationPanel } from '@/components/BidSolicitation/BidSolicitationPanel';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
+import { Button } from '@/components/ui/button';
 import { useOptimizedProject } from '@/hooks/useOptimizedProjects';
 import { ProjectDetailSkeleton } from '@/components/projects/ProjectSkeleton';
 import { Hammer, Search } from 'lucide-react';
@@ -14,6 +17,11 @@ import { Hammer, Search } from 'lucide-react';
 export default function ProjectBids() {
   const [, params] = useRoute('/projects/:id/bids');
   const projectId = params?.id;
+  // Simple-bids layer (Dec 2026): the simple board is the default view —
+  // one screen, bids by trade, one Award button per trade. "Classic" is
+  // the existing Bid Packages / Find Contractors tabs, unchanged, for bid
+  // packages, coverage, SSOT curation, and addenda.
+  const [view, setView] = useState<'simple' | 'classic'>('simple');
 
   const { project: transformedProject, isLoading, error } = useOptimizedProject(projectId);
 
@@ -51,6 +59,28 @@ export default function ProjectBids() {
   return (
     <ProjectLayout projectId={projectId!} projectName={transformedProject.name}>
       <div className="p-6">
+        <div className="flex items-center gap-2 mb-4">
+          <Button
+            size="sm"
+            variant={view === 'simple' ? 'default' : 'outline'}
+            onClick={() => setView('simple')}
+          >
+            Simple board
+          </Button>
+          <Button
+            size="sm"
+            variant={view === 'classic' ? 'default' : 'outline'}
+            onClick={() => setView('classic')}
+          >
+            Classic
+          </Button>
+        </div>
+        {view === 'simple' ? (
+          <SimpleBidBoard
+            projectId={projectId!}
+            projectName={transformedProject.name}
+          />
+        ) : (
         <Tabs defaultValue="bid-packages" className="space-y-6">
           {/* ── Tab bar ────────────────────────────────────────────────── */}
           <TabsList className="h-auto bg-transparent border-b border-gray-200 rounded-none p-0 gap-0 w-full justify-start">
@@ -125,6 +155,7 @@ export default function ProjectBids() {
             />
           </TabsContent>
         </Tabs>
+        )}
       </div>
     </ProjectLayout>
   );

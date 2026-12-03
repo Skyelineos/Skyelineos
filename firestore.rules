@@ -322,9 +322,16 @@ service cloud.firestore {
 
     // Bids — GC full access; subs can read+write their own portal-submitted bids;
     // public token bids still allowed for legacy flow
+    //
+    // Simple-bids layer (Dec 2026): the owning client may READ a bid flagged
+    // visibleToClient (the GC sets the flag when awarding) and may UPDATE
+    // exactly the two confirmation fields on it — nothing else. The hasOnly
+    // guard mirrors the buildLocation pattern at the top of this file.
     match /bids/{bidId} {
       allow read: if isGC()
-        || (isSub() && resource.data.subContactId == request.auth.uid);
+        || (isSub() && resource.data.subContactId == request.auth.uid)
+        || (isClient() && resource.data.visibleToClient == true
+            && clientOwnsProject(resource.data.projectId));
       // Must be signed in; cannot self-award at creation time. (Was `if true`,
       // which allowed unauthenticated writes to the bids collection.)
       allow create: if isSignedIn()
@@ -349,7 +356,12 @@ service cloud.firestore {
                 || request.resource.data.complianceVerifiedAt != null))
         || (isProjectManager() && request.resource.data.status != 'awarded')
         || (isSub() && resource.data.subContactId == request.auth.uid
-            && request.resource.data.status != 'awarded'); // sub can revise but not self-award
+            && request.resource.data.status != 'awarded') // sub can revise but not self-award
+        || (isClient()
+            && resource.data.visibleToClient == true
+            && clientOwnsProject(resource.data.projectId)
+            && request.resource.data.diff(resource.data).affectedKeys()
+                .hasOnly(['clientConfirmedAt', 'clientConfirmedBy']));
       allow delete: if isGC();
     }
 
