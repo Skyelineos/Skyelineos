@@ -13,7 +13,7 @@
 // item-specific) coming in Slice 2.
 
 import { useEffect, useState } from 'react';
-import { useParams, useLocation } from 'wouter';
+import { useParams, useLocation, useSearch } from 'wouter';
 import { useAuth } from '@/auth/AuthContext';
 
 import {
@@ -35,6 +35,7 @@ import {
   Download,
 } from 'lucide-react';
 import { SubBidSubmissionForm } from '@/components/bidding/SubBidSubmissionForm';
+import { SimpleBidForm } from '@/components/bidding/SimpleBidForm';
 import type { BidRequest } from '@/components/bidding/types';
 
 interface BidPlan {
@@ -92,6 +93,13 @@ export default function BidRespond() {
   const token = params?.token;
   const [, setLocation] = useLocation();
   const { isAuthenticated, loading: authLoading } = useAuth();
+  // Simple-bids layer (Dec 2026): ?simple=1 swaps the full 1,787-line
+  // SubBidSubmissionForm for the five-field SimpleBidForm on the same magic
+  // link. Same request, same submit endpoint, same board — the only
+  // difference is how much the sub has to fill in. Default (no param) is
+  // the full form, unchanged.
+  const simpleForm =
+    new URLSearchParams(useSearch()).get('simple') === '1';
 
   const [ctx, setCtx] = useState<BidContext | null>(null);
   const [loading, setLoading] = useState(true);
@@ -571,12 +579,21 @@ export default function BidRespond() {
     <PageFrame>
       {header}
       <div className="max-w-3xl mx-auto">
-        <SubBidSubmissionForm
-          request={bidRequest}
-          onClose={() => setLocation('/subcontractor-portal/bid-requests')}
-          alreadySubmitted={ctx.vendor.alreadyResponded}
-          onSubmitSuccess={() => setFormSubmitted(true)}
-        />
+        {simpleForm ? (
+          <SimpleBidForm
+            request={bidRequest}
+            onClose={() => setLocation('/subcontractor-portal/bid-requests')}
+            alreadySubmitted={ctx.vendor.alreadyResponded}
+            onSubmitSuccess={() => setFormSubmitted(true)}
+          />
+        ) : (
+          <SubBidSubmissionForm
+            request={bidRequest}
+            onClose={() => setLocation('/subcontractor-portal/bid-requests')}
+            alreadySubmitted={ctx.vendor.alreadyResponded}
+            onSubmitSuccess={() => setFormSubmitted(true)}
+          />
+        )}
       </div>
     </PageFrame>
   );

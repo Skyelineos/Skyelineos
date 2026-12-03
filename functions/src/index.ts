@@ -2345,6 +2345,9 @@ registerDeleteBidRequestRoute(app, admin.firestore());
 // Route: POST /api/bids/award
 import { registerAwardBidRoute } from './bids/awardBidRoute';
 registerAwardBidRoute(app, admin.firestore());
+// Route: POST /api/bids/unaward (simple-bids layer — reverse an award, GC/admin only)
+import { registerUnawardBidRoute } from './bids/unawardBidRoute';
+registerUnawardBidRoute(app, admin.firestore());
 import { registerPoRoutes } from './bids/generatePoRoute';
 registerPoRoutes(app, admin.firestore());
 

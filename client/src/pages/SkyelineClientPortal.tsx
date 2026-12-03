@@ -42,6 +42,7 @@ import StyleDiscovery from '@/components/client-portal/StyleDiscovery';
 import ClientSelectionsTimeline from '@/components/client/ClientSelectionsTimeline';
 import ChangeOrdersTab from '@/components/client-portal/ChangeOrdersTab';
 import EstimatesTab from '@/components/client-portal/EstimatesTab';
+import { ClientBidConfirm } from '@/components/client-portal/ClientBidConfirm';
 import ClientFinancials from '@/components/client-portal/ClientFinancials';
 import ClientTimeline from '@/components/client-portal/ClientTimeline';
 import ClientDecisions from '@/components/client-portal/ClientDecisions';
@@ -67,6 +68,7 @@ import {
   Sparkles,
   Construction,
   FileSignature,
+  Gavel,
   Wrench,
   ShieldCheck,
   PencilRuler,
@@ -112,6 +114,7 @@ const TABS = [
   // the dashboard (which previously made the sidebar feel broken).
   { key: 'contracts', label: 'Contract', icon: FileSignature },
   { key: 'estimates', label: 'Estimates', icon: DollarSign },
+  { key: 'bids', label: 'Bids', icon: Gavel },
   { key: 'punch-list', label: 'Punch List', icon: Wrench },
   { key: 'warranty', label: 'Warranty', icon: ShieldCheck },
 ];
@@ -679,6 +682,8 @@ export default function SkyelineClientPortal() {
         return <ComingSoonTab feature="Your contract" />;
       case 'estimates':
         return <EstimatesTab projectId={selectedProjectId} />;
+      case 'bids':
+        return <ClientBidConfirm projectId={selectedProjectId} />;
       case 'punch-list':
         return <ComingSoonTab feature="Punch list" />;
       case 'warranty':
