@@ -481,12 +481,12 @@ export function SimpleBidBoard({
                             <p>
                               <FileText className="h-4 w-4 inline mr-1" />
                               <a
-                                href={(bid as any).quoteFile.url}
+                                href={bid.quoteFile.url}
                                 target="_blank"
                                 rel="noreferrer"
                                 className="text-blue-600 underline"
                               >
-                                {(bid as any).quoteFile.name}
+                                {bid.quoteFile.name}
                               </a>
                             </p>
                           ) : null}

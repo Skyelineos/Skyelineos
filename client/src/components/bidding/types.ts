@@ -101,6 +101,9 @@ export interface PortalBid {
   pricingSnapshot?: BidPricingSnapshot;
   notes?: string;
   attachments?: { name: string; url: string; storagePath: string }[];
+  // Flat-quote attachment (pdfQuote mode): the single quote file, also
+  // mirrored in attachments[0]. Written by the submission form.
+  quoteFile?: { name: string; url: string; storagePath?: string };
   // Compliance
   insurance: BidInsurance;
   contractorLicense?: ContractorLicense;
