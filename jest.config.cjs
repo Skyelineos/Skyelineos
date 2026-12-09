@@ -19,7 +19,7 @@
  *   ts-jest 29 wants in the tsconfig, not the transform options). The root
  *   tsconfig is untouched, so `npm run check` and Vite behave exactly as
  *   before.
- * - The read-budget test needs the Firestore + Auth emulators running
+ * - The listener-lifecycle test needs the Firestore + Auth emulators running
  *   (see `test:listener-lifecycle`); the identity test needs none.
  *
  * @type {import('jest').Config}
