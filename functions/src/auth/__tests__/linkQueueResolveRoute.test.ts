@@ -166,7 +166,7 @@ beforeEach(() => {
 describe('POST /api/sub/link-queue/:id/resolve', () => {
   test("'link' with a sub contact upgrades a client user to sub (SKY-003 round 6, P2d)", async () => {
     const { db, handler } = setup();
-    const { req, res } = makeReqRes({ action: 'link', contactId: 'contact-1' }, 'Bearer x'', 'queue-1');
+    const { req, res } = makeReqRes({ action: 'link', contactId: 'contact-1' }, 'Bearer x', 'queue-1');
     await handler(req, res);
     const out = res._get();
     expect(out.statusCode).toBe(200);
@@ -186,7 +186,7 @@ describe('POST /api/sub/link-queue/:id/resolve', () => {
     const { db, handler } = setup();
     const { req, res } = makeReqRes(
       { action: 'link', contactId: 'contact-designer' },
-      'Bearer x'',
+      'Bearer x',
       'queue-2',
     );
     await handler(req, res);
@@ -199,7 +199,7 @@ describe('POST /api/sub/link-queue/:id/resolve', () => {
 
   test("'link' does NOT change a user who is already sub", async () => {
     const { db, handler } = setup();
-    const { req, res } = makeReqRes({ action: 'link', contactId: 'contact-1' }, 'Bearer x'', 'queue-3');
+    const { req, res } = makeReqRes({ action: 'link', contactId: 'contact-1' }, 'Bearer x', 'queue-3');
     await handler(req, res);
     const out = res._get();
     expect(out.statusCode).toBe(200);
@@ -211,7 +211,7 @@ describe('POST /api/sub/link-queue/:id/resolve', () => {
 
   test("'link' does NOT touch a gc user's role", async () => {
     const { db, handler } = setup();
-    const { req, res } = makeReqRes({ action: 'link', contactId: 'contact-1' }, 'Bearer x'', 'queue-gc');
+    const { req, res } = makeReqRes({ action: 'link', contactId: 'contact-1' }, 'Bearer x', 'queue-gc');
     await handler(req, res);
     const out = res._get();
     expect(out.statusCode).toBe(200);
@@ -221,7 +221,7 @@ describe('POST /api/sub/link-queue/:id/resolve', () => {
 
   test("'new_contact' upgrades a client user to sub", async () => {
     const { db, handler } = setup();
-    const { req, res } = makeReqRes({ action: 'new_contact' }, 'Bearer x'', 'queue-1');
+    const { req, res } = makeReqRes({ action: 'new_contact' }, 'Bearer x', 'queue-1');
     await handler(req, res);
     const out = res._get();
     expect(out.statusCode).toBe(200);
@@ -238,7 +238,7 @@ describe('POST /api/sub/link-queue/:id/resolve', () => {
     const { db, handler } = setup();
     const { req, res } = makeReqRes(
       { action: 'new_contact', newContactData: { role: 'designer' } },
-      'Bearer x'',
+      'Bearer x',
       'queue-2',
     );
     await handler(req, res);
@@ -250,7 +250,7 @@ describe('POST /api/sub/link-queue/:id/resolve', () => {
 
   test("'no_match' does NOT change the role", async () => {
     const { db, handler } = setup();
-    const { req, res } = makeReqRes({ action: 'no_match' }, 'Bearer x'', 'queue-1');
+    const { req, res } = makeReqRes({ action: 'no_match' }, 'Bearer x', 'queue-1');
     await handler(req, res);
     const out = res._get();
     expect(out.statusCode).toBe(200);
@@ -267,7 +267,7 @@ describe('POST /api/sub/link-queue/:id/resolve', () => {
       email_verified: true,
     }));
     const { db, handler } = setup();
-    const { req, res } = makeReqRes({ action: 'link', contactId: 'contact-1' }, 'Bearer x'', 'queue-1');
+    const { req, res } = makeReqRes({ action: 'link', contactId: 'contact-1' }, 'Bearer x', 'queue-1');
     await handler(req, res);
     expect(res._get().statusCode).toBe(403);
     expect(db.store.get('users/sub-uid-1').role).toBe('client');
@@ -275,7 +275,7 @@ describe('POST /api/sub/link-queue/:id/resolve', () => {
 
   test('already-resolved queue entry gets 409', async () => {
     const { db, handler } = setup();
-    const { req, res } = makeReqRes({ action: 'link', contactId: 'contact-1' }, 'Bearer x'', 'queue-resolved');
+    const { req, res } = makeReqRes({ action: 'link', contactId: 'contact-1' }, 'Bearer x', 'queue-resolved');
     await handler(req, res);
     expect(res._get().statusCode).toBe(409);
     expect(db.store.get('users/sub-uid-1').role).toBe('client');

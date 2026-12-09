@@ -437,7 +437,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     const { db, handler } = setup();
     const { req, res } = makeReqRes(
       { vendorName: 'Sub Nine', inviteToken: 'invite-token-no-email' },
-      'Bearer x'',
+      'Bearer x',
     );
     await handler(req, res);
     const out = res._get();
@@ -458,7 +458,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     const { db, handler } = setup();
     const { req, res } = makeReqRes(
       { vendorName: 'Sub Nine', inviteToken: 'invite-token-1' },
-      'Bearer x'',
+      'Bearer x',
     );
     await handler(req, res);
     const out = res._get();
@@ -481,7 +481,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     const { db, handler } = setup();
     const { req, res } = makeReqRes(
       { vendorName: 'Sub Nine', inviteToken: 'invite-token-ts-expired' },
-      'Bearer x'',
+      'Bearer x',
     );
     await handler(req, res);
     const out = res._get();
@@ -502,7 +502,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     const { db, handler } = setup();
     const { req, res } = makeReqRes(
       { vendorName: 'Sub Nine', inviteToken: 'invite-token-ts-future' },
-      'Bearer x'',
+      'Bearer x',
     );
     await handler(req, res);
     const out = res._get();
