@@ -87,10 +87,16 @@ jest.mock('@/lib/firebase', () => {
   const { initializeApp } = require('firebase/app');
   const { getAuth, connectAuthEmulator } = require('firebase/auth');
   const { getFirestore, connectFirestoreEmulator } = require('firebase/firestore');
+  // NOTE: the project id is inlined as a literal ON PURPOSE. jest.mock
+  // factories are hoisted above the module body, so referencing the
+  // module-level EMULATOR_PROJECT const here throws
+  // "ReferenceError: Cannot access 'EMULATOR_PROJECT' before initialization"
+  // (proven Dec 8, 2026 — SKY-003 fixes round). Keep this literal identical
+  // to EMULATOR_PROJECT below.
   const app = initializeApp({
     apiKey: 'fake-api-key',
-    authDomain: `${EMULATOR_PROJECT}.firebaseapp.com`,
-    projectId: EMULATOR_PROJECT,
+    authDomain: 'demo-skyelineos-test.firebaseapp.com',
+    projectId: 'demo-skyelineos-test',
   });
   const auth = getAuth(app);
   connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });

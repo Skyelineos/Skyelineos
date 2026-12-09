@@ -11,8 +11,16 @@
  * - Test files use explicit `import ... from '@jest/globals'` (no ambient
  *   jest globals) so root `tsc` (`npm run check`) still typechecks them —
  *   root tsconfig excludes test.ts files but NOT test.tsx files.
+ * - ts-jest points at `tsconfig.jest.json`, NOT the root tsconfig: the root
+ *   sets `"jsx": "preserve"`, which makes ts-jest emit JSX unchanged and
+ *   Jest dies with `SyntaxError: Unexpected token '<'` before any assertion
+ *   runs (proven Dec 8, 2026 — SKY-003 fixes round). The jest tsconfig
+ *   overrides only `jsx: react-jsx` (and carries `isolatedModules`, which
+ *   ts-jest 29 wants in the tsconfig, not the transform options). The root
+ *   tsconfig is untouched, so `npm run check` and Vite behave exactly as
+ *   before.
  * - The read-budget test needs the Firestore + Auth emulators running
- *   (see `test:listener-budget`); the identity test needs none.
+ *   (see `test:listener-lifecycle`); the identity test needs none.
  *
  * @type {import('jest').Config}
  */
@@ -25,9 +33,6 @@ module.exports = {
     '^@shared/(.*)$': '<rootDir>/shared/$1',
   },
   transform: {
-    '^.+\\.tsx?$': [
-      'ts-jest',
-      { tsconfig: '<rootDir>/tsconfig.json', isolatedModules: true },
-    ],
+    '^.+\\.tsx?$': ['ts-jest', { tsconfig: '<rootDir>/tsconfig.jest.json' }],
   },
 };
