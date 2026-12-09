@@ -1,0 +1,389 @@
+/**
+ * Post-signup-link security regression tests (SKY-003 round 5, Findings 1 + 2).
+ *
+ * Tests POST /api/sub/post-signup-link (functions/src/auth/postSignupLinkRoute.ts)
+ * with a fake Express app and an in-memory fake Firestore — no emulator, no
+ * network, no live Firebase. firebase-admin is mocked; the verifyIdToken mock
+ * is stashed on globalThis so individual tests can change the authenticated
+ * identity (including email_verified).
+ *
+ * What is pinned here (each test fails if the guard regresses):
+ *  1. A VERIFIED email match links the contact (linkedVia 'verified_email')
+ *     and upgrades a 'client' user to the contact's role (sub/designer).
+ *  2. An UNVERIFIED email match does NOT link — the user stays unlinked
+ *     and keeps role 'client' (the hole Finding 2 closes: anyone can
+ *     register with someone else's unregistered email).
+ *  3. A verified email match does NOT steal a contact already linked to a
+ *     different uid.
+ *  4. A valid portal-invite token links + upgrades the role and consumes
+ *     the invite (status 'used') — the server-issued invitation path that
+ *     lets an invited sub land in their portal before verifying email.
+ *  5. An invite token whose email does not match the caller, or that is
+ *     already used or expired, does NOT link.
+ *  6. The fuzzy path still queues for staff review (no link) — existing
+ *     behavior preserved.
+ *  7. already_linked idempotency: a user with linkedContactId set is a
+ *     no-op.
+ */
+import { describe, test, expect, jest, beforeEach } from '@jest/globals';
+import { registerPostSignupLinkRoute } from '../postSignupLinkRoute';
+
+// --- firebase-admin mock ---
+jest.mock('firebase-admin', () => {
+  const verifyIdToken = jest.fn(async (_token: string) => ({
+    uid: 'sub-uid-1',
+    email: 'sub@test.local',
+    email_verified: true,
+  }));
+  (globalThis as any).__mockAdmin = { verifyIdToken };
+  return {
+    auth: () => ({ verifyIdToken }),
+    firestore: {
+      FieldValue: { serverTimestamp: () => 'SERVER_TIMESTAMP' },
+    },
+  };
+});
+
+function getVerifyMock() {
+  return (globalThis as any).__mockAdmin.verifyIdToken as any;
+}
+
+type Handler = (req: any, res: any) => Promise<any>;
+
+function makeApp() {
+  const routes = new Map<string, Handler>();
+  return {
+    routes,
+    post: (path: string, handler: Handler) => {
+      routes.set(path, handler);
+    },
+  };
+}
+
+function makeReqRes(body: any, authHeader?: string) {
+  const req: any = { headers: {}, body };
+  if (authHeader !== undefined) req.headers.authorization = authHeader;
+  let statusCode = 200;
+  let payload: any;
+  const res: any = {
+    status: (code: number) => {
+      statusCode = code;
+      return res;
+    },
+    json: (data: any) => {
+      payload = data;
+      return res;
+    },
+    _get: () => ({ statusCode, payload }),
+  };
+  return { req, res };
+}
+
+/**
+ * In-memory fake Firestore: path-keyed store + chainable where/limit/get
+ * (the route uses .where('email','==',…).limit(1).get(),
+ * .where('role','in',[…]).get() and .where('token','==',…).limit(1).get())
+ * + doc refs with .ref for updates + .add for the review queue.
+ */
+function makeDb(seedDocs: Record<string, any> = {}) {
+  const store = new Map<string, any>();
+  for (const [path, data] of Object.entries(seedDocs)) store.set(path, data);
+  const docRef = (path: string) => ({
+    id: path.split('/').pop() as string,
+    path,
+    get: async () => {
+      const data = store.get(path);
+      return { id: path.split('/').pop() as string, exists: data !== undefined, data: () => data, ref: docRef(path) };
+    },
+    set: async (data: any, _opts?: any) => {
+      store.set(path, { ...(store.get(path) || {}), ...data });
+    },
+    update: async (data: any) => {
+      store.set(path, { ...(store.get(path) || {}), ...data });
+    },
+    collection: (name: string) => collectionRef(`${path}/${name}`),
+  });
+  const collectionRef = (path: string) => ({
+    doc: (id?: string) => docRef(id ? `${path}/${id}` : `${path}/new-doc-id`),
+    add: async (data: any) => {
+      const id = 'new-queue-id';
+      store.set(`${path}/${id}`, data);
+      return { id };
+    },
+    where: (field: string, op: string, value: unknown) => {
+      const conditions: [string, string, unknown][] = [[field, op, value]];
+      const query: any = {
+        where: (f: string, o: string, v: unknown) => {
+          conditions.push([f, o, v]);
+          return query;
+        },
+        limit: (_n: number) => query,
+        get: async () => {
+          const docs: any[] = [];
+          for (const [key, data] of store.entries()) {
+            if (!key.startsWith(`${path}/`) || key.slice(path.length + 1).includes('/')) continue;
+            const matches = conditions.every(([f, o, v]) => {
+              const actual = (data as any)?.[f];
+              if (o === '==') return actual === v;
+              if (o === 'in') return Array.isArray(v) && (v as unknown[]).includes(actual);
+              return false;
+            });
+            if (matches) {
+              docs.push({ id: key.slice(path.length + 1), data: () => data, ref: docRef(key) });
+            }
+          }
+          return { docs, empty: docs.length === 0 };
+        },
+      };
+      return query;
+    },
+  });
+  return {
+    store,
+    collection: (name: string) => collectionRef(name),
+  };
+}
+
+const defaultSeedDocs: Record<string, any> = {
+  'users/sub-uid-1': { role: 'client', email: 'sub@test.local' },
+  'users/sub-uid-9': { role: 'client', email: 'nine@test.local' },
+  'contacts/contact-1': { name: 'Sub One', email: 'sub@test.local', role: 'subcontractor' },
+  'contacts/contact-9': { name: 'Sub Nine', email: 'nine@test.local', role: 'subcontractor' },
+  'contacts/contact-designer': { name: 'Designer One', email: 'designer@test.local', role: 'designer' },
+  'contacts/contact-stolen': {
+    name: 'Victim Sub',
+    email: 'victim@test.local',
+    role: 'subcontractor',
+    linkedUserId: 'victim-uid-1',
+  },
+  'portalInvites/invite-1': {
+    token: 'invite-token-1',
+    contactId: 'contact-9',
+    email: 'nine@test.local',
+    role: 'subcontractor',
+    status: 'pending',
+    expiresAt: '2027-01-01T00:00:00Z',
+  },
+  'portalInvites/invite-used': {
+    token: 'invite-token-used',
+    contactId: 'contact-9',
+    email: 'nine@test.local',
+    role: 'subcontractor',
+    status: 'used',
+    expiresAt: '2027-01-01T00:00:00Z',
+  },
+  'portalInvites/invite-expired': {
+    token: 'invite-token-expired',
+    contactId: 'contact-9',
+    email: 'nine@test.local',
+    role: 'subcontractor',
+    status: 'pending',
+    expiresAt: '2026-01-01T00:00:00Z',
+  },
+};
+
+function setup(seedDocs: Record<string, any> = defaultSeedDocs) {
+  const app = makeApp();
+  const db = makeDb(seedDocs);
+  registerPostSignupLinkRoute(app as any, db as any);
+  const handler = app.routes.get('/api/sub/post-signup-link') as Handler;
+  return { db, handler };
+}
+
+beforeEach(() => {
+  getVerifyMock().mockReset();
+  getVerifyMock().mockImplementation(async (_token: string) => ({
+    uid: 'sub-uid-1',
+    email: 'sub@test.local',
+    email_verified: true,
+  }));
+});
+
+describe('POST /api/sub/post-signup-link', () => {
+  test('verified email match links the contact and upgrades client -> sub (SKY-003 round 5, Finding 2)', async () => {
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes({ vendorName: 'Sub One' }, 'Bearer tok');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.outcome).toBe('email_match');
+    expect(out.payload.contactId).toBe('contact-1');
+    expect(out.payload.role).toBe('sub');
+    const contact = db.store.get('contacts/contact-1');
+    expect(contact.linkedUserId).toBe('sub-uid-1');
+    expect(contact.linkedVia).toBe('verified_email');
+    const user = db.store.get('users/sub-uid-1');
+    expect(user.linkedContactId).toBe('contact-1');
+    expect(user.role).toBe('sub');
+  });
+
+  test('unverified email match does NOT link (SKY-003 round 5, Finding 2)', async () => {
+    // The attack: register with the victim's unregistered email. The
+    // email matches the contact, but the token is unverified — no link,
+    // no role upgrade. The fuzzy path may queue (no sub contacts match
+    // the name/phone), but the contact must stay unlinked.
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'sub-uid-1',
+      email: 'sub@test.local',
+      email_verified: false,
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes({ vendorName: 'Sub One' }, 'Bearer tok');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.outcome).not.toBe('email_match');
+    const contact = db.store.get('contacts/contact-1');
+    expect(contact.linkedUserId).toBeUndefined();
+    const user = db.store.get('users/sub-uid-1');
+    expect(user.linkedContactId).toBeUndefined();
+    expect(user.role).toBe('client');
+  });
+
+  test('verified email match does NOT steal a contact linked to another uid', async () => {
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'attacker-uid-1',
+      email: 'victim@test.local',
+      email_verified: true,
+    }));
+    const seedDocs = {
+      ...defaultSeedDocs,
+      'users/attacker-uid-1': { role: 'client', email: 'victim@test.local' },
+    };
+    const { db, handler } = setup(seedDocs);
+    const { req, res } = makeReqRes({ vendorName: 'Victim Sub' }, 'Bearer tok');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.outcome).not.toBe('email_match');
+    const contact = db.store.get('contacts/contact-stolen');
+    expect(contact.linkedUserId).toBe('victim-uid-1');
+    const user = db.store.get('users/attacker-uid-1');
+    expect(user.linkedContactId).toBeUndefined();
+    expect(user.role).toBe('client');
+  });
+
+  test('valid invite token links + upgrades role and consumes the invite (SKY-003 round 5, Finding 1)', async () => {
+    // The invited sub has NOT verified their email yet — the invite
+    // token is the attestation. The invite names nine@test.local and
+    // contact-9; the caller signs in as nine@test.local.
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'sub-uid-9',
+      email: 'nine@test.local',
+      email_verified: false,
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(
+      { vendorName: 'Sub Nine', inviteToken: 'invite-token-1' },
+      'Bearer tok',
+    );
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.outcome).toBe('invite_match');
+    expect(out.payload.contactId).toBe('contact-9');
+    expect(out.payload.role).toBe('sub');
+    const contact = db.store.get('contacts/contact-9');
+    expect(contact.linkedUserId).toBe('sub-uid-9');
+    expect(contact.linkedVia).toBe('invite');
+    const user = db.store.get('users/sub-uid-9');
+    expect(user.linkedContactId).toBe('contact-9');
+    expect(user.role).toBe('sub');
+    const invite = db.store.get('portalInvites/invite-1');
+    expect(invite.status).toBe('used');
+    expect(invite.claimedByUid).toBe('sub-uid-9');
+  });
+
+  test('invite token with a mismatched email does NOT link', async () => {
+    // The caller presents someone else's invite token but signs in with
+    // their own email — the invite's email (nine@test.local) does not
+    // match the caller (sub@test.local).
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(
+      { vendorName: 'Sub One', inviteToken: 'invite-token-1' },
+      'Bearer tok',
+    );
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.outcome).not.toBe('invite_match');
+    const contact = db.store.get('contacts/contact-9');
+    expect(contact.linkedUserId).toBeUndefined();
+    const invite = db.store.get('portalInvites/invite-1');
+    expect(invite.status).toBe('pending');
+  });
+
+  test('already-used invite token does NOT link', async () => {
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'sub-uid-9',
+      email: 'nine@test.local',
+      email_verified: false,
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(
+      { vendorName: 'Sub Nine', inviteToken: 'invite-token-used' },
+      'Bearer tok',
+    );
+    await handler(req, res);
+    const out = res._get();
+    expect(out.payload.outcome).not.toBe('invite_match');
+    expect(db.store.get('contacts/contact-9').linkedUserId).toBeUndefined();
+  });
+
+  test('expired invite token does NOT link', async () => {
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'sub-uid-9',
+      email: 'nine@test.local',
+      email_verified: false,
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(
+      { vendorName: 'Sub Nine', inviteToken: 'invite-token-expired' },
+      'Bearer tok',
+    );
+    await handler(req, res);
+    const out = res._get();
+    expect(out.payload.outcome).not.toBe('invite_match');
+    expect(db.store.get('contacts/contact-9').linkedUserId).toBeUndefined();
+  });
+
+  test('fuzzy match still queues for staff review (no link)', async () => {
+    // No email match (unverified + different email), no invite — but the
+    // name + phone match the sub-9 contact, so it queues.
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'sub-uid-1',
+      email: 'unknown@test.local',
+      email_verified: false,
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(
+      { vendorName: 'Sub Nine', phone: '2085551234', company: '' },
+      'Bearer tok',
+    );
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    // The fuzzy path scores name similarity (Sub Nine vs Sub Nine = 1.0
+    // * 0.5 = 0.5 >= 0.4 threshold) — it queues, it does not link.
+    expect(out.payload.outcome).toBe('queued_for_review');
+    expect(db.store.get('contacts/contact-9').linkedUserId).toBeUndefined();
+    expect(db.store.get('users/sub-uid-1').linkedContactId).toBeUndefined();
+  });
+
+  test('already_linked is a no-op', async () => {
+    const seedDocs = {
+      ...defaultSeedDocs,
+      'users/sub-uid-1': { role: 'sub', email: 'sub@test.local', linkedContactId: 'contact-1' },
+    };
+    const { db, handler } = setup(seedDocs);
+    const { req, res } = makeReqRes({ vendorName: 'Sub One' }, 'Bearer tok');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.outcome).toBe('already_linked');
+    expect(out.payload.contactId).toBe('contact-1');
+    expect(out.payload.role).toBe('sub');
+    // The contact was not re-stamped by this call.
+    expect(db.store.get('contacts/contact-1').linkedUserId).toBeUndefined();
+  });
+});

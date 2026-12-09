@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, useCallback } from "react";
+import { createContext, useContext, useEffect, useState, useCallback, useRef } from "react";
 import { auth, db } from "@/lib/firebase";
 import { onAuthStateChanged, User as FirebaseUser, signOut } from "firebase/auth";
 import {
@@ -146,6 +146,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [authLoading, setAuthLoading] = useState(!initialState.isTestMode);
   const [isTestMode, setIsTestMode] = useState(initialState.isTestMode);
 
+  // SKY-003 round 5 (Finding 10): the verified-later link recovery
+  // (below) runs once per browser session per uid — a Set of uids
+  // already attempted, so a profile reload after an upgrade does not
+  // re-fire it.
+  const linkRecoveryTriedRef = useRef<Set<string>>(new Set());
+
   // Log test mode activation
   useEffect(() => {
     if (isTestMode) {
@@ -182,6 +188,47 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           firebaseUid: firebaseUser.uid,
           navDisabled: data.navDisabled || [],
         });
+        // SKY-003 round 5 (Finding 10): verified-later recovery. A user
+        // who registered unverified (or via an invite the server could
+        // not resolve at the time) has role 'client' and no
+        // linkedContactId. Once their email is verified, the server can
+        // link them to their contact and upgrade the role (sub/designer)
+        // — ask it to, once per session, and only when a contact with
+        // their email actually exists (the contacts read carve-out in
+        // firestore.rules lets a verified user read exactly that doc).
+        // The server re-checks everything; this call never grants a role
+        // by itself. If the server upgrades the role, reload the profile
+        // so the router lands them in the right portal.
+        if (role === 'client' && !data.linkedContactId && firebaseUser.emailVerified
+          && !linkRecoveryTriedRef.current.has(firebaseUser.uid)) {
+          linkRecoveryTriedRef.current.add(firebaseUser.uid);
+          (async () => {
+            try {
+              const emailLower = (firebaseUser.email || '').toLowerCase().trim();
+              const rawEmail = (firebaseUser.email || '').trim();
+              let match = (await getDocs(
+                query(collection(db, 'contacts'), where('email', '==', rawEmail)),
+              )).docs[0];
+              if (!match && rawEmail !== emailLower) {
+                match = (await getDocs(
+                  query(collection(db, 'contacts'), where('email', '==', emailLower)),
+                )).docs[0];
+              }
+              if (!match) return;
+              const idToken = await firebaseUser.getIdToken();
+              const resp = await fetch('/api/sub/post-signup-link', {
+                method: 'POST',
+                headers: { Authorization: `Bearer ${idToken}`, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ vendorName: data.name || firebaseUser.displayName || '' }),
+              });
+              if (!resp.ok) return;
+              const out = await resp.json().catch(() => ({}));
+              if (out?.outcome === 'email_match' || out?.outcome === 'invite_match') {
+                await loadUserProfile(firebaseUser);
+              }
+            } catch { /* best-effort — the portal still works unlinked */ }
+          })();
+        }
         // Record a portal sign-in (once per browser session) so the GC can see
         // engagement on the project's Portal Activity panel. Fire-and-forget.
         if (PORTAL_ROLES.has(role)) {
@@ -201,34 +248,59 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         // waiting on admin approval. Previously every cold sign-in defaulted to
         // `pending_gc`, which walled legitimate portal users behind the
         // "Access Pending Approval" screen — the bug this fixes.
+        // SKY-003 round 5 (Findings 1 + 2 + 10): the contact lookup is
+        // the first-sign-in role resolver — it only runs when the auth
+        // email is VERIFIED. An unverified email proves nothing (anyone
+        // can register with someone else's unregistered email), so an
+        // unverified first sign-in creates a plain 'client' profile with
+        // no link; the recovery above links them on a later sign-in once
+        // they verify. The contacts read carve-out in firestore.rules
+        // lets a verified user read ONLY the contact whose email equals
+        // their verified auth email — the queries below are constrained
+        // to that email, so the engine can prove them. Try the raw
+        // (token-exact) email first, then the lowercased form.
         const emailLower = (firebaseUser.email || '').toLowerCase().trim();
         let resolvedRole = 'client';
         let linkedContactId: string | null = null;
-        if (emailLower) {
+        if (emailLower && firebaseUser.emailVerified) {
           try {
-            // Try the canonical (lowercased) email first, then the raw-cased
-            // address in case the contact was created with mixed case — Firestore
-            // equality is case-sensitive.
-            let match = (await getDocs(
-              query(collection(db, 'contacts'), where('email', '==', emailLower)),
-            )).docs[0];
             const rawEmail = (firebaseUser.email || '').trim();
-            if (!match && rawEmail && rawEmail !== emailLower) {
+            let match = (await getDocs(
+              query(collection(db, 'contacts'), where('email', '==', rawEmail)),
+            )).docs[0];
+            if (!match && rawEmail !== emailLower) {
               match = (await getDocs(
-                query(collection(db, 'contacts'), where('email', '==', rawEmail)),
+                query(collection(db, 'contacts'), where('email', '==', emailLower)),
               )).docs[0];
             }
             if (match) {
               const c = match.data() as any;
-              resolvedRole = derivePortalRole(c.role);
-              linkedContactId = match.id;
-              // Stamp linkedUserId so bid-request + portal queries resolve this
-              // user by contact ID on the very next load (best-effort).
-              if (!c.linkedUserId) {
-                updateDoc(doc(db, 'contacts', match.id), {
-                  linkedUserId: firebaseUser.uid,
-                  linkedAt: serverTimestamp(),
-                }).catch(() => {});
+              // Never claim a contact already linked to a DIFFERENT user
+              // — the link belongs to them; this sign-in stays unlinked
+              // (staff can reconcile it via the link review queue).
+              const linkedToOther = !!c.linkedUserId && c.linkedUserId !== firebaseUser.uid;
+              if (!linkedToOther) {
+                resolvedRole = derivePortalRole(c.role);
+                // Pending roles (team/employee contacts) NEVER carry a
+                // contact link on the user doc — the users-create rule
+                // denies pending_* with a linkedContactId. The contact
+                // still gets stamped below, so the admin approval flow
+                // can see the association.
+                if (resolvedRole !== 'pending_team' && resolvedRole !== 'pending_gc') {
+                  linkedContactId = match.id;
+                }
+                // Stamp linkedUserId so bid-request + portal queries resolve
+                // this user by contact ID on the very next load
+                // (best-effort). linkedVia is REQUIRED by the tightened
+                // auto-link rule — it is the provenance /api/bids/submit
+                // trusts when resolving a vendor row through a contact.
+                if (!c.linkedUserId) {
+                  updateDoc(doc(db, 'contacts', match.id), {
+                    linkedUserId: firebaseUser.uid,
+                    linkedAt: serverTimestamp(),
+                    linkedVia: 'verified_email',
+                  }).catch(() => {});
+                }
               }
             }
           } catch (e) {

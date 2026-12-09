@@ -125,8 +125,21 @@ export const ensureContactAuthAccount = onDocumentWritten(
     const isCreate = !event.data?.before?.exists;
 
     let uid: string | null = null;
+    let createdByTrigger = false;
     try {
       const existing = await admin.auth().getUserByEmail(email);
+      // SKY-003 round 5 (Finding 2): an existing Auth account whose
+      // email is NOT verified must NOT be linked onto this contact.
+      // Anyone can register a Firebase account with someone else's
+      // unregistered email — linking it here would hand the victim's
+      // contact (and, through it, vendor identity in /api/bids/submit)
+      // to the attacker. The link happens later, once they verify: the
+      // AuthContext recovery / post-signup-link path re-checks the
+      // verified flag server-side.
+      if (!existing.emailVerified) {
+        console.warn('[ensureContactAuth] existing Auth account for', email, 'is unverified — not linking');
+        return;
+      }
       uid = existing.uid;
     } catch (err: any) {
       if (err?.code !== 'auth/user-not-found') {
@@ -145,6 +158,7 @@ export const ensureContactAuthAccount = onDocumentWritten(
       if (!shouldInvite(after.role)) return;
       try {
         uid = await createAccountAndInvite(email, after.name || '');
+        createdByTrigger = true;
       } catch (err) {
         console.error('[ensureContactAuth] createUser failed:', err);
         return;
@@ -178,8 +192,15 @@ export const ensureContactAuthAccount = onDocumentWritten(
     }
 
     // Write the uid back onto the contact so this is a no-op next time.
+    // linkedVia records HOW the link was proven — /api/bids/submit only
+    // trusts a contact link whose provenance is one of the trusted
+    // values (SKY-003 round 5, Finding 3). An account this trigger just
+    // created for the contact's email is staff-attested (the GC created
+    // the contact); a pre-existing account was only linked because its
+    // email is verified.
     await event.data!.after!.ref.update({
       linkedUserId: uid,
+      linkedVia: createdByTrigger ? 'staff' : 'verified_email',
       hasPortalAccess: true,
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     });

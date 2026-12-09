@@ -98,6 +98,80 @@ export async function emulatorSignUp(authRest: string, email: string, password: 
 }
 
 /**
+ * Mark an Auth-emulator user as email-verified and return a FRESH idToken
+ * whose `email_verified` claim is true (SKY-003 round 5: the rules now
+ * require a verified email for any email-based contact linkage, so tests
+ * that prove the legitimate path must verify first).
+ *
+ * The Auth emulator has no "verify" button, so this runs the documented
+ * out-of-band-code flow against the emulator's Identity Toolkit endpoints:
+ * sign in → sendOobCode(VERIFY_EMAIL) → accounts:update with the returned
+ * oobCode. If the emulator does not return an oobCode, it falls back to a
+ * direct accounts:update with emailVerified: true (the emulator accepts
+ * it). Either way the helper VERIFIES the result with accounts:lookup
+ * before returning — a silent no-op would make the tests prove nothing.
+ */
+export async function emulatorVerifyEmail(
+  authRest: string,
+  email: string,
+  password: string,
+): Promise<string> {
+  const signIn = await httpJson(`${authRest}/accounts:signInWithPassword?key=fake-api-key`, {
+    method: 'POST',
+    body: { email, password, returnSecureToken: true },
+  });
+  if (signIn.status < 200 || signIn.status >= 300) {
+    throw new Error(`verify: sign-in failed: ${signIn.status} ${signIn.text}`);
+  }
+  const idToken = (JSON.parse(signIn.text) as { idToken: string }).idToken;
+
+  const oob = await httpJson(`${authRest}/accounts:sendOobCode?key=fake-api-key`, {
+    method: 'POST',
+    body: { requestType: 'VERIFY_EMAIL', idToken },
+  });
+  if (oob.status < 200 || oob.status >= 300) {
+    throw new Error(`verify: sendOobCode failed: ${oob.status} ${oob.text}`);
+  }
+  const oobCode = (JSON.parse(oob.text) as { oobCode?: string }).oobCode;
+  let freshToken = '';
+  if (oobCode) {
+    const upd = await httpJson(`${authRest}/accounts:update?key=fake-api-key`, {
+      method: 'POST',
+      body: { oobCode, returnSecureToken: true },
+    });
+    if (upd.status < 200 || upd.status >= 300) {
+      throw new Error(`verify: accounts:update with oobCode failed: ${upd.status} ${upd.text}`);
+    }
+    freshToken = (JSON.parse(upd.text) as { idToken: string }).idToken;
+  } else {
+    // Emulator did not return an oobCode — direct set (emulator-only).
+    const upd = await httpJson(`${authRest}/accounts:update?key=fake-api-key`, {
+      method: 'POST',
+      body: { idToken, emailVerified: true, returnSecureToken: true },
+    });
+    if (upd.status < 200 || upd.status >= 300) {
+      throw new Error(`verify: direct accounts:update failed: ${upd.status} ${upd.text}`);
+    }
+    freshToken = (JSON.parse(upd.text) as { idToken: string }).idToken || idToken;
+  }
+
+  // Self-check: the lookup must show emailVerified true, or the tests
+  // that depend on this helper would silently prove the wrong thing.
+  const lookup = await httpJson(`${authRest}/accounts:lookup?key=fake-api-key`, {
+    method: 'POST',
+    body: { idToken: freshToken },
+  });
+  if (lookup.status < 200 || lookup.status >= 300) {
+    throw new Error(`verify: accounts:lookup failed: ${lookup.status} ${lookup.text}`);
+  }
+  const verified = (JSON.parse(lookup.text) as { users?: { emailVerified?: boolean }[] }).users?.[0]?.emailVerified;
+  if (verified !== true) {
+    throw new Error('verify: emulator did not set emailVerified=true (lookup shows false)');
+  }
+  return freshToken;
+}
+
+/**
  * Create a document through the Firestore emulator REST API with
  * `Authorization: Bearer owner` (the documented emulator bypass for test
  * seeding), so seeding does not depend on the rules being writable by the

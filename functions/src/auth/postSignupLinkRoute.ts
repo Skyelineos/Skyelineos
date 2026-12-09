@@ -1,12 +1,29 @@
 // POST /api/sub/post-signup-link
 //
-// Called from the client immediately after a new sub registration completes.
+// Called from the client immediately after a new sub/designer registration
+// completes (and from AuthContext's verified-later recovery on sign-in).
 // Tries to link the new user to an existing `contacts/{id}` record:
-//   1. Email exact match → link directly (set users/{uid}.linkedContactId
-//      and contacts/{id}.linkedUserId).
-//   2. No email match → run fuzzy match against name + phone. If candidates
-//      score above the threshold, create a `linkReviewQueue/{id}` entry for
-//      staff to resolve.
+//   1. Email exact match → link directly, BUT ONLY when the caller's
+//      auth email is VERIFIED (decoded.email_verified). Anyone can
+//      register a Firebase account with someone else's unregistered
+//      email, so an unverified match proves nothing (SKY-003 round 5,
+//      Finding 2). The contact must also not already be linked to a
+//      DIFFERENT uid — no stealing a link. On a verified match the
+//      contact is stamped linkedVia: 'verified_email' and a user whose
+//      role is still 'client' is upgraded to the contact's role
+//      (sub/designer) — SignIn registers subs/designers as 'client'
+//      first because the rules deny an unverified sub/designer
+//      self-create.
+//   1b. Portal-invite token → the server-issued invitation path. A
+//      `portalInvites/{id}` doc whose token matches, is still pending,
+//      is unexpired, and names the caller's email is a GC-issued
+//      attestation: link the invite's contact, stamp linkedVia:
+//      'invite', upgrade the role from the invite/contact, and consume
+//      the invite (status 'used'). This is how an invited sub lands in
+//      their portal immediately, before they have verified their email.
+//   2. No email match and no usable invite → run fuzzy match against
+//      name + phone. If candidates score above the threshold, create a
+//      `linkReviewQueue/{id}` entry for staff to resolve.
 //   3. No candidates at all → no-op. The user can still use the portal; a
 //      fresh contact will get created later if needed.
 //
@@ -20,6 +37,28 @@ interface PostSignupPayload {
   vendorName?: string;
   phone?: string;
   company?: string;
+  /** The ?invite=<token> value from the signup URL, if any. */
+  inviteToken?: string;
+}
+
+/** Map a contact/invite role onto the portal role the user may be upgraded to. */
+function roleFromContactRole(contactRole: string | undefined): 'sub' | 'designer' | 'client' | null {
+  switch ((contactRole || '').toLowerCase()) {
+    case 'subcontractor':
+    case 'sub':
+    case 'vendor':
+    case 'supplier':
+      return 'sub';
+    case 'designer':
+      return 'designer';
+    case 'client':
+    case 'homeowner':
+      return 'client';
+    // team / employee / anything else: NEVER upgrade from here — team
+    // roles need admin approval through the pending_team flow.
+    default:
+      return null;
+  }
 }
 
 interface FuzzyCandidate {
@@ -72,53 +111,152 @@ export function registerPostSignupLinkRoute(
       const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
       const uid = decoded.uid;
       const email = decoded.email?.toLowerCase();
+      const emailVerified = decoded.email_verified === true;
 
       const payload = (req.body || {}) as PostSignupPayload;
       const vendorName = (payload.vendorName || decoded.name || '').trim();
       const phoneNorm = normalizePhone(payload.phone);
       const company = (payload.company || '').trim();
+      const inviteToken = typeof payload.inviteToken === 'string' ? payload.inviteToken.trim() : '';
 
       // ── 0. Idempotency: skip if the client-side flow already linked.
       // SignIn.tsx runs a client-side email+phone+name matcher; this
       // endpoint runs after that completes and only fills in cases the
       // client matcher missed.
       const userSnap = await db.collection('users').doc(uid).get();
-      if (userSnap.exists) {
-        const u = userSnap.data() as any;
-        if (u.linkedContactId) {
-          return res.json({
-            ok: true,
-            outcome: 'already_linked',
-            contactId: u.linkedContactId,
-          });
-        }
+      const existingUser = userSnap.exists ? (userSnap.data() as any) : null;
+      if (existingUser?.linkedContactId) {
+        return res.json({
+          ok: true,
+          outcome: 'already_linked',
+          contactId: existingUser.linkedContactId,
+          role: existingUser.role || null,
+        });
       }
 
-      // ── 1. Email exact match ─────────────────────────────────────────
-      if (email) {
+      // Link `uid` to `contactDoc` (verified or invite-proven) and, when
+      // the user's role is still 'client', upgrade it to the contact's
+      // portal role. The contact must not be linked to a different uid —
+      // callers check that before invoking this.
+      const linkContact = async (
+        contactDoc: admin.firestore.DocumentSnapshot,
+        linkedVia: 'verified_email' | 'invite',
+      ): Promise<{ contactId: string; role: string | null }> => {
+        const c = contactDoc.data() as any;
+        const newRole = roleFromContactRole(c.role);
+        await contactDoc.ref.update({
+          linkedUserId: uid,
+          linkedVia,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+        const userUpdate: Record<string, any> = {
+          linkedContactId: contactDoc.id,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        };
+        let role: string | null = existingUser?.role || null;
+        if (newRole && newRole !== 'client' && existingUser?.role === 'client') {
+          userUpdate.role = newRole;
+          role = newRole;
+        }
+        await db.collection('users').doc(uid).set(userUpdate, { merge: true });
+        return { contactId: contactDoc.id, role };
+      };
+
+      // ── 1. Email exact match (VERIFIED only) ───────────────────────
+      // SKY-003 round 5 (Finding 2): an unverified email match is not a
+      // link. Before this, any account registered with someone else's
+      // unregistered email was linked straight onto their contact — and
+      // the link was then trusted as vendor identity by /api/bids/submit.
+      if (email && emailVerified) {
         const exact = await db.collection('contacts')
           .where('email', '==', email)
           .limit(1)
           .get();
         if (!exact.empty) {
           const contactDoc = exact.docs[0];
-          await contactDoc.ref.update({
-            linkedUserId: uid,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-          });
-          await db.collection('users').doc(uid).set(
-            {
-              linkedContactId: contactDoc.id,
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-            },
-            { merge: true },
-          );
-          return res.json({
-            ok: true,
-            outcome: 'email_match',
-            contactId: contactDoc.id,
-            contactName: contactDoc.data().name,
-          });
+          const linkedTo = (contactDoc.data() as any)?.linkedUserId;
+          if (linkedTo && linkedTo !== uid) {
+            // Already linked to someone else — never steal the link.
+            // Fall through to the invite/fuzzy paths; staff can
+            // reconcile the dispute via the link review queue.
+            console.warn('[post-signup-link] email match contact already linked to another uid:', contactDoc.id);
+          } else {
+            const linked = await linkContact(contactDoc, 'verified_email');
+            return res.json({
+              ok: true,
+              outcome: 'email_match',
+              contactId: linked.contactId,
+              contactName: (contactDoc.data() as any).name,
+              role: linked.role,
+            });
+          }
+        }
+      }
+
+      // ── 1b. Portal-invite token (server-issued invitation) ─────────
+      // The invite doc is a GC-issued capability: token + email + contact
+      // + role, created when the GC invited this person. Validating it
+      // server-side (pending, unexpired, email matches the caller) is
+      // the attestation that lets an invited sub/designer register as
+      // their role BEFORE they have verified their email. An invite
+      // whose email does not match the caller, or that is already used
+      // or expired, is ignored (falls through to fuzzy) — never an error
+      // the user must act on.
+      if (inviteToken) {
+        const invites = await db.collection('portalInvites')
+          .where('token', '==', inviteToken)
+          .limit(1)
+          .get();
+        if (!invites.empty) {
+          const inviteDoc = invites.docs[0];
+          const inv = inviteDoc.data() as any;
+          const inviteEmail = String(inv.email || '').toLowerCase().trim();
+          const expired = typeof inv.expiresAt === 'string'
+            && Number.isFinite(Date.parse(inv.expiresAt))
+            && Date.parse(inv.expiresAt) < Date.now();
+          const emailMatches = !inviteEmail || !email || inviteEmail === email;
+          if (inv.status === 'pending' && !expired && emailMatches) {
+            let contactDoc: admin.firestore.DocumentSnapshot | null = null;
+            if (typeof inv.contactId === 'string' && inv.contactId) {
+              const c = await db.collection('contacts').doc(inv.contactId).get();
+              if (c.exists) contactDoc = c;
+            }
+            if (!contactDoc && email) {
+              const byEmail = await db.collection('contacts')
+                .where('email', '==', email)
+                .limit(1)
+                .get();
+              if (!byEmail.empty) contactDoc = byEmail.docs[0];
+            }
+            if (contactDoc) {
+              const linkedTo = (contactDoc.data() as any)?.linkedUserId;
+              if (linkedTo && linkedTo !== uid) {
+                console.warn('[post-signup-link] invite contact already linked to another uid:', contactDoc.id);
+              } else {
+                // Prefer the CONTACT's role for the upgrade; fall back to
+                // the invite's recorded role when the contact has none.
+                const contactData = contactDoc.data() as any;
+                if (!contactData.role && inv.role) {
+                  await contactDoc.ref.update({ role: inv.role });
+                  contactDoc = await db.collection('contacts').doc(contactDoc.id).get();
+                }
+                const linked = await linkContact(contactDoc, 'invite');
+                // Consume the invite so the one-time token cannot be reused.
+                await inviteDoc.ref.update({
+                  status: 'used',
+                  claimedAt: admin.firestore.FieldValue.serverTimestamp(),
+                  claimedByUid: uid,
+                });
+                return res.json({
+                  ok: true,
+                  outcome: 'invite_match',
+                  contactId: linked.contactId,
+                  contactName: (contactDoc.data() as any).name,
+                  role: linked.role,
+                });
+              }
+            }
+          }
         }
       }
 

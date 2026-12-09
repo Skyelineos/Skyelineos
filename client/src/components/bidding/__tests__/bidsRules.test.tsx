@@ -68,10 +68,11 @@
  */
 import { describe, test, expect, jest, beforeAll } from '@jest/globals';
 import { getAuth, signInWithEmailAndPassword } from 'firebase/auth';
-import { addDoc, collection, doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
+import { addDoc, collection, doc, getDoc, setDoc, updateDoc, query, where, getDocs } from 'firebase/firestore';
 import {
   assertEmulatorSafe,
   emulatorSignUp,
+  emulatorVerifyEmail,
   emulatorCreateDoc,
 } from '@/testUtils/emulatorHttp';
 
@@ -662,6 +663,15 @@ describe('SKY-003 round 4 (P0-1): user profile rules — no self-promotion', () 
       email: { stringValue: FRESH1_EMAIL.toLowerCase() },
       role: { stringValue: 'client' },
     });
+    // SKY-003 round 5 (Finding 2): a second email-matched contact for
+    // the UNVERIFIED-claim test — fresh6 registers with THIS email
+    // (unverified), so the email matches and the ONLY failing conjunct
+    // is the verified check. Without a dedicated contact the test would
+    // be denied by the email mismatch instead and prove nothing.
+    await emulatorCreateDoc(FIRESTORE_REST, 'contacts', 'contact-r4-fresh6', {
+      email: { stringValue: 'fresh6-r4-rules-test@skyelineos.test' },
+      role: { stringValue: 'client' },
+    });
   });
 
   test('client cannot promote themselves to gc', async () => {
@@ -730,8 +740,15 @@ describe('SKY-003 round 4 (P0-1): user profile rules — no self-promotion', () 
     expect((snap.data() as any)?.role).toBe('client');
   });
 
-  test('self-create with a linkedContactId matching their email is allowed', async () => {
+  test('self-create with a linkedContactId matching their VERIFIED email is allowed (SKY-003 round 5, Finding 2)', async () => {
+    // Round 5: the link now requires a VERIFIED email. The old version of
+    // this test signed up a fresh (unverified) account and expected the
+    // link to pass — that is exactly the hole Finding 2 closes (anyone
+    // can register with someone else's unregistered email and claim
+    // their contact). Verify first; the unverified half is the test
+    // directly below.
     const uid = await emulatorSignUp(AUTH_REST, FRESH1_EMAIL, PASSWORD);
+    await emulatorVerifyEmail(AUTH_REST, FRESH1_EMAIL, PASSWORD);
     await signIn(FRESH1_EMAIL);
     const { db } = getTestFirebase();
     await setDoc(doc(db, 'users', uid), {
@@ -742,6 +759,26 @@ describe('SKY-003 round 4 (P0-1): user profile rules — no self-promotion', () 
     });
     const snap = await getDoc(doc(db, 'users', uid));
     expect((snap.data() as any)?.linkedContactId).toBe('contact-r4-fresh1');
+  });
+
+  test('self-create with a linkedContactId matching an UNVERIFIED email is denied (SKY-003 round 5, Finding 2)', async () => {
+    // The attack Finding 2 closes: register with the victim's
+    // unregistered email and claim their contact. The email matches
+    // (fresh6 registers with contact-r4-fresh6's exact email), but the
+    // token is unverified — the link must fail. Isolation: the email
+    // match passes, so the ONLY failing conjunct is the verified check —
+    // reverting that clause alone flips this test to allowed.
+    const uid = await emulatorSignUp(AUTH_REST, 'fresh6-r4-rules-test@skyelineos.test', PASSWORD);
+    await signIn('fresh6-r4-rules-test@skyelineos.test');
+    const { db } = getTestFirebase();
+    await expect(
+      setDoc(doc(db, 'users', uid), {
+        email: 'fresh6-r4-rules-test@skyelineos.test',
+        name: 'Fresh Six',
+        role: 'client',
+        linkedContactId: 'contact-r4-fresh6',
+      }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
   });
 
   test('self-create with a linkedContactId for someone else is denied', async () => {
@@ -790,5 +827,289 @@ describe('SKY-003 round 4 (P0-1): user profile rules — no self-promotion', () 
     await updateDoc(doc(db, 'users', client3Uid), { role: 'gc' });
     const snap = await getDoc(doc(db, 'users', client3Uid));
     expect((snap.data() as any)?.role).toBe('gc');
+  });
+});
+
+describe('SKY-003 round 5 (Findings 1 + 2 + 10): verified-email user-profile creation', () => {
+  // Finding 1: a new account must NOT self-create as designer/sub with
+  // no linked contact and no invitation — ordinary client
+  // self-registration only; designer/sub need a verified-email link to
+  // a contact whose role matches. Finding 2: email matching must prove
+  // ownership (email_verified), and the contact must not already be
+  // linked to another uid. Finding 10: the first-sign-in contact lookup
+  // needs a read carve-out that lets a verified user read ONLY their own
+  // contact by email — and the auto-link stamp needs linkedVia.
+  //
+  // Every test uses its own fresh Auth account (emulatorSignUp) so the
+  // tests stay independent of each other's order. A verified test signs
+  // up, verifies with emulatorVerifyEmail, then signs in — the sign-in
+  // token then carries email_verified: true.
+  const SUB5A_EMAIL = 'sub5a-r5-rules-test@skyelineos.test';
+  const SUB5B_EMAIL = 'sub5b-r5-rules-test@skyelineos.test';
+  const SUB5C_EMAIL = 'sub5c-r5-rules-test@skyelineos.test';
+  const SUB5D_EMAIL = 'sub5d-r5-rules-test@skyelineos.test';
+  const SUB5E_EMAIL = 'sub5e-r5-rules-test@skyelineos.test';
+  const DESIGNER5A_EMAIL = 'designer5a-r5-rules-test@skyelineos.test';
+  const DESIGNER5B_EMAIL = 'designer5b-r5-rules-test@skyelineos.test';
+  const CLIENT5_EMAIL = 'client5-r5-rules-test@skyelineos.test';
+  const TEAM5A_EMAIL = 'team5a-r5-rules-test@skyelineos.test';
+  const TEAM5B_EMAIL = 'team5b-r5-rules-test@skyelineos.test';
+  const AUTOLINK_EMAIL = 'autolink-r5-rules-test@skyelineos.test';
+  const AUTOLINK2_EMAIL = 'autolink2-r5-rules-test@skyelineos.test';
+  const AUTOLINK_UNVERIFIED_EMAIL = 'autolink-unverified-r5-rules-test@skyelineos.test';
+  const READ_UNVERIFIED_EMAIL = 'read-unverified-r5-rules-test@skyelineos.test';
+
+  beforeAll(async () => {
+    assertEmulatorSafe(EMULATOR_PROJECT);
+    const seedContact = (id: string, email: string, role: string, linkedUserId?: string) =>
+      emulatorCreateDoc(FIRESTORE_REST, 'contacts', id, {
+        email: { stringValue: email },
+        role: { stringValue: role },
+        ...(linkedUserId ? { linkedUserId: { stringValue: linkedUserId } } : {}),
+      });
+    await seedContact('contact-r5-sub-a', SUB5A_EMAIL, 'subcontractor');
+    await seedContact('contact-r5-sub-b', SUB5B_EMAIL, 'subcontractor');
+    await seedContact('contact-r5-sub-c', SUB5C_EMAIL, 'client');
+    await seedContact('contact-r5-sub-d', SUB5D_EMAIL, 'subcontractor', 'some-other-uid');
+    await seedContact('contact-r5-designer-a', DESIGNER5A_EMAIL, 'designer');
+    await seedContact('contact-r5-client', CLIENT5_EMAIL, 'client');
+    await seedContact('contact-r5-autolink', AUTOLINK_EMAIL, 'subcontractor');
+    await seedContact('contact-r5-autolink-other', AUTOLINK2_EMAIL, 'subcontractor', 'some-other-uid');
+    await seedContact('contact-r5-autolink-unverified', AUTOLINK_UNVERIFIED_EMAIL, 'client');
+  });
+
+  test('unverified sub cannot self-create as sub with an email-matching contact', async () => {
+    // The email matches the contact, but the token is unverified — the
+    // link (and therefore the sub role) must fail.
+    const uid = await emulatorSignUp(AUTH_REST, SUB5A_EMAIL, PASSWORD);
+    await signIn(SUB5A_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      setDoc(doc(db, 'users', uid), {
+        email: SUB5A_EMAIL,
+        name: 'Sub Five A',
+        role: 'sub',
+        linkedContactId: 'contact-r5-sub-a',
+      }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('verified sub CAN self-create as sub with a role-matching contact', async () => {
+    // The legitimate path: verified email + contact whose role is a
+    // sub-type role. The GC created that contact, so it is the trusted
+    // attestation.
+    const uid = await emulatorSignUp(AUTH_REST, SUB5B_EMAIL, PASSWORD);
+    await emulatorVerifyEmail(AUTH_REST, SUB5B_EMAIL, PASSWORD);
+    await signIn(SUB5B_EMAIL);
+    const { db } = getTestFirebase();
+    await setDoc(doc(db, 'users', uid), {
+      email: SUB5B_EMAIL,
+      name: 'Sub Five B',
+      role: 'sub',
+      linkedContactId: 'contact-r5-sub-b',
+    });
+    const snap = await getDoc(doc(db, 'users', uid));
+    expect((snap.data() as any)?.role).toBe('sub');
+    expect((snap.data() as any)?.linkedContactId).toBe('contact-r5-sub-b');
+  });
+
+  test('verified designer CAN self-create as designer with a role-matching contact', async () => {
+    const uid = await emulatorSignUp(AUTH_REST, DESIGNER5A_EMAIL, PASSWORD);
+    await emulatorVerifyEmail(AUTH_REST, DESIGNER5A_EMAIL, PASSWORD);
+    await signIn(DESIGNER5A_EMAIL);
+    const { db } = getTestFirebase();
+    await setDoc(doc(db, 'users', uid), {
+      email: DESIGNER5A_EMAIL,
+      name: 'Designer Five A',
+      role: 'designer',
+      linkedContactId: 'contact-r5-designer-a',
+    });
+    const snap = await getDoc(doc(db, 'users', uid));
+    expect((snap.data() as any)?.role).toBe('designer');
+  });
+
+  test('verified sub cannot self-create as sub with a CLIENT contact (role mismatch)', async () => {
+    // The email matches and is verified, but the contact's role is
+    // 'client' — a sub role needs a sub-type contact. Isolation: the
+    // verified link passes, so the ONLY failing conjunct is the role
+    // agreement.
+    const uid = await emulatorSignUp(AUTH_REST, SUB5C_EMAIL, PASSWORD);
+    await emulatorVerifyEmail(AUTH_REST, SUB5C_EMAIL, PASSWORD);
+    await signIn(SUB5C_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      setDoc(doc(db, 'users', uid), {
+        email: SUB5C_EMAIL,
+        name: 'Sub Five C',
+        role: 'sub',
+        linkedContactId: 'contact-r5-sub-c',
+      }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('verified sub cannot self-create as sub with a contact linked to someone else', async () => {
+    // The email matches and is verified, but the contact already belongs
+    // to another uid — no stealing the link.
+    const uid = await emulatorSignUp(AUTH_REST, SUB5D_EMAIL, PASSWORD);
+    await emulatorVerifyEmail(AUTH_REST, SUB5D_EMAIL, PASSWORD);
+    await signIn(SUB5D_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      setDoc(doc(db, 'users', uid), {
+        email: SUB5D_EMAIL,
+        name: 'Sub Five D',
+        role: 'sub',
+        linkedContactId: 'contact-r5-sub-d',
+      }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('self-create as sub with NO linked contact is denied', async () => {
+    // Finding 1, the core case: no contact, no invitation — a sub role
+    // is not self-creatable.
+    const uid = await emulatorSignUp(AUTH_REST, SUB5E_EMAIL, PASSWORD);
+    await signIn(SUB5E_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      setDoc(doc(db, 'users', uid), {
+        email: SUB5E_EMAIL,
+        name: 'Sub Five E',
+        role: 'sub',
+      }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('self-create as designer with NO linked contact is denied', async () => {
+    const uid = await emulatorSignUp(AUTH_REST, DESIGNER5B_EMAIL, PASSWORD);
+    await signIn(DESIGNER5B_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      setDoc(doc(db, 'users', uid), {
+        email: DESIGNER5B_EMAIL,
+        name: 'Designer Five B',
+        role: 'designer',
+      }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('pending_team self-create with no link is allowed; with a link is denied', async () => {
+    // The inert request states the admin approval flow consumes — they
+    // never carry a contact link.
+    const uidA = await emulatorSignUp(AUTH_REST, TEAM5A_EMAIL, PASSWORD);
+    await signIn(TEAM5A_EMAIL);
+    const { db } = getTestFirebase();
+    await setDoc(doc(db, 'users', uidA), {
+      email: TEAM5A_EMAIL,
+      name: 'Team Five A',
+      role: 'pending_team',
+    });
+    const snapA = await getDoc(doc(db, 'users', uidA));
+    expect((snapA.data() as any)?.role).toBe('pending_team');
+
+    const uidB = await emulatorSignUp(AUTH_REST, TEAM5B_EMAIL, PASSWORD);
+    await emulatorVerifyEmail(AUTH_REST, TEAM5B_EMAIL, PASSWORD);
+    await signIn(TEAM5B_EMAIL);
+    await expect(
+      setDoc(doc(db, 'users', uidB), {
+        email: TEAM5B_EMAIL,
+        name: 'Team Five B',
+        role: 'pending_team',
+        linkedContactId: 'contact-r5-client',
+      }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('verified user can read their own contact by email (Finding 10 carve-out)', async () => {
+    // The first-sign-in lookup: a verified user queries contacts by
+    // their own email and gets exactly their doc — nothing else.
+    const uid = await emulatorSignUp(AUTH_REST, CLIENT5_EMAIL, PASSWORD);
+    await emulatorVerifyEmail(AUTH_REST, CLIENT5_EMAIL, PASSWORD);
+    await signIn(CLIENT5_EMAIL);
+    const { db } = getTestFirebase();
+    const snap = await getDocs(
+      query(collection(db, 'contacts'), where('email', '==', CLIENT5_EMAIL)),
+    );
+    expect(snap.docs.map(d => d.id)).toEqual(['contact-r5-client']);
+    expect(uid).toBeTruthy();
+  });
+
+  test('unverified user cannot read contacts by email', async () => {
+    await emulatorSignUp(AUTH_REST, READ_UNVERIFIED_EMAIL, PASSWORD);
+    await signIn(READ_UNVERIFIED_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      getDocs(query(collection(db, 'contacts'), where('email', '==', READ_UNVERIFIED_EMAIL))),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('verified user cannot read another user contact by email', async () => {
+    // The carve-out is per-email: a verified client querying for a
+    // sub's contact email is denied — the returned docs would not
+    // satisfy the rule.
+    await signIn(CLIENT5_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      getDocs(query(collection(db, 'contacts'), where('email', '==', SUB5B_EMAIL))),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('verified user can auto-link their own contact with the linkedVia stamp', async () => {
+    const uid = await emulatorSignUp(AUTH_REST, AUTOLINK_EMAIL, PASSWORD);
+    await emulatorVerifyEmail(AUTH_REST, AUTOLINK_EMAIL, PASSWORD);
+    await signIn(AUTOLINK_EMAIL);
+    const { db } = getTestFirebase();
+    await updateDoc(doc(db, 'contacts', 'contact-r5-autolink'), {
+      linkedUserId: uid,
+      linkedAt: new Date('2026-12-09T00:00:00Z'),
+      linkedVia: 'verified_email',
+    });
+    const snap = await getDoc(doc(db, 'contacts', 'contact-r5-autolink'));
+    expect((snap.data() as any)?.linkedUserId).toBe(uid);
+    expect((snap.data() as any)?.linkedVia).toBe('verified_email');
+  });
+
+  test('auto-link without the linkedVia stamp is denied', async () => {
+    // The stamp is REQUIRED, not optional — it is the provenance
+    // /api/bids/submit trusts. The contact is already linked to this
+    // caller (previous test), so the ONLY failing conjunct is the
+    // missing stamp.
+    await signIn(AUTOLINK_EMAIL);
+    const { db } = getTestFirebase();
+    const snap0 = await getDoc(doc(db, 'contacts', 'contact-r5-autolink'));
+    const uid = (snap0.data() as any)?.linkedUserId as string;
+    expect(uid).toBeTruthy();
+    await expect(
+      updateDoc(doc(db, 'contacts', 'contact-r5-autolink'), {
+        linkedUserId: uid,
+        linkedAt: new Date('2026-12-09T00:00:00Z'),
+      }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('unverified user cannot auto-link their own contact', async () => {
+    const uid = await emulatorSignUp(AUTH_REST, AUTOLINK_UNVERIFIED_EMAIL, PASSWORD);
+    await signIn(AUTOLINK_UNVERIFIED_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      updateDoc(doc(db, 'contacts', 'contact-r5-autolink-unverified'), {
+        linkedUserId: uid,
+        linkedAt: new Date('2026-12-09T00:00:00Z'),
+        linkedVia: 'verified_email',
+      }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('verified user cannot auto-link a contact linked to someone else', async () => {
+    const uid = await emulatorSignUp(AUTH_REST, AUTOLINK2_EMAIL, PASSWORD);
+    await emulatorVerifyEmail(AUTH_REST, AUTOLINK2_EMAIL, PASSWORD);
+    await signIn(AUTOLINK2_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      updateDoc(doc(db, 'contacts', 'contact-r5-autolink-other'), {
+        linkedUserId: uid,
+        linkedAt: new Date('2026-12-09T00:00:00Z'),
+        linkedVia: 'verified_email',
+      }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
   });
 });

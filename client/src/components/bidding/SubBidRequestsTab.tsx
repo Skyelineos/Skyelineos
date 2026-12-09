@@ -148,12 +148,19 @@ export function SubBidRequestsTab() {
       // trying to write a GC-owned contacts doc) we just log; the GC can
       // still link manually. Skip entirely when impersonating — the admin
       // shouldn't be stamping linkedUserId on contacts they don't own.
+      // SKY-003 round 5 (Finding 2): the tightened auto-link rule
+      // requires linkedVia: 'verified_email' — the stamp is the
+      // provenance /api/bids/submit trusts. The contacts here were
+      // matched by the caller's own (verified) auth email, so the stamp
+      // is accurate; an unverified caller is denied and the link waits
+      // for verification.
       if (!impersonatingSub && needsLink.length > 0 && uid) {
         for (const c of needsLink) {
           try {
             await updateDoc(doc(db, 'contacts', c.id), {
               linkedUserId: uid,
               linkedAt: serverTimestamp(),
+              linkedVia: 'verified_email',
             });
             console.log('[bidRequests] auto-linked contact', c.id, '→ user', uid);
           } catch (e) {

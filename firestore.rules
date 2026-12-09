@@ -95,6 +95,48 @@ service cloud.firestore {
       return isSignedIn() && (getUserRole() == 'sub' || isStaff());
     }
 
+    // SKY-003 round 5 (Findings 1 + 2): verified-email contact linkage.
+    //
+    // Anyone can register a Firebase account with someone else's
+    // unregistered email, so an email match proves ownership ONLY when
+    // the ID token says the email is verified. An unverified match is
+    // not a link — it is a claim the attacker has not proven.
+    function emailVerified() {
+      return request.auth.token.email_verified == true;
+    }
+
+    // True when `contactId` names a contact whose stored email matches
+    // the caller's VERIFIED auth email, and which is not already linked
+    // to a DIFFERENT user. (Re-linking the caller's own contact is
+    // idempotent.) Used by the users-create rule so a new account can
+    // only claim a contact it actually owns.
+    function verifiedContactLink(contactId) {
+      return contactId is string
+        && exists(/databases/$(database)/documents/contacts/$(contactId))
+        && emailVerified()
+        && request.auth.token.email is string
+        && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('email', '') is string
+        && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('email', '').lower() == request.auth.token.email.lower()
+        && (get(/databases/$(database)/documents/contacts/$(contactId)).data.get('linkedUserId', '') == ''
+            || get(/databases/$(database)/documents/contacts/$(contactId)).data.get('linkedUserId', '') == request.auth.uid);
+    }
+
+    // True when the contact's role is the named portal role
+    // (case-insensitive). The GC created the contact card, so its role
+    // is the trusted attestation for a self-registered designer/sub.
+    function contactRoleIs(contactId, role) {
+      return exists(/databases/$(database)/documents/contacts/$(contactId))
+        && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('role', '') is string
+        && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('role', '').lower() == role;
+    }
+
+    // True when the contact's role is a subcontractor-type role.
+    function contactRoleIsSub(contactId) {
+      return exists(/databases/$(database)/documents/contacts/$(contactId))
+        && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('role', '') is string
+        && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('role', '').lower() in ['sub', 'subcontractor', 'vendor', 'supplier'];
+    }
+
     // ── Client ↔ project ownership ───────────────────────────────────────────
     // Projects key the homeowner by their CONTACT-doc id (contacts.linkedUserId
     // = auth.uid), NOT their Firebase uid — so the old `clientId == auth.uid`
@@ -165,23 +207,48 @@ service cloud.firestore {
     // the card's existing error path). Approving a team member into
     // admin is an admin-only act; the card UI should be gated to
     // admins or the approval moved server-side (SKY-006).
+    //
+    // SKY-003 round 5 (Findings 1 + 2): role and contact link must
+    // AGREE, and ANY email-based link requires a VERIFIED email.
+    //  * client: ordinary self-registration — no link, or a
+    //    verified-email link to any contact;
+    //  * designer / sub: ONLY with a verified-email link to a contact
+    //    whose role is designer / a sub-type role (the GC created that
+    //    contact, so it is the trusted attestation). A server-issued
+    //    invitation is handled by /api/sub/post-signup-link instead,
+    //    which upgrades the role after verifying the invite token —
+    //    SignIn registers subs/designers as 'client' first, then the
+    //    server upgrades them;
+    //  * pending_team / pending_gc: the inert request states the admin
+    //    approval flow consumes — they NEVER carry a contact link, and
+    //    the grant roles (gc / admin / projectManager) are not
+    //    self-creatable at all.
     match /users/{userId} {
       allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
       allow create, update, delete: if isAdmin();
       allow create: if request.auth.uid == userId
         && request.resource.data.keys().hasOnly(['email', 'name', 'fullName', 'firstName', 'lastName', 'role', 'permissions', 'firebaseUid', 'linkedContactId', 'provider', 'active', 'status', 'isActive', 'createdAt', 'updatedAt', 'company', 'trade', 'tradeIsCustom', 'projectAddress', 'projectCity', 'linkedClientId', 'isProspect', 'requestedPermissions', 'smsOptIn', 'smsOptInAt', 'smsOptInMethod'])
         && 'role' in request.resource.data
-        && request.resource.data.role in ['client', 'designer', 'sub', 'pending_team', 'pending_gc']
         && request.resource.data.get('permissions', []) == []
         && (request.auth.token.email == null
             || !('email' in request.resource.data)
             || request.resource.data.email.lower() == request.auth.token.email.lower())
-        && (!('linkedContactId' in request.resource.data)
-            || request.resource.data.linkedContactId == null
-            || (request.resource.data.linkedContactId is string
-                && exists(/databases/$(database)/documents/contacts/$(request.resource.data.linkedContactId))
-                && get(/databases/$(database)/documents/contacts/$(request.resource.data.linkedContactId)).data.get('email', '') is string
-                && get(/databases/$(database)/documents/contacts/$(request.resource.data.linkedContactId)).data.get('email', '').lower() == request.auth.token.email.lower()));
+        && ((request.resource.data.role == 'client'
+              && (!('linkedContactId' in request.resource.data)
+                  || request.resource.data.linkedContactId == null
+                  || verifiedContactLink(request.resource.data.linkedContactId)))
+            || (request.resource.data.role == 'designer'
+              && ('linkedContactId' in request.resource.data)
+              && verifiedContactLink(request.resource.data.linkedContactId)
+              && contactRoleIs(request.resource.data.linkedContactId, 'designer'))
+            || (request.resource.data.role == 'sub'
+              && ('linkedContactId' in request.resource.data)
+              && verifiedContactLink(request.resource.data.linkedContactId)
+              && contactRoleIsSub(request.resource.data.linkedContactId))
+            || ((request.resource.data.role == 'pending_team'
+                || request.resource.data.role == 'pending_gc')
+              && (!('linkedContactId' in request.resource.data)
+                  || request.resource.data.linkedContactId == null)));
       allow update: if request.auth.uid == userId
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['notificationPrefs', 'smsConsentAt', 'smsConsentSource', 'fcmTokens', 'pushUpdatedAt', 'updatedAt']);
     }
@@ -226,17 +293,48 @@ service cloud.firestore {
     // Contacts (subs, employees, vendors)
     match /contacts/{contactId} {
       allow read: if isGC();
+      // SKY-003 round 5 (Finding 10): first-sign-in role lookup. A new
+      // user has no users/{uid} doc yet, so AuthContext resolves their
+      // portal role from the contact card matching their email — but
+      // contacts were GC-read-only, so the query always failed and every
+      // first sign-in defaulted to 'client' (why the owner's account
+      // lands in the client portal). A signed-in user may now read a
+      // contact doc ONLY when that contact's stored email equals their
+      // VERIFIED auth email — exactly one doc (their own), never the
+      // directory. The AuthContext query is constrained to that email,
+      // so the engine can prove every returned doc satisfies the rule.
+      // An unverified email proves nothing (anyone can register with
+      // someone else's unregistered email), so unverified users get no
+      // carve-out at all.
+      allow read: if isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && resource.data.get('email', '') is string
+        && resource.data.get('email', '').lower() == request.auth.token.email.lower();
       allow create, update: if isGC();
       allow delete: if isAdmin();
       // Self-link (auto): signed-in user can stamp linkedUserId + linkedAt
       // on a contact whose email matches their auth email — covers the
       // happy-path auto-link on portal load.
+      //
+      // SKY-003 round 5 (Finding 2): the match now requires a VERIFIED
+      // email (an unverified registration with someone else's email must
+      // not link), the contact must not already be linked to a DIFFERENT
+      // user (no stealing a link by re-stamping it), and the write must
+      // stamp linkedVia: 'verified_email' — that stamp is the provenance
+      // /api/bids/submit trusts when it resolves a vendor row through a
+      // linked contact (Finding 3). The emergency cutoff
+      // (isSignedIn()) is applied to this clause in item 5.
       allow update: if request.auth != null
+        && request.auth.token.email_verified == true
         && resource.data.email is string
         && request.auth.token.email is string
         && resource.data.email.lower() == request.auth.token.email.lower()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['linkedUserId', 'linkedAt'])
-        && request.resource.data.linkedUserId == request.auth.uid;
+        && (resource.data.get('linkedUserId', '') == ''
+            || resource.data.get('linkedUserId', '') == request.auth.uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['linkedUserId', 'linkedAt', 'linkedVia'])
+        && request.resource.data.linkedUserId == request.auth.uid
+        && request.resource.data.get('linkedVia', '') == 'verified_email';
 
       // Self-link (manual claim): signed-in user can claim an UNLINKED
       // contact doc (one with no linkedUserId yet) even if the email doesn't
