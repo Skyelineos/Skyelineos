@@ -12,9 +12,15 @@
  */
 module.exports = {
   testEnvironment: 'node',
-  roots: ['<rootDir>/functions/src'],
+  // SKY-003 round 3 (Claude D1, ChatGPT 2c109b1 — same defect, two
+  // reviewers): Jest resolves <rootDir> to the directory containing THIS
+  // config file, i.e. functions/ — so '<rootDir>/functions/src' pointed
+  // at functions/functions/src, which does not exist, and the
+  // test:bids-security step failed before running a single test. The
+  // paths below are relative to functions/ itself.
+  roots: ['<rootDir>/src'],
   testMatch: ['**/__tests__/**/*.test.ts'],
   transform: {
-    '^.+\\.tsx?$': ['ts-jest', { tsconfig: '<rootDir>/functions/tsconfig.jest.json' }],
+    '^.+\\.tsx?$': ['ts-jest', { tsconfig: '<rootDir>/tsconfig.jest.json' }],
   },
 };
