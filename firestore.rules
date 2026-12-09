@@ -336,8 +336,19 @@ service cloud.firestore {
       // SKY-003 (Dec 8, 2026): a direct write could also set
       // visibleToClient: true and surface the bid (with raw sub pricing) in
       // the client portal — the API route strips it, but direct Firestore
-      // writes bypass the API. No direct write may set it: only the award
-      // flow may, and it runs through the Admin SDK (which bypasses rules).
+      // writes bypass the API.
+      // CORRECTION (SKY-003 round 3, Dec 8): the round-2 wording here said
+      // "No direct write may set it: only the award flow may" — that is no
+      // longer true, and the restored comment contradicted the rules. The
+      // split is by operation: a direct CREATE may never set the flag (the
+      // create rule below requires the merged flag to be false, so a sub
+      // cannot publish their own bid by creating it); a direct UPDATE by a
+      // GC MAY set it, but only as a controlled publish — the bid must
+      // ALREADY be awarded + compliance-verified (resource.data) and the
+      // write may change ONLY the flag. The award itself runs server-side
+      // through /api/bids/award (Admin SDK, which bypasses rules) and
+      // cannot be fabricated in the same write. PMs and subs can never set
+      // the flag, on create or on update.
       // On current main the exposure is LATENT, not live (no client read
       // carve-out for bids, no client bids UI); it becomes live when PR
       // #127's client Bids tab ships.
