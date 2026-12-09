@@ -337,6 +337,7 @@ service cloud.firestore {
       // visibleToClient: true and surface the bid (with raw sub pricing) in
       // the client portal — the API route strips it, but direct Firestore
       // writes bypass the API. No direct write may set it: only the award
+      // flow may, and it runs through the Admin SDK (which bypasses rules).
       // On current main the exposure is LATENT, not live (no client read
       // carve-out for bids, no client bids UI); it becomes live when PR
       // #127's client Bids tab ships.
