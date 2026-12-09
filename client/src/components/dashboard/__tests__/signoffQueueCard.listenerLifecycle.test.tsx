@@ -135,7 +135,12 @@ jest.mock('@/lib/firebase', () => {
 // 8 rows — the card only shows 8 rows of a 100-doc delivery, so a missing
 // filter would still render 8 awaiting rows and pass a render-only check).
 jest.mock('firebase/firestore', () => {
-  const actual = jest.requireActual('firebase/firestore');
+  // SKY-003 round 3 (Claude D2): jest.requireActual defaults to unknown,
+  // so spreading it is TS2698 and the root tsc step fails. The mock only
+  // re-exports the real SDK plus a wrapped onSnapshot — `any` is exact
+  // enough here, and ts-jest with isolatedModules never typechecks this
+  // file, which is why the /tmp proofs never caught it.
+  const actual: any = jest.requireActual('firebase/firestore');
   const spy = ((globalThis as any).__skyelineosListenerSpy = {
     attachCount: 0,
     deliveredDocs: 0,
