@@ -65,15 +65,26 @@ function pickVendorIndex(
 // Staff roles, mirroring functions/src/communications/staffAuth.ts
 // (users/{uid}.role is the single source of truth). A missing user doc or
 // an unreadable role is NOT staff — fail closed.
+//
+// SKY-003 round 4 (P0-2, ChatGPT third review): the caller's ROLE is now
+// an explicit authorization input, not just the vendor-row match. Before
+// this, any signed-in user whose email matched an invited vendor row
+// could submit — a client or designer with a matching email passed the
+// row check. Now non-staff callers must have role 'sub' (the stored role
+// for subcontractors; 'subcontractor' accepted as a legacy spelling).
+// The role read is trustworthy because round 4 P0-1 locks user-profile
+// self-writes at the rules layer — a user can no longer promote
+// themselves to 'sub' or staff.
 const STAFF_ROLES = new Set(['admin', 'gc', 'projectManager']);
+const SUB_ROLES = new Set(['sub', 'subcontractor']);
 
-async function isStaffUser(db: admin.firestore.Firestore, uid: string): Promise<boolean> {
+async function getCallerRole(db: admin.firestore.Firestore, uid: string): Promise<string> {
   try {
     const snap = await db.collection('users').doc(uid).get();
-    if (!snap.exists) return false;
-    return STAFF_ROLES.has((snap.data() as any)?.role);
+    if (!snap.exists) return '';
+    return String((snap.data() as any)?.role ?? '');
   } catch {
-    return false;
+    return '';
   }
 }
 
@@ -101,6 +112,19 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
       const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
       const submitterUid = decoded.uid;
       const submitterEmail = (decoded.email || '').toLowerCase().trim();
+
+      // SKY-003 round 4 (P0-2): role gate FIRST, before the bid request
+      // is even loaded (so a rejected caller learns nothing about
+      // whether the request exists). Staff may submit on a sub's behalf;
+      // anyone else must be a sub. A client or designer gets 403 even if
+      // their email matches an invited vendor row — the row match below
+      // is an invitation check, not a role check.
+      const callerRole = await getCallerRole(db, submitterUid);
+      const staffCaller = STAFF_ROLES.has(callerRole);
+      const subCaller = SUB_ROLES.has(callerRole);
+      if (!staffCaller && !subCaller) {
+        return res.status(403).json({ error: 'Only subcontractors can submit bids' });
+      }
 
       const body = (req.body || {}) as SubmitBidPayload;
       if (!body.bidRequestId || !body.projectId || !body.bid) {
@@ -148,7 +172,8 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
       // resolved (idx == -1). A non-staff caller with no vendor row is
       // rejected — the bid must satisfy a real invitation. Staff keep the
       // paper-trail path with an unresolved row (existing behavior).
-      const staffCaller = await isStaffUser(db, submitterUid);
+      // (The role gate above already rejected clients/designers; this
+      // block is the invitation check.)
       if (!staffCaller) {
         if (idx < 0) {
           return res.status(403).json({ error: 'No vendor invitation found for your account' });
@@ -193,6 +218,33 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
       // raw sub pricing in front of the client. Strip it here; only the
       // award flow may set it (SKY-006b).
       delete bidPayload.visibleToClient;
+
+      // SKY-003 round 4 (P0-2/P0-3): canonicalize ownership from the
+      // RESOLVED vendor row — never trust the payload's ownership
+      // identifiers. The row is the invitation the caller was
+      // authorized against; the payload's subContactId/subUserId/subId
+      // are resolution hints only. Without this, a sub could submit
+      // against their own row while stamping another sub's contact id
+      // on the stored bid, and that sub could then read/modify it
+      // (ChatGPT third review, Finding 2). For a non-staff caller the
+      // vendor IS the submitter; for a staff paper bid the vendor is
+      // the row (the GC submitter is never the vendor). When no row
+      // resolved (staff paper-trail only) the payload values stand —
+      // staff are trusted and there is no row to canonicalize from.
+      if (idx >= 0) {
+        const row = vendors[idx];
+        const rowContactId = typeof row.contactId === 'string' ? row.contactId : '';
+        const rowLinkedUid = typeof row.linkedUserId === 'string' ? row.linkedUserId : '';
+        if (!staffCaller) {
+          bidPayload.subUserId = submitterUid;
+          bidPayload.subId = submitterUid;
+          bidPayload.subContactId = rowContactId !== '' ? rowContactId : submitterUid;
+        } else {
+          bidPayload.subUserId = rowLinkedUid;
+          bidPayload.subId = rowLinkedUid;
+          bidPayload.subContactId = rowContactId;
+        }
+      }
 
       // Authoritative pricing recompute. For line-item bids we NEVER trust the
       // client's totalAmount — we recompute it from the persisted line items

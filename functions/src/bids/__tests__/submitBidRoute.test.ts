@@ -29,6 +29,14 @@
  *     with NO resolved vendor row is rejected (the old check skipped
  *     idx == -1); a row whose linkedUserId names the caller is authorized
  *     even if its email belongs to someone else (uid wins).
+ *  9. (SKY-003 round 4, P0-2) The role gate: a client or designer
+ *     whose email matches an invited vendor row still gets 403 — the
+ *     row match is an invitation check, not a role check. A caller
+ *     with no user doc (no role) also gets 403. And ownership is
+ *     canonicalized from the resolved row: a sub submitting with
+ *     another sub's contact id / uid in the payload stores THEIR OWN
+ *     identifiers; a staff paper bid stores the ROW's vendor, never
+ *     the GC submitter.
  *
  * The direct-Firestore write path is covered separately by the emulator
  * rules test (client/src/components/bidding/__tests__/bidsRules.test.tsx),
@@ -232,7 +240,22 @@ const defaultSeedDocs: Record<string, any> = {
   'users/sub-uid-2': { role: 'sub', email: 'other@test.local' },
   'users/sub-uid-9': { role: 'sub', email: 'nine@test.local' },
   'users/gc-uid-1': { role: 'gc', email: 'gc@skyelinehomes.com' },
+  'users/client-uid-1': { role: 'client', email: 'client@test.local' },
+  'users/designer-uid-1': { role: 'designer', email: 'designer@test.local' },
   'contacts/contact-9': { linkedUserId: 'sub-uid-9', email: 'nine@test.local' },
+};
+
+// Round 4 (P0-2): vendor rows with NO linkedUserId whose emails belong
+// to a client and a designer. Under the old code the email match alone
+// authorized them — the role gate must now reject both with 403.
+const seedBidRequestNonSubEmail = {
+  vendors: [
+    { email: 'client@test.local', contactId: 'contact-1', bidStatus: 'pending' },
+    { email: 'designer@test.local', contactId: 'contact-2', bidStatus: 'pending' },
+  ],
+  invitedByUserId: 'gc-uid-1',
+  trade: 'Electrical',
+  projectName: 'Test Project',
 };
 
 const baseBid = {
@@ -488,5 +511,110 @@ describe('POST /api/bids/submit — security sanitizing', () => {
     expect(stored.submittedByUid).toBe('gc-uid-1');
     const brUpdate = db.updated.get('projects/proj-1/bidRequests/br-1');
     expect(brUpdate.vendors[1].bidStatus).toBe('submitted');
+  });
+
+  test('client whose email matches an invited vendor row still gets 403 (SKY-003 round 4, P0-2)', async () => {
+    // The row match is an invitation check, not a role check. Before the
+    // role gate, this client was authorized by the email match alone and
+    // the submission went through (200). Now the role gate rejects them
+    // before the row is even considered.
+getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'client-uid-1',
+      email: 'client@test.local',
+    }));
+    const { db, handler } = setup(seedBidRequestNonSubEmail);
+    const { req, res } = makeReqRes(submitBody({ ...baseBid, subContactId: 'contact-1' }), 'Bearer x');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(403);
+    expect(db.written.size).toBe(0);
+    expect(db.updated.size).toBe(0);
+  });
+
+  test('designer whose email matches an invited vendor row still gets 403 (SKY-003 round 4, P0-2)', async () => {
+getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'designer-uid-1',
+      email: 'designer@test.local',
+    }));
+    const { db, handler } = setup(seedBidRequestNonSubEmail);
+    const { req, res } = makeReqRes(submitBody({ ...baseBid, subContactId: 'contact-2' }), 'Bearer x');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(403);
+    expect(db.written.size).toBe(0);
+    expect(db.updated.size).toBe(0);
+  });
+
+  test('caller with no user doc (no role) gets 403 even with a matching email (SKY-003 round 4, P0-2)', async () => {
+    // Fail closed: a missing role is not a sub. The email matches row 0,
+    // so the old code authorized this caller through the email match.
+getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'ghost-uid-1',
+      email: 'client@test.local',
+    }));
+    const { db, handler } = setup(seedBidRequestNonSubEmail);
+    const { req, res } = makeReqRes(submitBody({ ...baseBid, subContactId: 'contact-1' }), 'Bearer x');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(403);
+    expect(db.written.size).toBe(0);
+    expect(db.updated.size).toBe(0);
+  });
+
+  test('stored ownership is canonicalized from the resolved row, not the payload (SKY-003 round 4, P0-2)', async () => {
+    // Sub A submits against their own row (uid match) while stamping
+    // sub B's contact id and uid in the payload. The stored bid must
+    // carry A's identifiers — the payload's ownership fields never
+    // survive.
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(
+      submitBody({ ...baseBid, subContactId: 'contact-2', subUserId: 'sub-uid-2', subId: 'sub-uid-2' }),
+      'Bearer x',
+    );
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    const stored = db.written.get('bids/new-bid-id');
+    expect(stored.subContactId).toBe('contact-1');
+    expect(stored.subUserId).toBe('sub-uid-1');
+    expect(stored.subId).toBe('sub-uid-1');
+    expect(stored.submittedByUid).toBe('sub-uid-1');
+  });
+
+  test('staff paper bid stores the row vendor, never the GC submitter (SKY-003 round 4, P0-2)', async () => {
+    // The GC submits on behalf of the vendor in row 1. The stored bid's
+    // owner must be that vendor (sub-uid-2 / contact-2), not the GC —
+    // otherwise the award flow would check the GC's compliance instead
+    // of the vendor's (ChatGPT third review, award-endpoint issue).
+getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'gc-uid-1',
+      email: 'gc@skyelinehomes.com',
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(submitBody({ ...baseBid }, { vendorIndex: 1 }), 'Bearer x');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    const stored = db.written.get('bids/new-bid-id');
+    expect(stored.submittedByUid).toBe('gc-uid-1');
+    expect(stored.subUserId).toBe('sub-uid-2');
+    expect(stored.subId).toBe('sub-uid-2');
+    expect(stored.subContactId).toBe('contact-2');
+  });
+
+  test('manual-claim submission canonicalizes to the caller, not the payload (SKY-003 round 4, P0-2)', async () => {
+    // The row has no linkedUserId; the caller matches only through the
+    // linked contact doc. The payload stamps someone else's uid — the
+    // stored bid must still carry the verified caller.
+getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'sub-uid-9',
+      email: 'nine@test.local',
+    }));
+    const { db, handler } = setup(seedBidRequestContactOnly);
+    const { req, res } = makeReqRes(
+      submitBody({ ...baseBid, subContactId: 'contact-9', subUserId: 'someone-else', subId: 'someone-else' }),
+      'Bearer x',
+    );
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    const stored = db.written.get('bids/new-bid-id');
+    expect(stored.subUserId).toBe('sub-uid-9');
+    expect(stored.subId).toBe('sub-uid-9');
+    expect(stored.subContactId).toBe('contact-9');
   });
 });
