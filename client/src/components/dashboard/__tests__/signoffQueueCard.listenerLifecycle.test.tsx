@@ -1,25 +1,36 @@
 /**
- * SignoffQueueCard read-budget regression test (SKY-004 root cause, SKY-003).
+ * SignoffQueueCard listener-lifecycle regression test (SKY-004 root cause,
+ * SKY-003).
  *
  * Mounts the REAL SignoffQueueCard with the REAL useAuth/useRoleAccess hooks
  * against the Firestore + Auth emulators, seeds 120 awaiting-signoff tasks
- * (plus 5 with another status), and asserts:
+ * (plus 5 with another status), and asserts what this test actually proves:
  *
- *   1. READ BUDGET — the total documents delivered to the card's listener
+ *   1. DELIVERY BOUND — the total documents delivered to the card's listener
  *      stays <= 100 (the limit(100) bound on the query). The card renders
  *      8 rows + a "+ 92 more" count, which independently proves 100 docs
  *      arrived. Without limit(100) it would deliver all 120.
  *   2. NO RESUBSCRIBE LOOP — the card's onSnapshot listener is attached
  *      EXACTLY ONCE over a 5-second settle window. The Dec 4–7 loop
- *      re-attached ~once/sec, re-reading the full result set each time
- *      (~70k reads/min). One attach + a bounded delivery is the loop-free
- *      signature; a regression re-attaches and blows the budget within
- *      seconds.
- *   3. FILTER — tasks with another status are never delivered/rendered.
+ *      re-attached ~once/sec, re-reading the full result set each time.
+ *      One attach + a bounded delivery is the loop-free signature.
+ *   3. FILTER — every document delivered to the listener has
+ *      status === 'awaiting_signoff' (the query's where clause held), and
+ *      tasks with another status are never rendered.
  *
- * RUN: `npm run test:listener-budget`
- * (firebase emulators:exec --only firestore,auth — do NOT run plain `jest`
- * on this file; without the emulators the seed/sign-in calls fail.)
+ * What this test does NOT prove (do not claim otherwise): it counts
+ * documents delivered to the listener, NOT billable Firestore reads. A
+ * single-doc update on a 100-doc snapshot re-delivers 100 docs and counts
+ * as 100 here while billing differently; rule lookups and reconnects are
+ * uncounted. It is a listener-lifecycle / query-bound test, not a billing
+ * meter. Whether it would have caught the specific Dec 2026 incident
+ * (~142M reads, production data volume and sessions) is plausible but not
+ * demonstrated — the incident's exact conditions are not replicated here.
+ *
+ * RUN: `npm run test:listener-lifecycle`
+ * (firebase emulators:exec --project demo-skyelineos-test --only
+ * firestore,auth — do NOT run plain `jest` on this file; without the
+ * emulators the seed/sign-in calls fail.)
  *
  * What is mocked, and why it does not weaken the test:
  * - `@/auth/AuthContext` is stubbed with a stable fake GC user (same
@@ -36,7 +47,9 @@
  *
  * Seeding uses the emulator REST APIs with `Authorization: Bearer owner`
  * (the documented emulator bypass for test seeding) so it does not depend
- * on the rules being writable by the test user.
+ * on the rules being writable by the test user. REST calls go through
+ * `node:http` (see testUtils/emulatorHttp): fetch() is undefined under
+ * jsdom (proven Dec 8, 2026 — SKY-003 fixes round).
  */
 import { describe, test, expect, jest, beforeAll } from '@jest/globals';
 import React from 'react';
@@ -44,13 +57,18 @@ import { render, screen } from '@testing-library/react';
 import { getAuth, signInWithEmailAndPassword } from 'firebase/auth';
 import { SignoffQueueCard } from '@/components/dashboard/SignoffQueueCard';
 import { AdminViewProvider } from '@/contexts/AdminViewContext';
+import {
+  assertEmulatorSafe,
+  emulatorSignUp,
+  emulatorCreateDoc,
+} from '@/testUtils/emulatorHttp';
 
 jest.setTimeout(60000);
 
-// Stated budget: the card's query is limit(100); the test seeds MORE than
-// that (120) so a missing limit fails the budget.
+// Stated bound: the card's query is limit(100); the test seeds MORE than
+// that (120) so a missing limit fails the delivery bound.
 const SEEDED_AWAITING = 120;
-const READ_BUDGET = 100;
+const DELIVERY_BOUND = 100;
 const SETTLE_MS = 5000;
 const EMULATOR_PROJECT = 'demo-skyelineos-test';
 const GC_EMAIL = 'gc-budget-test@skyelineos.test';
@@ -107,11 +125,16 @@ jest.mock('@/lib/firebase', () => {
 });
 
 // Count listener attaches + docs delivered, delegating to the real SDK.
+// deliveredStatuses records every delivered doc's status so the test can
+// prove the query's where filter held (not just that the card rendered
+// 8 rows — the card only shows 8 rows of a 100-doc delivery, so a missing
+// filter would still render 8 awaiting rows and pass a render-only check).
 jest.mock('firebase/firestore', () => {
   const actual = jest.requireActual('firebase/firestore');
   const spy = ((globalThis as any).__skyelineosListenerSpy = {
     attachCount: 0,
     deliveredDocs: 0,
+    deliveredStatuses: [] as string[],
     snapshotCount: 0,
   });
   return {
@@ -123,6 +146,7 @@ jest.mock('firebase/firestore', () => {
       const onError = args[2];
       const wrappedNext = (snap: any) => {
         spy.deliveredDocs += snap.size;
+        for (const d of snap.docs) spy.deliveredStatuses.push(d.data()?.status);
         spy.snapshotCount += 1;
         if (typeof onNext === 'function') onNext(snap);
         else if (onNext && typeof onNext.next === 'function') onNext.next(snap);
@@ -140,53 +164,25 @@ function getSpy() {
   return (globalThis as any).__skyelineosListenerSpy as {
     attachCount: number;
     deliveredDocs: number;
+    deliveredStatuses: string[];
     snapshotCount: number;
   };
 }
 
-// --- Emulator seeding helpers (REST + Bearer owner) ---
+// --- Emulator seeding (REST + Bearer owner; node:http, not fetch) ---
 
 const FIRESTORE_REST = `http://127.0.0.1:8080/v1/projects/${EMULATOR_PROJECT}/databases/(default)/documents`;
 const AUTH_REST = 'http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1';
 
-async function createDoc(collectionPath: string, docId: string, fields: Record<string, unknown>) {
-  const res = await fetch(`${FIRESTORE_REST}/${collectionPath}?documentId=${docId}`, {
-    method: 'POST',
-    headers: { Authorization: 'Bearer owner', 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fields }),
-  });
-  if (!res.ok) {
-    throw new Error(`seed ${collectionPath}/${docId} failed: ${res.status} ${await res.text()}`);
-  }
-}
-
-async function signUpTestUser(email: string, password: string): Promise<string> {
-  let res: Response;
-  try {
-    res = await fetch(`${AUTH_REST}/accounts:signUp?key=fake-api-key`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password, returnSecureToken: true }),
-    });
-  } catch (e) {
-    throw new Error(
-      'Emulators not reachable at 127.0.0.1:8080/9099 — run this test via `npm run test:listener-budget` ' +
-        `(firebase emulators:exec --only firestore,auth). Original error: ${(e as Error).message}`,
-    );
-  }
-  if (!res.ok) {
-    throw new Error(`Auth emulator signUp failed: ${res.status} ${await res.text()}`);
-  }
-  const data = (await res.json()) as { localId: string };
-  return data.localId;
-}
-
-describe('SKY-004 read-budget regression: SignoffQueueCard vs emulator', () => {
+describe('SKY-004 listener-lifecycle regression: SignoffQueueCard vs emulator', () => {
   beforeAll(async () => {
+    // Fail fast: never run this suite against a real project or host.
+    assertEmulatorSafe(EMULATOR_PROJECT);
+
     // 1. Create the GC user in the Auth emulator, then its profile doc
     //    (role 'gc') — the tasks read rule requires isGC().
-    const uid = await signUpTestUser(GC_EMAIL, GC_PASSWORD);
-    await createDoc('users', uid, {
+    const uid = await emulatorSignUp(AUTH_REST, GC_EMAIL, GC_PASSWORD);
+    await emulatorCreateDoc(FIRESTORE_REST, 'users', uid, {
       email: { stringValue: GC_EMAIL },
       name: { stringValue: 'Budget Test GC' },
       role: { stringValue: 'gc' },
@@ -199,7 +195,7 @@ describe('SKY-004 read-budget regression: SignoffQueueCard vs emulator', () => {
     const writes: Promise<void>[] = [];
     for (let i = 0; i < SEEDED_AWAITING; i++) {
       writes.push(
-        createDoc('tasks', `awaiting-${String(i).padStart(3, '0')}`, {
+        emulatorCreateDoc(FIRESTORE_REST, 'tasks', `awaiting-${String(i).padStart(3, '0')}`, {
           title: { stringValue: `Awaiting task ${i}` },
           status: { stringValue: 'awaiting_signoff' },
           projectId: { stringValue: 'proj-budget-test' },
@@ -211,7 +207,7 @@ describe('SKY-004 read-budget regression: SignoffQueueCard vs emulator', () => {
     }
     for (let i = 0; i < 5; i++) {
       writes.push(
-        createDoc('tasks', `todo-${i}`, {
+        emulatorCreateDoc(FIRESTORE_REST, 'tasks', `todo-${i}`, {
           title: { stringValue: `Todo task ${i}` },
           status: { stringValue: 'todo' },
           projectId: { stringValue: 'proj-budget-test' },
@@ -230,10 +226,11 @@ describe('SKY-004 read-budget regression: SignoffQueueCard vs emulator', () => {
     await signInWithEmailAndPassword(auth, GC_EMAIL, GC_PASSWORD);
   });
 
-  test('delivers at most 100 docs with exactly one listener attach', async () => {
+  test('delivers at most 100 docs with exactly one listener attach, all awaiting_signoff', async () => {
     const spy = getSpy();
     spy.attachCount = 0;
     spy.deliveredDocs = 0;
+    spy.deliveredStatuses = [];
     spy.snapshotCount = 0;
 
     render(
@@ -250,12 +247,17 @@ describe('SKY-004 read-budget regression: SignoffQueueCard vs emulator', () => {
     // deliver another 100 docs within seconds.
     await new Promise((r) => setTimeout(r, SETTLE_MS));
 
-    // Load-bearing assertions.
+    // Load-bearing assertions: what this test actually proves.
     expect(spy.attachCount).toBe(1);
-    expect(spy.deliveredDocs).toBeLessThanOrEqual(READ_BUDGET);
+    expect(spy.deliveredDocs).toBeLessThanOrEqual(DELIVERY_BOUND);
     expect(spy.snapshotCount).toBeGreaterThanOrEqual(1);
 
-    // The where filter held: non-matching tasks never rendered.
+    // The where filter held: every delivered doc is awaiting_signoff.
+    // (Render-only checks cannot prove this — the card shows just 8 rows.)
+    expect(spy.deliveredStatuses.length).toBeGreaterThan(0);
+    expect(spy.deliveredStatuses.every((s) => s === 'awaiting_signoff')).toBe(true);
+
+    // The where filter held at render level too: non-matching tasks never rendered.
     expect(screen.queryByText('Todo task 0')).toBeNull();
   });
 });
