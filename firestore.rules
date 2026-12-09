@@ -925,9 +925,13 @@ service cloud.firestore {
     }
 
     // Timesheets
+    // (SKY-003 round-5 follow-up: the second disjunct used bare
+    // request.auth.uid with no isSignedIn(), so a pre-cutoff session
+    // could still read/update their own timesheet. isGC() already
+    // carries the cutoff; only the uid disjunct needed the guard.)
     match /timesheets/{sheetId} {
-      allow read: if isGC() || resource.data.userId == request.auth.uid;
-      allow create, update: if isGC() || resource.data.userId == request.auth.uid;
+      allow read: if isGC() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create, update: if isGC() || (isSignedIn() && resource.data.userId == request.auth.uid);
       allow delete: if isAdmin();
     }
 
