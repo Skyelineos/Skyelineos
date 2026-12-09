@@ -226,7 +226,8 @@ service cloud.firestore {
     match /users/{userId} {
       allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
       allow create, update, delete: if isAdmin();
-      allow create: if request.auth.uid == userId
+      allow create: if isSignedIn()
+        && request.auth.uid == userId
         && request.resource.data.keys().hasOnly(['email', 'name', 'fullName', 'firstName', 'lastName', 'role', 'permissions', 'firebaseUid', 'linkedContactId', 'provider', 'active', 'status', 'isActive', 'createdAt', 'updatedAt', 'company', 'trade', 'tradeIsCustom', 'projectAddress', 'projectCity', 'linkedClientId', 'isProspect', 'requestedPermissions', 'smsOptIn', 'smsOptInAt', 'smsOptInMethod'])
         && 'role' in request.resource.data
         && request.resource.data.get('permissions', []) == []
@@ -249,7 +250,8 @@ service cloud.firestore {
                 || request.resource.data.role == 'pending_gc')
               && (!('linkedContactId' in request.resource.data)
                   || request.resource.data.linkedContactId == null)));
-      allow update: if request.auth.uid == userId
+      allow update: if isSignedIn()
+        && request.auth.uid == userId
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['notificationPrefs', 'smsConsentAt', 'smsConsentSource', 'fcmTokens', 'pushUpdatedAt', 'updatedAt']);
     }
 
@@ -323,9 +325,14 @@ service cloud.firestore {
       // user (no stealing a link by re-stamping it), and the write must
       // stamp linkedVia: 'verified_email' — that stamp is the provenance
       // /api/bids/submit trusts when it resolves a vendor row through a
-      // linked contact (Finding 3). The emergency cutoff
-      // (isSignedIn()) is applied to this clause in item 5.
-      allow update: if request.auth != null
+      // linked contact (Finding 3).
+      //
+      // SKY-003 round 5 (Finding 5, item 5): the emergency cutoff
+      // (isSignedIn()) applies here too — a pre-cutoff session cannot
+      // self-link, just as it cannot self-create or self-update a user
+      // profile. (Manual contact claiming is moot: its clause was
+      // removed in item 2.)
+      allow update: if isSignedIn()
         && request.auth.token.email_verified == true
         && resource.data.email is string
         && request.auth.token.email is string
