@@ -17,6 +17,12 @@
  *  6. The legitimate flows still work: a sub's own submission writes the
  *     bid and flips the vendor row; staff submitting on a sub's behalf
  *     (the route's documented paper-trail path) also works.
+ *  7. (SKY-003 round 2) Cross-vendor submission is rejected: a sub
+ *     submitting against ANOTHER sub's vendor row — via a spoofed
+ *     subContactId or a caller-supplied vendorIndex — gets 403 and nothing
+ *     is written (neither the bid nor the vendor row changes). A sub whose
+ *     only link to their row is a linked contact doc (manual-claim case)
+ *     can still submit.
  *
  * The direct-Firestore write path is covered separately by the emulator
  * rules test (client/src/components/bidding/__tests__/bidsRules.test.tsx),
@@ -67,9 +73,10 @@ interface FakeDoc {
 }
 
 /** In-memory fake Firestore: path-keyed store + batch capture. */
-function makeDb(seedBidRequest: any | null) {
+function makeDb(seedBidRequest: any | null, seedDocs: Record<string, any> = {}) {
   const store = new Map<string, any>();
   if (seedBidRequest) store.set('projects/proj-1/bidRequests/br-1', seedBidRequest);
+  for (const [path, data] of Object.entries(seedDocs)) store.set(path, data);
   const written = new Map<string, any>();
   const updated = new Map<string, any>();
   const docRef = (path: string) => ({
@@ -83,6 +90,18 @@ function makeDb(seedBidRequest: any | null) {
   });
   const collectionRef = (path: string) => ({
     doc: (id?: string) => docRef(id ? `${path}/${id}` : `${path}/new-bid-id`),
+    // Only '==' is needed (contacts.linkedUserId == uid in the route).
+    where: (field: string, _op: string, value: unknown) => ({
+      get: async () => {
+        const docs: { id: string; data: () => any }[] = [];
+        for (const [key, data] of store.entries()) {
+          if (key.startsWith(`${path}/`) && (data as any)?.[field] === value) {
+            docs.push({ id: key.slice(path.length + 1), data: () => data });
+          }
+        }
+        return { docs };
+      },
+    }),
   });
   return {
     store,
@@ -144,6 +163,31 @@ const seedBidRequest = {
   projectName: 'Test Project',
 };
 
+const seedBidRequestContactOnly = {
+  vendors: [
+    {
+      // No linkedUserId, email differs from the caller's — the ONLY way
+      // this row matches its sub is via the linked contact doc.
+      contactId: 'contact-9',
+      email: 'different@test.local',
+      bidStatus: 'pending',
+    },
+  ],
+  invitedByUserId: 'gc-uid-1',
+  trade: 'Electrical',
+  projectName: 'Test Project',
+};
+
+// Default seed docs: user profiles the route's staff check reads, plus the
+// contact doc the contact-path test needs.
+const defaultSeedDocs: Record<string, any> = {
+  'users/sub-uid-1': { role: 'sub', email: 'sub@test.local' },
+  'users/sub-uid-2': { role: 'sub', email: 'other@test.local' },
+  'users/sub-uid-9': { role: 'sub', email: 'nine@test.local' },
+  'users/gc-uid-1': { role: 'gc', email: 'gc@skyelinehomes.com' },
+  'contacts/contact-9': { linkedUserId: 'sub-uid-9', email: 'nine@test.local' },
+};
+
 const baseBid = {
   trade: 'Electrical',
   subContactId: 'contact-1',
@@ -158,9 +202,9 @@ const baseBid = {
   visibleToClient: false,
 };
 
-function setup(seed: any | null = seedBidRequest) {
+function setup(seed: any | null = seedBidRequest, seedDocs: Record<string, any> = defaultSeedDocs) {
   const app = makeApp();
-  const db = makeDb(seed);
+  const db = makeDb(seed, seedDocs);
   registerSubmitBidRoute(app as any, db as any);
   const handler = app.routes.get('/api/bids/submit') as Handler;
   return { app, db, handler };
@@ -236,6 +280,66 @@ describe('POST /api/bids/submit — security sanitizing', () => {
     const stored = db.written.get('bids/new-bid-id');
     expect(stored.submittedByUid).toBe('sub-uid-1');
     expect(stored.submittedByUid).not.toBe('attacker-uid');
+  });
+
+  test('cross-vendor via subContactId: sub A cannot submit against sub B row (403, nothing written)', async () => {
+    // SKY-003 round 2: the caller is sub-uid-3, whose uid/email match NO
+    // vendor row; only the payload's subContactId ('contact-2', sub B's)
+    // resolves a row. Resolution is not authorization — 403, and neither
+    // the bid nor the vendor record changes.
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'sub-uid-3',
+      email: 'attacker@test.local',
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(submitBody({ ...baseBid, subContactId: 'contact-2' }), 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(403);
+    expect(db.written.size).toBe(0);
+    expect(db.updated.size).toBe(0);
+    const br = db.store.get('projects/proj-1/bidRequests/br-1');
+    expect(br.vendors[1].bidStatus).toBe('pending');
+  });
+
+  test('cross-vendor via vendorIndex: sub A cannot flip sub B row (403, nothing written)', async () => {
+    // Same attack through the caller-supplied vendorIndex hint.
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'sub-uid-3',
+      email: 'attacker@test.local',
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(submitBody({ ...baseBid }, { vendorIndex: 1 }), 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(403);
+    expect(db.written.size).toBe(0);
+    expect(db.updated.size).toBe(0);
+    const br = db.store.get('projects/proj-1/bidRequests/br-1');
+    expect(br.vendors[1].bidStatus).toBe('pending');
+  });
+
+  test('contact-linked sub can submit when only the contact matches (manual-claim case)', async () => {
+    // The vendor row has no linkedUserId and a different email; the caller
+    // is matched to it ONLY through contacts/contact-9 (linkedUserId ==
+    // sub-uid-9). The authorization check must not break this legitimate
+    // path — it is how a sub who signed up with a different email submits.
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'sub-uid-9',
+      email: 'nine@test.local',
+    }));
+    const { db, handler } = setup(seedBidRequestContactOnly);
+    const { req, res } = makeReqRes(
+      submitBody({ ...baseBid, subContactId: 'contact-9', subId: 'sub-uid-9', subEmail: 'nine@test.local' }),
+      'Bearer tok',
+    );
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.ok).toBe(true);
+    const stored = db.written.get('bids/new-bid-id');
+    expect(stored.submittedByUid).toBe('sub-uid-9');
+    const brUpdate = db.updated.get('projects/proj-1/bidRequests/br-1');
+    expect(brUpdate.vendors[0].bidStatus).toBe('submitted');
+    expect(brUpdate.vendors[0].bidResponseId).toBe('new-bid-id');
   });
 
   test('unknown bid request -> 404 and nothing is written', async () => {

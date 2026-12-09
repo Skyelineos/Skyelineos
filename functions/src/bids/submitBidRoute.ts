@@ -62,6 +62,35 @@ function pickVendorIndex(
   return -1;
 }
 
+// Staff roles, mirroring functions/src/communications/staffAuth.ts
+// (users/{uid}.role is the single source of truth). A missing user doc or
+// an unreadable role is NOT staff — fail closed.
+const STAFF_ROLES = new Set(['admin', 'gc', 'projectManager']);
+
+async function isStaffUser(db: admin.firestore.Firestore, uid: string): Promise<boolean> {
+  try {
+    const snap = await db.collection('users').doc(uid).get();
+    if (!snap.exists) return false;
+    return STAFF_ROLES.has((snap.data() as any)?.role);
+  } catch {
+    return false;
+  }
+}
+
+// Contact ids linked to the caller (contacts.linkedUserId == uid). A sub
+// who signed up with a different email than the GC put on their contact
+// card is matched to their vendor row by contact, not by email — the
+// manual-claim case. Fail closed (no contacts on error).
+async function callerContactIds(db: admin.firestore.Firestore, uid: string): Promise<string[]> {
+  try {
+    const qs = await db.collection('contacts').where('linkedUserId', '==', uid).get();
+    return qs.docs.map((d) => d.id);
+  } catch (e) {
+    console.warn('[submitBidRoute] contacts lookup failed (fail-closed):', e);
+    return [];
+  }
+}
+
 export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firestore): void {
   app.post('/api/bids/submit', async (req: any, res: any) => {
     try {
@@ -95,6 +124,28 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
         email: submitterEmail,
         contactId: body.bid?.subContactId,
       });
+
+      // AUTHORIZATION for the vendor row (SKY-003 round 2, ChatGPT review):
+      // the caller may only satisfy a vendor row that identifies THEM.
+      // Caller-supplied vendorIndex and subContactId are RESOLUTION hints
+      // only — they never authorize. Without this, sub A could pass
+      // vendorIndex of sub B (or B's contactId) and flip B's row to
+      // 'submitted' with A's bid attached. Staff may submit on a sub's
+      // behalf (the documented paper-trail path). This runs BEFORE any
+      // write, so a rejected submission changes neither the bid nor the
+      // vendor record.
+      if (idx >= 0 && !(await isStaffUser(db, submitterUid))) {
+        const row = vendors[idx];
+        const rowEmail = typeof row.email === 'string' ? row.email.toLowerCase().trim() : '';
+        const matchesCaller =
+          row.linkedUserId === submitterUid || (rowEmail !== '' && rowEmail === submitterEmail);
+        if (!matchesCaller) {
+          const contactIds = await callerContactIds(db, submitterUid);
+          if (!contactIds.includes(row.contactId)) {
+            return res.status(403).json({ error: 'You can only submit a bid for your own vendor invitation' });
+          }
+        }
+      }
 
       // Write the bid doc first so we can stamp its id on the vendor row.
       const bidRef = db.collection('bids').doc();
