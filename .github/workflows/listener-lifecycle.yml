@@ -38,6 +38,7 @@ on:
       - 'client/src/hooks/**'
       - 'client/src/components/dashboard/**'
       - 'client/src/components/bidding/**'
+      - 'client/src/pages/SubcontractorPortal.tsx'
       - 'client/src/auth/**'
       - 'client/src/contexts/AdminViewContext.tsx'
       - 'client/src/lib/firebase.ts'
