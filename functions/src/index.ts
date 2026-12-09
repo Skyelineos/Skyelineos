@@ -94,9 +94,11 @@ import { registerSmsInboundRoute }      from './notifications/smsInboundRoute';
 import { registerBidTokenEndpoint }     from './bids/bidTokenEndpoint';
 import { registerLeadIntakeRoute }      from './leads/intakeRoute';
 // QBO → Skyeline Customer/Job sync. The webhook POST is a public Intuit
-// callback (HMAC-signed) and the GET /sync-customers manual trigger verifies
-// its own Firebase ID token inside the handler, so both live with the other
-// public routes ahead of the `/api` auth gate.
+// callback (HMAC-signed) and the staff routes (GET /sync-customers, GET
+// /customers, POST /import-customers) verify their own Firebase ID token
+// inside the handlers — including the emergency session cutoff via the
+// shared isSessionAfterCutoff() helper (SKY-003 round 7, P3) — so they
+// live with the other public routes ahead of the `/api` auth gate.
 import { registerQboWebhookRoutes }     from './qbo/webhookRoute';
 // Skyeline Homes SMS Agent (Phase 1). The webhook is signed by Twilio so it
 // lives in the public allowlist alongside /api/sms/inbound. The staff routes
