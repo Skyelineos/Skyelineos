@@ -295,7 +295,10 @@ export default function SignIn() {
 
       // Contact linking: match an existing contact by email OR phone OR full
       // name (any one matches). If none match, create a new contact tagged
-      // with the role they chose. Either way the user record gets linked.
+      // with the role they chose. The user record is linked to the contact
+      // only when the contact's email matches the registering email (or to
+      // the contact just created, whose email is the registering email) —
+      // the user-create rule requires an email match for linkedContactId.
       const contactRoleFor = (t: AccountType): string => (
         (t === 'client' || t === 'prospect') ? 'client'
         : t === 'sub' ? 'subcontractor'
@@ -349,7 +352,23 @@ export default function SignIn() {
             update.company = regCompany;
           }
           await setDoc(doc(db, 'contacts', matchingContact.id), update, { merge: true });
-          linkedContactId = matchingContact.id;
+          // Link the user record to this contact ONLY when the contact's
+          // email matches the registering email. The user-create rule
+          // (SKY-003 round 4, P0-1) requires an email match for
+          // linkedContactId: a phone-or-name-only match would deny the
+          // user-doc write below and show "Registration failed" even
+          // though the Auth account was already created. The contact
+          // keeps linkedUserId (stamped above), so the association is
+          // preserved for staff and for the email-matched sign-in path —
+          // the user record just doesn't claim a contact whose email
+          // isn't theirs. The comparison mirrors the rule exactly: the
+          // rule lowercases the stored email but does NOT trim it, so a
+          // stored email with stray whitespace must not count as a match
+          // here (linking it would still deny the write below).
+          const contactEmail = String(existing.email || '').toLowerCase();
+          if (contactEmail && contactEmail === emailLower) {
+            linkedContactId = matchingContact.id;
+          }
         } else {
           // No direct contact match — but a CLIENT contact might have listed
           // this person as their spouse (inline spouseEmail). In that case,

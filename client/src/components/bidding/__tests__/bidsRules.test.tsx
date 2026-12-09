@@ -744,6 +744,28 @@ describe('SKY-003 round 4 (P0-1): user profile rules — no self-promotion', () 
     ).rejects.toMatchObject({ code: 'permission-denied' });
   });
 
+  test('self-create with linkedContactId null is allowed (SKY-003 round-4 follow-up, P0-1)', async () => {
+    // SignIn matches an existing contact by email OR phone OR full name.
+    // When the match is by phone or name with a different email, the
+    // user-create rule denies a linkedContactId claim — so SignIn now
+    // writes linkedContactId: null for that case instead of failing
+    // registration. That payload must be allowed, and the contact keeps
+    // linkedUserId (stamped by SignIn), so the association is preserved.
+    // This test pins the allowed half; the denied half is the test above.
+    const uid = await emulatorSignUp(AUTH_REST, 'fresh5-r4-rules-test@skyelineos.test', PASSWORD);
+    await signIn('fresh5-r4-rules-test@skyelineos.test');
+    const { db } = getTestFirebase();
+    await setDoc(doc(db, 'users', uid), {
+      email: 'fresh5-r4-rules-test@skyelineos.test',
+      name: 'Fresh Five',
+      role: 'client',
+      linkedContactId: null,
+    });
+    const snap = await getDoc(doc(db, 'users', uid));
+    expect((snap.data() as any)?.role).toBe('client');
+    expect((snap.data() as any)?.linkedContactId).toBeNull();
+  });
+
   test('admin CAN change another user role (UserManagement path still works)', async () => {
     // Runs last in this describe: it changes client3's role, so no later
     // test may depend on client3 still being a client.
