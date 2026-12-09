@@ -1086,4 +1086,43 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     );
     expect(db.store.get('bids/bid-1').status).toBe('received');
   });
+
+  // SKY-003 round 7 (P2): the award endpoint independently validates
+  // the amount before awarding — a zero, negative, non-finite, or
+  // non-numeric total must never be awarded, even if it got onto the
+  // bid before the rules hardened. Each case pins the guard: without
+  // it, the award succeeds and the bad number flows into the estimate
+  // reconciliation, budget sync, and PO.
+  test.each([
+    ['zero totalAmount', { totalAmount: 0 }],
+    ['negative totalAmount', { totalAmount: -500 }],
+    ['non-finite totalAmount (NaN)', { totalAmount: Number.NaN }],
+    ['non-numeric totalAmount (string)', { totalAmount: '5000' as unknown as number }],
+  ])('award with %s fails — amount validated before awarding (SKY-003 round 7, P2)', async (_label, override) => {
+    const { db, handler } = setup({
+      ...defaultSeedDocs,
+      'bids/bid-1': { ...defaultSeedDocs['bids/bid-1'], ...override },
+    });
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.error).toMatch(/amount/i);
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+  });
+
+  test('award with no totalAmount at all fails (SKY-003 round 7, P2)', async () => {
+    const { totalAmount: _dropped, ...bidWithoutAmount } = defaultSeedDocs['bids/bid-1'] as Record<string, any>;
+    expect(_dropped).toBe(5000);
+    const { db, handler } = setup({
+      ...defaultSeedDocs,
+      'bids/bid-1': bidWithoutAmount,
+    });
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.error).toMatch(/amount/i);
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+  });
 });

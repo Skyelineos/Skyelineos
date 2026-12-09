@@ -680,10 +680,29 @@ service cloud.firestore {
         // through an update. 'subId' is locked too: it is the legacy
         // owner field the award route consults after subUserId
         // (round-4 follow-up).
+        // SKY-003 round 7 (P2 — ChatGPT sixth review, financial-integrity
+        // vulnerability): 'status' and 'visibleToClient' are now locked
+        // as well, and every sub update must retain a finite, positive
+        // totalAmount. The old rule only required the MERGED status not
+        // to be 'awarded' and the MERGED flag not to be true — so a sub
+        // could demote their AWARDED bid with {status:'received',
+        // visibleToClient:false, totalAmount:-500} and the write passed:
+        // status was merely changed (not TO 'awarded'), the flag was
+        // set false (not true), and no amount check existed on update.
+        // Now: status and visibility can only change through staff (the
+        // GC publish clause above; the server-side award), and the
+        // amount must stay a positive number on every update. NaN is a
+        // number but NaN > 0 is false, so it fails here; Infinity
+        // cannot be stored in Firestore at all (the SDK rejects it
+        // before the write reaches the rules). The award endpoint
+        // re-validates the amount independently before awarding.
         || (isSub() && resource.data.get('subUserId', '') == request.auth.uid
             && request.resource.data.status != 'awarded'
             && request.resource.data.get('visibleToClient', false) != true
-            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['subUserId', 'subContactId', 'subId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId'])); // sub can revise but not self-award — or surface the bid to the client
+            && 'totalAmount' in request.resource.data
+            && request.resource.data.totalAmount is number
+            && request.resource.data.totalAmount > 0
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'visibleToClient', 'subUserId', 'subContactId', 'subId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId'])); // sub can revise content only — status and visibility are staff-controlled, and the amount must stay a positive number
       allow delete: if isGC();
     }
 

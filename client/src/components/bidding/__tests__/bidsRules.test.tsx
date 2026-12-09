@@ -708,6 +708,113 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     expect((snap.data() as any)?.notes).toBe('revised price');
   });
 
+  // SKY-003 round 7 (P2 — ChatGPT sixth review, financial-integrity
+  // vulnerability): the old sub-update rule only required the MERGED
+  // status not to be 'awarded' and the MERGED flag not to be true, so
+  // a sub could demote their AWARDED bid with {status:'received',
+  // visibleToClient:false, totalAmount:-500}. Status and visibility
+  // are now locked for subs, and every sub update must retain a
+  // finite, positive totalAmount. Each test isolates ONE failing
+  // conjunct; the final test replays the exact attack payload.
+  test('sub cannot demote their own awarded bid (SKY-003 round 7, P2)', async () => {
+    // Seed an awarded bid owned by the sub as the emulator owner, then
+    // try to flip it back to 'received' as the sub. Under the old rule
+    // this passed (merged status 'received' != 'awarded'); now the
+    // status lock denies it.
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'awarded-sub-bid-1', {
+      status: { stringValue: 'awarded' },
+      complianceVerifiedAt: { timestampValue: '2026-12-08T00:00:00Z' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      projectId: { stringValue: 'proj-1' },
+      bidRequestId: { stringValue: 'br-1' },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      updateDoc(doc(db, 'bids', 'awarded-sub-bid-1'), { status: 'received' }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    const snap = await getDoc(doc(db, 'bids', 'awarded-sub-bid-1'));
+    expect((snap.data() as any)?.status).toBe('awarded');
+  });
+
+  test('sub cannot change visibleToClient at all, even to false (SKY-003 round 7, P2)', async () => {
+    // The old rule only blocked setting the flag to TRUE (merged flag
+    // != true) — setting it to false (un-publishing their own awarded
+    // bid) passed. The flag is now in the sub lock list, so any change
+    // to it fails. The bid is the sub's own received bid, so the ONLY
+    // failing conjunct is the visibility lock.
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    const ref = await addDoc(collection(db, 'bids'), bidPayload());
+    await expect(
+      updateDoc(doc(db, 'bids', ref.id), { visibleToClient: false }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('sub cannot set a negative or zero totalAmount on update (SKY-003 round 7, P2)', async () => {
+    // Create required a positive amount, but update never re-checked
+    // it — a sub could rewrite their price to -500 or 0 after
+    // submitting. Each attempt is isolated: the bid is the sub's own
+    // received bid, so the ONLY failing conjunct is the amount guard.
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    const ref = await addDoc(collection(db, 'bids'), bidPayload());
+    await expect(
+      updateDoc(doc(db, 'bids', ref.id), { totalAmount: -500 }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    await expect(
+      updateDoc(doc(db, 'bids', ref.id), { totalAmount: 0 }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    const snap = await getDoc(doc(db, 'bids', ref.id));
+    expect((snap.data() as any)?.totalAmount).toBe(1000);
+  });
+
+  test('sub cannot set a non-finite totalAmount on update (SKY-003 round 7, P2)', async () => {
+    // NaN is a number, but NaN > 0 is false, so the amount guard
+    // denies it. (Infinity cannot be stored in Firestore at all — the
+    // SDK rejects it before the write reaches the rules — so NaN is
+    // the non-finite value the rules must catch.)
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    const ref = await addDoc(collection(db, 'bids'), bidPayload());
+    await expect(
+      updateDoc(doc(db, 'bids', ref.id), { totalAmount: Number.NaN }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    const snap = await getDoc(doc(db, 'bids', ref.id));
+    expect((snap.data() as any)?.totalAmount).toBe(1000);
+  });
+
+  test('sub cannot demote + hide + corrupt their awarded bid in one write (SKY-003 round 7, P2)', async () => {
+    // The exact attack payload from the sixth review: an awarded bid
+    // updated with {status:'received', visibleToClient:false,
+    // totalAmount:-500}. Every conjunct of the new guard fails it.
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'awarded-sub-bid-2', {
+      status: { stringValue: 'awarded' },
+      complianceVerifiedAt: { timestampValue: '2026-12-08T00:00:00Z' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      projectId: { stringValue: 'proj-1' },
+      bidRequestId: { stringValue: 'br-1' },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      updateDoc(doc(db, 'bids', 'awarded-sub-bid-2'), {
+        status: 'received',
+        visibleToClient: false,
+        totalAmount: -500,
+      }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    const snap = await getDoc(doc(db, 'bids', 'awarded-sub-bid-2'));
+    expect((snap.data() as any)?.status).toBe('awarded');
+    expect((snap.data() as any)?.totalAmount).toBe(1000);
+  });
+
   test('client cannot read a bid even with visibleToClient: true (exposure is latent)', async () => {
     // Seed the bid as the emulator owner (bypasses rules), then read as the client.
     await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'visible-bid-1', {

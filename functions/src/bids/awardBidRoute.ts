@@ -464,6 +464,23 @@ async function executeAward(
   const bid = bidSnap.data() as any;
   if (bid.status === 'awarded') return { ok: false, status: 409, error: 'Bid is already awarded' };
 
+  // SKY-003 round 7 (P2 — ChatGPT sixth review): the award endpoint
+  // independently validates the amount before awarding. The direct-write
+  // rules now lock a sub out of changing status/visibility/amount, but
+  // an already-corrupt amount (negative, zero, non-finite, wrong type
+  // — writable before the rules hardened, or via any other path) must
+  // never be awarded: the estimate reconciliation, budget sync, and PO
+  // would all inherit the bad number. totalAmount is authoritative;
+  // `amount` is the legacy fallback the award already used.
+  const awardAmount = bid.totalAmount ?? bid.amount;
+  if (typeof awardAmount !== 'number' || !Number.isFinite(awardAmount) || awardAmount <= 0) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Bid amount is invalid — the bid total must be a positive number. Ask staff to reconcile the bid before awarding.',
+    };
+  }
+
   // SKY-003 round 7 (P1, D1 — ChatGPT sixth review): the bid's OWN
   // project/request association is MANDATORY. A staff caller could
   // previously supply an unrelated valid invitation request for a
