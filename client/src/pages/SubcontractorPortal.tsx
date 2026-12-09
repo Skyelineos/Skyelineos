@@ -232,10 +232,22 @@ export default function SubcontractorPortal() {
     }));
 
     // Invoices
+    // (SKY-003 round-5 follow-up: the invoices read rule never
+    // authorized subs, so this listener was denied and the tab showed
+    // "No invoices yet" forever, silently — same class as the Finding 7
+    // My Bids regression. The rule now has a sub branch; the callback
+    // logs and surfaces the failure like the bids tab does.)
     const qInvoices = query(collection(db, 'invoices'), where('subId', '==', effectiveUid));
     unsubs.push(onSnapshot(qInvoices, snap => {
       setInvoices(snap.docs.map(d => ({ id: d.id, ...d.data() } as FSInvoice)));
-    }, () => {}));
+    }, (err) => {
+      console.error('[sub-portal] Invoices listener failed:', err);
+      toast({
+        title: 'Could not load your invoices',
+        description: 'Your invoices did not load. Pull to refresh or sign out and back in — if it keeps happening, tell Tyler.',
+        variant: 'destructive',
+      });
+    }));
 
     // Purchase orders
     const qPOs = query(collection(db, 'purchaseOrders'), where('subId', '==', effectiveUid));

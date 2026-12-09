@@ -420,10 +420,14 @@ service cloud.firestore {
       }
     }
 
-    // Invoices — financial. Read-blocked for PM (isGCOnly). Clients see their own.
+    // Invoices — financial. Read-blocked for PM (isGCOnly). Clients see
+    // their own; subs see their own (SKY-003 round-5 follow-up — the
+    // sub Invoices tab queries by subId, but the rule never authorized
+    // subs, so every sub silently saw "No invoices yet" forever).
     match /invoices/{invoiceId} {
       allow read: if isGCOnly()
-        || (clientOwns(resource.data));
+        || (clientOwns(resource.data))
+        || (isSub() && resource.data.subId == request.auth.uid);
       allow write: if isGCOnly();
       allow delete: if isAdmin();
     }

@@ -605,6 +605,37 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     expect(ids).not.toContain('legacy-bid-q');
   });
 
+  test('sub Invoices query by subId returns only their invoices (SKY-003 round-5 follow-up)', async () => {
+    // Same class as the Finding 7 My Bids regression, in the same file:
+    // the portal queries invoices by subId, but the invoices read rule
+    // never authorized subs — every sub silently saw "No invoices yet"
+    // forever. The rule now has a sub branch. This test executes the
+    // portal's exact query as the sub, plus direct reads.
+    await emulatorCreateDoc(FIRESTORE_REST, 'invoices', 'own-inv-1', {
+      status: { stringValue: 'sent' },
+      subId: { stringValue: subUid },
+      totalAmount: { integerValue: '1000' },
+    });
+    await emulatorCreateDoc(FIRESTORE_REST, 'invoices', 'other-inv-1', {
+      status: { stringValue: 'sent' },
+      subId: { stringValue: sub2Uid },
+      totalAmount: { integerValue: '2000' },
+    });
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    const snap = await getDocs(
+      query(collection(db, 'invoices'), where('subId', '==', subUid)),
+    );
+    const ids = snap.docs.map(d => d.id);
+    expect(ids).toContain('own-inv-1');
+    expect(ids).not.toContain('other-inv-1');
+    // Direct reads agree with the query: own invoice readable, other's denied.
+    expect((await getDoc(doc(db, 'invoices', 'own-inv-1'))).exists()).toBe(true);
+    await expect(getDoc(doc(db, 'invoices', 'other-inv-1'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
   test('sub cannot rewrite ownership fields on update (SKY-003 round 4, P0-3)', async () => {
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();
