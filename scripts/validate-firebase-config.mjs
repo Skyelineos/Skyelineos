@@ -9,7 +9,9 @@
  *    COLLECTION_GROUP, and a non-empty fields array where each field has a
  *    fieldPath and exactly one of order (ASCENDING/DESCENDING) or
  *    arrayConfig (CONTAINS). fieldOverrides, if present, must be an array
- *    of { collectionGroup, fieldPath, indexes: [...] }.
+ *    of { collectionGroup, fieldPath, indexes: [...] }. Null / non-object
+ *    entries anywhere in indexes[], fields[], or fieldOverrides[] are
+ *    reported as validation failures, never crashes (SKY-003 round 4, P1).
  *  - firebase.json: valid JSON, and every file it references for rules and
  *    indexes (firestore.rules, storage.rules, firestore.indexes.json)
  *    exists on disk.
@@ -85,6 +87,13 @@ if (indexes !== READ_JSON_FAILED) {
   } else {
     indexes.indexes.forEach((entry, i) => {
       const where = `firestore.indexes.json: indexes[${i}]`;
+      // SKY-003 round 4 (P1): a null / non-object entry (indexes: [null])
+      // used to crash here with a TypeError on entry.collectionGroup.
+      // Report it as a validation failure instead.
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        fail(`${where}: entry must be an object`);
+        return;
+      }
       if (typeof entry.collectionGroup !== 'string' || entry.collectionGroup === '') {
         fail(`${where}: collectionGroup must be a non-empty string`);
       }
@@ -96,6 +105,12 @@ if (indexes !== READ_JSON_FAILED) {
         return;
       }
       entry.fields.forEach((f, j) => {
+        // SKY-003 round 4 (P1): same null-guard as the entry above —
+        // fields: [null] used to crash on f.fieldPath.
+        if (!f || typeof f !== 'object' || Array.isArray(f)) {
+          fail(`${where}: fields[${j}] must be an object`);
+          return;
+        }
         if (typeof f.fieldPath !== 'string' || f.fieldPath === '') {
           fail(`${where}: fields[${j}].fieldPath must be a non-empty string`);
         }
@@ -118,6 +133,12 @@ if (indexes !== READ_JSON_FAILED) {
       fail('firestore.indexes.json: fieldOverrides must be an array');
     } else {
       indexes.fieldOverrides.forEach((o, i) => {
+        // SKY-003 round 4 (P1): fieldOverrides: [null] used to crash on
+        // o.collectionGroup. Same failure-not-crash guard.
+        if (!o || typeof o !== 'object' || Array.isArray(o)) {
+          fail(`firestore.indexes.json: fieldOverrides[${i}] must be an object`);
+          return;
+        }
         if (typeof o.collectionGroup !== 'string' || typeof o.fieldPath !== 'string'
           || !Array.isArray(o.indexes)) {
           fail(`firestore.indexes.json: fieldOverrides[${i}] must have collectionGroup, fieldPath, indexes[]`);
