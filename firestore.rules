@@ -337,20 +337,54 @@ service cloud.firestore {
       // visibleToClient: true and surface the bid (with raw sub pricing) in
       // the client portal — the API route strips it, but direct Firestore
       // writes bypass the API. No direct write may set it: only the award
-      // flow may, and it runs through the Admin SDK (which bypasses rules).
       // On current main the exposure is LATENT, not live (no client read
       // carve-out for bids, no client bids UI); it becomes live when PR
-      // #127's client Bids tab ships. CORRECTION (SKY-003 round 2, Dec 8):
-      // accessing a MISSING map field in rules is an ERROR, not null — the
-      // round-1 comment claiming "missing reads as null" was wrong, and
-      // ChatGPT caught it. Every guard below therefore reads the flag with
-      // .get('visibleToClient', false): writes that omit the flag read as
-      // false and pass. The portal fallback (SubBidSubmissionForm) and
-      // RecordManualBidModal both write visibleToClient: false and keep
-      // working.
-      allow create: if isSignedIn()
-        && request.resource.data.status != 'awarded'
-        && request.resource.data.get('visibleToClient', false) != true;
+      // #127's client Bids tab ships.
+      // CORRECTION (SKY-003 round 2, Dec 8): accessing a MISSING map field
+      // in rules is an ERROR, not null — the round-1 comment claiming
+      // "missing reads as null" was wrong, and ChatGPT caught it. Every
+      // guard below reads the flag with .get('visibleToClient', false):
+      // writes that omit the flag read as false and pass. The portal
+      // fallback (SubBidSubmissionForm) and RecordManualBidModal both write
+      // visibleToClient: false and keep working.
+      // SKY-003 round 2 — DIRECT-WRITE DECISION (recorded, not silently
+      // accepted): the direct create path is RETAINED but NARROWED. It is
+      // the live submission path for the portal fallback
+      // (SubBidSubmissionForm, when /api/bids/submit is unreachable) and
+      // for RecordManualBidModal (staff recording a paper bid). Removing it
+      // outright would break both writers, so a direct create must now
+      // satisfy narrow authorization + data validation:
+      //  * staff (isGC()) may create — the manual modal runs as the GC user
+      //    and stamps subUserId with the VENDOR's uid, so the sub branch
+      //    below cannot cover it;
+      //  * any other signed-in user may create ONLY their own bid:
+      //    subUserId must equal their uid (the portal fallback stamps the
+      //    caller's uid);
+      //  * both branches require the submission shape (bidRequestId,
+      //    projectId, subContactId, totalAmount) with the right types, a
+      //    non-award status, and no smuggled security metadata
+      //    (complianceVerifiedAt, awardedAt, awardedByUserId); a
+      //    submittedByUid, if present, must equal the writer.
+      // Full closure (API-only submission, no direct create) is SKY-006,
+      // which is the release gate for PR #127's client-facing Bids tab:
+      // that tab stays blocked until the direct-write path is addressed,
+      // and this narrowing is the interim step, not the closure.
+      allow create: if request.resource.data.get('visibleToClient', false) != true
+        && request.resource.data.status in ['received', 'pending_review']
+        && !('complianceVerifiedAt' in request.resource.data)
+        && !('awardedAt' in request.resource.data)
+        && !('awardedByUserId' in request.resource.data)
+        && 'bidRequestId' in request.resource.data
+        && request.resource.data.bidRequestId is string
+        && 'projectId' in request.resource.data
+        && request.resource.data.projectId is string
+        && 'subContactId' in request.resource.data
+        && request.resource.data.subContactId is string
+        && 'totalAmount' in request.resource.data
+        && request.resource.data.totalAmount is number
+        && (!('submittedByUid' in request.resource.data)
+            || request.resource.data.submittedByUid == request.auth.uid)
+        && (isGC() || request.resource.data.subUserId == request.auth.uid);
       // Only admin/GC may set a bid to 'awarded'. A projectManager passes
       // isGC(), so without this carve-out they could self-award via a direct
       // Firestore write and bypass the approval queue. PMs may still update

@@ -40,7 +40,7 @@ export function assertEmulatorSafe(projectId: string): void {
  * exactly 127.0.0.1 or localhost (SKY-003 round 2, ChatGPT review).
  */
 export function isLocalEmulatorHost(value: string): boolean {
-  const host = value.split(':')[0].toLowerCase();
+  const host = value.split(':')[0].trim().toLowerCase();
   return host === '127.0.0.1' || host === 'localhost';
 }
 

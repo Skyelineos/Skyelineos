@@ -12,9 +12,12 @@
  *     — the API route strips the flag, but direct Firestore writes bypass
  *     the API.
  *  2. A direct create WITHOUT the flag is still ALLOWED — the direct-write
- *     path itself is not closed, only the client-visibility smuggle. That
- *     remaining path is a SKY-006 item (the direct-Firestore fallback in
- *     SubBidSubmissionForm still uses it).
+ *     path itself is narrowed, not closed (SKY-003 round 2): the writer
+ *     must be staff or the bid's own sub (subUserId == uid), the payload
+ *     must carry bidRequestId/projectId/subContactId/totalAmount with the
+ *     right types and a non-award status, and no security metadata may be
+ *     smuggled. That remaining path is a SKY-006 item (the direct-Firestore
+ *     fallback in SubBidSubmissionForm still uses it).
  *  3. A sub updating their own bid to set visibleToClient: true is DENIED.
  *  4. A GC direct create with visibleToClient: true is DENIED (the create
  *     guard applies to all roles).
@@ -28,6 +31,11 @@
  *  7. (SKY-003 round 2) GC publish is constrained: a GC CANNOT make a
  *     received, non-compliant bid client-visible, but CAN publish an
  *     awarded + compliance-verified bid. A PM cannot publish at all.
+ *  8. (SKY-003 round 2) Create narrowing: a sub cannot create a bid for
+ *     someone else (subUserId != uid), cannot omit bidRequestId, cannot
+ *     smuggle complianceVerifiedAt or a spoofed submittedByUid, and cannot
+ *     create with status 'awarded'. A GC CAN create with status
+ *     'pending_review' (the manual modal's shape).
  *
  * RUN: `npm run test:bids-rules`
  * (firebase emulators:exec --project demo-skyelineos-test --only
@@ -107,6 +115,21 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
   let subUid = '';
   let clientUid = '';
 
+  // The portal fallback's exact payload shape (SubBidSubmissionForm): the
+  // writer is the bid's own sub, so subUserId == the caller's uid.
+  function bidPayload(overrides: Record<string, unknown> = {}) {
+    return {
+      bidRequestId: 'br-1',
+      projectId: 'proj-1',
+      subContactId: subUid,
+      subUserId: subUid,
+      trade: 'Electrical',
+      totalAmount: 1000,
+      status: 'received',
+      ...overrides,
+    };
+  }
+
   beforeAll(async () => {
     // Fail fast: never run this suite against a real project or host.
     assertEmulatorSafe(EMULATOR_PROJECT);
@@ -119,26 +142,15 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
   test('sub direct create with visibleToClient: true is denied', async () => {
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();
-    await expect(
-      addDoc(collection(db, 'bids'), {
-        status: 'received',
-        subContactId: subUid,
-        trade: 'Electrical',
-        totalAmount: 1000,
-        visibleToClient: true,
-      }),
-    ).rejects.toMatchObject({ code: 'permission-denied' });
+    await expect(addDoc(collection(db, 'bids'), bidPayload({ visibleToClient: true }))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
   });
 
   test('sub direct create without the flag is still allowed (direct path stays open)', async () => {
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();
-    const ref = await addDoc(collection(db, 'bids'), {
-      status: 'received',
-      subContactId: subUid,
-      trade: 'Electrical',
-      totalAmount: 1000,
-    });
+    const ref = await addDoc(collection(db, 'bids'), bidPayload());
     expect(ref.id).toBeTruthy();
   });
 
@@ -149,25 +161,79 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     // shapes that must keep working.
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();
-    const ref = await addDoc(collection(db, 'bids'), {
-      status: 'received',
-      subContactId: subUid,
-      trade: 'Electrical',
-      totalAmount: 1000,
-      visibleToClient: false,
-    });
+    const ref = await addDoc(collection(db, 'bids'), bidPayload({ visibleToClient: false }));
     expect(ref.id).toBeTruthy();
+  });
+
+  test('sub cannot create a bid for someone else (SKY-003 round 2)', async () => {
+    // subUserId is another uid: neither the sub branch (subUserId != caller)
+    // nor the staff branch (caller is not GC) admits the write.
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(addDoc(collection(db, 'bids'), bidPayload({ subUserId: 'someone-else-uid' }))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  test('sub cannot create a bid missing bidRequestId (SKY-003 round 2)', async () => {
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    const { bidRequestId: _dropped, ...rest } = bidPayload();
+    await expect(addDoc(collection(db, 'bids'), rest)).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+    expect(_dropped).toBe('br-1');
+  });
+
+  test('sub cannot smuggle complianceVerifiedAt on create (SKY-003 round 2)', async () => {
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      addDoc(collection(db, 'bids'), bidPayload({ complianceVerifiedAt: '2026-12-08T00:00:00Z' })),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('sub cannot spoof submittedByUid on create (SKY-003 round 2)', async () => {
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(addDoc(collection(db, 'bids'), bidPayload({ submittedByUid: 'someone-else-uid' }))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  test('sub cannot create with status awarded (SKY-003 round 2)', async () => {
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(addDoc(collection(db, 'bids'), bidPayload({ status: 'awarded' }))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  test('GC can create with status pending_review (SKY-003 round 2)', async () => {
+    // The manual modal's shape: staff writer, vendor's subUserId (not the
+    // writer's uid), status 'pending_review' until the attachment upload
+    // finalizes it to 'received'.
+    await signIn(GC_EMAIL);
+    const { db } = getTestFirebase();
+    const ref = await addDoc(
+      collection(db, 'bids'),
+      bidPayload({ status: 'pending_review', subUserId: 'vendor-uid-1' }),
+    );
+    expect(ref.id).toBeTruthy();
+  });
+
+  test('GC cannot create with status awarded (SKY-003 round 2)', async () => {
+    await signIn(GC_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(addDoc(collection(db, 'bids'), bidPayload({ status: 'awarded' }))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
   });
 
   test('sub cannot flip their own bid client-visible with an update', async () => {
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();
-    const ref = await addDoc(collection(db, 'bids'), {
-      status: 'received',
-      subContactId: subUid,
-      trade: 'Electrical',
-      totalAmount: 1000,
-    });
+    const ref = await addDoc(collection(db, 'bids'), bidPayload());
     await expect(updateDoc(doc(db, 'bids', ref.id), { visibleToClient: true })).rejects.toMatchObject({
       code: 'permission-denied',
     });
@@ -176,15 +242,9 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
   test('GC direct create with visibleToClient: true is denied', async () => {
     await signIn(GC_EMAIL);
     const { db } = getTestFirebase();
-    await expect(
-      addDoc(collection(db, 'bids'), {
-        status: 'received',
-        subContactId: subUid,
-        trade: 'Electrical',
-        totalAmount: 1000,
-        visibleToClient: true,
-      }),
-    ).rejects.toMatchObject({ code: 'permission-denied' });
+    await expect(addDoc(collection(db, 'bids'), bidPayload({ visibleToClient: true }))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
   });
 
   test('GC cannot publish a received, non-compliant bid (SKY-003 round 2)', async () => {
