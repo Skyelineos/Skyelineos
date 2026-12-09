@@ -747,7 +747,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     });
     const { req, res } = makeReqRes(
       submitBody({ ...baseBid, subContactId: 'sub-uid-unv', subUserId: 'sub-uid-unv', subId: 'sub-uid-unv' }),
-      'Bearer x'',
+      'Bearer x',
     );
     await handler(req, res);
     expect(res._get().statusCode).toBe(403);
@@ -784,13 +784,15 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     });
     const { req, res } = makeReqRes(
       submitBody({ ...baseBid, subContactId: 'sub-uid-unv', subUserId: 'sub-uid-unv', subId: 'sub-uid-unv' }),
-      'Bearer x'',
+      'Bearer x',
     );
     await handler(req, res);
     expect(res._get().statusCode).toBe(200);
     const stored = db.written.get('bids/new-bid-id');
     expect(stored.subUserId).toBe('sub-uid-unv');
-    const br = db.store.get('projects/proj-1/bidRequests/br-1');
-    expect(br.vendors[0].bidStatus).toBe('submitted');
+    // The fake db captures batch.update in `updated`, not in `store` —
+    // the row flip is visible there, not on the seed doc.
+    const brUpdate = db.updated.get('projects/proj-1/bidRequests/br-1');
+    expect(brUpdate.vendors[0].bidStatus).toBe('submitted');
   });
 });
