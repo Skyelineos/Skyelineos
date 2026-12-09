@@ -356,8 +356,32 @@ service cloud.firestore {
     }
 
     // CRM pipeline — leads and clients
+    // SKY-003 round 7 (P4 — ChatGPT sixth review): the old rule let
+    // EVERY signed-in user read EVERY client document — names,
+    // addresses, emails, phones, budgets, contract amounts. Reads are
+    // now scoped to the linked homeowner and authorized staff. A
+    // homeowner reads their own doc two ways: the doc's linkedUserId
+    // is their uid (stamped when a match is found), or the doc's email
+    // equals their VERIFIED auth email — the same pattern as the
+    // contacts read carve-out (round 5, Finding 10). An unverified
+    // email proves nothing (anyone can register with someone else's
+    // unregistered address).
+    // KNOWN BEHAVIOR CHANGE: SignIn's registration address-match does
+    // a collection-wide clients read; a brand-new homeowner
+    // (unverified, unlinked) now reads nothing there, so the address
+    // match finds nothing and linkedClientId stays null. The contact
+    // link — the one that drives project ownership — is unaffected and
+    // retries after verification via AuthContext. (The client-doc
+    // linkedUserId stamp itself was already staff-only — create/update
+    // isGC() — so the registration stamp never landed for homeowners
+    // anyway.)
     match /clients/{clientId} {
-      allow read: if isGC() || isSignedIn(); // signed-in users can read for address matching on registration
+      allow read: if isGC()
+        || (isSignedIn() && resource.data.get('linkedUserId', '') == request.auth.uid)
+        || (isSignedIn() && emailVerified()
+            && request.auth.token.email is string
+            && resource.data.get('email', '') is string
+            && resource.data.get('email', '').lower() == request.auth.token.email.lower());
       allow create, update: if isGC();
       allow delete: if isAdmin();
     }

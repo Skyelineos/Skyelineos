@@ -1319,3 +1319,113 @@ describe('SKY-003 round 5 (Findings 1 + 2 + 10): verified-email user-profile cre
     ).rejects.toMatchObject({ code: 'permission-denied' });
   });
 });
+
+describe('SKY-003 round 7 (P4): /clients reads are scoped to the linked homeowner + staff', () => {
+  // The old rule was `allow read: if isGC() || isSignedIn()` — every
+  // authenticated user (clients, subs, designers) could read every
+  // client document: names, addresses, emails, phones, budgets. Now a
+  // homeowner reads ONLY their own doc (linkedUserId == uid, or the
+  // doc's email equals their VERIFIED auth email) and staff read all.
+  const CLIENT_A_EMAIL = 'client-a-r7-rules-test@skyelineos.test';
+  const CLIENT_B_EMAIL = 'client-b-r7-rules-test@skyelineos.test';
+  const CLIENT_C_EMAIL = 'client-c-r7-rules-test@skyelineos.test';
+  const CLIENT_D_EMAIL = 'client-d-r7-rules-test@skyelineos.test';
+  const GC_R7_EMAIL = 'gc-r7-rules-test@skyelineos.test';
+
+  let clientAUid = '';
+  let clientBUid = '';
+
+  beforeAll(async () => {
+    assertEmulatorSafe(EMULATOR_PROJECT);
+    clientAUid = await seedUser(CLIENT_A_EMAIL, 'client');
+    clientBUid = await seedUser(CLIENT_B_EMAIL, 'client');
+    await seedUser(GC_R7_EMAIL, 'gc');
+    // Client A and B docs are linked by linkedUserId (the stamp SignIn
+    // writes when a match is found). Client C's doc has NO linkedUserId
+    // — only an email — so it isolates the verified-email arm. Client
+    // D's doc likewise, for the unverified negative control.
+    await emulatorCreateDoc(FIRESTORE_REST, 'clients', 'client-a', {
+      name: { stringValue: 'Client A' },
+      email: { stringValue: CLIENT_A_EMAIL },
+      phone: { stringValue: '2085550101' },
+      linkedUserId: { stringValue: clientAUid },
+    });
+    await emulatorCreateDoc(FIRESTORE_REST, 'clients', 'client-b', {
+      name: { stringValue: 'Client B' },
+      email: { stringValue: CLIENT_B_EMAIL },
+      phone: { stringValue: '2085550102' },
+      linkedUserId: { stringValue: clientBUid },
+    });
+    await emulatorCreateDoc(FIRESTORE_REST, 'clients', 'client-c', {
+      name: { stringValue: 'Client C' },
+      email: { stringValue: CLIENT_C_EMAIL },
+      phone: { stringValue: '2085550103' },
+    });
+    await emulatorCreateDoc(FIRESTORE_REST, 'clients', 'client-d', {
+      name: { stringValue: 'Client D' },
+      email: { stringValue: CLIENT_D_EMAIL },
+      phone: { stringValue: '2085550104' },
+    });
+  });
+
+  test('homeowner A can read their own client doc (linkedUserId)', async () => {
+    await signIn(CLIENT_A_EMAIL);
+    const { db } = getTestFirebase();
+    const snap = await getDoc(doc(db, 'clients', 'client-a'));
+    expect((snap.data() as any)?.name).toBe('Client A');
+  });
+
+  test('homeowner A cannot read homeowner B client doc', async () => {
+    await signIn(CLIENT_A_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(getDoc(doc(db, 'clients', 'client-b'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  test('homeowner B cannot read homeowner A client doc', async () => {
+    await signIn(CLIENT_B_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(getDoc(doc(db, 'clients', 'client-a'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  test('staff (GC) can read any client doc', async () => {
+    await signIn(GC_R7_EMAIL);
+    const { db } = getTestFirebase();
+    const snapA = await getDoc(doc(db, 'clients', 'client-a'));
+    const snapB = await getDoc(doc(db, 'clients', 'client-b'));
+    expect((snapA.data() as any)?.name).toBe('Client A');
+    expect((snapB.data() as any)?.name).toBe('Client B');
+  });
+
+  test('verified homeowner can read their doc by email even without linkedUserId', async () => {
+    await emulatorSignUp(AUTH_REST, CLIENT_C_EMAIL, PASSWORD);
+    await emulatorVerifyEmail(AUTH_REST, CLIENT_C_EMAIL, PASSWORD);
+    await signIn(CLIENT_C_EMAIL);
+    const { db } = getTestFirebase();
+    const snap = await getDoc(doc(db, 'clients', 'client-c'));
+    expect((snap.data() as any)?.name).toBe('Client C');
+  });
+
+  test('unverified homeowner cannot read a doc by email alone', async () => {
+    // The email matches the doc, but the token is unverified — an
+    // unverified email proves nothing (anyone can register with
+    // someone else's unregistered address).
+    await emulatorSignUp(AUTH_REST, CLIENT_D_EMAIL, PASSWORD);
+    await signIn(CLIENT_D_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(getDoc(doc(db, 'clients', 'client-d'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  test('a sub cannot read any client doc', async () => {
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(getDoc(doc(db, 'clients', 'client-a'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+});
