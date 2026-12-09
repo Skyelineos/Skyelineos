@@ -22,6 +22,12 @@
  *     is no client read carve-out for bids on main. The exposure the guard
  *     closes is LATENT: it becomes live only when PR #127's client Bids
  *     tab ships.
+ *  6. (SKY-003 round 2) The .get('visibleToClient', false) default: a
+ *     create with the flag set to false explicitly is allowed — the portal
+ *     fallback's exact shape.
+ *  7. (SKY-003 round 2) GC publish is constrained: a GC CANNOT make a
+ *     received, non-compliant bid client-visible, but CAN publish an
+ *     awarded + compliance-verified bid. A PM cannot publish at all.
  *
  * RUN: `npm run test:bids-rules`
  * (firebase emulators:exec --project demo-skyelineos-test --only
@@ -47,6 +53,7 @@ jest.setTimeout(60000);
 const EMULATOR_PROJECT = 'demo-skyelineos-test';
 const SUB_EMAIL = 'sub-rules-test@skyelineos.test';
 const GC_EMAIL = 'gc-rules-test@skyelineos.test';
+const PM_EMAIL = 'pm-rules-test@skyelineos.test';
 const CLIENT_EMAIL = 'client-rules-test@skyelineos.test';
 const PASSWORD = 'rules-test-password-1';
 
@@ -105,6 +112,7 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     assertEmulatorSafe(EMULATOR_PROJECT);
     subUid = await seedUser(SUB_EMAIL, 'sub');
     await seedUser(GC_EMAIL, 'gc');
+    await seedUser(PM_EMAIL, 'projectManager');
     clientUid = await seedUser(CLIENT_EMAIL, 'client');
   });
 
@@ -177,6 +185,59 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
         visibleToClient: true,
       }),
     ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('GC cannot publish a received, non-compliant bid (SKY-003 round 2)', async () => {
+    // Seed a received bid with no compliance stamp as the emulator owner,
+    // then try to flip it client-visible as the GC. The publish clause
+    // requires awarded + complianceVerifiedAt; this bid has neither.
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'received-bid-1', {
+      status: { stringValue: 'received' },
+      subContactId: { stringValue: subUid },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
+    await signIn(GC_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(updateDoc(doc(db, 'bids', 'received-bid-1'), { visibleToClient: true })).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  test('GC CAN publish an awarded + compliance-verified bid (SKY-003 round 2)', async () => {
+    // The publish clause: awarded AND complianceVerifiedAt present AND
+    // visibleToClient set true. This is the only direct-write path that
+    // may set the flag — it mirrors PR #127's client-side award effect,
+    // which runs as the GC user after /api/bids/award stamps status +
+    // compliance (Admin SDK).
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'awarded-bid-1', {
+      status: { stringValue: 'awarded' },
+      complianceVerifiedAt: { timestampValue: '2026-12-08T00:00:00Z' },
+      subContactId: { stringValue: subUid },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
+    await signIn(GC_EMAIL);
+    const { db } = getTestFirebase();
+    await updateDoc(doc(db, 'bids', 'awarded-bid-1'), { visibleToClient: true });
+    const snap = await getDoc(doc(db, 'bids', 'awarded-bid-1'));
+    expect(snap.data()?.visibleToClient).toBe(true);
+  });
+
+  test('PM cannot publish a bid (SKY-003 round 2)', async () => {
+    // A PM passes isGC() but not isGCOnly(); the publish clause is
+    // GC-only, and the PM update clause forbids setting the flag.
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'received-bid-2', {
+      status: { stringValue: 'received' },
+      subContactId: { stringValue: subUid },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(updateDoc(doc(db, 'bids', 'received-bid-2'), { visibleToClient: true })).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
   });
 
   test('client cannot read a bid even with visibleToClient: true (exposure is latent)', async () => {

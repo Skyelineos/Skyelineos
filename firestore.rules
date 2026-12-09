@@ -368,16 +368,26 @@ service cloud.firestore {
       // intact.
       allow update: if (isGCOnly()
             && (request.resource.data.status != 'awarded'
-                || request.resource.data.complianceVerifiedAt != null))
+                || request.resource.data.complianceVerifiedAt != null)
+            // SKY-003 round 2: this clause covers every GC edit that does
+            // NOT publish the bid. A GC may only SET visibleToClient to
+            // true through the publish clause below (awarded + compliant).
+            && request.resource.data.get('visibleToClient', false) != true)
+        // GC PUBLISH (SKY-003 round 2): the ONLY direct-write path that
+        // may set visibleToClient to true — and only on a bid that is
+        // awarded AND compliance-verified. The award itself runs
+        // server-side (Admin SDK, /api/bids/award); SKY-006 makes the
+        // server-side award authoritative. PR #127's client-side award
+        // effect sets the flag from the browser as the GC user AFTER the
+        // API has stamped status + complianceVerifiedAt, so the merged
+        // document satisfies both conditions and the publish lands. A
+        // received, non-compliant bid can never be published this way.
+        || (isGCOnly()
+            && request.resource.data.status == 'awarded'
+            && request.resource.data.complianceVerifiedAt != null
+            && request.resource.data.get('visibleToClient', false) == true)
         // SKY-003: PMs and subs may not surface a bid to the client via a
-        // direct write either. The GC branch above is deliberately NOT
-        // guarded: a GC setting the flag directly is a staff action, and
-        // the award flow sets it server-side (Admin SDK) under SKY-006.
-        // NOTE for PR #127: its client-side award effect sets
-        // visibleToClient from the browser as the GC user — that write is
-        // still allowed under the GC branch above. SKY-006 moves the set
-        // server-side into the award batch; until then the GC branch stays
-        // open on purpose. Edge case: a sub cannot revise a bid that is
+        // direct write. Edge case: a sub cannot revise a bid that is
         // already client-visible (merged visibleToClient == true fails the
         // guard) — fail-closed; revisions then go through staff.
         || (isProjectManager() && request.resource.data.status != 'awarded'
