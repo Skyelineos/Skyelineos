@@ -1265,36 +1265,13 @@ async function handleGetUser(req: any, res: any) {
 app.get('/api/auth/me', handleGetUser);
 app.get('/api/auth/profile', handleGetUser);
 
-// Create or update user profile in Firestore (called after first login)
-app.post('/api/auth/profile', async (req: any, res: any) => {
-  try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return res.status(401).json({ error: 'No token provided' });
-    }
-    const token = authHeader.substring(7);
-    const decodedToken = await admin.auth().verifyIdToken(token);
-    const uid = decodedToken.uid;
-    const { name, role } = req.body;
-
-    const userRef = db.collection('users').doc(uid);
-    const existing = await userRef.get();
-    if (!existing.exists) {
-      await userRef.set({
-        email: decodedToken.email,
-        name: name || decodedToken.name || decodedToken.email,
-        role: role || 'client',
-        permissions: role === 'admin' ? ['all'] : ['read'],
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-    }
-    const updated = await resolveUserProfile(decodedToken);
-    res.json({ user: updated });
-  } catch (error) {
-    console.error('❌ Profile update failed:', error);
-    res.status(500).json({ error: 'Failed to update profile' });
-  }
-});
+// Create or update user profile in Firestore (called after first login).
+// SKY-003 round 6 (P1): the handler lives in ./auth/profileRoute — the
+// old inline version accepted `role` from the request body and wrote it
+// with the Admin SDK, bypassing every Firestore rule. The module creates
+// ONLY a plain client profile and never reads a role from the body.
+import { registerProfileRoute } from './auth/profileRoute';
+registerProfileRoute(app, db);
 
 app.post('/api/auth/logout', (_req: any, res: any) => {
   res.json({ success: true, message: 'Logged out successfully' });
