@@ -42,6 +42,15 @@
  *     awards. A GC CAN still edit an already-awarded bid without
  *     touching the flag, and CAN still publish an awarded + stamped bid
  *     by changing ONLY the flag.
+ * 10. (SKY-003 round 3) Create hardening: a client or designer cannot
+ *     create a bid even with subUserId set to their own uid (the
+ *     non-staff branch now requires isSub()); a sub cannot create
+ *     against a bid request that does not exist, cannot create when they
+ *     were never invited (not on invitedSubIds), cannot create with a
+ *     zero/negative amount, and cannot create with an empty bidRequestId.
+ *     The GC manual-modal shape (vendor contact id + linked uid,
+ *     status 'pending_review') still creates — the invitation check
+ *     passes through the contact id.
  *
  * RUN: `npm run test:bids-rules`
  * (firebase emulators:exec --project demo-skyelineos-test --only
@@ -66,9 +75,11 @@ jest.setTimeout(60000);
 
 const EMULATOR_PROJECT = 'demo-skyelineos-test';
 const SUB_EMAIL = 'sub-rules-test@skyelineos.test';
+const SUB2_EMAIL = 'sub2-rules-test@skyelineos.test';
 const GC_EMAIL = 'gc-rules-test@skyelineos.test';
 const PM_EMAIL = 'pm-rules-test@skyelineos.test';
 const CLIENT_EMAIL = 'client-rules-test@skyelineos.test';
+const DESIGNER_EMAIL = 'designer-rules-test@skyelineos.test';
 const PASSWORD = 'rules-test-password-1';
 
 const FIRESTORE_REST = `http://127.0.0.1:8080/v1/projects/${EMULATOR_PROJECT}/databases/(default)/documents`;
@@ -119,6 +130,7 @@ async function seedUser(email: string, role: string): Promise<string> {
 
 describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
   let subUid = '';
+  let sub2Uid = '';
   let clientUid = '';
 
   // The portal fallback's exact payload shape (SubBidSubmissionForm): the
@@ -140,9 +152,31 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     // Fail fast: never run this suite against a real project or host.
     assertEmulatorSafe(EMULATOR_PROJECT);
     subUid = await seedUser(SUB_EMAIL, 'sub');
+    sub2Uid = await seedUser(SUB2_EMAIL, 'sub');
     await seedUser(GC_EMAIL, 'gc');
     await seedUser(PM_EMAIL, 'projectManager');
     clientUid = await seedUser(CLIENT_EMAIL, 'client');
+    await seedUser(DESIGNER_EMAIL, 'designer');
+    // The bid request every create test points at (projectId 'proj-1',
+    // bidRequestId 'br-1'). SKY-003 round 3: the create rule requires it
+    // to exist and the writer to be on invitedSubIds — so the seed carries
+    // the same flat invitation list sendBidRequestRoute writes (contact
+    // ids + linked uids + lowercased emails): the test sub's uid and
+    // email, plus the contact id and linked uid the manual modal stamps.
+    await emulatorCreateDoc(FIRESTORE_REST, 'projects/proj-1/bidRequests', 'br-1', {
+      invitedSubIds: {
+        arrayValue: {
+          values: [
+            { stringValue: subUid },
+            { stringValue: SUB_EMAIL.toLowerCase() },
+            { stringValue: 'contact-1' },
+            { stringValue: 'vendor-uid-1' },
+          ],
+        },
+      },
+      trade: { stringValue: 'Electrical' },
+      projectName: { stringValue: 'Rules Test Project' },
+    });
   });
 
   test('sub direct create with visibleToClient: true is denied', async () => {
@@ -216,16 +250,85 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
   });
 
   test('GC can create with status pending_review (SKY-003 round 2)', async () => {
-    // The manual modal's shape: staff writer, vendor's subUserId (not the
-    // writer's uid), status 'pending_review' until the attachment upload
-    // finalizes it to 'received'.
+    // The manual modal's shape: staff writer, the VENDOR's contact id and
+    // linked uid (not the writer's uid), status 'pending_review' until
+    // the attachment upload finalizes it to 'received'. SKY-003 round 3:
+    // this is also the proof that the invitation check passes through the
+    // vendor's CONTACT id — 'contact-1' is on br-1's invitedSubIds.
     await signIn(GC_EMAIL);
     const { db } = getTestFirebase();
     const ref = await addDoc(
       collection(db, 'bids'),
-      bidPayload({ status: 'pending_review', subUserId: 'vendor-uid-1' }),
+      bidPayload({ status: 'pending_review', subContactId: 'contact-1', subUserId: 'vendor-uid-1' }),
     );
     expect(ref.id).toBeTruthy();
+  });
+
+  test('client cannot create a bid even with subUserId set to their own uid (SKY-003 round 3)', async () => {
+    // ChatGPT round-2 review (04d6cf2): the old rule let ANY signed-in
+    // user create a bid by setting subUserId to their own uid. The
+    // non-staff branch now requires isSub() — a client (role 'client')
+    // is denied even when every other field is well-formed.
+    await signIn(CLIENT_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      addDoc(collection(db, 'bids'), bidPayload({ subContactId: clientUid, subUserId: clientUid })),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('designer cannot create a bid even with subUserId set to their own uid (SKY-003 round 3)', async () => {
+    // Same branch as the client case: a designer is not staff and not a
+    // sub, so the isSub() requirement denies them.
+    await signIn(DESIGNER_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      addDoc(collection(db, 'bids'), bidPayload({ subContactId: 'contact-1', subUserId: 'designer-uid-1' })),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('sub cannot create against a bid request that does not exist (SKY-003 round 3)', async () => {
+    // The bid request must exist at the path built from the payload's own
+    // projectId + bidRequestId — a made-up request id is denied even when
+    // the writer is a real sub.
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      addDoc(collection(db, 'bids'), bidPayload({ bidRequestId: 'br-does-not-exist' })),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('sub who was not invited cannot create a bid (SKY-003 round 3)', async () => {
+    // The writer must be on the bid request's invitedSubIds. This sub is
+    // a real sub with a well-formed payload, but br-1 never invited them
+    // — neither their uid nor their contact id is on the list.
+    await signIn(SUB2_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      addDoc(collection(db, 'bids'), bidPayload({ subContactId: sub2Uid, subUserId: sub2Uid })),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('sub cannot create a bid with a zero or negative amount (SKY-003 round 3)', async () => {
+    // totalAmount must be a POSITIVE number. A $0 or negative bid is
+    // junk data, not a bid — the rule rejects it at the door.
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      addDoc(collection(db, 'bids'), bidPayload({ totalAmount: 0 })),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    await expect(
+      addDoc(collection(db, 'bids'), bidPayload({ totalAmount: -500 })),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('sub cannot create a bid with an empty bidRequestId (SKY-003 round 3)', async () => {
+    // Identifiers must be nonempty strings — an empty bidRequestId is not
+    // a reference to a real invitation.
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      addDoc(collection(db, 'bids'), bidPayload({ bidRequestId: '' })),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
   });
 
   test('GC cannot create with status awarded (SKY-003 round 2)', async () => {

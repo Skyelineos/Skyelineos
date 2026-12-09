@@ -358,14 +358,30 @@ service cloud.firestore {
       //  * staff (isGC()) may create — the manual modal runs as the GC user
       //    and stamps subUserId with the VENDOR's uid, so the sub branch
       //    below cannot cover it;
-      //  * any other signed-in user may create ONLY their own bid:
-      //    subUserId must equal their uid (the portal fallback stamps the
-      //    caller's uid);
+      //  * any other signed-in user may create ONLY their own bid, and
+      //    ONLY as a sub: isSub() + subUserId must equal their uid (the
+      //    portal fallback stamps the caller's uid). SKY-003 round 3: a
+      //    signed-in client or designer could previously create a bid by
+      //    setting subUserId to their own uid — isSub() closes that;
       //  * both branches require the submission shape (bidRequestId,
-      //    projectId, subContactId, totalAmount) with the right types, a
+      //    projectId, subContactId, subUserId, totalAmount) with the right
+      //    types, nonempty identifiers, a POSITIVE totalAmount, a
       //    non-award status, and no smuggled security metadata
       //    (complianceVerifiedAt, awardedAt, awardedByUserId); a
-      //    submittedByUid, if present, must equal the writer.
+      //    submittedByUid, if present, must equal the writer. subUserId
+      //    must be present (a string) but may be '' on the staff branch:
+      //    the manual modal stamps the vendor's linkedUserId, which is ''
+      //    for an unlinked vendor — requiring it nonempty would break that
+      //    live flow, so the contact id still identifies the vendor;
+      //  * the bid request must exist at the path built from the payload's
+      //    own projectId + bidRequestId, and the writer must be on that
+      //    request's invitedSubIds (contact id or uid — the portal
+      //    fallback writes the caller's uid, the modal writes the vendor's
+      //    contact id). Rules cannot search the vendors[] array of maps,
+      //    so invitation membership is enforced through invitedSubIds;
+      //    the API route enforces vendor-row authorization as the second
+      //    layer. A request predating invitedSubIds fails closed here —
+      //    the API route still accepts those subs.
       // Full closure (API-only submission, no direct create) is SKY-006,
       // which is the release gate for PR #127's client-facing Bids tab:
       // that tab stays blocked until the direct-write path is addressed,
@@ -377,15 +393,39 @@ service cloud.firestore {
         && !('awardedByUserId' in request.resource.data)
         && 'bidRequestId' in request.resource.data
         && request.resource.data.bidRequestId is string
+        && request.resource.data.bidRequestId != ''
         && 'projectId' in request.resource.data
         && request.resource.data.projectId is string
+        && request.resource.data.projectId != ''
         && 'subContactId' in request.resource.data
         && request.resource.data.subContactId is string
+        && request.resource.data.subContactId != ''
+        && 'subUserId' in request.resource.data
+        && request.resource.data.subUserId is string
         && 'totalAmount' in request.resource.data
         && request.resource.data.totalAmount is number
+        && request.resource.data.totalAmount > 0
         && (!('submittedByUid' in request.resource.data)
             || request.resource.data.submittedByUid == request.auth.uid)
-        && (isGC() || request.resource.data.subUserId == request.auth.uid);
+        // SKY-003 round 3 (ChatGPT round-2 review, 04d6cf2): the bid
+        // request must EXIST at the path built from the payload's own
+        // projectId + bidRequestId — so the two belong together — and the
+        // writer must be on that request's invitedSubIds (the flat list
+        // sendBidRequestRoute / RequestBidsModal write: contact ids +
+        // linked uids + lowercased emails). Either identifier counts: the
+        // portal fallback writes subContactId = the caller's uid (and
+        // subUserId the same uid), while the manual modal writes
+        // subContactId = the vendor's contact id. A request that predates
+        // invitedSubIds fails closed here — the API route (which does not
+        // check invitedSubIds) still accepts those subs.
+        && exists(/databases/$(database)/documents/projects/$(request.resource.data.projectId)/bidRequests/$(request.resource.data.bidRequestId))
+        && (request.resource.data.subContactId in get(/databases/$(database)/documents/projects/$(request.resource.data.projectId)/bidRequests/$(request.resource.data.bidRequestId)).data.get('invitedSubIds', [])
+            || request.resource.data.subUserId in get(/databases/$(database)/documents/projects/$(request.resource.data.projectId)/bidRequests/$(request.resource.data.bidRequestId)).data.get('invitedSubIds', []))
+        // SKY-003 round 3: the non-staff branch now requires isSub() —
+        // a signed-in CLIENT or designer could previously create a bid by
+        // setting subUserId to their own uid. isSub() is role 'sub'
+        // (staff pass through isGC() above).
+        && (isGC() || (isSub() && request.resource.data.subUserId == request.auth.uid));
       // SKY-003 round 3 — NO DIRECT TRANSITION INTO 'AWARDED'. A direct
       // browser write may NEVER flip a bid to status 'awarded', even with
       // a compliance stamp attached: a GC could fabricate status +
