@@ -185,11 +185,26 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
             { stringValue: 'vendor-uid-1' },
             { stringValue: clientUid },
             { stringValue: designerUid },
+            { stringValue: 'contact-sub-1' },
+            { stringValue: 'contact-sub-2' },
           ],
         },
       },
       trade: { stringValue: 'Electrical' },
       projectName: { stringValue: 'Rules Test Project' },
+    });
+    // SKY-003 round 4 (P0-3): contact docs linked to each test sub, so
+    // the create-binding tests can distinguish "a contact id that IS
+    // mine" from "a contact id that is someone else's". Both contact
+    // ids are on br-1's invitedSubIds on purpose — the binding tests
+    // must pass the invitation check and fail ONLY on the binding.
+    await emulatorCreateDoc(FIRESTORE_REST, 'contacts', 'contact-sub-1', {
+      email: { stringValue: SUB_EMAIL.toLowerCase() },
+      linkedUserId: { stringValue: subUid },
+    });
+    await emulatorCreateDoc(FIRESTORE_REST, 'contacts', 'contact-sub-2', {
+      email: { stringValue: SUB2_EMAIL.toLowerCase() },
+      linkedUserId: { stringValue: sub2Uid },
     });
   });
 
@@ -494,6 +509,87 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     await expect(updateDoc(doc(db, 'bids', 'received-bid-2'), { visibleToClient: true })).rejects.toMatchObject({
       code: 'permission-denied',
     });
+  });
+
+  test('sub CAN create a bid with a contact id linked to them (SKY-003 round 4, P0-3)', async () => {
+    // Positive control for the binding: subContactId is a real contact
+    // id (not the caller's uid), but that contact's linkedUserId IS the
+    // caller — the binding passes through the contact link.
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    const ref = await addDoc(
+      collection(db, 'bids'),
+      bidPayload({ subContactId: 'contact-sub-1', subUserId: subUid }),
+    );
+    expect(ref.id).toBeTruthy();
+  });
+
+  test('sub cannot create a bid naming another sub as subContactId (SKY-003 round 4, P0-3)', async () => {
+    // ChatGPT third review (Finding 2): sub A could create a bid with
+    // subContactId = B and B could then read/update it. The contact id
+    // IS on br-1's invitedSubIds, so the invitation check passes — the
+    // ONLY failing conjunct is the binding (contact-sub-2 links to
+    // sub2, not to the caller).
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      addDoc(collection(db, 'bids'), bidPayload({ subContactId: 'contact-sub-2', subUserId: subUid })),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('sub can read their own bid but not another sub bid (SKY-003 round 4, P0-3)', async () => {
+    // Read, create, and update now agree on one owner: subUserId.
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'own-bid-1', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'other-bid-1', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: sub2Uid },
+      subContactId: { stringValue: sub2Uid },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '2000' },
+    });
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    const own = await getDoc(doc(db, 'bids', 'own-bid-1'));
+    expect(own.exists()).toBe(true);
+    await expect(getDoc(doc(db, 'bids', 'other-bid-1'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  test('sub cannot rewrite ownership fields on update (SKY-003 round 4, P0-3)', async () => {
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    const ref = await addDoc(collection(db, 'bids'), bidPayload());
+    await expect(updateDoc(doc(db, 'bids', ref.id), { subUserId: sub2Uid })).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+    await expect(
+      updateDoc(doc(db, 'bids', ref.id), { subContactId: 'contact-sub-2' }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    await expect(updateDoc(doc(db, 'bids', ref.id), { projectId: 'proj-2' })).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+    await expect(
+      updateDoc(doc(db, 'bids', ref.id), { complianceVerifiedAt: new Date('2026-12-09T00:00:00Z') }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('sub CAN still revise their own bid content (SKY-003 round 4, P0-3)', async () => {
+    // The ownership lock must not break legitimate revisions: a sub
+    // changing their price and notes on their own bid still passes.
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    const ref = await addDoc(collection(db, 'bids'), bidPayload());
+    await updateDoc(doc(db, 'bids', ref.id), { totalAmount: 1500, notes: 'revised price' });
+    const snap = await getDoc(doc(db, 'bids', ref.id));
+    expect((snap.data() as any)?.totalAmount).toBe(1500);
+    expect((snap.data() as any)?.notes).toBe('revised price');
   });
 
   test('client cannot read a bid even with visibleToClient: true (exposure is latent)', async () => {

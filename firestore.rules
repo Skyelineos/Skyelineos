@@ -374,8 +374,17 @@ service cloud.firestore {
     // Bids — GC full access; subs can read+write their own portal-submitted bids;
     // public token bids still allowed for legacy flow
     match /bids/{bidId} {
+      // SKY-003 round 4 (P0-3): ONE authoritative owner — subUserId.
+      // The old read clause keyed on subContactId, while create keyed on
+      // subUserId: the two disagreed, so a bid whose identifiers named
+      // different subs was readable by the wrong one. Create, read, and
+      // update now all agree on subUserId == the caller's uid. (Bids
+      // created before subUserId was written — if any exist — become
+      // unreadable to their sub; GCs can still read them, and the
+      // API route can backfill subUserId from subId/submittedByUid.
+      // SKY-006 data fix if Tyler wants it.)
       allow read: if isGC()
-        || (isSub() && resource.data.subContactId == request.auth.uid);
+        || (isSub() && resource.data.get('subUserId', '') == request.auth.uid);
       // Must be signed in; cannot self-award at creation time. (Was `if true`,
       // which allowed unauthenticated writes to the bids collection.)
       // SKY-003 (Dec 8, 2026): a direct write could also set
@@ -481,7 +490,17 @@ service cloud.firestore {
         // a signed-in CLIENT or designer could previously create a bid by
         // setting subUserId to their own uid. isSub() is role 'sub'
         // (staff pass through isGC() above).
-        && (isGC() || (isSub() && request.resource.data.subUserId == request.auth.uid));
+        // SKY-003 round 4 (P0-3): the subContactId must identify the
+        // SAME sub — either the caller's own uid (the portal fallback
+        // shape, SubBidSubmissionForm) or a contact doc linked to the
+        // caller. Otherwise sub A could create a bid with subContactId
+        // = B and B could then read/update it (ChatGPT third review,
+        // Finding 2). The staff branch is exempt: the manual modal
+        // stamps the VENDOR's contact id + linked uid, not the writer's.
+        && (isGC() || (isSub() && request.resource.data.subUserId == request.auth.uid
+            && (request.resource.data.subContactId == request.auth.uid
+                || (exists(/databases/$(database)/documents/contacts/$(request.resource.data.subContactId))
+                    && get(/databases/$(database)/documents/contacts/$(request.resource.data.subContactId)).data.get('linkedUserId', '') == request.auth.uid))));
       // SKY-003 round 3 — NO DIRECT TRANSITION INTO 'AWARDED'. A direct
       // browser write may NEVER flip a bid to status 'awarded', even with
       // a compliance stamp attached: a GC could fabricate status +
@@ -530,9 +549,17 @@ service cloud.firestore {
         // guard) — fail-closed; revisions then go through staff.
         || (isProjectManager() && request.resource.data.status != 'awarded'
             && request.resource.data.get('visibleToClient', false) != true)
-        || (isSub() && resource.data.subContactId == request.auth.uid
+        // SKY-003 round 4 (P0-3): the sub update keys on subUserId, the
+        // one authoritative owner (see the read rule above) — and a sub
+        // may revise bid CONTENT only. Ownership, project association,
+        // invitation identity, and security metadata are write-locked:
+        // a sub cannot reassign their bid to another sub, move it to
+        // another project/request, or smuggle a compliance/award stamp
+        // through an update.
+        || (isSub() && resource.data.get('subUserId', '') == request.auth.uid
             && request.resource.data.status != 'awarded'
-            && request.resource.data.get('visibleToClient', false) != true); // sub can revise but not self-award — or surface the bid to the client
+            && request.resource.data.get('visibleToClient', false) != true
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['subUserId', 'subContactId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId'])); // sub can revise but not self-award — or surface the bid to the client
       allow delete: if isGC();
     }
 
