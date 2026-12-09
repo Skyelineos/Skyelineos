@@ -724,7 +724,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     // nothing — row selection AND authorization both use the VERIFIED
     // email only, and this caller has none. 403, nothing written, the
     // row stays pending.
-getVerifyMock().mockImplementation(async (_token: <redacted>
+getVerifyMock().mockImplementation(async (_token: string) => ({
       uid: 'sub-uid-unv',
       email: 'unverified@test.local',
       email_verified: false,
@@ -747,7 +747,7 @@ getVerifyMock().mockImplementation(async (_token: <redacted>
     });
     const { req, res } = makeReqRes(
       submitBody({ ...baseBid, subContactId: 'sub-uid-unv', subUserId: 'sub-uid-unv', subId: 'sub-uid-unv' }),
-      'Bearer <redacted>',
+      'Bearer x'',
     );
     await handler(req, res);
     expect(res._get().statusCode).toBe(403);
@@ -761,7 +761,7 @@ getVerifyMock().mockImplementation(async (_token: <redacted>
     // Same row shape as the unverified test, but the caller HAS verified
     // the email. The email match is a real invitation check here — the
     // submission succeeds and the row flips to submitted.
-getVerifyMock().mockImplementation(async (_token: <redacted>
+getVerifyMock().mockImplementation(async (_token: string) => ({
       uid: 'sub-uid-unv',
       email: 'unverified@test.local',
       email_verified: true,
@@ -784,7 +784,7 @@ getVerifyMock().mockImplementation(async (_token: <redacted>
     });
     const { req, res } = makeReqRes(
       submitBody({ ...baseBid, subContactId: 'sub-uid-unv', subUserId: 'sub-uid-unv', subId: 'sub-uid-unv' }),
-      'Bearer <redacted>',
+      'Bearer x'',
     );
     await handler(req, res);
     expect(res._get().statusCode).toBe(200);

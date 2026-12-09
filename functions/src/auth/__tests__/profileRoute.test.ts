@@ -27,7 +27,7 @@ import { registerProfileRoute } from '../profileRoute';
 
 // --- firebase-admin mock ---
 jest.mock('firebase-admin', () => {
-const verifyIdToken = jest.fn(async (_token: <redacted>
+const verifyIdToken = jest.fn(async (_token: string) => ({
     uid: 'fresh-uid-1',
     email: 'fresh@test.local',
     email_verified: false,
@@ -109,7 +109,7 @@ function setup(seedDocs: Record<string, any> = {}) {
 
 beforeEach(() => {
   getVerifyMock().mockReset();
-  getVerifyMock().mockImplementation(async (_token: <redacted>
+  getVerifyMock().mockImplementation(async (_token: string) => ({
     uid: 'fresh-uid-1',
     email: 'fresh@test.local',
     email_verified: false,
@@ -119,7 +119,7 @@ beforeEach(() => {
 describe('POST /api/auth/profile', () => {
   test("fresh account requesting role 'admin' is created as a plain client (SKY-003 round 6, P1)", async () => {
     const { db, handler } = setup();
-    const { req, res } = makeReqRes({ name: 'Fresh User', role: 'admin' }, 'Bearer <redacted>');
+    const { req, res } = makeReqRes({ name: 'Fresh User', role: 'admin' }, 'Bearer x'');
     await handler(req, res);
     const out = res._get();
     expect(out.statusCode).toBe(200);
@@ -134,7 +134,7 @@ describe('POST /api/auth/profile', () => {
   test("fresh account requesting 'gc', 'sub', or 'designer' is created as a plain client", async () => {
     for (const role of ['gc', 'sub', 'designer'] as const) {
       const { db, handler } = setup();
-      const { req, res } = makeReqRes({ name: 'Fresh User', role }, 'Bearer <redacted>');
+      const { req, res } = makeReqRes({ name: 'Fresh User', role }, 'Bearer x'');
       await handler(req, res);
       const out = res._get();
       expect(out.statusCode).toBe(200);
@@ -147,7 +147,7 @@ describe('POST /api/auth/profile', () => {
 
   test('fresh account with no role in the body is a plain client with the given name', async () => {
     const { db, handler } = setup();
-    const { req, res } = makeReqRes({ name: 'No Role User' }, 'Bearer <redacted>');
+    const { req, res } = makeReqRes({ name: 'No Role User' }, 'Bearer x'');
     await handler(req, res);
     const out = res._get();
     expect(out.statusCode).toBe(200);
@@ -156,7 +156,7 @@ describe('POST /api/auth/profile', () => {
   });
 
   test('existing profile is never modified here — a POST with role admin leaves a stored sub doc untouched', async () => {
-    getVerifyMock().mockImplementation(async (_token: <redacted>
+    getVerifyMock().mockImplementation(async (_token: string) => ({
       uid: 'sub-uid-1',
       email: 'sub@test.local',
       email_verified: true,
@@ -164,7 +164,7 @@ describe('POST /api/auth/profile', () => {
     const { db, handler } = setup({
       'users/sub-uid-1': { role: 'sub', email: 'sub@test.local', permissions: ['read'], name: 'Sub One' },
     });
-    const { req, res } = makeReqRes({ name: 'Hacker', role: 'admin' }, 'Bearer <redacted>');
+    const { req, res } = makeReqRes({ name: 'Hacker', role: 'admin' }, 'Bearer x'');
     await handler(req, res);
     const out = res._get();
     expect(out.statusCode).toBe(200);

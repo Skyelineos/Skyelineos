@@ -429,7 +429,7 @@ describe('POST /api/sub/post-signup-link', () => {
     // The old check (!inviteEmail || ...) treated a missing invite email
     // as a MATCH — any caller presenting this token would be linked to
     // contact-9. Fail closed: no invite email, no match.
-getVerifyMock().mockImplementation(async (_token: <redacted>
+getVerifyMock().mockImplementation(async (_token: string) => ({
       uid: 'sub-uid-9',
       email: 'nine@test.local',
       email_verified: false,
@@ -437,7 +437,7 @@ getVerifyMock().mockImplementation(async (_token: <redacted>
     const { db, handler } = setup();
     const { req, res } = makeReqRes(
       { vendorName: 'Sub Nine', inviteToken: 'invite-token-no-email' },
-      'Bearer <redacted>',
+      'Bearer x'',
     );
     await handler(req, res);
     const out = res._get();
@@ -451,14 +451,14 @@ getVerifyMock().mockImplementation(async (_token: <redacted>
     // The old check (!email || ...) treated a missing caller email as a
     // MATCH — a caller with no email on their token would match any
     // invite. Fail closed: no caller email, no match.
-getVerifyMock().mockImplementation(async (_token: <redacted>
+getVerifyMock().mockImplementation(async (_token: string) => ({
       uid: 'sub-uid-9',
       email_verified: false,
     }));
     const { db, handler } = setup();
     const { req, res } = makeReqRes(
       { vendorName: 'Sub Nine', inviteToken: 'invite-token-1' },
-      'Bearer <redacted>',
+      'Bearer x'',
     );
     await handler(req, res);
     const out = res._get();
@@ -473,7 +473,7 @@ getVerifyMock().mockImplementation(async (_token: <redacted>
     // Firestore-Timestamp expiry never expired and the invite stayed
     // usable forever. The new check evaluates Timestamp/number/Date
     // forms too.
-getVerifyMock().mockImplementation(async (_token: <redacted>
+getVerifyMock().mockImplementation(async (_token: string) => ({
       uid: 'sub-uid-9',
       email: 'nine@test.local',
       email_verified: false,
@@ -481,7 +481,7 @@ getVerifyMock().mockImplementation(async (_token: <redacted>
     const { db, handler } = setup();
     const { req, res } = makeReqRes(
       { vendorName: 'Sub Nine', inviteToken: 'invite-token-ts-expired' },
-      'Bearer <redacted>',
+      'Bearer x'',
     );
     await handler(req, res);
     const out = res._get();
@@ -494,7 +494,7 @@ getVerifyMock().mockImplementation(async (_token: <redacted>
   test('invite with a non-string (Timestamp) expiry in the future DOES link (SKY-003 round 6, P2c)', async () => {
     // Positive control for the new expiry handling: a Timestamp expiry
     // in the future is a live invite and must still link + consume.
-getVerifyMock().mockImplementation(async (_token: <redacted>
+getVerifyMock().mockImplementation(async (_token: string) => ({
       uid: 'sub-uid-9',
       email: 'nine@test.local',
       email_verified: false,
@@ -502,7 +502,7 @@ getVerifyMock().mockImplementation(async (_token: <redacted>
     const { db, handler } = setup();
     const { req, res } = makeReqRes(
       { vendorName: 'Sub Nine', inviteToken: 'invite-token-ts-future' },
-      'Bearer <redacted>',
+      'Bearer x'',
     );
     await handler(req, res);
     const out = res._get();
