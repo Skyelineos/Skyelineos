@@ -38,6 +38,11 @@ const STAFF_ROLES = new Set(['gc', 'admin', 'projectManager']);
 // Who can finalize an award directly, and who can approve a PM's request.
 // PMs deliberately excluded — their awards go through the approval queue.
 const APPROVER_ROLES = new Set(['gc', 'admin']);
+// SKY-003 round 6 (P3): the trusted contact-provenance values — the
+// same set the Firestore rules (P2b), submitBidRoute (round 5), and the
+// link routes stamp. A contact association counts as a claim about who
+// owns the contact ONLY when linkedVia is one of these.
+const TRUSTED_LINKED_VIA = new Set(['verified_email', 'invite', 'staff', 'staff_approved']);
 
 interface AwardResult {
   ok: boolean;
@@ -72,16 +77,42 @@ interface AwardResult {
  *  2. subId — the legacy owner field the portal form writes.
  *  3. subContactId → contacts/{id}.linkedUserId — paper bids whose
  *     vendor has a linked portal account but no subUserId on the bid.
+ *     SKY-003 round 6 (P3a): the link counts ONLY when its linkedVia
+ *     is trusted (verified_email / invite / staff / staff_approved).
+ *     A linkedUserId stamp with no linkedVia (a manual claim) proves
+ *     nothing and makes no claim. A contact doc that does not exist is
+ *     NOT the end of the story: the portal fallback stamps
+ *     subContactId with the caller's UID, so subContactId naming a
+ *     user uid directly resolves as a uid claim. A subContactId naming
+ *     NEITHER a contact NOR a user is a dangling identifier and fails
+ *     closed (P3b), as does a contact read that THROWS (P3a) — an
+ *     unreadable link is never treated as absent.
  *  4. submittedByUid — LAST, and only when the submitter is themselves
  *     a sub. A portal bid's submittedByUid IS the sub, so this still
  *     resolves those; a paper bid's submittedByUid is the GC and must
  *     never be used as the vendor.
+ *
+ * SKY-003 round 6 (P3b): in the legacy branch a populated subId that
+ * names NO user doc is a stale/missing identifier and FAILS CLOSED —
+ * the old code silently dropped it and awarded on whichever other
+ * identifier resolved. (P3e) A legacy bid no identifier resolves to is
+ * unreconcilable here: it fails with a staff-reconciliation message,
+ * not a bare false the GC cannot act on.
  */
 interface AwardVendorResolution {
   ok: boolean;
   userSnap?: admin.firestore.DocumentSnapshot;
   error?: string;
   missingItems?: string[];
+  // SKY-003 round 6 (P3c): what the bid's subContactId proved about
+  // the resolved sub. 'trusted' — contacts/{subContactId} links to the
+  // resolved uid with a trusted linkedVia, or subContactId names the
+  // resolved uid directly (the portal-fallback uid quirk). 'untrusted'
+  // — the contact exists and names a linkedUserId but with no (or an
+  // untrusted) linkedVia: the link proves nothing. 'none' — no contact
+  // identifier, or the contact is unlinked. The invitation check
+  // accepts a contactId row match ONLY when this is 'trusted'.
+  contactClaim?: 'trusted' | 'untrusted' | 'none';
 }
 
 async function resolveAwardVendor(
@@ -92,15 +123,59 @@ async function resolveAwardVendor(
     typeof v === 'string' && v.trim() !== '' ? v.trim() : null;
   const authoritativeUid = str(bid.subUserId);
   const subIdUid = str(bid.subId);
+  const reconcile = (detail: string): AwardVendorResolution => ({
+    ok: false,
+    error: `Bid ownership is inconsistent — ${detail}. Ask staff to reconcile the bid before awarding.`,
+    missingItems: [`Bid ownership conflict (${detail} — reconcile before awarding)`],
+  });
 
-  // Contact link: subContactId → contacts/{id}.linkedUserId.
+  // Contact link: subContactId → contacts/{id}.linkedUserId, trusted
+  // provenance only (see the doc block above).
   let contactUid: string | null = null;
+  let contactClaim: 'trusted' | 'untrusted' | 'none' = 'none';
+  let contactDangling = false;
+  let contactReadFailed = false;
   const contactId = str(bid.subContactId);
   if (contactId) {
     try {
       const c = await db.collection('contacts').doc(contactId).get();
-      if (c.exists) contactUid = str((c.data() as any)?.linkedUserId);
-    } catch { /* unresolvable link — treated as absent below */ }
+      if (c.exists) {
+        const linked = str((c.data() as any)?.linkedUserId);
+        const via = str((c.data() as any)?.linkedVia);
+        if (linked && via && TRUSTED_LINKED_VIA.has(via)) {
+          contactUid = linked;
+          contactClaim = 'trusted';
+        } else if (linked) {
+          // Linked but unproven — a manual claim stamp. No claim.
+          contactClaim = 'untrusted';
+        }
+        // Unlinked contact (no linkedUserId): no claim.
+      } else {
+        // Not a contact doc — the portal-fallback uid quirk?
+        try {
+          const u = await db.collection('users').doc(contactId).get();
+          if (u.exists) {
+            contactUid = contactId;
+            contactClaim = 'trusted';
+          } else {
+            contactDangling = true;
+          }
+        } catch {
+          contactReadFailed = true;
+        }
+      }
+    } catch {
+      contactReadFailed = true;
+    }
+  }
+  // SKY-003 round 6 (P3a): a failed contact read FAILS CLOSED — it is
+  // never treated as absent.
+  if (contactReadFailed) {
+    return {
+      ok: false,
+      error: 'The subcontractor contact record for this bid could not be read — ask staff to reconcile the bid before awarding.',
+      missingItems: ['Bid ownership conflict (the subcontractor contact record could not be read — reconcile before awarding)'],
+    };
   }
 
   // Submitter: only when the submitter is themselves a sub. Never the GC
@@ -139,18 +214,51 @@ async function resolveAwardVendor(
         missingItems: ['Bid ownership conflict (the bid names different subcontractors — reconcile before awarding)'],
       };
     }
-    return { ok: true, userSnap: s };
+    // SKY-003 round 6 (P3b): a populated-but-unresolved ownership
+    // identifier fails closed even when the authoritative owner
+    // resolves — a dangling subContactId (naming neither a contact
+    // nor a user) is stale data, not an absent claim.
+    if (contactDangling) {
+      return reconcile('the bid names a subcontractor contact that no longer exists');
+    }
+    return { ok: true, userSnap: s, contactClaim };
   }
 
   // No authoritative owner (legacy bid): resolve each populated
   // identifier and require all that resolve to agree.
+  // SKY-003 round 6 (P3b): a populated subId that names NO user doc is
+  // a stale/missing identifier and FAILS CLOSED — the old code silently
+  // dropped it and awarded on whichever other identifier resolved
+  // (e.g. a stale subId + a compliant contact link awarded on the
+  // contact's sub). Same for a dangling subContactId.
+  let subIdSnap: admin.firestore.DocumentSnapshot | null = null;
+  if (subIdUid) {
+    subIdSnap = await db.collection('users').doc(subIdUid).get();
+    if (!subIdSnap.exists) {
+      return reconcile('the bid names a subcontractor (subId) whose portal account no longer exists');
+    }
+  }
+  if (contactDangling) {
+    return reconcile('the bid names a subcontractor contact that no longer exists');
+  }
   const resolved = new Map<string, admin.firestore.DocumentSnapshot>();
-  for (const uid of [subIdUid, contactUid, submitterUid]) {
+  if (subIdUid && subIdSnap && subIdSnap.exists) resolved.set(subIdUid, subIdSnap);
+  for (const uid of [contactUid, submitterUid]) {
     if (!uid || resolved.has(uid)) continue;
     const s = await db.collection('users').doc(uid).get();
     if (s.exists) resolved.set(uid, s);
   }
-  if (resolved.size === 0) return { ok: false };
+  // SKY-003 round 6 (P3e): a legacy bid no identifier resolves to is
+  // unreconcilable by this endpoint — send it to staff reconciliation
+  // instead of awarding it (or failing with a bare false the GC cannot
+  // act on).
+  if (resolved.size === 0) {
+    return {
+      ok: false,
+      error: 'No subcontractor account could be resolved for this bid — ask staff to reconcile the bid before awarding.',
+      missingItems: ['Bid ownership conflict (no subcontractor account could be resolved for this bid — reconcile before awarding)'],
+    };
+  }
   if (resolved.size > 1) {
     return {
       ok: false,
@@ -158,7 +266,7 @@ async function resolveAwardVendor(
       missingItems: ['Bid ownership conflict (the bid names different subcontractors — reconcile before awarding)'],
     };
   }
-  return { ok: true, userSnap: [...resolved.values()][0] };
+  return { ok: true, userSnap: [...resolved.values()][0], contactClaim };
 }
 
 async function checkSubCompliance(
@@ -198,39 +306,87 @@ async function checkSubCompliance(
     };
   }
 
-  // Invitation check (SKY-003 round 5, Finding 8): verify the vendor
-  // against the trusted invitation/vendor record — the bid must belong
-  // to a vendor actually invited on this bid request. Only enforced
-  // when the request exists AND carries a vendors array; a request
-  // without one cannot be checked and is skipped, not failed (existing
-  // seed data predates the array).
-  if (bidRequestId) {
-    try {
-      const reqSnap = await db
-        .collection('projects').doc(projectId)
-        .collection('bidRequests').doc(bidRequestId).get();
-      if (reqSnap.exists) {
-        const vendors = (reqSnap.data() as any)?.vendors;
-        if (Array.isArray(vendors) && vendors.length > 0) {
-          const vendorEmail = typeof u.email === 'string' ? u.email.toLowerCase().trim() : '';
-          const invited = vendors.some((v: any) => {
-            if (!v || typeof v !== 'object') return false;
-            if (v.linkedUserId && v.linkedUserId === userSnap.id) return true;
-            if (v.contactId && v.contactId === bid.subContactId) return true;
-            if (typeof v.email === 'string' && vendorEmail && v.email.toLowerCase().trim() === vendorEmail) return true;
-            return false;
-          });
-          if (!invited) {
-            return {
-              ok: false,
-              missingItems: [
-                'Bid invitation (the awarded vendor is not on this bid invitation — check the invitation before awarding)',
-              ],
-            };
-          }
-        }
-      }
-    } catch { /* unreadable invitation — skipped, not failed */ }
+  // Invitation check (SKY-003 round 5, Finding 8; hardened round 6,
+  // P3c + P3d): verify the vendor against the trusted invitation/vendor
+  // record — the bid must belong to a vendor actually invited on this
+  // bid request. The check is REQUIRED, not best-effort: a missing
+  // bidRequestId, a missing request doc, a request with no vendors
+  // array, or a failed read all FAIL CLOSED with a reconcile message
+  // (P3d) — the old code skipped the check in all those cases and
+  // awarded anyway.
+  //
+  // Each vendor-row match must PROVE the resolved sub owns the contact
+  // (P3c): a row's linkedUserId naming the resolved uid proves it; a
+  // row's contactId matching bid.subContactId proves it ONLY when the
+  // contact is linked to the resolved sub with trusted provenance
+  // (resolution.contactClaim === 'trusted' — an untrusted/manual link
+  // does not count); a row's email proves it ONLY when it equals the
+  // resolved sub's VERIFIED Auth email (admin.auth().getUser — an
+  // unverified email proves nothing, since anyone can register with
+  // someone else's unregistered address).
+  if (!bidRequestId) {
+    return {
+      ok: false,
+      missingItems: [
+        'Bid request (this bid has no bid request — reconcile the bid before awarding)',
+      ],
+    };
+  }
+  let reqSnap: admin.firestore.DocumentSnapshot;
+  try {
+    reqSnap = await db
+      .collection('projects').doc(projectId)
+      .collection('bidRequests').doc(bidRequestId).get();
+  } catch {
+    return {
+      ok: false,
+      missingItems: [
+        'Bid request (the bid request could not be read — reconcile the bid before awarding)',
+      ],
+    };
+  }
+  if (!reqSnap.exists) {
+    return {
+      ok: false,
+      missingItems: [
+        'Bid request (the bid request for this bid was not found — reconcile the bid before awarding)',
+      ],
+    };
+  }
+  const vendors = (reqSnap.data() as any)?.vendors;
+  if (!Array.isArray(vendors) || vendors.length === 0) {
+    return {
+      ok: false,
+      missingItems: [
+        'Bid invitation (this bid request has no invited vendors — reconcile the bid before awarding)',
+      ],
+    };
+  }
+  // The resolved sub's verified Auth email, fetched once: the email arm
+  // of the invitation check admits only this value. A failed lookup
+  // (no Auth record / no verified email) leaves it empty, so the email
+  // arm cannot match — the other arms can still prove the invitation.
+  let verifiedAuthEmail = '';
+  try {
+    const authUser = await admin.auth().getUser(userSnap.id);
+    if (authUser.email_verified === true && typeof authUser.email === 'string') {
+      verifiedAuthEmail = authUser.email.toLowerCase().trim();
+    }
+  } catch { /* no Auth record / no verified email — email arm cannot match */ }
+  let invited = false;
+  for (const v of vendors) {
+    if (!v || typeof v !== 'object') continue;
+    if (v.linkedUserId && v.linkedUserId === userSnap.id) { invited = true; break; }
+    if (v.contactId && v.contactId === bid.subContactId && resolution.contactClaim === 'trusted') { invited = true; break; }
+    if (verifiedAuthEmail && typeof v.email === 'string' && v.email.toLowerCase().trim() === verifiedAuthEmail) { invited = true; break; }
+  }
+  if (!invited) {
+    return {
+      ok: false,
+      missingItems: [
+        'Bid invitation (the awarded vendor is not on this bid invitation — check the invitation before awarding)',
+      ],
+    };
   }
   const missing: string[] = [];
   if (!u.w9Filed) missing.push('W-9 tax form');

@@ -32,6 +32,13 @@
  *     And the vendor must be on the bid request's invitation (when the
  *     request carries a vendors array) — a vendor not invited fails.
  *
+ *  7. (SKY-003 round 6, P3) Award resolution requires trusted contact
+ *     provenance and fails closed on unreadable/dangling/stale
+ *     ownership identifiers; the invitation check proves ownership
+ *     (trusted contact link or verified Auth email) and requires a
+ *     valid bid request — a missing request, missing vendors, or an
+ *     unreadable request fails closed instead of skipping the check.
+ *
  * The direct-Firestore award restriction (round 3) is covered by the
  * emulator rules test (client/src/components/bidding/__tests__/
  * bidsRules.test.tsx). The PM approve/deny endpoints share executeAward,
@@ -49,9 +56,26 @@ jest.mock('firebase-admin', () => {
     uid: 'gc-uid-1',
     email: 'gc@skyelinehomes.com',
   }));
-  (globalThis as any).__mockAdmin = { verifyIdToken };
+  // SKY-003 round 6 (P3c): the award route reads the resolved sub's
+  // VERIFIED Auth email via admin.auth().getUser for the invitation
+  // email arm. The default map mirrors the seeded users (all verified);
+  // individual tests override it via getUserMock().
+  const getUser = jest.fn(async (uid: string) => {
+    const known: Record<string, { email: string; email_verified: boolean }> = {
+      'sub-uid-1': { email: 'sub@test.local', email_verified: true },
+      'sub-uid-2': { email: 'other@test.local', email_verified: true },
+      'gc-uid-1': { email: 'gc@skyelinehomes.com', email_verified: true },
+      'client-uid-1': { email: 'client@test.local', email_verified: true },
+      'designer-uid-1': { email: 'designer@test.local', email_verified: true },
+      'pm-uid-1': { email: 'pm@test.local', email_verified: true },
+    };
+    const rec = known[uid];
+    if (!rec) throw new Error('User not found');
+    return { uid, ...rec };
+  });
+  (globalThis as any).__mockAdmin = { verifyIdToken, getUser };
   return {
-    auth: () => ({ verifyIdToken }),
+    auth: () => ({ verifyIdToken, getUser }),
     firestore: {
       FieldValue: { serverTimestamp: () => 'SERVER_TIMESTAMP' },
       Timestamp: { now: () => 'NOW', fromMillis: (ms: number) => ms },
@@ -69,6 +93,28 @@ jest.mock('../generatePoRoute', () => ({
 
 function getVerifyMock(): jest.Mock {
   return (globalThis as any).__mockAdmin.verifyIdToken;
+}
+
+function getUserMock(): jest.Mock {
+  return (globalThis as any).__mockAdmin.getUser;
+}
+
+// Default getUser implementation, shared by the mock factory above and
+// the beforeEach reset (the factory cannot reference this — jest.mock
+// factories run before the module body is evaluated — so the small map
+// is intentionally duplicated there).
+async function defaultGetUser(uid: string) {
+  const known: Record<string, { email: string; email_verified: boolean }> = {
+    'sub-uid-1': { email: 'sub@test.local', email_verified: true },
+    'sub-uid-2': { email: 'other@test.local', email_verified: true },
+    'gc-uid-1': { email: 'gc@skyelinehomes.com', email_verified: true },
+    'client-uid-1': { email: 'client@test.local', email_verified: true },
+    'designer-uid-1': { email: 'designer@test.local', email_verified: true },
+    'pm-uid-1': { email: 'pm@test.local', email_verified: true },
+  };
+  const rec = known[uid];
+  if (!rec) throw new Error('User not found');
+  return { uid, ...rec };
 }
 
 type Handler = (req: any, res: any) => Promise<any>;
@@ -104,7 +150,7 @@ function makeReqRes(body: any, authHeader?: string) {
 }
 
 /** In-memory fake Firestore: path-keyed store + batch capture + chainable queries. */
-function makeDb(seedDocs: Record<string, any> = {}) {
+function makeDb(seedDocs: Record<string, any> = {}, throwPaths: string[] = []) {
   const store = new Map<string, any>();
   for (const [path, data] of Object.entries(seedDocs)) store.set(path, data);
   const sets = new Map<string, any>();
@@ -114,6 +160,10 @@ function makeDb(seedDocs: Record<string, any> = {}) {
     id: path.split('/').pop() as string,
     path,
     get: async () => {
+      // SKY-003 round 6 (P3a): a listed path throws on read, so a test
+      // can prove a failed contact read fails closed instead of being
+      // treated as absent.
+      if (throwPaths.includes(path)) throw new Error('Simulated Firestore read failure');
       const data = store.get(path);
       // Real Firestore snapshots carry .id — executeAward returns
       // check.resolvedUid, which is userSnap.id.
@@ -351,10 +401,95 @@ const defaultSeedDocs: Record<string, any> = {
       { linkedUserId: 'sub-uid-2', email: 'other@test.local', contactId: 'contact-2' },
     ],
   },
+  // SKY-003 round 6 (P3): a contact whose linkedUserId stamp has NO
+  // linkedVia — an unproven manual claim. It must neither authorize
+  // nor contradict an award.
+  'contacts/contact-untrusted': { linkedUserId: 'sub-uid-2', email: 'other@test.local' },
+  // Bid whose contact link is untrusted: subUserId/subId name compliant
+  // sub-uid-1, subContactId names the untrusted contact (linked to
+  // sub-uid-2, unproven). The untrusted link must be ignored — the
+  // award succeeds on sub-uid-1.
+  'bids/bid-untrusted-link': {
+    subUserId: 'sub-uid-1',
+    subId: 'sub-uid-1',
+    subContactId: 'contact-untrusted',
+    submittedByUid: 'sub-uid-1',
+    status: 'received',
+    totalAmount: 5000,
+    trade: 'Electrical',
+    projectName: 'Test Project',
+    subName: 'Sub One',
+  },
+  // Legacy bid (no subUserId): stale subId (no user doc) + a compliant
+  // contact link. The old resolver silently dropped the stale subId and
+  // awarded on the contact's sub — now it fails closed.
+  'bids/bid-stale-subid': {
+    subUserId: '',
+    subId: 'ghost-uid-9',
+    subContactId: 'contact-1',
+    submittedByUid: 'gc-uid-1',
+    status: 'pending_review',
+    totalAmount: 6000,
+    trade: 'Electrical',
+    projectName: 'Test Project',
+    subName: 'Sub One',
+  },
+  // Bid whose contact read throws (the test passes throwPaths).
+  'bids/bid-contact-read-fails': {
+    subUserId: 'sub-uid-1',
+    subId: 'sub-uid-1',
+    subContactId: 'contact-throws',
+    submittedByUid: 'sub-uid-1',
+    status: 'received',
+    totalAmount: 5000,
+    trade: 'Electrical',
+    projectName: 'Test Project',
+    subName: 'Sub One',
+  },
+  // Bid for the invitation contactId-without-proof test: the vendor row
+  // names ONLY contact-untrusted (no linkedUserId/email). The old
+  // contactId arm matched on the id alone; the new arm requires trusted
+  // ownership of the contact.
+  'bids/bid-invite-contact-noproof': {
+    subUserId: 'sub-uid-1',
+    subId: 'sub-uid-1',
+    subContactId: 'contact-untrusted',
+    submittedByUid: 'sub-uid-1',
+    status: 'received',
+    totalAmount: 5000,
+    trade: 'Electrical',
+    projectName: 'Test Project',
+    subName: 'Sub One',
+  },
+  // Bid for the invitation email-arm tests: no contact id at all, so
+  // only the email arm can prove the invitation.
+  'bids/bid-email-only-invite': {
+    subUserId: 'sub-uid-1',
+    subId: 'sub-uid-1',
+    subContactId: '',
+    submittedByUid: 'sub-uid-1',
+    status: 'received',
+    totalAmount: 5000,
+    trade: 'Electrical',
+    projectName: 'Test Project',
+    subName: 'Sub One',
+  },
+  // Bid with NO bidRequestId anywhere (legacy bid predating requests).
+  'bids/bid-no-request': {
+    subUserId: 'sub-uid-1',
+    subId: 'sub-uid-1',
+    subContactId: 'contact-1',
+    submittedByUid: 'sub-uid-1',
+    status: 'received',
+    totalAmount: 5000,
+    trade: 'Electrical',
+    projectName: 'Test Project',
+    subName: 'Sub One',
+  },
 };
 
-function setup(seedDocs: Record<string, any> = defaultSeedDocs) {
-  const db = makeDb(seedDocs);
+function setup(seedDocs: Record<string, any> = defaultSeedDocs, throwPaths: string[] = []) {
+  const db = makeDb(seedDocs, throwPaths);
   const app = makeApp();
   registerAwardBidRoute(app as any, db as any);
   return { db, handler: app.routes.get('/api/bids/award') as Handler };
@@ -370,6 +505,7 @@ beforeEach(() => {
     uid: 'gc-uid-1',
     email: 'gc@skyelinehomes.com',
   }));
+  getUserMock().mockImplementation(defaultGetUser);
 });
 
 describe('POST /api/bids/award', () => {
@@ -631,6 +767,192 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     expect(out.payload.missingItems).toEqual(
       expect.arrayContaining([
         'Bid invitation (the awarded vendor is not on this bid invitation — check the invitation before awarding)',
+      ]),
+    );
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+  });
+
+  test('untrusted contact link does NOT contradict the authoritative owner — award succeeds (SKY-003 round 6, P3a)', async () => {
+    // subUserId/subId name compliant sub-uid-1; the contact link names
+    // sub-uid-2 but with NO linkedVia (an unproven manual claim). The
+    // untrusted link makes no claim, so there is no conflict — the
+    // award succeeds on sub-uid-1. Contrast with bid-conflict, where
+    // the SAME link shape WITH trusted linkedVia fails closed.
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(awardBody('bid-untrusted-link'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.ok).toBe(true);
+    expect(out.payload.awardedSubUid).toBe('sub-uid-1');
+    expect(db.store.get('bids/bid-untrusted-link').status).toBe('awarded');
+  });
+
+  test('failed contact read fails closed — never treated as absent (SKY-003 round 6, P3a)', async () => {
+    // The contact read throws. The old code swallowed the error and
+    // treated the link as absent, so the award proceeded on subUserId
+    // with no way to know the link disagreed. Now it fails with a
+    // reconcile message and the bid stays unawarded.
+    const { db, handler } = setup(defaultSeedDocs, ['contacts/contact-throws']);
+    const { req, res } = makeReqRes(awardBody('bid-contact-read-fails'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.missingItems).toEqual(
+      expect.arrayContaining([
+        'Bid ownership conflict (the subcontractor contact record could not be read — reconcile before awarding)',
+      ]),
+    );
+    expect(db.store.get('bids/bid-contact-read-fails').status).toBe('received');
+  });
+
+  test('stale subId in a legacy bid fails closed even when the contact link resolves to a compliant sub (SKY-003 round 6, P3b)', async () => {
+    // No subUserId; subId names a user doc that does not exist, while
+    // the contact link resolves to compliant sub-uid-1. The old legacy
+    // fallback silently dropped the stale subId and awarded on the
+    // contact's sub. Now the populated-but-unresolved identifier fails
+    // closed with a reconcile message.
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(awardBody('bid-stale-subid'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.missingItems).toEqual(
+      expect.arrayContaining([
+        'Bid ownership conflict (the bid names a subcontractor (subId) whose portal account no longer exists — reconcile before awarding)',
+      ]),
+    );
+    expect(db.store.get('bids/bid-stale-subid').status).toBe('pending_review');
+  });
+
+  test('invitation contactId match without ownership proof does NOT invite (SKY-003 round 6, P3c)', async () => {
+    // The vendor row names ONLY contact-untrusted (no linkedUserId,
+    // no email) and the bid's subContactId is that contact — but the
+    // contact's link to sub-uid-2 is unproven (no linkedVia), so the
+    // resolved sub (sub-uid-1) does NOT own it. The old contactId arm
+    // matched on the id alone and awarded; the new arm requires trusted
+    // ownership.
+    const { db, handler } = setup({
+      ...defaultSeedDocs,
+      'projects/proj-1/bidRequests/br-1': {
+        status: 'pending',
+        trade: 'Electrical',
+        vendors: [{ contactId: 'contact-untrusted' }],
+      },
+    });
+    const { req, res } = makeReqRes(awardBody('bid-invite-contact-noproof'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.missingItems).toEqual(
+      expect.arrayContaining([
+        'Bid invitation (the awarded vendor is not on this bid invitation — check the invitation before awarding)',
+      ]),
+    );
+    expect(db.store.get('bids/bid-invite-contact-noproof').status).toBe('received');
+  });
+
+  test('invitation email arm admits the resolved sub verified Auth email (SKY-003 round 6, P3c)', async () => {
+    // The vendor row carries ONLY an email; it equals the resolved
+    // sub's VERIFIED Auth email, so the invitation is proven and the
+    // award succeeds.
+    const { db, handler } = setup({
+      ...defaultSeedDocs,
+      'projects/proj-1/bidRequests/br-1': {
+        status: 'pending',
+        trade: 'Electrical',
+        vendors: [{ email: 'sub@test.local' }],
+      },
+    });
+    const { req, res } = makeReqRes(awardBody('bid-email-only-invite'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.ok).toBe(true);
+    expect(out.payload.awardedSubUid).toBe('sub-uid-1');
+    expect(db.store.get('bids/bid-email-only-invite').status).toBe('awarded');
+  });
+
+  test('invitation email arm rejects an UNVERIFIED Auth email (SKY-003 round 6, P3c)', async () => {
+    // Same email-only row, but the resolved sub's Auth email is
+    // unverified — anyone can register with someone else's unregistered
+    // address, so the match proves nothing and the award is blocked.
+    getUserMock().mockImplementation(async (uid: string) => {
+      if (uid === 'sub-uid-1') return { uid, email: 'sub@test.local', email_verified: false };
+      return defaultGetUser(uid);
+    });
+    const { db, handler } = setup({
+      ...defaultSeedDocs,
+      'projects/proj-1/bidRequests/br-1': {
+        status: 'pending',
+        trade: 'Electrical',
+        vendors: [{ email: 'sub@test.local' }],
+      },
+    });
+    const { req, res } = makeReqRes(awardBody('bid-email-only-invite'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.missingItems).toEqual(
+      expect.arrayContaining([
+        'Bid invitation (the awarded vendor is not on this bid invitation — check the invitation before awarding)',
+      ]),
+    );
+    expect(db.store.get('bids/bid-email-only-invite').status).toBe('received');
+  });
+
+  test('bid with no bid request anywhere fails closed — the invitation check is required (SKY-003 round 6, P3d)', async () => {
+    // The bid carries no bidRequestId and the caller passes none. The
+    // old code skipped the invitation check entirely and awarded; now
+    // a missing bid request fails closed with a reconcile message.
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes({ bidId: 'bid-no-request', projectId: 'proj-1' }, 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.missingItems).toEqual(
+      expect.arrayContaining([
+        'Bid request (this bid has no bid request — reconcile the bid before awarding)',
+      ]),
+    );
+    expect(db.store.get('bids/bid-no-request').status).toBe('received');
+  });
+
+  test('bid request that does not exist fails closed (SKY-003 round 6, P3d)', async () => {
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(
+      { bidId: 'bid-no-request', projectId: 'proj-1', bidRequestId: 'br-missing' },
+      'Bearer x',
+    );
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.missingItems).toEqual(
+      expect.arrayContaining([
+        'Bid request (the bid request for this bid was not found — reconcile the bid before awarding)',
+      ]),
+    );
+    expect(db.store.get('bids/bid-no-request').status).toBe('received');
+  });
+
+  test('bid request with no vendors array fails closed (SKY-003 round 6, P3d)', async () => {
+    // The request exists but carries no vendors array — the old code
+    // skipped the check ("cannot be checked") and awarded. Now it
+    // fails closed with a reconcile message.
+    const { db, handler } = setup({
+      ...defaultSeedDocs,
+      'projects/proj-1/bidRequests/br-1': {
+        status: 'pending',
+        trade: 'Electrical',
+      },
+    });
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.missingItems).toEqual(
+      expect.arrayContaining([
+        'Bid invitation (this bid request has no invited vendors — reconcile the bid before awarding)',
       ]),
     );
     expect(db.store.get('bids/bid-1').status).toBe('received');
