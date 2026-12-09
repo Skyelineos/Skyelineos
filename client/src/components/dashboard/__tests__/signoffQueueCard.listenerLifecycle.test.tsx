@@ -227,7 +227,7 @@ describe('SKY-004 listener-lifecycle regression: SignoffQueueCard vs emulator', 
           projectName: { stringValue: 'Budget Test Project' },
           // Older than every awaiting doc (Dec 8 00:00–09:00): a delivered
           // todo doc sorts first client-side and renders in the top 8.
-          submittedForSignoffAt: { timestampValue: `2026-12-01T00:0${i}:00:00Z` },
+          submittedForSignoffAt: { timestampValue: `2026-12-01T00:0${i}:00Z` },
         }),
       );
     }
