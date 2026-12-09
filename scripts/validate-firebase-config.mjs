@@ -1,0 +1,160 @@
+#!/usr/bin/env node
+/**
+ * Validate Firebase config files (SKY-003 round 2, ChatGPT review).
+ *
+ * What this checks — and what it does NOT:
+ *
+ *  - firestore.indexes.json: valid JSON, `indexes` array present, every
+ *    entry has a collectionGroup (string), a queryScope of COLLECTION or
+ *    COLLECTION_GROUP, and a non-empty fields array where each field has a
+ *    fieldPath and exactly one of order (ASCENDING/DESCENDING) or
+ *    arrayConfig (CONTAINS). fieldOverrides, if present, must be an array
+ *    of { collectionGroup, fieldPath, indexes: [...] }.
+ *  - firebase.json: valid JSON, and every file it references for rules and
+ *    indexes (firestore.rules, storage.rules, firestore.indexes.json)
+ *    exists on disk.
+ *  - firestore.rules / storage.rules: exist, non-empty, and declare the
+ *    expected service (cloud.firestore / firebase.storage).
+ *  - The Dec 6 emergency cutoff (auth_time > 1796582400) in firestore.rules
+ *    is reported as a WARNING when absent — it is temporary and will be
+ *    removed deliberately inside the planned private-access/security merge,
+ *    so its absence is not a failure here.
+ *
+ * What this does NOT prove (documented gap): the rules files are only
+ * syntax-checked by COMPILATION, which happens when the emulators boot —
+ * the listener-lifecycle workflow runs the tests with
+ * `--only firestore,auth,storage`, so both firestore.rules and
+ * storage.rules must compile or the workflow fails. There is no
+ * firebase-tools command that dry-run validates an indexes file against a
+ * live project without deploying; server-side index validity is proven by
+ * the deploy itself (a bad index fails the deploy). Do not claim this
+ * script validates indexes against production.
+ *
+ * Usage: node scripts/validate-firebase-config.mjs
+ * Exit 0 on success, 1 on any validation failure.
+ */
+import { readFileSync, existsSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const failures = [];
+const warnings = [];
+
+function fail(msg) {
+  failures.push(msg);
+  console.error(`FAIL: ${msg}`);
+}
+
+function warn(msg) {
+  warnings.push(msg);
+  console.warn(`WARN: ${msg}`);
+}
+
+function readJson(rel) {
+  const p = join(ROOT, rel);
+  if (!existsSync(p)) {
+    fail(`${rel} does not exist`);
+    return null;
+  }
+  try {
+    return JSON.parse(readFileSync(p, 'utf8'));
+  } catch (e) {
+    fail(`${rel} is not valid JSON: ${e.message}`);
+    return null;
+  }
+}
+
+// --- firestore.indexes.json: structural validation ---
+const indexes = readJson('firestore.indexes.json');
+if (indexes !== null) {
+  if (!Array.isArray(indexes.indexes)) {
+    fail('firestore.indexes.json: top-level "indexes" must be an array');
+  } else {
+    indexes.indexes.forEach((entry, i) => {
+      const where = `firestore.indexes.json: indexes[${i}]`;
+      if (typeof entry.collectionGroup !== 'string' || entry.collectionGroup === '') {
+        fail(`${where}: collectionGroup must be a non-empty string`);
+      }
+      if (entry.queryScope !== 'COLLECTION' && entry.queryScope !== 'COLLECTION_GROUP') {
+        fail(`${where}: queryScope must be COLLECTION or COLLECTION_GROUP`);
+      }
+      if (!Array.isArray(entry.fields) || entry.fields.length === 0) {
+        fail(`${where}: fields must be a non-empty array`);
+        return;
+      }
+      entry.fields.forEach((f, j) => {
+        if (typeof f.fieldPath !== 'string' || f.fieldPath === '') {
+          fail(`${where}: fields[${j}].fieldPath must be a non-empty string`);
+        }
+        const hasOrder = typeof f.order === 'string';
+        const hasArray = typeof f.arrayConfig === 'string';
+        if (hasOrder === hasArray) {
+          fail(`${where}: fields[${j}] must have exactly one of order or arrayConfig`);
+        }
+        if (hasOrder && f.order !== 'ASCENDING' && f.order !== 'DESCENDING') {
+          fail(`${where}: fields[${j}].order must be ASCENDING or DESCENDING`);
+        }
+        if (hasArray && f.arrayConfig !== 'CONTAINS') {
+          fail(`${where}: fields[${j}].arrayConfig must be CONTAINS`);
+        }
+      });
+    });
+  }
+  if (indexes.fieldOverrides !== undefined) {
+    if (!Array.isArray(indexes.fieldOverrides)) {
+      fail('firestore.indexes.json: fieldOverrides must be an array');
+    } else {
+      indexes.fieldOverrides.forEach((o, i) => {
+        if (typeof o.collectionGroup !== 'string' || typeof o.fieldPath !== 'string'
+          || !Array.isArray(o.indexes)) {
+          fail(`firestore.indexes.json: fieldOverrides[${i}] must have collectionGroup, fieldPath, indexes[]`);
+        }
+      });
+    }
+  }
+}
+
+// --- firebase.json: parses + referenced files exist ---
+const firebaseJson = readJson('firebase.json');
+if (firebaseJson !== null) {
+  const refs = [
+    firebaseJson.firestore?.rules,
+    firebaseJson.firestore?.indexes,
+    firebaseJson.storage?.rules,
+  ].filter(Boolean);
+  for (const rel of refs) {
+    if (!existsSync(join(ROOT, rel))) {
+      fail(`firebase.json references ${rel}, which does not exist`);
+    }
+  }
+}
+
+// --- rules files: exist, non-empty, declare the expected service ---
+for (const [rel, service] of [
+  ['firestore.rules', 'service cloud.firestore'],
+  ['storage.rules', 'service firebase.storage'],
+]) {
+  const p = join(ROOT, rel);
+  if (!existsSync(p)) {
+    fail(`${rel} does not exist`);
+    continue;
+  }
+  const text = readFileSync(p, 'utf8');
+  if (text.trim() === '') fail(`${rel} is empty`);
+  if (!text.includes(service)) fail(`${rel} does not declare "${service}"`);
+}
+
+// --- emergency cutoff: warning only (see header) ---
+const rulesText = existsSync(join(ROOT, 'firestore.rules'))
+  ? readFileSync(join(ROOT, 'firestore.rules'), 'utf8')
+  : '';
+if (rulesText !== '' && !rulesText.includes('auth_time > 1796582400')) {
+  warn('firestore.rules: Dec 6 emergency cutoff (auth_time > 1796582400) not found — expected only after the planned private-access/security merge removes it deliberately');
+}
+
+console.log(
+  `validate-firebase-config: ${failures.length} failure(s), ${warnings.length} warning(s)` +
+  (indexes?.indexes ? `, ${indexes.indexes.length} index(es) checked` : ''),
+);
+process.exit(failures.length === 0 ? 0 : 1);

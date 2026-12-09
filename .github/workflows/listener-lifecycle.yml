@@ -9,6 +9,16 @@ name: Listener Lifecycle Test
 #   - bidsRules.test.tsx — direct Firestore bid writes against the real
 #     firestore.rules in the emulator (visibleToClient guard)
 #
+# Config validation (SKY-003 round 2, ChatGPT review): adding rules/indexes
+# files to `paths` only made this workflow RUN on those changes — it did not
+# validate them. Now the "Validate Firebase config" step runs
+# scripts/validate-firebase-config.mjs (indexes JSON structure, referenced
+# files exist, rules files declare their service), and both emulator runs
+# boot `--only firestore,auth,storage`, so storage.rules must COMPILE or the
+# workflow fails. Documented gap: there is no firebase-tools command that
+# dry-run validates an indexes file against a live project without
+# deploying — server-side index validity is proven by the deploy itself.
+#
 # What these tests prove: the listener-lifecycle bound (delivery bound +
 # single attach) and the query filter — the loop-free signature. They count
 # documents delivered to the listener, NOT billable Firestore reads, and do
@@ -35,6 +45,9 @@ on:
       - 'firestore.rules'
       - 'firebase.json'
       - '.firebaserc'
+      - 'firestore.indexes.json'
+      - 'storage.rules'
+      - 'scripts/validate-firebase-config.mjs'
       - 'jest.config.cjs'
       - 'tsconfig.json'
       - 'tsconfig.jest.json'
@@ -61,6 +74,14 @@ jobs:
 
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
+
+      - name: Validate Firebase config (rules/indexes structure)
+        # No Java needed: pure node. Fails fast on a malformed
+        # firestore.indexes.json or a missing referenced rules file. Rules
+        # COMPILATION is proven by the emulator boots below (firestore +
+        # storage); see scripts/validate-firebase-config.mjs for the
+        # documented gap on server-side index validation.
+        run: node scripts/validate-firebase-config.mjs
 
       - name: Setup Java 21 (Firestore emulator requirement)
         uses: actions/setup-java@v4

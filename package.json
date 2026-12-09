@@ -23,8 +23,8 @@
     "prepare": "husky || true",
     "test:e2e:critical": "node scripts/e2e/run.mjs --suite critical",
     "test:listener-identity": "npx jest client/src/hooks/__tests__/listenerIdentity.test.tsx --runInBand",
-    "test:listener-lifecycle": "firebase emulators:exec --project demo-skyelineos-test --only firestore,auth \"npx jest client/src/components/dashboard/__tests__/signoffQueueCard.listenerLifecycle.test.tsx --runInBand\"",
-    "test:bids-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore,auth \"npx jest client/src/components/bidding/__tests__/bidsRules.test.tsx --runInBand\"",
+    "test:listener-lifecycle": "firebase emulators:exec --project demo-skyelineos-test --only firestore,auth,storage \"npx jest client/src/components/dashboard/__tests__/signoffQueueCard.listenerLifecycle.test.tsx --runInBand\"",
+    "test:bids-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore,auth,storage \"npx jest client/src/components/bidding/__tests__/bidsRules.test.tsx --runInBand\"",
     "test:bids-security": "npx jest --config functions/jest.config.cjs --runInBand"
   },
   "dependencies": {
