@@ -51,24 +51,36 @@ function warn(msg) {
   console.warn(`WARN: ${msg}`);
 }
 
+// SKY-003 round 3 (ChatGPT round-2 review, 2c109b1): readJson used to
+// return null for BOTH a missing/invalid file AND a file that literally
+// contains `null` — so a literal-null index config silently skipped its
+// structural checks (the callers gate on `!== null`). Failures now return
+// a dedicated sentinel, so a parsed null is still a VALUE that gets
+// checked — and fails, as it should. Callers must compare against
+// READ_JSON_FAILED, never against null.
+const READ_JSON_FAILED = Symbol('readJson failed');
+
 function readJson(rel) {
   const p = join(ROOT, rel);
   if (!existsSync(p)) {
     fail(`${rel} does not exist`);
-    return null;
+    return READ_JSON_FAILED;
   }
   try {
     return JSON.parse(readFileSync(p, 'utf8'));
   } catch (e) {
     fail(`${rel} is not valid JSON: ${e.message}`);
-    return null;
+    return READ_JSON_FAILED;
   }
 }
 
 // --- firestore.indexes.json: structural validation ---
 const indexes = readJson('firestore.indexes.json');
-if (indexes !== null) {
-  if (!Array.isArray(indexes.indexes)) {
+if (indexes !== READ_JSON_FAILED) {
+  // A literal `null` file parses fine but is not a config: guard the
+  // property access so it fails with a clean message instead of a
+  // TypeError crash.
+  if (!indexes || !Array.isArray(indexes.indexes)) {
     fail('firestore.indexes.json: top-level "indexes" must be an array');
   } else {
     indexes.indexes.forEach((entry, i) => {
@@ -101,7 +113,7 @@ if (indexes !== null) {
       });
     });
   }
-  if (indexes.fieldOverrides !== undefined) {
+  if (indexes && indexes.fieldOverrides !== undefined) {
     if (!Array.isArray(indexes.fieldOverrides)) {
       fail('firestore.indexes.json: fieldOverrides must be an array');
     } else {
@@ -117,7 +129,7 @@ if (indexes !== null) {
 
 // --- firebase.json: parses + referenced files exist ---
 const firebaseJson = readJson('firebase.json');
-if (firebaseJson !== null) {
+if (firebaseJson !== READ_JSON_FAILED) {
   const refs = [
     firebaseJson.firestore?.rules,
     firebaseJson.firestore?.indexes,
