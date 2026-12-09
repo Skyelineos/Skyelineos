@@ -277,6 +277,8 @@ const defaultSeedDocs: Record<string, any> = {
   'contacts/contact-2': { linkedUserId: 'sub-uid-2', linkedVia: 'verified_email', email: 'other@test.local' },
   // Portal bid, compliant vendor, submitted by the sub themselves.
   'bids/bid-1': {
+    bidRequestId: 'br-1',
+    projectId: 'proj-1',
     subUserId: 'sub-uid-1',
     subId: 'sub-uid-1',
     subContactId: 'contact-1',
@@ -290,6 +292,8 @@ const defaultSeedDocs: Record<string, any> = {
   // GC-recorded paper bid (manual modal shape: no subId), vendor is
   // NON-compliant while the GC recorder IS compliant.
   'bids/bid-paper-bad': {
+    bidRequestId: 'br-1',
+    projectId: 'proj-1',
     subUserId: 'sub-uid-2',
     subContactId: 'contact-2',
     submittedByUid: 'gc-uid-1',
@@ -301,6 +305,8 @@ const defaultSeedDocs: Record<string, any> = {
   },
   // GC-recorded paper bid, vendor IS compliant.
   'bids/bid-paper-good': {
+    bidRequestId: 'br-1',
+    projectId: 'proj-1',
     subUserId: 'sub-uid-1',
     subContactId: 'contact-1',
     submittedByUid: 'gc-uid-1',
@@ -312,6 +318,8 @@ const defaultSeedDocs: Record<string, any> = {
   },
   // Non-compliant vendor's bid with a compliance stamp already on it.
   'bids/bid-fabricated': {
+    bidRequestId: 'br-1',
+    projectId: 'proj-1',
     subUserId: 'sub-uid-2',
     subId: 'sub-uid-2',
     subContactId: 'contact-2',
@@ -324,6 +332,8 @@ const defaultSeedDocs: Record<string, any> = {
     subName: 'Sub Two',
   },
   'bids/bid-awarded': {
+    bidRequestId: 'br-1',
+    projectId: 'proj-1',
     subUserId: 'sub-uid-1',
     subId: 'sub-uid-1',
     subContactId: 'contact-1',
@@ -340,6 +350,8 @@ const defaultSeedDocs: Record<string, any> = {
   // the vendor-role guard, not from a conflict. A disagreeing contact
   // link is pinned by the bid-conflict test below.)
   'bids/bid-client-owner': {
+    bidRequestId: 'br-1',
+    projectId: 'proj-1',
     subUserId: 'client-uid-1',
     subId: 'client-uid-1',
     subContactId: '',
@@ -353,6 +365,8 @@ const defaultSeedDocs: Record<string, any> = {
   // No subUserId on the bid at all — resolution must fall through to the
   // contact link (sub-uid-2, non-compliant).
   'bids/bid-contact-only': {
+    bidRequestId: 'br-1',
+    projectId: 'proj-1',
     subUserId: '',
     subContactId: 'contact-2',
     submittedByUid: 'gc-uid-1',
@@ -368,6 +382,8 @@ const defaultSeedDocs: Record<string, any> = {
   // so this bid could be awarded on A's paperwork while the money went
   // to B. Now the disagreement fails closed.
   'bids/bid-conflict': {
+    bidRequestId: 'br-1',
+    projectId: 'proj-1',
     subUserId: 'sub-uid-1',
     subId: 'sub-uid-2',
     subContactId: 'contact-2',
@@ -383,6 +399,8 @@ const defaultSeedDocs: Record<string, any> = {
   // resolver silently fell back to subId and awarded. Now the missing
   // authoritative owner fails closed.
   'bids/bid-ghost-owner': {
+    bidRequestId: 'br-1',
+    projectId: 'proj-1',
     subUserId: 'ghost-uid-9',
     subId: 'sub-uid-1',
     subContactId: 'contact-1',
@@ -410,6 +428,8 @@ const defaultSeedDocs: Record<string, any> = {
   // sub-uid-2, unproven). The untrusted link must be ignored — the
   // award succeeds on sub-uid-1.
   'bids/bid-untrusted-link': {
+    bidRequestId: 'br-1',
+    projectId: 'proj-1',
     subUserId: 'sub-uid-1',
     subId: 'sub-uid-1',
     subContactId: 'contact-untrusted',
@@ -424,6 +444,8 @@ const defaultSeedDocs: Record<string, any> = {
   // contact link. The old resolver silently dropped the stale subId and
   // awarded on the contact's sub — now it fails closed.
   'bids/bid-stale-subid': {
+    bidRequestId: 'br-1',
+    projectId: 'proj-1',
     subUserId: '',
     subId: 'ghost-uid-9',
     subContactId: 'contact-1',
@@ -436,6 +458,8 @@ const defaultSeedDocs: Record<string, any> = {
   },
   // Bid whose contact read throws (the test passes throwPaths).
   'bids/bid-contact-read-fails': {
+    bidRequestId: 'br-1',
+    projectId: 'proj-1',
     subUserId: 'sub-uid-1',
     subId: 'sub-uid-1',
     subContactId: 'contact-throws',
@@ -451,6 +475,8 @@ const defaultSeedDocs: Record<string, any> = {
   // contactId arm matched on the id alone; the new arm requires trusted
   // ownership of the contact.
   'bids/bid-invite-contact-noproof': {
+    bidRequestId: 'br-1',
+    projectId: 'proj-1',
     subUserId: 'sub-uid-1',
     subId: 'sub-uid-1',
     subContactId: 'contact-untrusted',
@@ -464,6 +490,8 @@ const defaultSeedDocs: Record<string, any> = {
   // Bid for the invitation email-arm tests: no contact id at all, so
   // only the email arm can prove the invitation.
   'bids/bid-email-only-invite': {
+    bidRequestId: 'br-1',
+    projectId: 'proj-1',
     subUserId: 'sub-uid-1',
     subId: 'sub-uid-1',
     subContactId: '',
@@ -476,6 +504,7 @@ const defaultSeedDocs: Record<string, any> = {
   },
   // Bid with NO bidRequestId anywhere (legacy bid predating requests).
   'bids/bid-no-request': {
+    projectId: 'proj-1',
     subUserId: 'sub-uid-1',
     subId: 'sub-uid-1',
     subContactId: 'contact-1',
@@ -721,7 +750,6 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
       ...defaultSeedDocs,
       'bids/bid-1': {
         ...defaultSeedDocs['bids/bid-1'],
-        bidRequestId: 'br-1',
       },
       'projects/proj-1/bidRequests/br-1': {
         status: 'pending',
@@ -752,7 +780,6 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
       ...defaultSeedDocs,
       'bids/bid-1': {
         ...defaultSeedDocs['bids/bid-1'],
-        bidRequestId: 'br-1',
       },
       'projects/proj-1/bidRequests/br-1': {
         status: 'pending',
@@ -919,7 +946,16 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
   });
 
   test('bid request that does not exist fails closed (SKY-003 round 6, P3d)', async () => {
-    const { db, handler } = setup();
+    // SKY-003 round 7 (P1, D1): the bid must carry its OWN bidRequestId
+    // for this path to be reached — a bid with no bidRequestId at all
+    // fails earlier with the "has no bid request" reconcile message
+    // (see the caller-supplied-request test below). Here the bid names
+    // 'br-missing' and the caller agrees, so the missing request doc
+    // itself is what fails closed.
+    const { db, handler } = setup({
+      ...defaultSeedDocs,
+      'bids/bid-no-request': { ...defaultSeedDocs['bids/bid-no-request'], bidRequestId: 'br-missing' },
+    });
     const { req, res } = makeReqRes(
       { bidId: 'bid-no-request', projectId: 'proj-1', bidRequestId: 'br-missing' },
       'Bearer x',
@@ -953,6 +989,99 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     expect(out.payload.missingItems).toEqual(
       expect.arrayContaining([
         'Bid invitation (this bid request has no invited vendors — reconcile the bid before awarding)',
+      ]),
+    );
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+  });
+
+  test('caller-supplied bidRequestId is ignored when the bid has none — legacy bid fails closed (SKY-003 round 7, P1 D1 / ad627d7)', async () => {
+    // The D1 hole: a staff caller could supply an unrelated VALID
+    // invitation request for a legacy bid lacking bidRequestId, and the
+    // award checked — and marked awarded — that unrelated request.
+    // Caller-supplied IDs are now claims to check, never values to
+    // use: the bid has no bidRequestId of its own, so it fails closed
+    // even though the caller named br-1 (which exists and invites the
+    // vendor). br-1 must stay pending.
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(
+      { bidId: 'bid-no-request', projectId: 'proj-1', bidRequestId: 'br-1' },
+      'Bearer x',
+    );
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.missingItems).toEqual(
+      expect.arrayContaining([
+        'Bid request (this bid has no bid request — reconcile the bid before awarding)',
+      ]),
+    );
+    expect(db.store.get('bids/bid-no-request').status).toBe('received');
+    expect(db.store.get('projects/proj-1/bidRequests/br-1').status).toBe('pending');
+  });
+
+  test('wrong-project award attempt fails — the bid own projectId is authoritative (SKY-003 round 7, P1 D1)', async () => {
+    // The bid belongs to proj-2; the caller passes proj-1. The old
+    // code loaded the request (and marked it awarded) under the
+    // CALLER's projectId. Now the project mismatch fails before any
+    // compliance or invitation check runs, and br-1 stays pending.
+    const { db, handler } = setup({
+      ...defaultSeedDocs,
+      'bids/bid-1': { ...defaultSeedDocs['bids/bid-1'], projectId: 'proj-2' },
+    });
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.error).toMatch(/mismatch/i);
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+    expect(db.store.get('projects/proj-1/bidRequests/br-1').status).toBe('pending');
+  });
+
+  test('bid with no projectId fails closed (SKY-003 round 7, P1 D1)', async () => {
+    // The bid has its own bidRequestId but no project of its own — the
+    // request cannot be loaded from the bid's association, so the award
+    // fails closed instead of trusting the caller's projectId.
+    const { projectId: _dropped, ...bidWithoutProject } = defaultSeedDocs['bids/bid-1'] as Record<string, any>;
+    expect(_dropped).toBe('proj-1');
+    const { db, handler } = setup({
+      ...defaultSeedDocs,
+      'bids/bid-1': bidWithoutProject,
+    });
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.missingItems).toEqual(
+      expect.arrayContaining([
+        'Bid project (this bid has no project — reconcile the bid before awarding)',
+      ]),
+    );
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+    expect(db.store.get('projects/proj-1/bidRequests/br-1').status).toBe('pending');
+  });
+
+  test('failed submitter-profile read fails closed — never treated as absent (SKY-003 round 7, P1 D2)', async () => {
+    // The bid's submittedByUid names sub-uid-2, whose profile read
+    // throws. The old code swallowed the error and treated the
+    // submitter as absent — the award then proceeded on sub-uid-1
+    // with no way to know the submitter disagreed. Now a populated
+    // submittedByUid that cannot be read fails closed with a
+    // reconcile message and the bid stays unawarded. (Pin: under the
+    // old code this exact setup returned 200.)
+    const { db, handler } = setup(
+      {
+        ...defaultSeedDocs,
+        'bids/bid-1': { ...defaultSeedDocs['bids/bid-1'], submittedByUid: 'sub-uid-2' },
+      },
+      ['users/sub-uid-2'],
+    );
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.missingItems).toEqual(
+      expect.arrayContaining([
+        'Bid ownership conflict (the submitter record for this bid could not be read — reconcile before awarding)',
       ]),
     );
     expect(db.store.get('bids/bid-1').status).toBe('received');

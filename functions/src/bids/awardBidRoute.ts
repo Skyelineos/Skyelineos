@@ -25,7 +25,12 @@ import { generatePo } from './generatePoRoute';
 interface AwardPayload {
   bidId: string;
   projectId: string;
-  bidRequestId?: string;       // optional — parent bidRequest, if known
+  // Optional — the caller's CLAIM about which bid request this bid
+  // belongs to. It is checked against the bid's OWN bidRequestId and
+  // never used directly (SKY-003 round 7, P1 D1): a mismatch fails,
+  // and a bid with no bidRequestId of its own fails closed even when
+  // the caller supplies one.
+  bidRequestId?: string;
 }
 
 interface ComplianceCheckResult {
@@ -180,7 +185,15 @@ async function resolveAwardVendor(
 
   // Submitter: only when the submitter is themselves a sub. Never the GC
   // who recorded a paper bid.
+  // SKY-003 round 7 (P1, D2 — ChatGPT sixth review): a populated
+  // submittedByUid whose profile cannot be read FAILS CLOSED. The old
+  // code swallowed the error and treated the submitter as absent — so if
+  // that field named another sub and the read threw, the resolver
+  // ignored it and could award on the wrong vendor. (Claude's round-6
+  // verification recorded the same swallowed read as a non-blocking
+  // robustness note; the sixth review made it a merge blocker.)
   let submitterUid: string | null = null;
+  let submitterReadFailed = false;
   const submittedBy = str(bid.submittedByUid);
   if (submittedBy) {
     try {
@@ -189,7 +202,16 @@ async function resolveAwardVendor(
         const role = (s.data() as any)?.role;
         if (role === 'sub' || role === 'subcontractor') submitterUid = submittedBy;
       }
-    } catch { /* unresolvable — treated as absent */ }
+    } catch {
+      submitterReadFailed = true;
+    }
+  }
+  if (submitterReadFailed) {
+    return {
+      ok: false,
+      error: 'The submitter record for this bid could not be read — ask staff to reconcile the bid before awarding.',
+      missingItems: ['Bid ownership conflict (the submitter record for this bid could not be read — reconcile before awarding)'],
+    };
   }
 
   // Authoritative owner present: it must resolve, and every other
@@ -442,31 +464,58 @@ async function executeAward(
   const bid = bidSnap.data() as any;
   if (bid.status === 'awarded') return { ok: false, status: 409, error: 'Bid is already awarded' };
 
-  // SKY-003 round-5 follow-up (Claude verification, gap 1): the bid's
-  // own bidRequestId is authoritative. The invitation check used to
-  // load the request named by the CALLER's bidRequestId, so awarding
-  // bid-1 with bidRequestId 'br-2' checked (and marked awarded) br-2
-  // even though the bid belongs to br-1 — and omitting bidRequestId
-  // skipped the check entirely. A caller-supplied bidRequestId that
-  // disagrees with the bid's own is rejected; when the caller omits
-  // it, the bid's own is used, so the check runs either way. (The
-  // PM-approve path goes through executeAward too, so it gets the same
-  // guard at approve time; the queued record still stores the PM's
-  // original value as metadata.)
+  // SKY-003 round 7 (P1, D1 — ChatGPT sixth review): the bid's OWN
+  // project/request association is MANDATORY. A staff caller could
+  // previously supply an unrelated valid invitation request for a
+  // legacy bid lacking bidRequestId (the `bidBidRequestId ??
+  // callerBidRequestId` fallback), so the award checked — and marked
+  // awarded — a request the bid never belonged to. Caller-supplied IDs
+  // are now claims to CHECK against the bid, never values to USE: a
+  // mismatch fails, and a bid with no association of its own fails
+  // closed to staff reconciliation. (This also closes the round-5
+  // ad627d7 SHIP WITH FIX item: a caller-supplied bidRequestId when
+  // the bid has none.)
   const callerBidRequestId =
     typeof data.bidRequestId === 'string' && data.bidRequestId ? data.bidRequestId : null;
   const bidBidRequestId =
     typeof bid.bidRequestId === 'string' && bid.bidRequestId ? bid.bidRequestId : null;
-  if (callerBidRequestId && bidBidRequestId && callerBidRequestId !== bidBidRequestId) {
+  const bidProjectId =
+    typeof bid.projectId === 'string' && bid.projectId ? bid.projectId : null;
+  if (!bidBidRequestId) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'This bid has no bid request — ask staff to reconcile the bid before awarding.',
+      missingItems: ['Bid request (this bid has no bid request — reconcile the bid before awarding)'],
+    };
+  }
+  if (!bidProjectId) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'This bid has no project — ask staff to reconcile the bid before awarding.',
+      missingItems: ['Bid project (this bid has no project — reconcile the bid before awarding)'],
+    };
+  }
+  if (callerBidRequestId && callerBidRequestId !== bidBidRequestId) {
     return {
       ok: false,
       status: 400,
       error: 'Bid request mismatch — this bid belongs to a different bid request than the one passed. Reconcile before awarding.',
     };
   }
-  const effectiveBidRequestId = bidBidRequestId ?? callerBidRequestId;
+  if (data.projectId && data.projectId !== bidProjectId) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Project mismatch — this bid belongs to a different project than the one passed. Reconcile before awarding.',
+    };
+  }
+  // From here on, ONLY the bid's own IDs are used — never the caller's.
+  const effectiveBidRequestId = bidBidRequestId;
+  const effectiveProjectId = bidProjectId;
 
-  const check = await checkSubCompliance(db, bid, data.projectId, effectiveBidRequestId);
+  const check = await checkSubCompliance(db, bid, effectiveProjectId, effectiveBidRequestId);
   if (!check.ok) {
     const subName = bid.subName || bid.subCompany || 'this subcontractor';
     return {
@@ -487,7 +536,7 @@ async function executeAward(
   if (effectiveBidRequestId) {
     const bidRequestRef = db
       .collection('projects')
-      .doc(data.projectId)
+      .doc(effectiveProjectId)
       .collection('bidRequests')
       .doc(effectiveBidRequestId);
     batch.update(bidRequestRef, {
@@ -509,7 +558,7 @@ async function executeAward(
         triggerKey: 'bid_awarded',
         recipientUserId: check.resolvedUid,
         audience: 'sub',
-        projectId: data.projectId,
+        projectId: effectiveProjectId,
         variables: {
           projectName: bid.projectName || 'this project',
           trade: bid.trade || 'your trade',
@@ -527,7 +576,7 @@ async function executeAward(
   const trade: string = bid.trade || '';
   try {
     const estSnap = await db.collection('estimates')
-      .where('projectId', '==', data.projectId)
+      .where('projectId', '==', effectiveProjectId)
       .where('status', '==', 'approved')
       .limit(1)
       .get();
@@ -561,12 +610,12 @@ async function executeAward(
 
   // --- FIX 3: Sync project.budget and budgetItems subcollection ---
   try {
-    const projectRef = db.collection('projects').doc(data.projectId);
+    const projectRef = db.collection('projects').doc(effectiveProjectId);
     await projectRef.set(
       { budget: { [trade]: awardedAmount }, updatedAt: admin.firestore.FieldValue.serverTimestamp() },
       { merge: true },
     );
-    await db.collection('projects').doc(data.projectId)
+    await db.collection('projects').doc(effectiveProjectId)
       .collection('budgetItems').doc(trade || data.bidId).set({
         trade,
         budgetedCost: awardedAmount,
@@ -581,7 +630,7 @@ async function executeAward(
   // --- FIX 2: Generate Purchase Order ---
   try {
     await generatePo(db, {
-      projectId: data.projectId,
+      projectId: effectiveProjectId,
       bidId: data.bidId,
       bid,
       awardedSubUid: check.resolvedUid || null,
