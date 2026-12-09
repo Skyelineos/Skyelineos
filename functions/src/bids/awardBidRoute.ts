@@ -48,20 +48,38 @@ interface AwardResult {
 }
 
 /**
- * Resolve a bid → the sub's users/{uid} doc. Bids may identify the sub
- * by different keys depending on how they were created (subContactId,
- * submittedByUid, etc.). Try a few common shapes.
+ * Resolve a bid → the sub's users/{uid} doc.
+ *
+ * Order matters (SKY-003 round 4, P0-4): the FIRST key tried must be the
+ * bid's OWNER, not its recorder. The old order tried submittedByUid
+ * first — for a GC-recorded paper bid that is the GC, so the D-016
+ * compliance check inspected the GC's profile instead of the vendor's
+ * and could award a non-compliant sub (or block on the GC's paperwork).
+ *
+ *  1. subUserId — the one authoritative owner (P0-3).
+ *  2. subId — the legacy owner field the portal form writes.
+ *  3. subContactId → contacts/{id}.linkedUserId — paper bids whose
+ *     vendor has a linked portal account but no subUserId on the bid.
+ *  4. submittedByUid — LAST, and only when the submitter is themselves
+ *     a sub. A portal bid's submittedByUid IS the sub, so this still
+ *     resolves those; a paper bid's submittedByUid is the GC and must
+ *     never be used as the vendor.
  */
 async function resolveSubUserDoc(
   db: admin.firestore.Firestore,
   bid: any,
 ): Promise<admin.firestore.DocumentSnapshot | null> {
-  // Preferred: bid.submittedByUid is the actual Auth UID
-  if (bid.submittedByUid) {
-    const s = await db.collection('users').doc(bid.submittedByUid).get();
+  // 1. subUserId — the authoritative owner.
+  if (bid.subUserId) {
+    const s = await db.collection('users').doc(bid.subUserId).get();
     if (s.exists) return s;
   }
-  // Fall back: bid.subContactId points at contacts/{id} which has linkedUserId
+  // 2. subId — the legacy owner field (portal form writes it).
+  if (bid.subId) {
+    const s = await db.collection('users').doc(bid.subId).get();
+    if (s.exists) return s;
+  }
+  // 3. subContactId points at contacts/{id} which has linkedUserId.
   if (bid.subContactId) {
     const c = await db.collection('contacts').doc(bid.subContactId).get();
     if (c.exists) {
@@ -72,10 +90,14 @@ async function resolveSubUserDoc(
       }
     }
   }
-  // Last resort: lookup by subId field (legacy)
-  if (bid.subId) {
-    const s = await db.collection('users').doc(bid.subId).get();
-    if (s.exists) return s;
+  // 4. submittedByUid — only when the submitter is a sub. Never the GC
+  // who recorded a paper bid.
+  if (bid.submittedByUid) {
+    const s = await db.collection('users').doc(bid.submittedByUid).get();
+    if (s.exists) {
+      const role = (s.data() as any)?.role;
+      if (role === 'sub' || role === 'subcontractor') return s;
+    }
   }
   return null;
 }
@@ -94,6 +116,21 @@ async function checkSubCompliance(
     };
   }
   const u = userSnap.data() as any;
+  // SKY-003 round 4 (P0-4): the resolved doc must actually BE a sub.
+  // A bid crafted under the old hole could name a client, designer, or
+  // GC as its owner; their W-9 / license fields must never satisfy
+  // D-016. This also guards the staff role read: the award endpoint
+  // trusts users/{uid}.role for the REVIEWER too, and that trust now
+  // rests on the P0-1 field-level users rule (a client can no longer
+  // promote themselves to gc in their own doc).
+  if (u.role !== 'sub' && u.role !== 'subcontractor') {
+    return {
+      ok: false,
+      missingItems: [
+        'Sub portal account (the awarded vendor is not registered as a subcontractor)',
+      ],
+    };
+  }
   const missing: string[] = [];
   if (!u.w9Filed) missing.push('W-9 tax form');
   if (!u.insuranceCurrent) {
