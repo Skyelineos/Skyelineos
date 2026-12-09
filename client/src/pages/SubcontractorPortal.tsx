@@ -211,11 +211,25 @@ export default function SubcontractorPortal() {
       setTasks(snap.docs.map(d => ({ id: d.id, ...d.data() } as FSTask)));
     }, () => {}));
 
-    // Bids by subId
-    const qBids = query(collection(db, 'bids'), where('subId', '==', effectiveUid));
+    // Bids by subUserId — the ONE authoritative owner (SKY-003 round 4,
+    // P0-3; round 5, Finding 7). The old query used the legacy `subId`
+    // field, but the bids read rule authorizes by `subUserId` — so the
+    // listener was denied and My Bids came back empty, silently: the
+    // error callback was empty. The callback now logs and surfaces the
+    // failure instead of swallowing it. (Historical bids that lack
+    // subUserId are unreadable to their sub until the SKY-006 backfill
+    // stamps it — see the round-5 report.)
+    const qBids = query(collection(db, 'bids'), where('subUserId', '==', effectiveUid));
     unsubs.push(onSnapshot(qBids, snap => {
       setBids(snap.docs.map(d => ({ id: d.id, ...d.data() } as FSBid)));
-    }, () => {}));
+    }, (err) => {
+      console.error('[sub-portal] My Bids listener failed:', err);
+      toast({
+        title: 'Could not load your bids',
+        description: 'Your bids did not load. Pull to refresh or sign out and back in — if it keeps happening, tell Tyler.',
+        variant: 'destructive',
+      });
+    }));
 
     // Invoices
     const qInvoices = query(collection(db, 'invoices'), where('subId', '==', effectiveUid));

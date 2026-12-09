@@ -609,8 +609,11 @@ export function SubBidSubmissionForm({
         projectName: request.projectName || '',
         trade: request.trade,
         subContactId: subId,
-        // `subId` is queried by the sub portal's My Bids tab. Write it as the
-        // Firebase UID so onSnapshot(where('subId','==', effectiveUid)) resolves.
+        // `subUserId` is queried by the sub portal's My Bids tab
+        // (onSnapshot where('subUserId','==', effectiveUid)) and is the
+        // one authoritative owner the rules + award route trust. Write it
+        // as the Firebase UID. `subId` carries the same uid as the legacy
+        // owner field (the award route consults it after subUserId).
         subId: firebaseUid,
         // T0-3 DEPENDENCY: `user.id` is the Firebase Auth uid at runtime
         // (see client/src/hooks/use-auth.ts). Before the T0-3 fix this wrote

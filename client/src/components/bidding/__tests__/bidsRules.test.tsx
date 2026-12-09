@@ -563,6 +563,48 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     });
   });
 
+  test('sub My Bids query by subUserId returns only their bids (SKY-003 round 5, Finding 7)', async () => {
+    // The portal's exact query shape (SubcontractorPortal.tsx):
+    // collection('bids') where('subUserId','==', effectiveUid). The old
+    // query used the legacy `subId` field, but the read rule authorizes
+    // by subUserId — so the listener was denied and My Bids came back
+    // empty, silently. This test executes the real query as the sub.
+    // (Other tests in this file also created bids owned by this sub, so
+    // the assertion is contains/not-contains, not an exact set.)
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'own-bid-q', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'other-bid-q', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: sub2Uid },
+      subContactId: { stringValue: sub2Uid },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '2000' },
+    });
+    // A bid with NO subUserId (historical, pre-P0-3) is invisible to the
+    // sub through this query — the SKY-006 backfill stamps it.
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'legacy-bid-q', {
+      status: { stringValue: 'received' },
+      subId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '3000' },
+    });
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    const snap = await getDocs(
+      query(collection(db, 'bids'), where('subUserId', '==', subUid)),
+    );
+    const ids = snap.docs.map(d => d.id);
+    expect(ids).toContain('own-bid-q');
+    expect(ids).not.toContain('other-bid-q');
+    expect(ids).not.toContain('legacy-bid-q');
+  });
+
   test('sub cannot rewrite ownership fields on update (SKY-003 round 4, P0-3)', async () => {
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();

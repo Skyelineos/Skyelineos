@@ -35,13 +35,17 @@ interface SubmitBidPayload {
   bid: Record<string, any>;
   // Optional: if the caller already knows the vendor row to flip (vendorIndex
   // from the magic-link token resolution), pass it. Otherwise we resolve by
-  // matching submittedByUid → linkedUserId, then email, then subContactId.
+  // matching submittedByUid → linkedUserId, then email, then the caller's
+  // securely verified contact ids (SKY-003 round 5, Finding 4). The
+  // payload's subContactId is NOT a resolution hint — the real portal
+  // payload sets it to the caller's Firebase UID, which is not a contact
+  // id at all.
   vendorIndex?: number;
 }
 
 function pickVendorIndex(
   vendors: any[],
-  hint: { vendorIndex?: number; uid?: string; email?: string; contactId?: string },
+  hint: { vendorIndex?: number; uid?: string; email?: string; contactIds?: string[] },
 ): number {
   if (typeof hint.vendorIndex === 'number' && vendors[hint.vendorIndex]) {
     return hint.vendorIndex;
@@ -55,8 +59,20 @@ function pickVendorIndex(
     const i = vendors.findIndex(v => v && typeof v.email === 'string' && v.email.toLowerCase().trim() === e);
     if (i >= 0) return i;
   }
-  if (hint.contactId) {
-    const i = vendors.findIndex(v => v && v.contactId === hint.contactId);
+  // SKY-003 round 5 (Finding 4): the vendor row is resolved through the
+  // caller's SECURELY VERIFIED contact association — the contact ids the
+  // server resolved from trusted links (verified email / invite / staff
+  // approval; see callerContactIds). The payload's subContactId is NOT
+  // consulted: the real portal payload sets it to the caller's Firebase
+  // UID (SubBidSubmissionForm), which is not a contact id, and a
+  // caller-supplied contact id is an unproven claim. This is what lets a
+  // sub who registered with a different email than the GC's contact
+  // record resolve their own row — through the verified association,
+  // not through a payload field they control.
+  if (hint.contactIds && hint.contactIds.length > 0) {
+    const i = vendors.findIndex(
+      (v) => v && typeof v.contactId === 'string' && hint.contactIds!.includes(v.contactId),
+    );
     if (i >= 0) return i;
   }
   return -1;
@@ -163,12 +179,19 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
       const br = bidRequestSnap.data() as any;
       const vendors: any[] = Array.isArray(br.vendors) ? [...br.vendors] : [];
 
-      // Identify which vendor row this submission satisfies.
+      // Identify which vendor row this submission satisfies. The contact
+      // ids are the caller's securely verified associations (round 5,
+      // Finding 4) — fetched once here so resolution AND the authorization
+      // check below use the same set. Staff callers don't need them
+      // (they submit on a sub's behalf; the row auth is skipped for them).
+      const callerContactIdList = staffCaller
+        ? []
+        : await callerContactIds(db, submitterUid, submitterVerifiedEmail);
       const idx = pickVendorIndex(vendors, {
         vendorIndex: body.vendorIndex,
         uid: submitterUid,
         email: submitterEmail,
-        contactId: body.bid?.subContactId,
+        contactIds: callerContactIdList,
       });
 
       // AUTHORIZATION for the vendor row (SKY-003 round 2, tightened
@@ -212,8 +235,7 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
         } else if (rowEmail !== '' && rowEmail === submitterEmail) {
           authorized = true;
         } else {
-          const contactIds = await callerContactIds(db, submitterUid, submitterVerifiedEmail);
-          authorized = contactIds.includes(row.contactId);
+          authorized = callerContactIdList.includes(row.contactId);
         }
         if (!authorized) {
           return res.status(403).json({ error: 'You can only submit a bid for your own vendor invitation' });

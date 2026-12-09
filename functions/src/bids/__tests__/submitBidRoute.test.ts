@@ -17,12 +17,15 @@
  *  6. The legitimate flows still work: a sub's own submission writes the
  *     bid and flips the vendor row; staff submitting on a sub's behalf
  *     (the route's documented paper-trail path) also works.
- *  7. (SKY-003 round 2) Cross-vendor submission is rejected: a sub
- *     submitting against ANOTHER sub's vendor row — via a spoofed
- *     subContactId or a caller-supplied vendorIndex — gets 403 and nothing
- *     is written (neither the bid nor the vendor row changes). A sub whose
- *     only link to their row is a linked contact doc (verified-email /
- *     invite / staff-approved link) can still submit.
+ *  7. (SKY-003 round 2, tightened round 5) Cross-vendor submission is
+ *     rejected: a sub submitting against ANOTHER sub's vendor row — via a
+ *     spoofed subContactId or a caller-supplied vendorIndex — gets 403 and
+ *     nothing is written (neither the bid nor the vendor row changes). A
+ *     sub whose only link to their row is a linked contact doc
+ *     (verified-email / invite / staff-approved link) can still submit.
+ *     (Round 5, Finding 4: the payload's subContactId is no longer a
+ *     resolution hint at all — the real portal payload sets it to the
+ *     caller's uid — so a spoofed contact id resolves no row.)
  *  8. (SKY-003 round 3) Identity precedence, fail-closed on conflict: a
  *     row whose linkedUserId names sub B but whose email is sub A's is
  *     rejected for A (the old OR match authorized it); a non-staff caller
@@ -304,8 +307,16 @@ const seedBidRequestNonSubEmail = {
 
 const baseBid = {
   trade: 'Electrical',
-  subContactId: 'contact-1',
+  // SKY-003 round 5 (Finding 4): the REAL portal payload
+  // (SubBidSubmissionForm) sets subContactId/subId/subUserId to the
+  // caller's Firebase UID — subContactId is NOT a contact id. The old
+  // baseBid carried a real contact id ('contact-1'), which the old
+  // pickVendorIndex treated as a resolution hint; the new resolver
+  // ignores the payload's subContactId entirely and resolves through
+  // the caller's verified contact association instead.
+  subContactId: 'sub-uid-1',
   subId: 'sub-uid-1',
+  subUserId: 'sub-uid-1',
   subName: 'Test Sub',
   subEmail: 'sub@test.local',
   bidMode: 'pdfQuote',
@@ -397,14 +408,20 @@ describe('POST /api/bids/submit — security sanitizing', () => {
     expect(stored.submittedByUid).not.toBe('attacker-uid');
   });
 
-  test('cross-vendor via subContactId: sub A cannot submit against sub B row (403, nothing written)', async () => {
-    // SKY-003 round 2: the caller is sub-uid-3, whose uid/email match NO
-    // vendor row; only the payload's subContactId ('contact-2', sub B's)
-    // resolves a row. Resolution is not authorization — 403, and neither
-    // the bid nor the vendor record changes.
+  test('cross-vendor via spoofed subContactId: the payload contact id no longer resolves a row (403, nothing written)', async () => {
+    // SKY-003 round 5 (Finding 4): the caller is sub-uid-3, whose uid/email
+    // match NO vendor row; only the payload's subContactId ('contact-2',
+    // sub B's) names a row. The old pickVendorIndex treated the payload
+    // contact id as a resolution hint, so the row resolved and the 403
+    // came from the authorization check. The new resolver ignores the
+    // payload's subContactId entirely (the real portal payload sets it to
+    // the caller's uid, not a contact id) — no row resolves, and the 403
+    // comes from the no-row check. Either way nothing is written and B's
+    // row stays pending.
     getVerifyMock().mockImplementation(async (_token: string) => ({
       uid: 'sub-uid-3',
       email: 'attacker@test.local',
+      email_verified: true,
     }));
     const { db, handler } = setup();
     const { req, res } = makeReqRes(submitBody({ ...baseBid, subContactId: 'contact-2' }), 'Bearer tok');
@@ -650,10 +667,10 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     // Sub A (sub-uid-3, verified, attacker@test.local) claimed sub B's
     // contact (contacts/contact-claimed carries linkedUserId sub-uid-3
     // with no linkedVia and an email that is not A's). The row is B's
-    // (contact-claimed, other@test.local). Under the old code the stamp
-    // authorized A through the contact path and the submission went
-    // through (200). Now the untrusted link is ignored — 403, nothing
-    // written, B's row stays pending.
+    // (contact-claimed, other@test.local). The untrusted claim resolves
+    // NO row (round 5, Finding 4: resolution uses only verified contact
+    // associations) and authorizes nothing — 403, nothing written, B's
+    // row stays pending.
     getVerifyMock().mockImplementation(async (_token: string) => ({
       uid: 'sub-uid-3',
       email: 'attacker@test.local',
