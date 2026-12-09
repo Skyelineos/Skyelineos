@@ -333,8 +333,20 @@ service cloud.firestore {
         || (isSub() && resource.data.subContactId == request.auth.uid);
       // Must be signed in; cannot self-award at creation time. (Was `if true`,
       // which allowed unauthenticated writes to the bids collection.)
+      // SKY-003 (Dec 8, 2026): a direct write could also set
+      // visibleToClient: true and surface the bid (with raw sub pricing) in
+      // the client portal — the API route strips it, but direct Firestore
+      // writes bypass the API. No direct write may set it: only the award
+      // flow may, and it runs through the Admin SDK (which bypasses rules).
+      // On current main the exposure is LATENT, not live (no client read
+      // carve-out for bids, no client bids UI); it becomes live when PR
+      // #127's client Bids tab ships. A missing field reads as null, and
+      // null != true, so writes that omit the flag are unaffected — the
+      // portal fallback (SubBidSubmissionForm) and RecordManualBidModal both
+      // write visibleToClient: false and keep working.
       allow create: if isSignedIn()
-        && request.resource.data.status != 'awarded';
+        && request.resource.data.status != 'awarded'
+        && request.resource.data.visibleToClient != true;
       // Only admin/GC may set a bid to 'awarded'. A projectManager passes
       // isGC(), so without this carve-out they could self-award via a direct
       // Firestore write and bypass the approval queue. PMs may still update
@@ -353,9 +365,22 @@ service cloud.firestore {
       allow update: if (isGCOnly()
             && (request.resource.data.status != 'awarded'
                 || request.resource.data.complianceVerifiedAt != null))
-        || (isProjectManager() && request.resource.data.status != 'awarded')
+        // SKY-003: PMs and subs may not surface a bid to the client via a
+        // direct write either. The GC branch above is deliberately NOT
+        // guarded: a GC setting the flag directly is a staff action, and
+        // the award flow sets it server-side (Admin SDK) under SKY-006.
+        // NOTE for PR #127: its client-side award effect sets
+        // visibleToClient from the browser as the GC user — that write is
+        // still allowed under the GC branch above. SKY-006 moves the set
+        // server-side into the award batch; until then the GC branch stays
+        // open on purpose. Edge case: a sub cannot revise a bid that is
+        // already client-visible (merged visibleToClient == true fails the
+        // guard) — fail-closed; revisions then go through staff.
+        || (isProjectManager() && request.resource.data.status != 'awarded'
+            && request.resource.data.visibleToClient != true)
         || (isSub() && resource.data.subContactId == request.auth.uid
-            && request.resource.data.status != 'awarded'); // sub can revise but not self-award
+            && request.resource.data.status != 'awarded'
+            && request.resource.data.visibleToClient != true); // sub can revise but not self-award — or surface the bid to the client
       allow delete: if isGC();
     }
 
