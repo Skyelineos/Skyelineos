@@ -16,7 +16,12 @@
  *      One attach + a bounded delivery is the loop-free signature.
  *   3. FILTER — every document delivered to the listener has
  *      status === 'awaiting_signoff' (the query's where clause held), and
- *      tasks with another status are never rendered.
+ *      tasks with another status are never rendered. The 5 'todo' docs are
+ *      seeded to be delivered FIRST if the where is removed (seeded first,
+ *      ids sort first, oldest timestamps so they also render in the top 8)
+ *      — otherwise the filter-mutation check (remove the where, watch the
+ *      test fail) would not be deterministic, because the card's query has
+ *      no server-side orderBy and the delivered 100 would be arbitrary.
  *
  * What this test does NOT prove (do not claim otherwise): it counts
  * documents delivered to the listener, NOT billable Firestore reads. A
@@ -188,7 +193,41 @@ describe('SKY-004 listener-lifecycle regression: SignoffQueueCard vs emulator', 
       role: { stringValue: 'gc' },
     });
 
-    // 2. Seed 120 awaiting-signoff tasks + 5 with another status.
+    // 2. Seed 5 "todo" tasks FIRST, then 120 awaiting-signoff tasks.
+    //
+    // SKY-003 round 2 (ChatGPT review): the filter-mutation check — remove
+    // where(status == 'awaiting_signoff') and the test must fail — was not
+    // deterministic. The card's query has NO server-side orderBy (it sorts
+    // oldest-first client-side), so without the where the delivered 100 are
+    // whichever 100 the emulator returns first, and the 5 todo docs might
+    // not be among them. (ChatGPT's orderBy-existence argument does not
+    // apply to this query; the hole is real, the mechanism was wrong.)
+    // Three things make delivery of a todo doc deterministic when the
+    // where is removed:
+    //  (a) the todo docs are seeded in their own awaited batch BEFORE the
+    //      awaiting docs, so they are first in insertion order;
+    //  (b) their ids ('00-todo-*') sort before 'awaiting-*', so they are
+    //      first under document-id order too;
+    //  (c) they carry submittedForSignoffAt OLDER than every awaiting doc
+    //      (Dec 1 vs Dec 8), so the card's oldest-first client sort puts a
+    //      delivered todo doc in the top 8 rendered rows.
+    // With the where intact none of this matters — the where excludes them.
+    const todoWrites: Promise<void>[] = [];
+    for (let i = 0; i < 5; i++) {
+      todoWrites.push(
+        emulatorCreateDoc(FIRESTORE_REST, 'tasks', `00-todo-${i}`, {
+          title: { stringValue: `Todo task ${i}` },
+          status: { stringValue: 'todo' },
+          projectId: { stringValue: 'proj-budget-test' },
+          projectName: { stringValue: 'Budget Test Project' },
+          // Older than every awaiting doc (Dec 8 00:00–09:00): a delivered
+          // todo doc sorts first client-side and renders in the top 8.
+          submittedForSignoffAt: { timestampValue: `2026-12-01T00:0${i}:00:00Z` },
+        }),
+      );
+    }
+    await Promise.all(todoWrites);
+
     const stamp = (i: number) => ({
       timestampValue: `2026-12-08T0${i % 10}:00:00Z`,
     });
@@ -202,16 +241,6 @@ describe('SKY-004 listener-lifecycle regression: SignoffQueueCard vs emulator', 
           projectName: { stringValue: 'Budget Test Project' },
           assignedToName: { stringValue: 'Test Sub' },
           submittedForSignoffAt: stamp(i),
-        }),
-      );
-    }
-    for (let i = 0; i < 5; i++) {
-      writes.push(
-        emulatorCreateDoc(FIRESTORE_REST, 'tasks', `todo-${i}`, {
-          title: { stringValue: `Todo task ${i}` },
-          status: { stringValue: 'todo' },
-          projectId: { stringValue: 'proj-budget-test' },
-          projectName: { stringValue: 'Budget Test Project' },
         }),
       );
     }

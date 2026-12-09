@@ -26,12 +26,22 @@ export function assertEmulatorSafe(projectId: string): void {
   }
   for (const name of ['FIRESTORE_EMULATOR_HOST', 'FIREBASE_AUTH_EMULATOR_HOST']) {
     const value = process.env[name];
-    if (value && !value.startsWith('127.0.0.1') && !value.startsWith('localhost')) {
+    if (value && !isLocalEmulatorHost(value)) {
       throw new Error(
         `Refusing to run an emulator test with ${name}=${value}: emulator tests must stay on localhost.`,
       );
     }
   }
+}
+
+/**
+ * Exact hostname match for an emulator host value ("host:port"). A prefix
+ * check would accept "localhost.evil.example:8080" — the host must be
+ * exactly 127.0.0.1 or localhost (SKY-003 round 2, ChatGPT review).
+ */
+export function isLocalEmulatorHost(value: string): boolean {
+  const host = value.split(':')[0].toLowerCase();
+  return host === '127.0.0.1' || host === 'localhost';
 }
 
 export async function httpJson(
