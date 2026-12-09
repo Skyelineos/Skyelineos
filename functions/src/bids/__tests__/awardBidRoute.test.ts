@@ -223,8 +223,8 @@ const defaultSeedDocs: Record<string, any> = {
   'users/client-uid-1': { role: 'client', email: 'client@test.local' },
   'users/designer-uid-1': { role: 'designer', email: 'designer@test.local' },
   'users/pm-uid-1': { role: 'projectManager', email: 'pm@test.local' },
-  'contacts/contact-1': { linkedUserId: 'sub-uid-1', email: 'sub@test.local' },
-  'contacts/contact-2': { linkedUserId: 'sub-uid-2', email: 'other@test.local' },
+  'contacts/contact-1': { linkedUserId: 'sub-uid-1', linkedVia: 'verified_email', email: 'sub@test.local' },
+  'contacts/contact-2': { linkedUserId: 'sub-uid-2', linkedVia: 'verified_email', email: 'other@test.local' },
   // Portal bid, compliant vendor, submitted by the sub themselves.
   'bids/bid-1': {
     subUserId: 'sub-uid-1',

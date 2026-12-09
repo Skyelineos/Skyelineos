@@ -188,6 +188,7 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
             { stringValue: designerUid },
             { stringValue: 'contact-sub-1' },
             { stringValue: 'contact-sub-2' },
+            { stringValue: 'contact-sub-3' },
           ],
         },
       },
@@ -199,13 +200,25 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     // mine" from "a contact id that is someone else's". Both contact
     // ids are on br-1's invitedSubIds on purpose — the binding tests
     // must pass the invitation check and fail ONLY on the binding.
+    // SKY-003 round 6 (P2b): both seeds carry linkedVia 'verified_email'
+    // — trusted provenance, the way postSignupLinkRoute stamps a
+    // verified-email link. contact-sub-3 is the untrusted-provenance
+    // control: its linkedUserId IS the test sub, but it has NO linkedVia
+    // (a manual claim stamp with no proof) — the round-6 test below must
+    // deny a create naming it.
     await emulatorCreateDoc(FIRESTORE_REST, 'contacts', 'contact-sub-1', {
       email: { stringValue: SUB_EMAIL.toLowerCase() },
       linkedUserId: { stringValue: subUid },
+      linkedVia: { stringValue: 'verified_email' },
     });
     await emulatorCreateDoc(FIRESTORE_REST, 'contacts', 'contact-sub-2', {
       email: { stringValue: SUB2_EMAIL.toLowerCase() },
       linkedUserId: { stringValue: sub2Uid },
+      linkedVia: { stringValue: 'verified_email' },
+    });
+    await emulatorCreateDoc(FIRESTORE_REST, 'contacts', 'contact-sub-3', {
+      email: { stringValue: SUB_EMAIL.toLowerCase() },
+      linkedUserId: { stringValue: subUid },
     });
   });
 
@@ -535,6 +548,19 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     const { db } = getTestFirebase();
     await expect(
       addDoc(collection(db, 'bids'), bidPayload({ subContactId: 'contact-sub-2', subUserId: subUid })),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('sub cannot create a bid via a contact link with NO trusted provenance (SKY-003 round 6, P2b)', async () => {
+    // contact-sub-3's linkedUserId IS the caller — but it carries no
+    // linkedVia, so the link is unproven (a manual claim stamp). The
+    // contact id IS on br-1's invitedSubIds, so the invitation check
+    // passes — the ONLY failing conjunct is the provenance check. A
+    // linkedUserId stamp alone is not enough.
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      addDoc(collection(db, 'bids'), bidPayload({ subContactId: 'contact-sub-3', subUserId: subUid })),
     ).rejects.toMatchObject({ code: 'permission-denied' });
   });
 

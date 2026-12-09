@@ -606,10 +606,23 @@ service cloud.firestore {
         // = B and B could then read/update it (ChatGPT third review,
         // Finding 2). The staff branch is exempt: the manual modal
         // stamps the VENDOR's contact id + linked uid, not the writer's.
+        // SKY-003 round 6 (P2b, ChatGPT fifth review): the contact
+        // association must carry TRUSTED provenance — linkedVia in
+        // verified_email / invite / staff / staff_approved. A
+        // linkedUserId stamp ALONE is not enough: a manual claim stamps
+        // linkedUserId with no proof, so a sub could claim someone
+        // else's contact and create bids against it. All trusted paths
+        // already stamp linkedVia (postSignupLinkRoute:
+        // verified_email/invite; linkQueueResolveRoute: staff_approved;
+        // ensureContactAuth: staff/verified_email). Legacy links
+        // WITHOUT linkedVia fail closed here — the API route is their
+        // fallback until the link is re-proven (see the SKY-006
+        // legacy-link audit in the round-6 report).
         && (isGC() || (isSub() && request.resource.data.subUserId == request.auth.uid
             && (request.resource.data.subContactId == request.auth.uid
                 || (exists(/databases/$(database)/documents/contacts/$(request.resource.data.subContactId))
-                    && get(/databases/$(database)/documents/contacts/$(request.resource.data.subContactId)).data.get('linkedUserId', '') == request.auth.uid))));
+                    && get(/databases/$(database)/documents/contacts/$(request.resource.data.subContactId)).data.get('linkedUserId', '') == request.auth.uid
+                    && get(/databases/$(database)/documents/contacts/$(request.resource.data.subContactId)).data.get('linkedVia', '') in ['verified_email', 'invite', 'staff', 'staff_approved']))));
       // SKY-003 round 3 — NO DIRECT TRANSITION INTO 'AWARDED'. A direct
       // browser write may NEVER flip a bid to status 'awarded', even with
       // a compliance stamp attached: a GC could fabricate status +
