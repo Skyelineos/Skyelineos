@@ -14,7 +14,28 @@ on:
       - 'storage.rules'
       - 'firestore.indexes.json'
       - '.firebaserc'
+      # SKY-003 fixes round: the same gap covered dependency/config files.
+      # A dependency-bump-only or config-only PR previously triggered no
+      # check, even though it can break the build. (firebase.json is
+      # deliberately NOT here: the verify job cannot validate deploy config
+      # — there is no firebase dry-run — so triggering it would check
+      # nothing about the changed file. It IS in the listener-lifecycle
+      # workflow's paths, whose tests depend on its emulators section.)
+      - 'package.json'
+      - 'package-lock.json'
+      - 'functions/package.json'
+      - 'functions/package-lock.json'
+      - 'functions/tsconfig.json'
+      - 'functions/jest.config.cjs'
+      - 'shared/**'
+      - 'tsconfig.json'
+      - 'tsconfig.jest.json'
+      - 'vite.config.ts'
+      - '.github/workflows/deploy-on-push.yml'
   workflow_dispatch:
+# NOTE: path-filtered workflows must NOT be made required checks in branch
+# protection — a PR that touches none of the paths above skips this job, and
+# a required check that never reports would block the PR forever.
 permissions:
   contents: read
 jobs:
