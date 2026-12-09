@@ -26,6 +26,7 @@ on:
       - 'functions/package.json'
       - 'functions/package-lock.json'
       - 'functions/tsconfig.json'
+      - 'functions/tsconfig.jest.json'
       - 'functions/jest.config.cjs'
       - 'shared/**'
       - 'tsconfig.json'
@@ -59,6 +60,11 @@ jobs:
       - name: Compile Firebase Functions
         working-directory: functions
         run: npm run build
+      - name: Bid submission security tests
+        # functions/jest.config.cjs (node env, mocked firebase-admin). Runs
+        # here — not in the listener workflow — because it needs the
+        # functions dependencies installed above, not the emulators.
+        run: npm run test:bids-security
       - name: Realtime transport usage audit
         run: |
           echo "=== Event socket consumers ==="

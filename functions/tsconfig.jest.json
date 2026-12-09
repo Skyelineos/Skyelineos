@@ -1,0 +1,10 @@
+{
+  // Extends the functions tsconfig. ts-jest runs per-file transpile only
+  // (isolatedModules); the functions `tsc` build does the real typecheck.
+  // Keeping isolatedModules here (not the transform options): ts-jest 29
+  // deprecates the transform-level option.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "isolatedModules": true
+  }
+}

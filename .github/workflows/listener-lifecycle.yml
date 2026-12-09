@@ -6,6 +6,8 @@ name: Listener Lifecycle Test
 #   - signoffQueueCard.listenerLifecycle.test.tsx — real card against the
 #     Firestore + Auth emulators, asserts <=100 docs delivered with exactly
 #     1 attach and every delivered doc awaiting_signoff
+#   - bidsRules.test.tsx — direct Firestore bid writes against the real
+#     firestore.rules in the emulator (visibleToClient guard)
 #
 # What these tests prove: the listener-lifecycle bound (delivery bound +
 # single attach) and the query filter — the loop-free signature. They count
@@ -25,6 +27,7 @@ on:
     paths:
       - 'client/src/hooks/**'
       - 'client/src/components/dashboard/**'
+      - 'client/src/components/bidding/**'
       - 'client/src/auth/**'
       - 'client/src/contexts/AdminViewContext.tsx'
       - 'client/src/lib/firebase.ts'
@@ -73,3 +76,6 @@ jobs:
 
       - name: Listener-lifecycle test (Firestore + Auth emulators)
         run: npm run test:listener-lifecycle
+
+      - name: Bid rules test (Firestore + Auth emulators)
+        run: npm run test:bids-rules
