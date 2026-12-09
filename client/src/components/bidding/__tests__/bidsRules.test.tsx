@@ -134,6 +134,23 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     expect(ref.id).toBeTruthy();
   });
 
+  test('sub direct create with visibleToClient: false explicitly is allowed (portal fallback shape)', async () => {
+    // SKY-003 round 2: the .get('visibleToClient', false) default must not
+    // break the exact payload the portal fallback writes (it sets the flag
+    // to false explicitly). This and the no-flag test above are the two
+    // shapes that must keep working.
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    const ref = await addDoc(collection(db, 'bids'), {
+      status: 'received',
+      subContactId: subUid,
+      trade: 'Electrical',
+      totalAmount: 1000,
+      visibleToClient: false,
+    });
+    expect(ref.id).toBeTruthy();
+  });
+
   test('sub cannot flip their own bid client-visible with an update', async () => {
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();

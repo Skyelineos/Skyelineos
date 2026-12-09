@@ -340,13 +340,17 @@ service cloud.firestore {
       // flow may, and it runs through the Admin SDK (which bypasses rules).
       // On current main the exposure is LATENT, not live (no client read
       // carve-out for bids, no client bids UI); it becomes live when PR
-      // #127's client Bids tab ships. A missing field reads as null, and
-      // null != true, so writes that omit the flag are unaffected — the
-      // portal fallback (SubBidSubmissionForm) and RecordManualBidModal both
-      // write visibleToClient: false and keep working.
+      // #127's client Bids tab ships. CORRECTION (SKY-003 round 2, Dec 8):
+      // accessing a MISSING map field in rules is an ERROR, not null — the
+      // round-1 comment claiming "missing reads as null" was wrong, and
+      // ChatGPT caught it. Every guard below therefore reads the flag with
+      // .get('visibleToClient', false): writes that omit the flag read as
+      // false and pass. The portal fallback (SubBidSubmissionForm) and
+      // RecordManualBidModal both write visibleToClient: false and keep
+      // working.
       allow create: if isSignedIn()
         && request.resource.data.status != 'awarded'
-        && request.resource.data.visibleToClient != true;
+        && request.resource.data.get('visibleToClient', false) != true;
       // Only admin/GC may set a bid to 'awarded'. A projectManager passes
       // isGC(), so without this carve-out they could self-award via a direct
       // Firestore write and bypass the approval queue. PMs may still update
@@ -377,10 +381,10 @@ service cloud.firestore {
         // already client-visible (merged visibleToClient == true fails the
         // guard) — fail-closed; revisions then go through staff.
         || (isProjectManager() && request.resource.data.status != 'awarded'
-            && request.resource.data.visibleToClient != true)
+            && request.resource.data.get('visibleToClient', false) != true)
         || (isSub() && resource.data.subContactId == request.auth.uid
             && request.resource.data.status != 'awarded'
-            && request.resource.data.visibleToClient != true); // sub can revise but not self-award — or surface the bid to the client
+            && request.resource.data.get('visibleToClient', false) != true); // sub can revise but not self-award — or surface the bid to the client
       allow delete: if isGC();
     }
 
