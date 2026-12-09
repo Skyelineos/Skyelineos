@@ -53,6 +53,11 @@
  *     selection and the authorization check both use the VERIFIED email
  *     only. A verified caller with the same row still succeeds (the
  *     legitimate email-match path).
+ * 12. (SKY-003 round-7 follow-up, F2) A flat (pdfQuote) bid's
+ *     totalAmount is validated at submit: negative, zero, NaN, string,
+ *     or missing totals get 400 and nothing is written; a positive
+ *     total still submits. Line-item bids are unaffected (their total
+ *     is recomputed from the line items).
  *
  * The direct-Firestore write path is covered separately by the emulator
  * rules test (client/src/components/bidding/__tests__/bidsRules.test.tsx),
@@ -890,5 +895,44 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     expect(stored.subContactId).toBe('contact-claimed');
     const brUpdate = db.updated.get('projects/proj-1/bidRequests/br-1');
     expect(brUpdate.vendors[0].bidStatus).toBe('submitted');
+  });
+
+  // SKY-003 round-7 follow-up (F2, Claude verification): line-item
+  // bids get their total recomputed, but a flat (pdfQuote) bid's
+  // totalAmount was left as submitted with no validation — a sub could
+  // submit -500 (or omit it) and the Admin SDK write bypasses the
+  // rules. The award gate blocks awarding it, but a negative bid would
+  // sit in the leveling view. Each bad value below gets a FRESH setup
+  // (fresh fake db) so "nothing written" is meaningful per value.
+  test('flat bid with a negative totalAmount is rejected (400, nothing written)', async () => {
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(submitBody({ ...baseBid, totalAmount: -500 }), 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(400);
+    expect(res._get().payload.error).toMatch(/positive number/);
+    expect(db.written.has('bids/new-bid-id')).toBe(false);
+    expect(db.updated.has('projects/proj-1/bidRequests/br-1')).toBe(false);
+  });
+
+  test('flat bid with a zero, NaN, string, or missing totalAmount is rejected (400, nothing written)', async () => {
+    for (const badTotal of [0, Number.NaN, '12500', undefined]) {
+      const { db, handler } = setup();
+      const { req, res } = makeReqRes(
+        submitBody({ ...baseBid, totalAmount: badTotal as any }),
+        'Bearer tok',
+      );
+      await handler(req, res);
+      expect(res._get().statusCode).toBe(400);
+      expect(db.written.has('bids/new-bid-id')).toBe(false);
+      expect(db.updated.has('projects/proj-1/bidRequests/br-1')).toBe(false);
+    }
+  });
+
+  test('flat bid with a positive totalAmount still submits (200) — legitimate path preserved', async () => {
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(submitBody({ ...baseBid }), 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    expect(db.written.get('bids/new-bid-id').totalAmount).toBe(12500);
   });
 });

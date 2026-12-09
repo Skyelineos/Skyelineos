@@ -361,6 +361,23 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
         bidPayload.totalAmount = snapshot.total;
       }
 
+      // SKY-003 round-7 follow-up (F2, Claude verification): a flat
+      // (pdfQuote) bid's totalAmount was "left as submitted" with no
+      // validation — a sub could submit totalAmount: -500 (or omit it)
+      // via the API, and the Admin SDK write bypasses the rules. The
+      // award gate blocks awarding it, so this is a data-integrity gap,
+      // not a money-flow hole — but a negative bid would sit in the
+      // leveling view. Reject a non-finite/non-positive flat total here,
+      // before anything is written. (NaN arrives as null through JSON
+      // and fails the typeof check; a direct caller passing NaN fails
+      // isFinite. A missing total fails the same way.)
+      if (bidPayload.bidMode !== 'lineItems') {
+        const flatTotal = bidPayload.totalAmount;
+        if (typeof flatTotal !== 'number' || !Number.isFinite(flatTotal) || flatTotal <= 0) {
+          return res.status(400).json({ error: 'Bid totalAmount must be a positive number' });
+        }
+      }
+
       const batch = db.batch();
       batch.set(bidRef, bidPayload);
 
