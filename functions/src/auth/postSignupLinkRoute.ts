@@ -67,8 +67,8 @@ interface PostSignupPayload {
   inviteToken?: string;
 }
 
-/** Map a contact/invite role onto the portal role the user may be upgraded to. */
-function roleFromContactRole(contactRole: string | undefined): 'sub' | 'designer' | 'client' | null {
+/** Map a contact/invite role onto the portal role the user may be upgraded to. Exported for linkQueueResolveRoute (staff approval upgrades the role the same way). */
+export function roleFromContactRole(contactRole: string | undefined): 'sub' | 'designer' | 'client' | null {
   switch ((contactRole || '').toLowerCase()) {
     case 'subcontractor':
     case 'sub':
