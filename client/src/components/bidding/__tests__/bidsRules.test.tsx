@@ -580,6 +580,22 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     ).rejects.toMatchObject({ code: 'permission-denied' });
   });
 
+  test('sub cannot rewrite subId on update (SKY-003 round-4 follow-up, P0-3)', async () => {
+    // 'subId' is the legacy owner field the award route consults after
+    // subUserId, so it belongs in the update lock list alongside
+    // subUserId/subContactId. The bid is the sub's own (status
+    // 'received', not client-visible), so the ONLY failing conjunct is
+    // the lock.
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    const ref = await addDoc(collection(db, 'bids'), bidPayload());
+    await expect(updateDoc(doc(db, 'bids', ref.id), { subId: sub2Uid })).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+    const snap = await getDoc(doc(db, 'bids', ref.id));
+    expect((snap.data() as any)?.subId).not.toBe(sub2Uid);
+  });
+
   test('sub CAN still revise their own bid content (SKY-003 round 4, P0-3)', async () => {
     // The ownership lock must not break legitimate revisions: a sub
     // changing their price and notes on their own bid still passes.

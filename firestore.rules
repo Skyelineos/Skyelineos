@@ -555,11 +555,13 @@ service cloud.firestore {
         // invitation identity, and security metadata are write-locked:
         // a sub cannot reassign their bid to another sub, move it to
         // another project/request, or smuggle a compliance/award stamp
-        // through an update.
+        // through an update. 'subId' is locked too: it is the legacy
+        // owner field the award route consults after subUserId
+        // (round-4 follow-up).
         || (isSub() && resource.data.get('subUserId', '') == request.auth.uid
             && request.resource.data.status != 'awarded'
             && request.resource.data.get('visibleToClient', false) != true
-            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['subUserId', 'subContactId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId'])); // sub can revise but not self-award — or surface the bid to the client
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['subUserId', 'subContactId', 'subId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId'])); // sub can revise but not self-award — or surface the bid to the client
       allow delete: if isGC();
     }
 
