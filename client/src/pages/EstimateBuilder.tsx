@@ -2131,6 +2131,50 @@ export function EstimateBuilderContent({ projectId, projectName, embedded = fals
       });
       toast({ title: `New estimate created with ${newItems.length} bids${projectName ? ` for ${projectName}` : ''}` });
     }
+
+    // Simple-bids layer (Dec 2026): emailed bids also land on the bid board.
+    // Same items, same amounts — as pdfQuote bids (flat total, no lines) so
+    // they group by trade and can be awarded like any portal bid. Best
+    // effort: a board-write failure must never break the estimate import
+    // above. Trade uses the importer's display label (e.g. 'Insulation')
+    // so it groups with portal bids; the estimate line keeps the mapped id.
+    // NOTE: awarding an emailed bid still runs the D-016 compliance gate —
+    // if the sub has no portal account on file, /api/bids/award rejects with
+    // the missing items and the GC invites them to the portal first.
+    if (projectId) {
+      try {
+        await Promise.all(
+          items.map((item: any) =>
+            addDoc(collection(db, 'bids'), {
+              projectId,
+              projectName: projectName || '',
+              trade: item.trade,
+              subName: item.subName || 'Unknown',
+              subEmail: item.subEmail || '',
+              bidMode: 'pdfQuote',
+              lineItems: [],
+              subtotal: item.amount,
+              totalAmount: item.amount,
+              notes: item.notes || '',
+              insurance: {},
+              contractorLicense: {},
+              agreementAcknowledged: false,
+              status: 'received',
+              submittedViaPortal: true,
+              submissionMethod: 'email',
+              sourceEmailId: item.emailId || '',
+              visibleToClient: false,
+              submittedAt: serverTimestamp(),
+            }),
+          ),
+        );
+      } catch (e) {
+        console.warn(
+          '[EstimateBuilder] Gmail import: bid-board write failed',
+          e,
+        );
+      }
+    }
     setImportTarget(null);
   };
 
