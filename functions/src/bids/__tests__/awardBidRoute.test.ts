@@ -574,4 +574,65 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     );
     expect(db.store.get('bids/bid-1').status).toBe('received');
   });
+
+  test('caller bidRequestId disagreeing with the bid is rejected — the bid own request is authoritative (SKY-003 round-5 follow-up)', async () => {
+    // Claude's round-5 verification proof: awarding bid-1 (whose own
+    // request br-1 invites only sub-uid-2) while passing bidRequestId
+    // 'br-2' (which invites sub-uid-1) returned 200 and marked br-2
+    // awarded. The bid's own bidRequestId is now authoritative — a
+    // mismatch fails, and neither request is marked awarded.
+    const { db, handler } = setup({
+      ...defaultSeedDocs,
+      'bids/bid-1': {
+        ...defaultSeedDocs['bids/bid-1'],
+        bidRequestId: 'br-1',
+      },
+      'projects/proj-1/bidRequests/br-1': {
+        status: 'pending',
+        trade: 'Electrical',
+        vendors: [{ linkedUserId: 'sub-uid-2', email: 'other@test.local', contactId: 'contact-2' }],
+      },
+      'projects/proj-1/bidRequests/br-2': {
+        status: 'pending',
+        trade: 'Electrical',
+        vendors: [{ linkedUserId: 'sub-uid-1', email: 'sub@test.local', contactId: 'contact-1' }],
+      },
+    });
+    const { req, res } = makeReqRes({ bidId: 'bid-1', projectId: 'proj-1', bidRequestId: 'br-2' }, 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.error).toMatch(/mismatch/i);
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+    expect(db.store.get('projects/proj-1/bidRequests/br-2').status).toBe('pending');
+    expect(db.store.get('projects/proj-1/bidRequests/br-1').status).toBe('pending');
+  });
+
+  test('invitation check still runs when the caller omits bidRequestId — the bid own request is used (SKY-003 round-5 follow-up)', async () => {
+    // Same br-1 (the bid's vendor is not invited), but the caller
+    // passes no bidRequestId at all. The old code skipped the check
+    // entirely; the bid's own bidRequestId now drives it.
+    const { db, handler } = setup({
+      ...defaultSeedDocs,
+      'bids/bid-1': {
+        ...defaultSeedDocs['bids/bid-1'],
+        bidRequestId: 'br-1',
+      },
+      'projects/proj-1/bidRequests/br-1': {
+        status: 'pending',
+        trade: 'Electrical',
+        vendors: [{ linkedUserId: 'sub-uid-2', email: 'other@test.local', contactId: 'contact-2' }],
+      },
+    });
+    const { req, res } = makeReqRes({ bidId: 'bid-1', projectId: 'proj-1' }, 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.missingItems).toEqual(
+      expect.arrayContaining([
+        'Bid invitation (the awarded vendor is not on this bid invitation — check the invitation before awarding)',
+      ]),
+    );
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+  });
 });

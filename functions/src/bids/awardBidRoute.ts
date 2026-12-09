@@ -284,7 +284,31 @@ async function executeAward(
   const bid = bidSnap.data() as any;
   if (bid.status === 'awarded') return { ok: false, status: 409, error: 'Bid is already awarded' };
 
-  const check = await checkSubCompliance(db, bid, data.projectId, data.bidRequestId);
+  // SKY-003 round-5 follow-up (Claude verification, gap 1): the bid's
+  // own bidRequestId is authoritative. The invitation check used to
+  // load the request named by the CALLER's bidRequestId, so awarding
+  // bid-1 with bidRequestId 'br-2' checked (and marked awarded) br-2
+  // even though the bid belongs to br-1 — and omitting bidRequestId
+  // skipped the check entirely. A caller-supplied bidRequestId that
+  // disagrees with the bid's own is rejected; when the caller omits
+  // it, the bid's own is used, so the check runs either way. (The
+  // PM-approve path goes through executeAward too, so it gets the same
+  // guard at approve time; the queued record still stores the PM's
+  // original value as metadata.)
+  const callerBidRequestId =
+    typeof data.bidRequestId === 'string' && data.bidRequestId ? data.bidRequestId : null;
+  const bidBidRequestId =
+    typeof bid.bidRequestId === 'string' && bid.bidRequestId ? bid.bidRequestId : null;
+  if (callerBidRequestId && bidBidRequestId && callerBidRequestId !== bidBidRequestId) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Bid request mismatch — this bid belongs to a different bid request than the one passed. Reconcile before awarding.',
+    };
+  }
+  const effectiveBidRequestId = bidBidRequestId ?? callerBidRequestId;
+
+  const check = await checkSubCompliance(db, bid, data.projectId, effectiveBidRequestId);
   if (!check.ok) {
     const subName = bid.subName || bid.subCompany || 'this subcontractor';
     return {
@@ -302,12 +326,12 @@ async function executeAward(
     awardedByUserId: reviewerUid,
     complianceVerifiedAt: admin.firestore.FieldValue.serverTimestamp(),
   });
-  if (data.bidRequestId) {
+  if (effectiveBidRequestId) {
     const bidRequestRef = db
       .collection('projects')
       .doc(data.projectId)
       .collection('bidRequests')
-      .doc(data.bidRequestId);
+      .doc(effectiveBidRequestId);
     batch.update(bidRequestRef, {
       status: 'awarded',
       awardedBidId: data.bidId,
