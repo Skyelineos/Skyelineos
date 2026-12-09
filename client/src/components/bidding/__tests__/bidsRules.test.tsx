@@ -36,6 +36,12 @@
  *     smuggle complianceVerifiedAt or a spoofed submittedByUid, and cannot
  *     create with status 'awarded'. A GC CAN create with status
  *     'pending_review' (the manual modal's shape).
+ *  9. (SKY-003 round 3) No direct transition into 'awarded': a GC cannot
+ *     fabricate award + publish in one write, and cannot flip a received
+ *     bid to 'awarded' even with a compliance stamp — only the server
+ *     awards. A GC CAN still edit an already-awarded bid without
+ *     touching the flag, and CAN still publish an awarded + stamped bid
+ *     by changing ONLY the flag.
  *
  * RUN: `npm run test:bids-rules`
  * (firebase emulators:exec --project demo-skyelineos-test --only
@@ -282,6 +288,70 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     await updateDoc(doc(db, 'bids', 'awarded-bid-1'), { visibleToClient: true });
     const snap = await getDoc(doc(db, 'bids', 'awarded-bid-1'));
     expect(snap.data()?.visibleToClient).toBe(true);
+  });
+
+  test('GC cannot fabricate award + publish in one direct write (SKY-003 round 3)', async () => {
+    // ChatGPT round-2 review (6fbfc1b): the old publish clause checked
+    // only the MERGED document, so a GC could set status 'awarded' +
+    // complianceVerifiedAt + visibleToClient: true in a single write and
+    // self-award AND publish. The round-3 rule requires the bid to
+    // ALREADY be awarded + stamped (resource.data) and the write to
+    // change ONLY the flag — this fabricated state must be denied.
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'received-bid-3', {
+      status: { stringValue: 'received' },
+      subContactId: { stringValue: subUid },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
+    await signIn(GC_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      updateDoc(doc(db, 'bids', 'received-bid-3'), {
+        status: 'awarded',
+        complianceVerifiedAt: new Date('2026-12-08T00:00:00Z'),
+        visibleToClient: true,
+      }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('GC cannot transition a received bid to awarded even with a stamp (SKY-003 round 3)', async () => {
+    // No direct write may flip status INTO 'awarded' — only the server
+    // (/api/bids/award, Admin SDK) awards. A compliance stamp attached
+    // to the same write does not help: the stamp is client-forgeable.
+    // This replaces the old D-016 tripwire, which allowed exactly this.
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'received-bid-4', {
+      status: { stringValue: 'received' },
+      subContactId: { stringValue: subUid },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
+    await signIn(GC_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      updateDoc(doc(db, 'bids', 'received-bid-4'), {
+        status: 'awarded',
+        complianceVerifiedAt: new Date('2026-12-08T00:00:00Z'),
+      }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('GC CAN still edit an already-awarded bid without touching the flag (SKY-003 round 3)', async () => {
+    // The no-transition rule must not break legitimate edits to awarded
+    // bids: a GC changing notes on an awarded + stamped bid (flag stays
+    // off) still passes, as long as the stamp stays intact.
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'awarded-bid-2', {
+      status: { stringValue: 'awarded' },
+      complianceVerifiedAt: { timestampValue: '2026-12-08T00:00:00Z' },
+      subContactId: { stringValue: subUid },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
+    await signIn(GC_EMAIL);
+    const { db } = getTestFirebase();
+    await updateDoc(doc(db, 'bids', 'awarded-bid-2'), { notes: 'round 3 check' });
+    const snap = await getDoc(doc(db, 'bids', 'awarded-bid-2'));
+    expect(snap.data()?.notes).toBe('round 3 check');
+    expect(snap.data()?.status).toBe('awarded');
   });
 
   test('PM cannot publish a bid (SKY-003 round 2)', async () => {

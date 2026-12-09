@@ -386,41 +386,48 @@ service cloud.firestore {
         && (!('submittedByUid' in request.resource.data)
             || request.resource.data.submittedByUid == request.auth.uid)
         && (isGC() || request.resource.data.subUserId == request.auth.uid);
-      // Only admin/GC may set a bid to 'awarded'. A projectManager passes
-      // isGC(), so without this carve-out they could self-award via a direct
-      // Firestore write and bypass the approval queue. PMs may still update
-      // bids (notes, etc.) as long as they don't flip status to 'awarded';
-      // their awards go through /api/bids/award → pendingSubAssignments.
-      //
-      // D-016 tripwire (TASK-0001): even a true GC/admin direct browser write
-      // may only land status 'awarded' when it also carries
-      // `complianceVerifiedAt` — the stamp the /api/bids/award endpoint sets
-      // (Admin SDK, after checkSubCompliance) in the same write. This mirrors
-      // the compliance gate at the rule layer so a privileged user can't
-      // self-award around it from the client. Editing an already-awarded bid
-      // still passes: the merged request.resource.data keeps the existing
-      // `complianceVerifiedAt`, so status is unchanged-awarded with the stamp
-      // intact.
+      // SKY-003 round 3 — NO DIRECT TRANSITION INTO 'AWARDED'. A direct
+      // browser write may NEVER flip a bid to status 'awarded', even with
+      // a compliance stamp attached: a GC could fabricate status +
+      // complianceVerifiedAt + visibleToClient in ONE write and self-award
+      // AND publish, because the old rule only checked the MERGED document
+      // (ChatGPT round-2 review, 6fbfc1b). Only the server awards, via
+      // /api/bids/award (Admin SDK, after checkSubCompliance) — SKY-006
+      // makes the server-side award authoritative. This replaces the old
+      // D-016 tripwire (TASK-0001), which let a true GC land 'awarded'
+      // when the write also carried the stamp: the stamp is client-
+      // forgeable, so the tripwire did not hold. Editing an already-
+      // awarded bid still passes, as long as the stamp stays intact
+      // (merged complianceVerifiedAt != null — deleting it errors and the
+      // write is denied, fail-closed). PMs may still update bids (notes,
+      // etc.) as long as they don't flip status to 'awarded' — same as
+      // before; their awards go through /api/bids/award →
+      // pendingSubAssignments.
       allow update: if (isGCOnly()
             && (request.resource.data.status != 'awarded'
-                || request.resource.data.complianceVerifiedAt != null)
+                || (resource.data.status == 'awarded'
+                    && request.resource.data.complianceVerifiedAt != null))
             // SKY-003 round 2: this clause covers every GC edit that does
             // NOT publish the bid. A GC may only SET visibleToClient to
             // true through the publish clause below (awarded + compliant).
             && request.resource.data.get('visibleToClient', false) != true)
-        // GC PUBLISH (SKY-003 round 2): the ONLY direct-write path that
-        // may set visibleToClient to true — and only on a bid that is
-        // awarded AND compliance-verified. The award itself runs
-        // server-side (Admin SDK, /api/bids/award); SKY-006 makes the
-        // server-side award authoritative. PR #127's client-side award
-        // effect sets the flag from the browser as the GC user AFTER the
-        // API has stamped status + complianceVerifiedAt, so the merged
-        // document satisfies both conditions and the publish lands. A
-        // received, non-compliant bid can never be published this way.
+        // GC PUBLISH (SKY-003 round 2, tightened round 3): the ONLY
+        // direct-write path that may set visibleToClient to true. The bid
+        // must ALREADY be awarded + compliance-verified in resource.data
+        // (the pre-update state) — the award cannot be fabricated in the
+        // same write. And the write may change ONLY the visibility flag
+        // (diff().affectedKeys().hasOnly(['visibleToClient'])): the merged
+        // status stays 'awarded' because nothing else changed. This
+        // mirrors PR #127's client-side award effect, which runs as the GC
+        // user AFTER /api/bids/award stamps status + compliance, and sets
+        // ONLY the flag — if that effect ever sets more fields, it must go
+        // through the API instead.
         || (isGCOnly()
+            && resource.data.status == 'awarded'
+            && resource.data.complianceVerifiedAt != null
             && request.resource.data.status == 'awarded'
-            && request.resource.data.complianceVerifiedAt != null
-            && request.resource.data.get('visibleToClient', false) == true)
+            && request.resource.data.get('visibleToClient', false) == true
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['visibleToClient']))
         // SKY-003: PMs and subs may not surface a bid to the client via a
         // direct write. Edge case: a sub cannot revise a bid that is
         // already client-visible (merged visibleToClient == true fails the
