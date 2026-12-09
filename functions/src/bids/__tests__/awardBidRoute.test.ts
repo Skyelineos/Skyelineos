@@ -23,9 +23,14 @@
  *  4. Unauthorized awards: only gc/admin award directly; a PM's award
  *     queues an approval request; clients, designers, and subs get 403;
  *     no token gets 401.
- *  5. The legitimate flows still work: a GC awards a compliant portal
- *     bid, and a GC-recorded paper bid with a compliant vendor awards
- *     (the vendor owns the bid; the GC is only the recorder).
+ *  6. (SKY-003 round 5, Finding 8) Award resolution is fail-closed on
+ *     disagreement: a bid whose populated ownership fields resolve to
+ *     DIFFERENT users (compliant A in subUserId, non-compliant B in
+ *     subId/contact) is NOT awarded on whichever profile happens to be
+ *     compliant — it fails with a reconcile message. A subUserId naming
+ *     a missing user doc does NOT silently fall back to subId/contact.
+ *     And the vendor must be on the bid request's invitation (when the
+ *     request carries a vendors array) — a vendor not invited fails.
  *
  * The direct-Firestore award restriction (round 3) is covered by the
  * emulator rules test (client/src/components/bidding/__tests__/
@@ -280,11 +285,14 @@ const defaultSeedDocs: Record<string, any> = {
     subName: 'Sub One',
   },
   // Crafted under the old direct-write hole: the bid's owner is a client.
-  // subContactId still points at the compliant sub's contact — the
-  // authoritative owner (subUserId) must win over the contact link.
+  // (SKY-003 round 5: the ownership is CONSISTENT — subId agrees with
+  // subUserId and there is no contact link — so the failure comes from
+  // the vendor-role guard, not from a conflict. A disagreeing contact
+  // link is pinned by the bid-conflict test below.)
   'bids/bid-client-owner': {
     subUserId: 'client-uid-1',
-    subContactId: 'contact-1',
+    subId: 'client-uid-1',
+    subContactId: '',
     submittedByUid: 'client-uid-1',
     status: 'received',
     totalAmount: 3000,
@@ -304,7 +312,45 @@ const defaultSeedDocs: Record<string, any> = {
     projectName: 'Test Project',
     subName: 'Sub Two',
   },
-  'projects/proj-1/bidRequests/br-1': { status: 'pending', trade: 'Electrical' },
+  // (SKY-003 round 5, Finding 8) Compliant A in subUserId, non-compliant
+  // B in subId AND the contact link. The old resolver fell back to
+  // whichever profile resolved and the compliance check inspected A —
+  // so this bid could be awarded on A's paperwork while the money went
+  // to B. Now the disagreement fails closed.
+  'bids/bid-conflict': {
+    subUserId: 'sub-uid-1',
+    subId: 'sub-uid-2',
+    subContactId: 'contact-2',
+    submittedByUid: 'sub-uid-1',
+    status: 'received',
+    totalAmount: 8000,
+    trade: 'Electrical',
+    projectName: 'Test Project',
+    subName: 'Sub One',
+  },
+  // (SKY-003 round 5, Finding 8) subUserId names a user doc that does
+  // not exist; the other fields name the compliant sub-uid-1. The old
+  // resolver silently fell back to subId and awarded. Now the missing
+  // authoritative owner fails closed.
+  'bids/bid-ghost-owner': {
+    subUserId: 'ghost-uid-9',
+    subId: 'sub-uid-1',
+    subContactId: 'contact-1',
+    submittedByUid: 'sub-uid-1',
+    status: 'received',
+    totalAmount: 8000,
+    trade: 'Electrical',
+    projectName: 'Test Project',
+    subName: 'Sub One',
+  },
+  'projects/proj-1/bidRequests/br-1': {
+    status: 'pending',
+    trade: 'Electrical',
+    vendors: [
+      { linkedUserId: 'sub-uid-1', email: 'sub@test.local', contactId: 'contact-1' },
+      { linkedUserId: 'sub-uid-2', email: 'other@test.local', contactId: 'contact-2' },
+    ],
+  },
 };
 
 function setup(seedDocs: Record<string, any> = defaultSeedDocs) {
@@ -468,5 +514,64 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     expect(out.statusCode).toBe(400);
     expect(out.payload.missingItems).toEqual(expect.arrayContaining(['W-9 tax form']));
     expect(db.store.get('bids/bid-contact-only').status).toBe('pending_review');
+  });
+
+  test('conflicting ownership fields fail closed: compliant A vs non-compliant B is NOT awarded (SKY-003 round 5, Finding 8)', async () => {
+    // subUserId names compliant sub-uid-1; subId AND the contact link
+    // name non-compliant sub-uid-2. The endpoint must not award using
+    // whichever profile happens to be compliant — it fails with a
+    // reconcile message and the bid stays unawarded.
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(awardBody('bid-conflict'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.missingItems).toEqual(
+      expect.arrayContaining([
+        'Bid ownership conflict (the bid names different subcontractors — reconcile before awarding)',
+      ]),
+    );
+    expect(db.store.get('bids/bid-conflict').status).toBe('received');
+  });
+
+  test('subUserId naming a missing user doc fails closed — no silent fallback to subId (SKY-003 round 5, Finding 8)', async () => {
+    // subUserId is a ghost uid; subId/contact name the compliant
+    // sub-uid-1. The old resolver fell back to subId and awarded. Now
+    // the missing authoritative owner blocks the award.
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(awardBody('bid-ghost-owner'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.missingItems).toEqual(
+      expect.arrayContaining([
+        'Sub portal account (bid owner record not found — reconcile the bid before awarding)',
+      ]),
+    );
+    expect(db.store.get('bids/bid-ghost-owner').status).toBe('received');
+  });
+
+  test('vendor not on the bid invitation cannot be awarded (SKY-003 round 5, Finding 8)', async () => {
+    // The bid request's vendors array names only sub-uid-2; the bid's
+    // vendor is compliant sub-uid-1. The invitation check blocks the
+    // award even though the vendor is fully compliant.
+    const { db, handler } = setup({
+      ...defaultSeedDocs,
+      'projects/proj-1/bidRequests/br-1': {
+        status: 'pending',
+        trade: 'Electrical',
+        vendors: [{ linkedUserId: 'sub-uid-2', email: 'other@test.local', contactId: 'contact-2' }],
+      },
+    });
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.missingItems).toEqual(
+      expect.arrayContaining([
+        'Bid invitation (the awarded vendor is not on this bid invitation — check the invitation before awarding)',
+      ]),
+    );
+    expect(db.store.get('bids/bid-1').status).toBe('received');
   });
 });

@@ -56,6 +56,18 @@ interface AwardResult {
  * compliance check inspected the GC's profile instead of the vendor's
  * and could award a non-compliant sub (or block on the GC's paperwork).
  *
+ * SKY-003 round 5 (Finding 8): the resolution is FAIL-CLOSED on
+ * disagreement. subUserId is the ONE authoritative owner (P0-3): when
+ * it is populated it must resolve to a real user doc AND agree with
+ * every other populated identifier (subId, contact link, submitter).
+ * A bid whose subUserId names a missing user doc does NOT silently
+ * fall back to subId/contact (the old code awarded on whichever profile
+ * happened to resolve — so a bid naming compliant A in subUserId and
+ * non-compliant B in subId/contact could be awarded on A's paperwork
+ * while the money went to B). When subUserId is EMPTY (a legacy bid),
+ * the fallback resolves each populated identifier and requires all
+ * that resolve to agree; a disagreement there fails closed too.
+ *
  *  1. subUserId — the one authoritative owner (P0-3).
  *  2. subId — the legacy owner field the portal form writes.
  *  3. subContactId → contacts/{id}.linkedUserId — paper bids whose
@@ -65,56 +77,110 @@ interface AwardResult {
  *     resolves those; a paper bid's submittedByUid is the GC and must
  *     never be used as the vendor.
  */
-async function resolveSubUserDoc(
+interface AwardVendorResolution {
+  ok: boolean;
+  userSnap?: admin.firestore.DocumentSnapshot;
+  error?: string;
+  missingItems?: string[];
+}
+
+async function resolveAwardVendor(
   db: admin.firestore.Firestore,
   bid: any,
-): Promise<admin.firestore.DocumentSnapshot | null> {
-  // 1. subUserId — the authoritative owner.
-  if (bid.subUserId) {
-    const s = await db.collection('users').doc(bid.subUserId).get();
-    if (s.exists) return s;
+): Promise<AwardVendorResolution> {
+  const str = (v: unknown): string | null =>
+    typeof v === 'string' && v.trim() !== '' ? v.trim() : null;
+  const authoritativeUid = str(bid.subUserId);
+  const subIdUid = str(bid.subId);
+
+  // Contact link: subContactId → contacts/{id}.linkedUserId.
+  let contactUid: string | null = null;
+  const contactId = str(bid.subContactId);
+  if (contactId) {
+    try {
+      const c = await db.collection('contacts').doc(contactId).get();
+      if (c.exists) contactUid = str((c.data() as any)?.linkedUserId);
+    } catch { /* unresolvable link — treated as absent below */ }
   }
-  // 2. subId — the legacy owner field (portal form writes it).
-  if (bid.subId) {
-    const s = await db.collection('users').doc(bid.subId).get();
-    if (s.exists) return s;
-  }
-  // 3. subContactId points at contacts/{id} which has linkedUserId.
-  if (bid.subContactId) {
-    const c = await db.collection('contacts').doc(bid.subContactId).get();
-    if (c.exists) {
-      const linkedUid = (c.data() as any)?.linkedUserId;
-      if (linkedUid) {
-        const s = await db.collection('users').doc(linkedUid).get();
-        if (s.exists) return s;
-      }
-    }
-  }
-  // 4. submittedByUid — only when the submitter is a sub. Never the GC
+
+  // Submitter: only when the submitter is themselves a sub. Never the GC
   // who recorded a paper bid.
-  if (bid.submittedByUid) {
-    const s = await db.collection('users').doc(bid.submittedByUid).get();
-    if (s.exists) {
-      const role = (s.data() as any)?.role;
-      if (role === 'sub' || role === 'subcontractor') return s;
-    }
+  let submitterUid: string | null = null;
+  const submittedBy = str(bid.submittedByUid);
+  if (submittedBy) {
+    try {
+      const s = await db.collection('users').doc(submittedBy).get();
+      if (s.exists) {
+        const role = (s.data() as any)?.role;
+        if (role === 'sub' || role === 'subcontractor') submitterUid = submittedBy;
+      }
+    } catch { /* unresolvable — treated as absent */ }
   }
-  return null;
+
+  // Authoritative owner present: it must resolve, and every other
+  // populated identifier must agree with it.
+  if (authoritativeUid) {
+    const s = await db.collection('users').doc(authoritativeUid).get();
+    if (!s.exists) {
+      return {
+        ok: false,
+        error: 'Bid owner record not found — the subcontractor portal account for this bid cannot be verified. Ask staff to reconcile the bid before awarding.',
+        missingItems: ['Sub portal account (bid owner record not found — reconcile the bid before awarding)'],
+      };
+    }
+    const conflicts: string[] = [];
+    if (subIdUid && subIdUid !== authoritativeUid) conflicts.push('subId');
+    if (contactUid && contactUid !== authoritativeUid) conflicts.push('contact link');
+    if (submitterUid && submitterUid !== authoritativeUid) conflicts.push('submittedByUid');
+    if (conflicts.length > 0) {
+      return {
+        ok: false,
+        error: `Bid ownership is inconsistent — subUserId and ${conflicts.join(', ')} name different subcontractors. Ask staff to reconcile the bid before awarding.`,
+        missingItems: ['Bid ownership conflict (the bid names different subcontractors — reconcile before awarding)'],
+      };
+    }
+    return { ok: true, userSnap: s };
+  }
+
+  // No authoritative owner (legacy bid): resolve each populated
+  // identifier and require all that resolve to agree.
+  const resolved = new Map<string, admin.firestore.DocumentSnapshot>();
+  for (const uid of [subIdUid, contactUid, submitterUid]) {
+    if (!uid || resolved.has(uid)) continue;
+    const s = await db.collection('users').doc(uid).get();
+    if (s.exists) resolved.set(uid, s);
+  }
+  if (resolved.size === 0) return { ok: false };
+  if (resolved.size > 1) {
+    return {
+      ok: false,
+      error: 'Bid ownership is inconsistent — the bid names different subcontractors. Ask staff to reconcile the bid before awarding.',
+      missingItems: ['Bid ownership conflict (the bid names different subcontractors — reconcile before awarding)'],
+    };
+  }
+  return { ok: true, userSnap: [...resolved.values()][0] };
 }
 
 async function checkSubCompliance(
   db: admin.firestore.Firestore,
   bid: any,
+  projectId: string,
+  bidRequestId?: string | null,
 ): Promise<ComplianceCheckResult> {
-  const userSnap = await resolveSubUserDoc(db, bid);
-  if (!userSnap) {
+  // Resolve the vendor. (SKY-003 round 5, Finding 8: the resolver is
+  // fail-closed — a missing authoritative owner or disagreeing ownership
+  // fields block the award with a reconcile message, never a silent
+  // fallback to whichever profile happens to be compliant.)
+  const resolution = await resolveAwardVendor(db, bid);
+  if (!resolution.ok || !resolution.userSnap) {
     return {
       ok: false,
-      missingItems: [
-        'Sub portal account (sub hasn\'t signed up yet — they need a Skyeline portal login)',
+      missingItems: resolution.missingItems ?? [
+        'Sub portal account (no subcontractor account could be resolved for this bid)',
       ],
     };
   }
+  const userSnap = resolution.userSnap;
   const u = userSnap.data() as any;
   // SKY-003 round 4 (P0-4): the resolved doc must actually BE a sub.
   // A bid crafted under the old hole could name a client, designer, or
@@ -130,6 +196,41 @@ async function checkSubCompliance(
         'Sub portal account (the awarded vendor is not registered as a subcontractor)',
       ],
     };
+  }
+
+  // Invitation check (SKY-003 round 5, Finding 8): verify the vendor
+  // against the trusted invitation/vendor record — the bid must belong
+  // to a vendor actually invited on this bid request. Only enforced
+  // when the request exists AND carries a vendors array; a request
+  // without one cannot be checked and is skipped, not failed (existing
+  // seed data predates the array).
+  if (bidRequestId) {
+    try {
+      const reqSnap = await db
+        .collection('projects').doc(projectId)
+        .collection('bidRequests').doc(bidRequestId).get();
+      if (reqSnap.exists) {
+        const vendors = (reqSnap.data() as any)?.vendors;
+        if (Array.isArray(vendors) && vendors.length > 0) {
+          const vendorEmail = typeof u.email === 'string' ? u.email.toLowerCase().trim() : '';
+          const invited = vendors.some((v: any) => {
+            if (!v || typeof v !== 'object') return false;
+            if (v.linkedUserId && v.linkedUserId === userSnap.id) return true;
+            if (v.contactId && v.contactId === bid.subContactId) return true;
+            if (typeof v.email === 'string' && vendorEmail && v.email.toLowerCase().trim() === vendorEmail) return true;
+            return false;
+          });
+          if (!invited) {
+            return {
+              ok: false,
+              missingItems: [
+                'Bid invitation (the awarded vendor is not on this bid invitation — check the invitation before awarding)',
+              ],
+            };
+          }
+        }
+      }
+    } catch { /* unreadable invitation — skipped, not failed */ }
   }
   const missing: string[] = [];
   if (!u.w9Filed) missing.push('W-9 tax form');
@@ -183,7 +284,7 @@ async function executeAward(
   const bid = bidSnap.data() as any;
   if (bid.status === 'awarded') return { ok: false, status: 409, error: 'Bid is already awarded' };
 
-  const check = await checkSubCompliance(db, bid);
+  const check = await checkSubCompliance(db, bid, data.projectId, data.bidRequestId);
   if (!check.ok) {
     const subName = bid.subName || bid.subCompany || 'this subcontractor';
     return {
