@@ -184,13 +184,22 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
       // Finding 4) — fetched once here so resolution AND the authorization
       // check below use the same set. Staff callers don't need them
       // (they submit on a sub's behalf; the row auth is skipped for them).
+      // SKY-003 round 6 (P2a, ChatGPT fifth review): the vendor-row
+      // selection AND the authorization check below use the VERIFIED
+      // email only. The old code passed the raw decoded email: an
+      // unverified account registered with an invited vendor's email
+      // could match that vendor's unlinked row (email is free-form on
+      // registration — anyone can claim someone else's unregistered
+      // address). With the verified email, an unverified caller matches
+      // no row by email and must prove themselves through a trusted
+      // contact association (linkedUserId / linkedVia) instead.
       const callerContactIdList = staffCaller
         ? []
         : await callerContactIds(db, submitterUid, submitterVerifiedEmail);
       const idx = pickVendorIndex(vendors, {
         vendorIndex: body.vendorIndex,
         uid: submitterUid,
-        email: submitterEmail,
+        email: submitterVerifiedEmail,
         contactIds: callerContactIdList,
       });
 
@@ -232,7 +241,11 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
         let authorized = false;
         if (rowLinked !== '') {
           authorized = rowLinked === submitterUid;
-        } else if (rowEmail !== '' && rowEmail === submitterEmail) {
+        } else if (rowEmail !== '' && submitterVerifiedEmail !== '' && rowEmail === submitterVerifiedEmail) {
+          // SKY-003 round 6 (P2a): email authorization requires a
+          // VERIFIED email. An unverified caller whose (unproven) email
+          // matches the row is NOT authorized — they must resolve
+          // through a trusted contact association instead.
           authorized = true;
         } else {
           authorized = callerContactIdList.includes(row.contactId);

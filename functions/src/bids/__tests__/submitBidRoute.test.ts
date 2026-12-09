@@ -47,6 +47,12 @@
  *     link (linkedVia verified_email / invite / staff / staff_approved,
  *     or the contact's email matching the caller's VERIFIED email)
  *     authorizes the contact path.
+ * 11. (SKY-003 round 6, P2a) An UNVERIFIED email match is not vendor
+ *     identity either: a sub whose (unproven) email exactly matches an
+ *     invited vendor row with no linkedUserId gets 403 — the row
+ *     selection and the authorization check both use the VERIFIED email
+ *     only. A verified caller with the same row still succeeds (the
+ *     legitimate email-match path).
  *
  * The direct-Firestore write path is covered separately by the emulator
  * rules test (client/src/components/bidding/__tests__/bidsRules.test.tsx),
@@ -709,5 +715,82 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     expect(stored.subUserId).toBe('sub-uid-9');
     expect(stored.subId).toBe('sub-uid-9');
     expect(stored.subContactId).toBe('contact-9');
+  });
+
+  test('unverified email match does NOT authorize: unverified sub whose email exactly matches an unlinked invited vendor row gets 403 (SKY-003 round 6, P2a)', async () => {
+    // The vendor row has NO linkedUserId; its email is the caller's
+    // (unverified) email exactly. Anyone can register a Firebase account
+    // with someone else's unregistered email, so the match proves
+    // nothing — row selection AND authorization both use the VERIFIED
+    // email only, and this caller has none. 403, nothing written, the
+    // row stays pending.
+getVerifyMock().mockImplementation(async (_token: <redacted>
+      uid: 'sub-uid-unv',
+      email: 'unverified@test.local',
+      email_verified: false,
+    }));
+    const unlinkedRowRequest = {
+      vendors: [
+        {
+          email: 'unverified@test.local',
+          contactId: 'contact-unv',
+          bidStatus: 'pending',
+        },
+      ],
+      invitedByUserId: 'gc-uid-1',
+      trade: 'Electrical',
+      projectName: 'Test Project',
+    };
+    const { db, handler } = setup(unlinkedRowRequest, {
+      ...defaultSeedDocs,
+      'users/sub-uid-unv': { role: 'sub', email: 'unverified@test.local' },
+    });
+    const { req, res } = makeReqRes(
+      submitBody({ ...baseBid, subContactId: 'sub-uid-unv', subUserId: 'sub-uid-unv', subId: 'sub-uid-unv' }),
+      'Bearer <redacted>',
+    );
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(403);
+    expect(db.written.size).toBe(0);
+    expect(db.updated.size).toBe(0);
+    const br = db.store.get('projects/proj-1/bidRequests/br-1');
+    expect(br.vendors[0].bidStatus).toBe('pending');
+  });
+
+  test('verified email match still authorizes an unlinked invited vendor row (SKY-003 round 6, P2a — legitimate path preserved)', async () => {
+    // Same row shape as the unverified test, but the caller HAS verified
+    // the email. The email match is a real invitation check here — the
+    // submission succeeds and the row flips to submitted.
+getVerifyMock().mockImplementation(async (_token: <redacted>
+      uid: 'sub-uid-unv',
+      email: 'unverified@test.local',
+      email_verified: true,
+    }));
+    const unlinkedRowRequest = {
+      vendors: [
+        {
+          email: 'unverified@test.local',
+          contactId: 'contact-unv',
+          bidStatus: 'pending',
+        },
+      ],
+      invitedByUserId: 'gc-uid-1',
+      trade: 'Electrical',
+      projectName: 'Test Project',
+    };
+    const { db, handler } = setup(unlinkedRowRequest, {
+      ...defaultSeedDocs,
+      'users/sub-uid-unv': { role: 'sub', email: 'unverified@test.local' },
+    });
+    const { req, res } = makeReqRes(
+      submitBody({ ...baseBid, subContactId: 'sub-uid-unv', subUserId: 'sub-uid-unv', subId: 'sub-uid-unv' }),
+      'Bearer <redacted>',
+    );
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    const stored = db.written.get('bids/new-bid-id');
+    expect(stored.subUserId).toBe('sub-uid-unv');
+    const br = db.store.get('projects/proj-1/bidRequests/br-1');
+    expect(br.vendors[0].bidStatus).toBe('submitted');
   });
 });
