@@ -125,25 +125,48 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
         contactId: body.bid?.subContactId,
       });
 
-      // AUTHORIZATION for the vendor row (SKY-003 round 2, ChatGPT review):
-      // the caller may only satisfy a vendor row that identifies THEM.
-      // Caller-supplied vendorIndex and subContactId are RESOLUTION hints
-      // only — they never authorize. Without this, sub A could pass
+      // AUTHORIZATION for the vendor row (SKY-003 round 2, tightened
+      // round 3): the caller may only satisfy a vendor row that identifies
+      // THEM. Caller-supplied vendorIndex and subContactId are RESOLUTION
+      // hints only — they never authorize. Without this, sub A could pass
       // vendorIndex of sub B (or B's contactId) and flip B's row to
       // 'submitted' with A's bid attached. Staff may submit on a sub's
       // behalf (the documented paper-trail path). This runs BEFORE any
       // write, so a rejected submission changes neither the bid nor the
       // vendor record.
-      if (idx >= 0 && !(await isStaffUser(db, submitterUid))) {
+      //
+      // Identity precedence (SKY-003 round 3, ChatGPT round-2 review
+      // item A): the row identifies its sub three ways, in this order —
+      // linkedUserId (strongest: the verified Firebase uid from the ID
+      // token), email, then a linked contact doc (the manual-claim case,
+      // where a sub signed up with a different email). If linkedUserId is
+      // present it is AUTHORITATIVE: an email match cannot override it.
+      // A row with linkedUserId "sub-B" and email "sub-A@example.com"
+      // authorizes NEITHER A (email) NOR anyone but B — the conflict is
+      // fail-closed. The old OR match authorized A through the email.
+      // (SKY-003 round 3, item B): the check is NOT skipped when no row
+      // resolved (idx == -1). A non-staff caller with no vendor row is
+      // rejected — the bid must satisfy a real invitation. Staff keep the
+      // paper-trail path with an unresolved row (existing behavior).
+      const staffCaller = await isStaffUser(db, submitterUid);
+      if (!staffCaller) {
+        if (idx < 0) {
+          return res.status(403).json({ error: 'No vendor invitation found for your account' });
+        }
         const row = vendors[idx];
+        const rowLinked = typeof row.linkedUserId === 'string' ? row.linkedUserId : '';
         const rowEmail = typeof row.email === 'string' ? row.email.toLowerCase().trim() : '';
-        const matchesCaller =
-          row.linkedUserId === submitterUid || (rowEmail !== '' && rowEmail === submitterEmail);
-        if (!matchesCaller) {
+        let authorized = false;
+        if (rowLinked !== '') {
+          authorized = rowLinked === submitterUid;
+        } else if (rowEmail !== '' && rowEmail === submitterEmail) {
+          authorized = true;
+        } else {
           const contactIds = await callerContactIds(db, submitterUid);
-          if (!contactIds.includes(row.contactId)) {
-            return res.status(403).json({ error: 'You can only submit a bid for your own vendor invitation' });
-          }
+          authorized = contactIds.includes(row.contactId);
+        }
+        if (!authorized) {
+          return res.status(403).json({ error: 'You can only submit a bid for your own vendor invitation' });
         }
       }
 

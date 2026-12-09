@@ -23,6 +23,12 @@
  *     is written (neither the bid nor the vendor row changes). A sub whose
  *     only link to their row is a linked contact doc (manual-claim case)
  *     can still submit.
+ *  8. (SKY-003 round 3) Identity precedence, fail-closed on conflict: a
+ *     row whose linkedUserId names sub B but whose email is sub A's is
+ *     rejected for A (the old OR match authorized it); a non-staff caller
+ *     with NO resolved vendor row is rejected (the old check skipped
+ *     idx == -1); a row whose linkedUserId names the caller is authorized
+ *     even if its email belongs to someone else (uid wins).
  *
  * The direct-Firestore write path is covered separately by the emulator
  * rules test (client/src/components/bidding/__tests__/bidsRules.test.tsx),
@@ -178,6 +184,47 @@ const seedBidRequestContactOnly = {
   projectName: 'Test Project',
 };
 
+// Round 3 (A): the row's linkedUserId names sub B while its email is sub
+// A's address. The old OR match authorized A through the email; identity
+// precedence says the linked uid is authoritative, so this is a conflict
+// and must be fail-closed.
+const seedBidRequestConflict = {
+  vendors: [
+    {
+      linkedUserId: 'sub-uid-1',
+      email: 'sub@test.local',
+      contactId: 'contact-1',
+      bidStatus: 'pending',
+    },
+    {
+      linkedUserId: 'sub-uid-2',
+      email: 'sub@test.local',
+      contactId: 'contact-2',
+      bidStatus: 'pending',
+    },
+  ],
+  invitedByUserId: 'gc-uid-1',
+  trade: 'Electrical',
+  projectName: 'Test Project',
+};
+
+// Round 3 (uid precedence, positive case): the row's linkedUserId names
+// the caller but its email belongs to someone else. The uid is the
+// verified identity and wins — the submission is legitimate.
+const seedBidRequestUidWins = {
+  vendors: [
+    {
+      linkedUserId: 'sub-uid-1',
+      email: 'other@test.local',
+      contactId: 'contact-1',
+      bidStatus: 'pending',
+    },
+  ],
+  invitedByUserId: 'gc-uid-1',
+  trade: 'Electrical',
+  projectName: 'Test Project',
+};
+
 // Default seed docs: user profiles the route's staff check reads, plus the
 // contact doc the contact-path test needs.
 const defaultSeedDocs: Record<string, any> = {
@@ -315,6 +362,57 @@ describe('POST /api/bids/submit — security sanitizing', () => {
     expect(db.updated.size).toBe(0);
     const br = db.store.get('projects/proj-1/bidRequests/br-1');
     expect(br.vendors[1].bidStatus).toBe('pending');
+  });
+
+  test('conflicting identity: linked uid names B but email is A (403, nothing written)', async () => {
+    // SKY-003 round 3 (A): identity precedence. The row's linkedUserId is
+    // authoritative when present — an email match cannot override it. The
+    // caller is sub-uid-1 (email sub@test.local); the row is linked to
+    // sub-uid-2 with sub-uid-1's email on it. The old OR match authorized
+    // this; the conflict must fail closed.
+    const { db, handler } = setup(seedBidRequestConflict);
+    const { req, res } = makeReqRes(submitBody({ ...baseBid }, { vendorIndex: 1 }), 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(403);
+    expect(db.written.size).toBe(0);
+    expect(db.updated.size).toBe(0);
+    const br = db.store.get('projects/proj-1/bidRequests/br-1');
+    expect(br.vendors[1].bidStatus).toBe('pending');
+  });
+
+  test('no resolved vendor row: non-staff caller is rejected (403, nothing written)', async () => {
+    // SKY-003 round 3 (B): the old check was skipped when idx == -1, so a
+    // non-staff caller could submit a bid with no vendor row resolved
+    // (bid written, no row flipped). Now a non-staff submission with no
+    // resolved row is rejected outright.
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'sub-uid-3',
+      email: 'attacker@test.local',
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(
+      submitBody({ ...baseBid, subContactId: 'contact-unknown' }),
+      'Bearer tok',
+    );
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(403);
+    expect(db.written.size).toBe(0);
+    expect(db.updated.size).toBe(0);
+  });
+
+  test('uid wins over a different email on the row (200)', async () => {
+    // Positive control for identity precedence: the row's linkedUserId is
+    // the caller, even though the row's email belongs to someone else.
+    // The verified uid is the strongest identity — the submission is
+    // legitimate and flips the row.
+    const { db, handler } = setup(seedBidRequestUidWins);
+    const { req, res } = makeReqRes(submitBody({ ...baseBid, subContactId: 'contact-1' }), 'Bearer tok');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.ok).toBe(true);
+    const brUpdate = db.updated.get('projects/proj-1/bidRequests/br-1');
+    expect(brUpdate.vendors[0].bidStatus).toBe('submitted');
   });
 
   test('contact-linked sub can submit when only the contact matches (manual-claim case)', async () => {
