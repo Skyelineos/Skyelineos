@@ -107,8 +107,18 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
         status: 'received',
       };
       // Don't let the caller override the security-relevant fields.
+      // (status, bidRequestId, projectId, submittedByUid, submittedAt are
+      // set above, after the spread, so a client value cannot survive.)
       delete bidPayload.awardedAt;
       delete bidPayload.awardedByUserId;
+      delete bidPayload.complianceVerifiedAt;
+      // SKY-003 (Dec 8, 2026): a submitted bid must never surface in the
+      // client portal until staff award it (D-013). The direct-Firestore
+      // create rule blocks status='awarded' but NOT visibleToClient, so a
+      // direct API caller could submit with visibleToClient: true and put
+      // raw sub pricing in front of the client. Strip it here; only the
+      // award flow may set it (SKY-006b).
+      delete bidPayload.visibleToClient;
 
       // Authoritative pricing recompute. For line-item bids we NEVER trust the
       // client's totalAmount — we recompute it from the persisted line items
