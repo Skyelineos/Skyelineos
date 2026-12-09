@@ -130,14 +130,23 @@ if (indexes !== READ_JSON_FAILED) {
 // --- firebase.json: parses + referenced files exist ---
 const firebaseJson = readJson('firebase.json');
 if (firebaseJson !== READ_JSON_FAILED) {
-  const refs = [
-    firebaseJson.firestore?.rules,
-    firebaseJson.firestore?.indexes,
-    firebaseJson.storage?.rules,
-  ].filter(Boolean);
-  for (const rel of refs) {
-    if (!existsSync(join(ROOT, rel))) {
-      fail(`firebase.json references ${rel}, which does not exist`);
+  // A literal `null` file parses fine but is not a config: guard the
+  // property access so it fails with a clean message instead of a
+  // TypeError crash — the same ambiguity class as the indexes.json fix,
+  // one section down (SKY-003 round-3 follow-up: the indexes case was
+  // fixed, the firebase.json case was not).
+  if (!firebaseJson || typeof firebaseJson !== 'object' || Array.isArray(firebaseJson)) {
+    fail('firebase.json: top-level value must be an object');
+  } else {
+    const refs = [
+      firebaseJson.firestore?.rules,
+      firebaseJson.firestore?.indexes,
+      firebaseJson.storage?.rules,
+    ].filter(Boolean);
+    for (const rel of refs) {
+      if (!existsSync(join(ROOT, rel))) {
+        fail(`firebase.json references ${rel}, which does not exist`);
+      }
     }
   }
 }
