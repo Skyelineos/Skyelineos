@@ -562,8 +562,12 @@ export async function phase5Verification(db) {
 }
 
 // ── Audit records (apply mode only) ───────────────────────────────────────
+// SKY-003 round-7 follow-up (F4, Claude verification): this was
+// module-private and never called by the test driver, so the round-7
+// report's claim that the apply test proves "audit records written"
+// was inaccurate. It is exported so the driver pins it directly.
 
-async function writeAuditRecords(db, ctx, countsBefore, countsAfter) {
+export async function writeAuditRecords(db, ctx, countsBefore, countsAfter) {
   const runRef = db.collection('migrationRuns').doc(ctx.runId);
   await runRef.set({
     runId: ctx.runId,

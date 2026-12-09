@@ -33,6 +33,7 @@ import {
   phase3BidRequestBackfill,
   phase4VendorsBackfill,
   phase5Verification,
+  writeAuditRecords,
   ChunkedWriter,
 } from './migrate-bid-ownership.mjs';
 
@@ -395,6 +396,60 @@ describe('migration script: apply mode', () => {
     // Flags: 5 (c3, b2, b4, b5, r6).
     assert.equal(ctx.flagged.length, 5);
     assert.equal(ctx.changes.length, 5);
+  });
+
+  test('writeAuditRecords writes the run doc + one flagged doc per flagged item (SKY-003 round-7 follow-up, F4)', async () => {
+    // The round-7 report claimed the apply test above proves audit
+    // records are written — it did not: writeAuditRecords is only
+    // called by main(), never by the test driver. This test calls it
+    // directly and pins the audit trail (the core of P5's "auditable
+    // approval" requirement). Removing the call in main() — or
+    // breaking the doc shape — must fail here.
+    const ctx = makeCtx(db, auth, true);
+    ctx.startedAt = '2026-12-09T00:00:00.000Z';
+    const { before, after } = await runAllPhases(db, auth, ctx);
+    await writeAuditRecords(db, ctx, before, after);
+    const runDoc = db.store.get('migrationRuns/run-test');
+    assert.ok(runDoc, 'run doc exists');
+    assert.equal(runDoc.runId, 'run-test');
+    assert.equal(runDoc.mode, 'apply');
+    assert.equal(runDoc.startedAt, '2026-12-09T00:00:00.000Z');
+    assert.equal(runDoc.plannedChanges, 5);
+    assert.equal(runDoc.appliedChanges, 5);
+    assert.equal(runDoc.flagged, 5);
+    assert.equal(runDoc.changes.length, 5);
+    assert.equal(runDoc.flaggedItems.length, 5);
+    assert.equal(runDoc.queueEntries.length, 1);
+    // A change carries old/new values + proof basis.
+    const linkChange = runDoc.changes.find((c) => c.docPath === 'contacts/c1');
+    assert.ok(linkChange, 'c1 link change recorded');
+    assert.equal(linkChange.oldValue, null);
+    assert.equal(linkChange.newValue, 'verified_email');
+    assert.match(linkChange.proof, /verified-email/);
+    // One flagged subcollection doc per flagged item, keyed
+    // `{kind}__{id}` with unsafe characters replaced.
+    const flaggedIds = [
+      'link__c3',
+      'bid-owner__b2',
+      'bid-request__b4',
+      'bid-request__b5',
+      'vendors__projects_p1_bidRequests_r6',
+    ];
+    for (const safeId of flaggedIds) {
+      const doc = db.store.get(`migrationRuns/run-test/flagged/${safeId}`);
+      assert.ok(doc, `flagged doc ${safeId} exists`);
+      assert.equal(doc.runId, 'run-test');
+      assert.match(doc.detail, /\S/);
+    }
+    const flaggedDoc = db.store.get('migrationRuns/run-test/flagged/link__c3');
+    assert.equal(flaggedDoc.kind, 'link');
+    assert.equal(flaggedDoc.id, 'c3');
+    // Dry run must NOT write audit records (runAllPhases never calls
+    // writeAuditRecords on its own).
+    const dryDb = new FakeFirestore(seedStore());
+    const dryCtx = makeCtx(dryDb, auth, false);
+    await runAllPhases(dryDb, auth, dryCtx);
+    assert.equal(dryDb.store.get('migrationRuns/run-test'), undefined);
   });
 
   test('second apply is a no-op for already-fixed docs', async () => {
