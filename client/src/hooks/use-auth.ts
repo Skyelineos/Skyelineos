@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { useAuth as useAuthContext } from '@/auth/AuthContext';
 
 // Legacy User interface for backward compatibility.
@@ -29,12 +30,30 @@ interface AuthContextType {
   hasRole: (role: string | string[]) => boolean;
 }
 
+// Direct login is not supported — Firebase handles authentication.
+// Components should use the SignIn page. Module scope so the reference is stable.
+const legacyLogin = async (_email: string, _password: string): Promise<boolean> => {
+  console.warn('Direct login through useAuth is not supported. Use the SignIn page or Firebase auth directly.');
+  return false;
+};
+
 /**
- * Legacy useAuth hook that maps the new unified auth system 
+ * Legacy useAuth hook that maps the new unified auth system
  * to the old interface for backward compatibility with existing components.
- * 
+ *
  * This hook consumes the real AuthContext and provides a consistent interface
  * that existing components expect while using the unified auth system under the hood.
+ *
+ * SKY-004 (Dec 8, 2026) — LISTENER-LOOP FIX: `legacyUser` and the returned
+ * object used to be rebuilt on EVERY render (fresh object literals). Any
+ * component with a `useEffect(..., [user])` subscription (GCTodayFeed,
+ * NotificationCenter, RemindersCard, SignoffQueueCard, ...) therefore
+ * unsubscribed + resubscribed its Firestore listener on every render — and
+ * because each snapshot callback calls setState, the re-render → resubscribe
+ * cycle was self-sustaining at ~1/sec, re-reading the full result set from
+ * the server each time (~70k reads/min Dec 4–7, 142M reads total). Both the
+ * user object and the returned object are now memoized so their identity
+ * only changes when the underlying AuthContext user actually changes.
  */
 export function useAuth(): AuthContextType {
   const auth = useAuthContext();
@@ -55,7 +74,12 @@ export function useAuth(): AuthContextType {
   // `number`-typed field because we widen at the call sites with
   // `.toString()`. The `BackendUser.id: number` type itself stays wrong on
   // paper — tighten it in a follow-up sweep (T0 cleanup).
-  const legacyUser: User | null = auth.user ? {
+  //
+  // SKY-004: memoized on auth.user (AuthContext state — stable identity
+  // unless setUser runs on an auth change). Previously this object literal
+  // was rebuilt on every render, which made every `[user]`-dep effect
+  // resubscribe its Firestore listener on every render.
+  const legacyUser: User | null = useMemo(() => auth.user ? {
     id: (auth.user.firebaseUid || auth.user.id) as any,
     email: auth.user.email,
     role: auth.user.role,
@@ -66,24 +90,20 @@ export function useAuth(): AuthContextType {
     // Expose firebaseUid so messaging + any caller that needs the real Firebase
     // Auth UID (not the legacy numeric id) can access it without importing AuthContext.
     firebaseUid: auth.user.firebaseUid,
-  } : null;
+  } : null, [auth.user]);
 
-  // Note: login method not directly implemented as Firebase handles authentication
-  // Components should use the SignIn page or Firebase auth directly for login
-  const login = async (email: string, password: string): Promise<boolean> => {
-    console.warn('Direct login through useAuth is not supported. Use the SignIn page or Firebase auth directly.');
-    return false;
-  };
-
-  return {
+  // SKY-004: memoize the returned object too — every field in it is either
+  // the memoized user or a stable AuthContext callback, so consumers that
+  // destructure it get stable references.
+  return useMemo(() => ({
     user: legacyUser,
-    login,
+    login: legacyLogin,
     logout: auth.logout,
     isAuthenticated: auth.isAuthenticated,
     isLoading: auth.loading || auth.authLoading,
     hasPermission: auth.hasPermission,
     hasRole: auth.hasRole,
-  };
+  }), [legacyUser, auth.logout, auth.isAuthenticated, auth.loading, auth.authLoading, auth.hasPermission, auth.hasRole]);
 }
 
 /**

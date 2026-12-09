@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { collection, query, where, onSnapshot, orderBy } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 const hasFirebaseConfig = true;
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import type { FirebaseFinancial } from '../../../shared/schema';
 
 interface FinancialDataReturn {
@@ -22,7 +22,14 @@ export function useFinancialData(projectId: number): FinancialDataReturn {
   const queryClient = useQueryClient();
   const unsubscribeRef = useRef<(() => void) | null>(null);
   
-  const queryKey = ['financials', projectId];
+  // SKY-004: queryKey MUST be memoized. It used to be a fresh array literal
+  // on every render, and the listener effect below depends on it — so the
+  // effect unsubscribed + resubscribed on every render, and the snapshot
+  // callback's setQueryData re-rendered the component, making the cycle
+  // self-sustaining (same mechanism as the Dec 4–7 loop: ~70k reads/min).
+  // This hook is currently only called from unmounted components, but the
+  // bug would go live the moment anyone renders one of them.
+  const queryKey = useMemo(() => ['financials', projectId] as const, [projectId]);
 
   // Initialize query with empty data
   const queryResult = useQuery<any>({
