@@ -271,6 +271,15 @@ const defaultSeedDocs: Record<string, any> = {
   'users/client-uid-1': { role: 'client', email: 'client@test.local' },
   'users/designer-uid-1': { role: 'designer', email: 'designer@test.local' },
   'contacts/contact-9': { linkedUserId: 'sub-uid-9', email: 'nine@test.local' },
+  // SKY-003 round-6 follow-up (Claude P2a gap): the backing contact
+  // doc for the default rows. A vendor row's linkedUserId is copied
+  // from its contact doc at invite time (SendBidPackageModal), and
+  // the submit route's uid arm only trusts the link when the contact
+  // is one of the caller's TRUSTED associations — so the seeds must
+  // carry the backing link with trusted provenance, or the uid arm
+  // cannot resolve the row at all. contact-1 is sub-uid-1's contact,
+  // proven by verified email.
+  'contacts/contact-1': { linkedUserId: 'sub-uid-1', linkedVia: 'verified_email', email: 'sub@test.local' },
   // SKY-003 round 5 (Finding 3): the CLAIMED contact. Sub A (sub-uid-3)
   // stamped linkedUserId on sub B's contact — no linkedVia (no trusted
   // provenance) and the contact's email (other@test.local) is not A's
@@ -495,7 +504,11 @@ describe('POST /api/bids/submit — security sanitizing', () => {
     // Positive control for identity precedence: the row's linkedUserId is
     // the caller, even though the row's email belongs to someone else.
     // The verified uid is the strongest identity — the submission is
-    // legitimate and flips the row.
+    // legitimate and flips the row. SKY-003 round-6 follow-up (Claude
+    // P2a gap): the uid arm requires the link to be backed by trusted
+    // provenance — contacts/contact-1 carries linkedVia 'verified_email'
+    // for sub-uid-1, so the uid arm resolves it. A bare stamp with no
+    // linkedVia would NOT resolve (see the legacy-link test below).
     const { db, handler } = setup(seedBidRequestUidWins);
     const { req, res } = makeReqRes(submitBody({ ...baseBid, subContactId: 'contact-1' }), 'Bearer tok');
     await handler(req, res);
@@ -792,6 +805,89 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     expect(stored.subUserId).toBe('sub-uid-unv');
     // The fake db captures batch.update in `updated`, not in `store` —
     // the row flip is visible there, not on the seed doc.
+    const brUpdate = db.updated.get('projects/proj-1/bidRequests/br-1');
+    expect(brUpdate.vendors[0].bidStatus).toBe('submitted');
+  });
+
+  test('legacy unproven link does NOT authorize the uid arm: sub A stamped on sub B contact cannot submit against B invitation (SKY-003 round-6 follow-up, Claude P2a gap)', async () => {
+    // The GC invited B's contact, so the row carries linkedUserId: A
+    // (copied from contacts/contact-claimed at invite time,
+    // SendBidPackageModal) — but the link has NO linkedVia: a legacy
+    // manual-claim stamp from before round 5 closed claiming. The uid
+    // arm requires the row's contactId to be one of the caller's
+    // TRUSTED contact associations; contact-claimed is not (no
+    // linkedVia, and its email other@test.local is not A's verified
+    // attacker@test.local). The uid arm resolves no row, the email arm
+    // cannot match, and the contact arm has nothing trusted — 403,
+    // nothing written, B's row stays pending.
+getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'sub-uid-3',
+      email: 'attacker@test.local',
+      email_verified: true,
+    }));
+    const legacyRowRequest = {
+      vendors: [
+        {
+          linkedUserId: 'sub-uid-3',
+          email: 'other@test.local',
+          contactId: 'contact-claimed',
+          bidStatus: 'pending',
+        },
+      ],
+      invitedByUserId: 'gc-uid-1',
+      trade: 'Electrical',
+      projectName: 'Test Project',
+    };
+    const { db, handler } = setup(legacyRowRequest);
+    const { req, res } = makeReqRes(
+      submitBody({ ...baseBid, subContactId: 'sub-uid-3', subUserId: 'sub-uid-3', subId: 'sub-uid-3', subEmail: 'attacker@test.local' }),
+      'Bearer x',
+    );
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(403);
+    expect(db.written.size).toBe(0);
+    expect(db.updated.size).toBe(0);
+    const br = db.store.get('projects/proj-1/bidRequests/br-1');
+    expect(br.vendors[0].bidStatus).toBe('pending');
+  });
+
+  test('proven link DOES authorize the uid arm: same legacy row with linkedVia verified_email succeeds (SKY-003 round-6 follow-up, Claude P2a gap — legitimate path preserved)', async () => {
+    // Same row shape as the legacy-link test, but the contact link
+    // carries trusted provenance (linkedVia: 'verified_email'). The
+    // row's contactId is then one of the caller's trusted
+    // associations, so the uid arm resolves and authorizes it — 200,
+    // the bid canonicalizes to the caller, and the row flips.
+getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'sub-uid-3',
+      email: 'attacker@test.local',
+      email_verified: true,
+    }));
+    const legacyRowRequest = {
+      vendors: [
+        {
+          linkedUserId: 'sub-uid-3',
+          email: 'other@test.local',
+          contactId: 'contact-claimed',
+          bidStatus: 'pending',
+        },
+      ],
+      invitedByUserId: 'gc-uid-1',
+      trade: 'Electrical',
+      projectName: 'Test Project',
+    };
+    const { db, handler } = setup(legacyRowRequest, {
+      ...defaultSeedDocs,
+      'contacts/contact-claimed': { linkedUserId: 'sub-uid-3', email: 'other@test.local', linkedVia: 'verified_email' },
+    });
+    const { req, res } = makeReqRes(
+      submitBody({ ...baseBid, subContactId: 'sub-uid-3', subUserId: 'sub-uid-3', subId: 'sub-uid-3', subEmail: 'attacker@test.local' }),
+      'Bearer x',
+    );
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    const stored = db.written.get('bids/new-bid-id');
+    expect(stored.subUserId).toBe('sub-uid-3');
+    expect(stored.subContactId).toBe('contact-claimed');
     const brUpdate = db.updated.get('projects/proj-1/bidRequests/br-1');
     expect(brUpdate.vendors[0].bidStatus).toBe('submitted');
   });

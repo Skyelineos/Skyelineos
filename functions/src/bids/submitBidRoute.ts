@@ -50,8 +50,30 @@ function pickVendorIndex(
   if (typeof hint.vendorIndex === 'number' && vendors[hint.vendorIndex]) {
     return hint.vendorIndex;
   }
+  // SKY-003 round-6 follow-up (Claude P2a gap): the uid arm matches
+  // ONLY when the row's contactId is one of the caller's TRUSTED
+  // contact associations (hint.contactIds = callerContactIdList:
+  // links with trusted linkedVia, or a verified-email match — see
+  // callerContactIds). A row's linkedUserId is copied from
+  // contacts/{id}.linkedUserId at invite time (SendBidPackageModal),
+  // so a LEGACY link — sub A stamped on sub B's contact before round 5
+  // closed manual claiming, with no linkedVia — propagates onto every
+  // new bid request for B's contact. A bare linkedUserId stamp is NOT
+  // proof of vendor identity: without a trusted backing link the uid
+  // arm must not match. A row with no contactId fails closed. Staff
+  // callers carry an empty trusted list (they resolve by vendorIndex —
+  // the documented paper-trail path — or their own verified email);
+  // the uid arm never matches for them, which is fine.
   if (hint.uid) {
-    const i = vendors.findIndex(v => v && v.linkedUserId === hint.uid);
+    const i = vendors.findIndex(
+      (v) =>
+        v
+        && v.linkedUserId === hint.uid
+        && typeof v.contactId === 'string'
+        && v.contactId !== ''
+        && hint.contactIds !== undefined
+        && hint.contactIds.includes(v.contactId),
+    );
     if (i >= 0) return i;
   }
   if (hint.email) {
@@ -240,7 +262,20 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
         const rowEmail = typeof row.email === 'string' ? row.email.toLowerCase().trim() : '';
         let authorized = false;
         if (rowLinked !== '') {
-          authorized = rowLinked === submitterUid;
+          // SKY-003 round-6 follow-up (Claude P2a gap): the linkedUserId
+          // arm authorizes ONLY when the row's contactId is one of the
+          // caller's trusted contact associations (callerContactIdList —
+          // see pickVendorIndex). A legacy link with no linkedVia never
+          // lands in that list, so it authorizes nothing here; a row
+          // with no contactId fails closed. There is no fall-through to
+          // the email/contact arms when a linkedUserId is present — the
+          // uid is authoritative when present, and an unproven uid is a
+          // conflict, not a weaker claim (round 3, item A).
+          const rowContactId = typeof row.contactId === 'string' ? row.contactId : '';
+          authorized =
+            rowLinked === submitterUid
+            && rowContactId !== ''
+            && callerContactIdList.includes(rowContactId);
         } else if (rowEmail !== '' && submitterVerifiedEmail !== '' && rowEmail === submitterVerifiedEmail) {
           // SKY-003 round 6 (P2a): email authorization requires a
           // VERIFIED email. An unverified caller whose (unproven) email
