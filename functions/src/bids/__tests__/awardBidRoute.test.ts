@@ -42,8 +42,9 @@
  * The direct-Firestore award restriction (round 3) is covered by the
  * emulator rules test (client/src/components/bidding/__tests__/
  * bidsRules.test.tsx). The PM approve/deny endpoints share executeAward,
- * so the vendor-resolution fix flows through them; they have no
- * dedicated tests here yet — SKY-006 follow-up.
+ * so the vendor-resolution fix flows through them; they have dedicated
+ * tests in the describe below (SKY-003 round-7 follow-up, F3 — ChatGPT's
+ * sixth review asked for these as CI proof).
  */
 import { describe, test, expect, jest, beforeEach } from '@jest/globals';
 import { registerAwardBidRoute } from '../awardBidRoute';
@@ -521,7 +522,14 @@ function setup(seedDocs: Record<string, any> = defaultSeedDocs, throwPaths: stri
   const db = makeDb(seedDocs, throwPaths);
   const app = makeApp();
   registerAwardBidRoute(app as any, db as any);
-  return { db, handler: app.routes.get('/api/bids/award') as Handler };
+  return {
+    db,
+    handler: app.routes.get('/api/bids/award') as Handler,
+    // SKY-003 round-7 follow-up (F3): the PM approve/deny endpoints
+    // are registered by the same module — return their handlers too.
+    approveHandler: app.routes.get('/api/pending-sub-assignments/:id/approve') as Handler,
+    denyHandler: app.routes.get('/api/pending-sub-assignments/:id/deny') as Handler,
+  };
 }
 
 function awardBody(bidId: string) {
@@ -1124,5 +1132,150 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     expect(out.statusCode).toBe(400);
     expect(out.payload.error).toMatch(/amount/i);
     expect(db.store.get('bids/bid-1').status).toBe('received');
+  });
+});
+
+describe('POST /api/pending-sub-assignments/:id/approve and /deny (SKY-003 round-7 follow-up, F3)', () => {
+  // ChatGPT's sixth review explicitly asked for dedicated tests of the
+  // PM approve/deny HTTP plumbing: auth, role gating, 404/409 handling,
+  // status transitions, and approve surfacing a compliance failure while
+  // leaving the request pending (so it can be retried once the sub is
+  // compliant). The award itself runs through executeAward, so the
+  // vendor-resolution/compliance pins above apply here too.
+  const pendingSeeds: Record<string, any> = {
+    'pendingSubAssignments/req-1': {
+      bidId: 'bid-1', projectId: 'proj-1', bidRequestId: 'br-1',
+      status: 'pending', requestedByUid: 'pm-uid-1',
+    },
+    'pendingSubAssignments/req-bad': {
+      bidId: 'bid-paper-bad', projectId: 'proj-1', bidRequestId: 'br-1',
+      status: 'pending', requestedByUid: 'pm-uid-1',
+    },
+    'pendingSubAssignments/req-resolved': {
+      bidId: 'bid-1', projectId: 'proj-1', bidRequestId: 'br-1',
+      status: 'approved', requestedByUid: 'pm-uid-1', resolvedByUid: 'gc-uid-1',
+    },
+  };
+
+  function seedWithPending(): Record<string, any> {
+    return { ...defaultSeedDocs, ...pendingSeeds };
+  }
+
+  test('GC approves a pending request and the award executes', async () => {
+    const { db, approveHandler } = setup(seedWithPending());
+    const { req, res } = makeReqRes({}, 'Bearer x');
+    req.params = { id: 'req-1' };
+    await approveHandler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.ok).toBe(true);
+    expect(out.payload.awardedSubUid).toBe('sub-uid-1');
+    const queued = db.store.get('pendingSubAssignments/req-1');
+    expect(queued.status).toBe('approved');
+    expect(queued.resolvedByUid).toBe('gc-uid-1');
+    expect(queued.awardedSubUid).toBe('sub-uid-1');
+    expect(db.store.get('bids/bid-1').status).toBe('awarded');
+    expect(db.store.get('projects/proj-1/bidRequests/br-1').status).toBe('awarded');
+  });
+
+  test('approve with a non-compliant sub surfaces the failure and leaves the request pending', async () => {
+    // bid-paper-bad's vendor (sub-uid-2) is missing W-9 and agreement.
+    // The approve must 400 with their gaps and NOT resolve the request,
+    // so it can be retried once the sub is compliant.
+    const { db, approveHandler } = setup(seedWithPending());
+    const { req, res } = makeReqRes({}, 'Bearer x');
+    req.params = { id: 'req-bad' };
+    await approveHandler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.missingItems).toEqual(
+      expect.arrayContaining(['W-9 tax form', 'Signed Subcontractor Agreement']),
+    );
+    expect(db.store.get('pendingSubAssignments/req-bad').status).toBe('pending');
+    expect(db.store.get('bids/bid-paper-bad').status).toBe('pending_review');
+  });
+
+  test('PM cannot approve their own queued request (403)', async () => {
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'pm-uid-1',
+      email: 'pm@test.local',
+    }));
+    const { db, approveHandler } = setup(seedWithPending());
+    const { req, res } = makeReqRes({}, 'Bearer x');
+    req.params = { id: 'req-1' };
+    await approveHandler(req, res);
+    expect(res._get().statusCode).toBe(403);
+    expect(db.store.get('pendingSubAssignments/req-1').status).toBe('pending');
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+  });
+
+  test('GC denies a pending request and records the reason', async () => {
+    const { db, denyHandler } = setup(seedWithPending());
+    const { req, res } = makeReqRes({ reason: 'too expensive' }, 'Bearer x');
+    req.params = { id: 'req-1' };
+    await denyHandler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.ok).toBe(true);
+    const queued = db.store.get('pendingSubAssignments/req-1');
+    expect(queued.status).toBe('denied');
+    expect(queued.resolvedByUid).toBe('gc-uid-1');
+    expect(queued.denyReason).toBe('too expensive');
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+  });
+
+  test('sub cannot deny (403)', async () => {
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'sub-uid-1',
+      email: 'sub@test.local',
+    }));
+    const { db, denyHandler } = setup(seedWithPending());
+    const { req, res } = makeReqRes({ reason: 'no' }, 'Bearer x');
+    req.params = { id: 'req-1' };
+    await denyHandler(req, res);
+    expect(res._get().statusCode).toBe(403);
+    expect(db.store.get('pendingSubAssignments/req-1').status).toBe('pending');
+  });
+
+  test('approve/deny of an already-resolved request -> 409', async () => {
+    const { approveHandler } = setup(seedWithPending());
+    const { req: reqA, res: resA } = makeReqRes({}, 'Bearer x');
+    reqA.params = { id: 'req-resolved' };
+    await approveHandler(reqA, resA);
+    expect(resA._get().statusCode).toBe(409);
+
+    const { denyHandler } = setup(seedWithPending());
+    const { req: reqD, res: resD } = makeReqRes({ reason: 'late' }, 'Bearer x');
+    reqD.params = { id: 'req-resolved' };
+    await denyHandler(reqD, resD);
+    expect(resD._get().statusCode).toBe(409);
+  });
+
+  test('approve/deny of a missing request -> 404', async () => {
+    const { approveHandler } = setup(seedWithPending());
+    const { req: reqA, res: resA } = makeReqRes({}, 'Bearer x');
+    reqA.params = { id: 'req-missing' };
+    await approveHandler(reqA, resA);
+    expect(resA._get().statusCode).toBe(404);
+
+    const { denyHandler } = setup(seedWithPending());
+    const { req: reqD, res: resD } = makeReqRes({}, 'Bearer x');
+    reqD.params = { id: 'req-missing' };
+    await denyHandler(reqD, resD);
+    expect(resD._get().statusCode).toBe(404);
+  });
+
+  test('approve/deny without auth -> 401', async () => {
+    const { approveHandler } = setup(seedWithPending());
+    const { req: reqA, res: resA } = makeReqRes({});
+    reqA.params = { id: 'req-1' };
+    await approveHandler(reqA, resA);
+    expect(resA._get().statusCode).toBe(401);
+
+    const { denyHandler } = setup(seedWithPending());
+    const { req: reqD, res: resD } = makeReqRes({});
+    reqD.params = { id: 'req-1' };
+    await denyHandler(reqD, resD);
+    expect(resD._get().statusCode).toBe(401);
   });
 });
