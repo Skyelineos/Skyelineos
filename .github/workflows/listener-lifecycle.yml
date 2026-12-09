@@ -101,3 +101,11 @@ jobs:
 
       - name: Bid rules test (Firestore + Auth emulators)
         run: npm run test:bids-rules
+
+      - name: Session cutoff test (Firestore + Auth emulators)
+        # SKY-003 round-5 follow-up: the test:session-cutoff script
+        # existed but no workflow step ran it, so the only proof the
+        # Finding 5 cutoff clauses work never executed in CI. The script
+        # boots its own emulators (firebase emulators:exec), like the
+        # suites above.
+        run: npm run test:session-cutoff
