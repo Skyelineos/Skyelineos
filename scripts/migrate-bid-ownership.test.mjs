@@ -485,3 +485,62 @@ describe('migration script: apply mode', () => {
     assert.equal(db.store.get('contacts/c1').migrationRunId, 'run-test');
   });
 });
+
+describe('migration script: phase 4 does not bake unproven links into vendors[] (SKY-003 round-7 follow-up, F5)', () => {
+  // The award's invitation check trusts a vendor row's linkedUserId
+  // outright, so phase 4 must only copy a contact's linkedUserId when
+  // the link is trusted (trusted linkedVia, or the linked user's
+  // verified Auth email matching the contact email — the same two
+  // bases phase 1 uses). An unproven legacy link contributes
+  // contactId/email only. Each bid below deliberately carries NO
+  // subUserId, so the contact link is the ONLY possible source of the
+  // row's linkedUserId — the test would pass vacuously if the bid's
+  // subUserId were the source instead.
+  function f5Seed() {
+    return {
+      'users/u1': { role: 'sub', email: 'sub1@test.local' },
+      'users/u3': { role: 'sub', email: 'sub3@test.local' },
+      // c3: unproven link (u3 unverified, no invite) — must NOT be copied.
+      'contacts/c3': { linkedUserId: 'u3', email: 'sub3@test.local' },
+      // c5: trusted linkedVia — copied.
+      'contacts/c5': { linkedUserId: 'u1', linkedVia: 'verified_email', email: 'sub1@test.local' },
+      // c6: no linkedVia, but u1's Auth email is verified and matches
+      // the contact email — copied via the verified-email arm.
+      'contacts/c6': { linkedUserId: 'u1', email: 'sub1@test.local' },
+      'bids/b7': { subContactId: 'c3', submittedByUid: 'u3', status: 'received', totalAmount: 7000, trade: 'Roofing', projectId: 'p1', bidRequestId: 'r7' },
+      'bids/b8': { subContactId: 'c5', submittedByUid: 'u1', status: 'received', totalAmount: 8000, trade: 'Electrical', projectId: 'p1', bidRequestId: 'r8' },
+      'bids/b9': { subContactId: 'c6', submittedByUid: 'u1', status: 'received', totalAmount: 9000, trade: 'Electrical', projectId: 'p1', bidRequestId: 'r9' },
+      'projects/p1/bidRequests/r7': { trade: 'Roofing', invitedSubIds: ['c3'] },
+      'projects/p1/bidRequests/r8': { trade: 'Electrical', invitedSubIds: ['c5'] },
+      'projects/p1/bidRequests/r9': { trade: 'Electrical', invitedSubIds: ['c6'] },
+    };
+  }
+
+  test('unproven link is not copied; trusted link and verified-email link are', async () => {
+    const db = new FakeFirestore(f5Seed());
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    // r7 (unproven c3): exactly one merged entry, keyed by
+    // contactId/email — NO linkedUserId. Both the bid path (a) and
+    // the invitedSubIds path (b) consult the same unproven contact.
+    const r7vendors = db.store.get('projects/p1/bidRequests/r7').vendors;
+    assert.equal(r7vendors.length, 1);
+    assert.equal(r7vendors[0].contactId, 'c3');
+    assert.equal(r7vendors[0].email, 'sub3@test.local');
+    assert.equal(r7vendors[0].linkedUserId, undefined);
+    assert.equal(r7vendors[0].bidStatus, 'pending');
+    // r8 (trusted linkedVia): the uid IS copied.
+    const r8vendors = db.store.get('projects/p1/bidRequests/r8').vendors;
+    assert.equal(r8vendors.length, 1);
+    assert.equal(r8vendors[0].contactId, 'c5');
+    assert.equal(r8vendors[0].linkedUserId, 'u1');
+    // r9 (verified-email arm): the uid IS copied even though the
+    // contact carries no linkedVia yet — phase 4 reads pre-phase-1
+    // docs, so the stamp is not there to consult.
+    const r9vendors = db.store.get('projects/p1/bidRequests/r9').vendors;
+    assert.equal(r9vendors.length, 1);
+    assert.equal(r9vendors[0].contactId, 'c6');
+    assert.equal(r9vendors[0].linkedUserId, 'u1');
+  });
+});

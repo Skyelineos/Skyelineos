@@ -451,6 +451,37 @@ function createdAtString(v) {
 // backfilled array is sufficient for awardability. A request with no
 // bids and no resolvable invitees cannot be rebuilt — flagged.
 
+// SKY-003 round-7 follow-up (F5, Claude verification): a contact's
+// linkedUserId stamp is proof of vendor identity ONLY when its
+// provenance is trusted — the same two bases phase 1 uses to stamp
+// linkedVia: a trusted linkedVia value, or the linked user's Auth
+// record having a VERIFIED email that equals the contact's email. An
+// unproven legacy link (sub A stamped on sub B's contact, no linkedVia)
+// must never be baked into a rebuilt vendors[] row: the award's
+// invitation check trusts a row's linkedUserId outright, so an unproven
+// stamp would authorize that vendor on the request — the same
+// legacy-link inheritance bdc11b2 fixed on the submit path,
+// re-entering through migration. An unproven link contributes
+// contactId/email only; the vendor is keyed by those and can be
+// re-proven later (phase 1 stamps linkedVia; a second run rebuilds
+// with the uid).
+async function contactLinkTrusted(auth, contact) {
+  const linkedUserId = str(contact.linkedUserId);
+  if (!linkedUserId) return false;
+  if (TRUSTED_LINKED_VIA.has(str(contact.linkedVia) || '')) return true;
+  try {
+    const authUser = await auth.getUser(linkedUserId);
+    return (
+      authUser?.emailVerified === true &&
+      typeof authUser.email === 'string' &&
+      typeof contact.email === 'string' &&
+      authUser.email.toLowerCase().trim() === contact.email.toLowerCase().trim()
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function phase4VendorsBackfill(db, ctx) {
   const requests = await db.collectionGroup('bidRequests').get();
   const bids = await db.collection('bids').get();
@@ -471,20 +502,37 @@ export async function phase4VendorsBackfill(db, ctx) {
     // the same vendor ({linkedUserId, email}) must merge into ONE
     // vendor entry. Merge fills in fields the existing row lacks; it
     // never overwrites a field already present.
+    // SKY-003 round-7 follow-up (F5): the merge matches on ANY shared
+    // identifier (uid, contact id, or email), not just the single map
+    // key. After the F5 gate below, a contact-derived row for an
+    // unproven link keys by contactId while the bid-derived row for the
+    // same vendor keys by linkedUserId (from the bid's subUserId) — a
+    // single-key map would split one vendor into two rows. (Email is
+    // already an identity in this domain — the submit route matches
+    // vendor rows by email — so sharing an email means the same
+    // vendor for dedupe purposes.)
     const addVendor = (row) => {
+      const idsOf = (r) => new Set([
+        str(r.linkedUserId),
+        str(r.contactId),
+        typeof r.email === 'string' ? r.email.toLowerCase().trim() : '',
+      ].filter(Boolean));
+      const ids = idsOf(row);
+      if (ids.size === 0) return;
+      for (const existing of vendors.values()) {
+        const existingIds = idsOf(existing);
+        if ([...ids].some((id) => existingIds.has(id))) {
+          for (const [k, v] of Object.entries(row)) {
+            if (existing[k] === undefined || existing[k] === null || existing[k] === '') existing[k] = v;
+          }
+          return;
+        }
+      }
       const key =
         str(row.linkedUserId) ||
         str(row.contactId) ||
         (typeof row.email === 'string' ? row.email.toLowerCase().trim() : '');
-      if (!key) return;
-      if (!vendors.has(key)) {
-        vendors.set(key, { ...row, bidStatus: 'pending' });
-      } else {
-        const existing = vendors.get(key);
-        for (const [k, v] of Object.entries(row)) {
-          if (existing[k] === undefined || existing[k] === null || existing[k] === '') existing[k] = v;
-        }
-      }
+      vendors.set(key, { ...row, bidStatus: 'pending' });
     };
     // (a) Bids submitted against this request.
     for (const { data: b } of bidsByRequest.get(r.id) || []) {
@@ -494,7 +542,11 @@ export async function phase4VendorsBackfill(db, ctx) {
           const c = await db.collection('contacts').doc(b.subContactId).get();
           if (c.exists) {
             row.contactId = b.subContactId;
-            if (str(c.data()?.linkedUserId)) row.linkedUserId = c.data().linkedUserId;
+            // F5: copy the contact's linkedUserId ONLY when the link is
+            // trusted (trusted linkedVia, or the linked user's verified
+            // Auth email matches the contact email). An unproven legacy
+            // link contributes contactId/email only.
+            if (await contactLinkTrusted(ctx.auth, c.data())) row.linkedUserId = c.data().linkedUserId;
             if (typeof c.data()?.email === 'string') row.email = c.data().email;
           } else {
             // subContactId may be a user uid (portal fallback shape).
@@ -527,7 +579,9 @@ export async function phase4VendorsBackfill(db, ctx) {
         const c = await db.collection('contacts').doc(e).get();
         if (c.exists) {
           const row = { contactId: e };
-          if (str(c.data()?.linkedUserId)) row.linkedUserId = c.data().linkedUserId;
+          // F5: same gate as step (a) — an unproven legacy link
+          // contributes contactId/email only, never linkedUserId.
+          if (await contactLinkTrusted(ctx.auth, c.data())) row.linkedUserId = c.data().linkedUserId;
           if (typeof c.data()?.email === 'string') row.email = c.data().email;
           addVendor(row);
           continue;
