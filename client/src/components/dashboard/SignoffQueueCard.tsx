@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useLocation } from 'wouter';
-import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { CheckCircle2, Clock, ChevronRight } from 'lucide-react';
@@ -59,7 +59,12 @@ export function SignoffQueueCard() {
     // Subscribe to all awaiting_signoff tasks. Firestore rules already gate
     // visibility (GC/PM see everything they own; this is the same rule set as
     // the existing Tasks board).
-    const q = query(collection(db, 'tasks'), where('status', '==', 'awaiting_signoff'));
+    // SKY-004: bounded with limit(100). The card only renders 8 rows + a
+    // count, so an unbounded whole-collection query here was pure cost —
+    // and before the use-auth/useRoleAccess memoization fix this listener
+    // resubscribed on every render, re-reading every awaiting-signoff task
+    // from the server each time (~70k reads/min Dec 4–7).
+    const q = query(collection(db, 'tasks'), where('status', '==', 'awaiting_signoff'), limit(100));
     const unsub = onSnapshot(
       q,
       snap => {
