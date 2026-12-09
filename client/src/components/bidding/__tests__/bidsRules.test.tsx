@@ -815,6 +815,63 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     expect((snap.data() as any)?.totalAmount).toBe(1000);
   });
 
+  // SKY-003 round-7 follow-up (F1, Claude verification): the PM
+  // disjunct of the bids update rule had no lock list and no amount
+  // check, so the exact P2 attack payload passed for a PM — the money
+  // was safe (the award endpoint re-validates the amount) but the
+  // bid/request state could be left inconsistent and a published bid
+  // hidden from the client. The PM disjunct now carries the same
+  // status/visibility lock list and positive-amount requirement as the
+  // sub disjunct. The first test replays the exact payload as the PM;
+  // the second is the positive control (a PM updating notes on a
+  // received bid still passes).
+  test('PM cannot demote + hide + corrupt an awarded bid in one write (SKY-003 round-7 follow-up, F1)', async () => {
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'awarded-pm-bid-1', {
+      status: { stringValue: 'awarded' },
+      complianceVerifiedAt: { timestampValue: '2026-12-08T00:00:00Z' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      projectId: { stringValue: 'proj-1' },
+      bidRequestId: { stringValue: 'br-1' },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      updateDoc(doc(db, 'bids', 'awarded-pm-bid-1'), {
+        status: 'received',
+        visibleToClient: false,
+        totalAmount: -500,
+      }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    const snap = await getDoc(doc(db, 'bids', 'awarded-pm-bid-1'));
+    expect((snap.data() as any)?.status).toBe('awarded');
+    expect((snap.data() as any)?.totalAmount).toBe(1000);
+  });
+
+  test('PM CAN still update notes on a received bid (SKY-003 round-7 follow-up, F1)', async () => {
+    // The lock must not break legitimate PM edits: a PM changing only
+    // notes on a received bid (status and amount untouched, amount
+    // positive) still passes.
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'received-pm-bid-1', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      projectId: { stringValue: 'proj-1' },
+      bidRequestId: { stringValue: 'br-1' },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    await updateDoc(doc(db, 'bids', 'received-pm-bid-1'), { notes: 'pm note' });
+    const snap = await getDoc(doc(db, 'bids', 'received-pm-bid-1'));
+    expect((snap.data() as any)?.notes).toBe('pm note');
+    expect((snap.data() as any)?.status).toBe('received');
+    expect((snap.data() as any)?.totalAmount).toBe(1000);
+  });
+
   test('client cannot read a bid even with visibleToClient: true (exposure is latent)', async () => {
     // Seed the bid as the emulator owner (bypasses rules), then read as the client.
     await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'visible-bid-1', {

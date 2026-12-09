@@ -693,8 +693,26 @@ service cloud.firestore {
         // direct write. Edge case: a sub cannot revise a bid that is
         // already client-visible (merged visibleToClient == true fails the
         // guard) — fail-closed; revisions then go through staff.
+        // SKY-003 round-7 follow-up (F1, Claude verification): the PM
+        // disjunct had NO lock list and NO amount check, so the exact
+        // P2 attack payload {status:'received', visibleToClient:false,
+        // totalAmount:-500} passed for a PM — the merged status merely
+        // changed (not TO 'awarded') and no amount check existed. The
+        // award endpoint re-validates the amount, so the money was safe,
+        // but bid/request state could be left inconsistent (bid
+        // 'received' while the request stays 'awarded' with a PO/estimate
+        // already synced) and a published bid could be hidden from the
+        // client. The PM disjunct now carries the same status/visibility
+        // lock list and finite-positive-totalAmount requirement as the
+        // sub disjunct below. PMs can still update notes etc. on a
+        // received bid; editing an awarded bid stays GC-only (the GC
+        // branch above).
         || (isProjectManager() && request.resource.data.status != 'awarded'
-            && request.resource.data.get('visibleToClient', false) != true)
+            && request.resource.data.get('visibleToClient', false) != true
+            && 'totalAmount' in request.resource.data
+            && request.resource.data.totalAmount is number
+            && request.resource.data.totalAmount > 0
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'visibleToClient', 'subUserId', 'subContactId', 'subId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId']))
         // SKY-003 round 4 (P0-3): the sub update keys on subUserId, the
         // one authoritative owner (see the read rule above) — and a sub
         // may revise bid CONTENT only. Ownership, project association,
