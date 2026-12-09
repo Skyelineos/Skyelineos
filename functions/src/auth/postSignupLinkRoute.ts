@@ -29,6 +29,32 @@
 //
 // Per docs/decisions.md D-012-h.
 // Authorized: caller's Firebase ID token (sub claims their own linkage).
+//
+// TRUST MODEL (SKY-003 round 6, P2c — stated explicitly, per ChatGPT
+// fifth review). Two exceptions to "verified email only" are RETAINED,
+// deliberately, with the trust basis for each:
+//   (A) Server-issued invitation linking WITHOUT email_verified.
+//       Trust basis: the portalInvites doc is a GC-issued capability
+//       (token + email + contact + role) created when the GC invited
+//       this person; the token is a secret delivered out-of-band to the
+//       invitee, and the server validates it is still pending,
+//       unexpired, AND names the caller's email. Requiring a verified
+//       email first would deadlock onboarding: email verification
+//       happens AFTER account creation, and an invited sub must land in
+//       their portal (as their role) before verifying. The email match
+//       is fail-closed (missing invite email or caller email = NO
+//       match) and the expiry is evaluated in every stored form.
+//   (B) Staff-created associations without verified email (linkedVia
+//       'staff' / 'staff_approved', via ensureContactAuth /
+//       linkQueueResolveRoute). Trust basis: a staff member (GC/PM —
+//       a trusted actor, gated by isGC()/isProjectManager()) attested
+//       the association from their own records or in person. It is
+//       human attestation, not a self-asserted claim, and it is
+//       recorded as 'staff'/'staff_approved' so it is auditable and
+//       distinguishable from self-claims. Staff approval also upgrades
+//       the user's role (linkQueueResolveRoute, round 6 P2d).
+// Everything else self-asserted (unverified email, manual claim with
+// no linkedVia) is untrusted and authorizes nothing.
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
@@ -59,6 +85,37 @@ function roleFromContactRole(contactRole: string | undefined): 'sub' | 'designer
     default:
       return null;
   }
+}
+
+/**
+ * Is a portal invite expired? (SKY-003 round 6, P2c.)
+ *
+ * Evaluates `expiresAt` in EVERY form it can take — ISO string,
+ * epoch-millis number, Date, or Firestore Timestamp (toMillis/toDate).
+ * The old check only looked at strings, so a Timestamp or numeric
+ * expiry was silently ignored (the invite never expired). A
+ * present-but-unparseable expiry FAILS CLOSED (treated as expired);
+ * an absent expiry means the invite does not expire.
+ */
+function isInviteExpired(expiresAt: unknown): boolean {
+  if (expiresAt === undefined || expiresAt === null || expiresAt === '') return false;
+  let ms: number | null = null;
+  if (typeof expiresAt === 'string') {
+    const parsed = Date.parse(expiresAt);
+    ms = Number.isFinite(parsed) ? parsed : null;
+  } else if (typeof expiresAt === 'number') {
+    ms = Number.isFinite(expiresAt) ? expiresAt : null;
+  } else if (expiresAt instanceof Date) {
+    ms = expiresAt.getTime();
+  } else if (typeof (expiresAt as any)?.toMillis === 'function') {
+    const t = (expiresAt as any).toMillis();
+    ms = typeof t === 'number' && Number.isFinite(t) ? t : null;
+  } else if (typeof (expiresAt as any)?.toDate === 'function') {
+    const d = (expiresAt as any).toDate();
+    ms = d instanceof Date ? d.getTime() : null;
+  }
+  if (ms === null) return true;
+  return ms < Date.now();
 }
 
 interface FuzzyCandidate {
@@ -211,10 +268,16 @@ export function registerPostSignupLinkRoute(
           const inviteDoc = invites.docs[0];
           const inv = inviteDoc.data() as any;
           const inviteEmail = String(inv.email || '').toLowerCase().trim();
-          const expired = typeof inv.expiresAt === 'string'
-            && Number.isFinite(Date.parse(inv.expiresAt))
-            && Date.parse(inv.expiresAt) < Date.now();
-          const emailMatches = !inviteEmail || !email || inviteEmail === email;
+          // SKY-003 round 6 (P2c): the expiry is evaluated in EVERY
+          // stored form (string / Timestamp / number / Date) — the old
+          // check only looked at strings, so a Timestamp expiry never
+          // expired. And the email match FAILS CLOSED on any missing
+          // value: the old expression (!inviteEmail || !email || ...)
+          // accepted a missing invitation email OR a missing caller
+          // email as a MATCH — an invite with no recorded email would
+          // link any caller.
+          const expired = isInviteExpired(inv.expiresAt);
+          const emailMatches = inviteEmail !== '' && email !== '' && inviteEmail === email;
           if (inv.status === 'pending' && !expired && emailMatches) {
             let contactDoc: admin.firestore.DocumentSnapshot | null = null;
             if (typeof inv.contactId === 'string' && inv.contactId) {

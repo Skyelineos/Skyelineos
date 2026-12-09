@@ -24,6 +24,17 @@
  *     behavior preserved.
  *  7. already_linked idempotency: a user with linkedContactId set is a
  *     no-op.
+ *  8. (SKY-003 round 6, P2c) An invite with NO recorded email does NOT
+ *     link — the old fail-open check treated a missing invite email as
+ *     a match, so any caller could claim it.
+ *  9. (SKY-003 round 6, P2c) A caller with NO email does NOT link via
+ *     invite — the old check treated a missing caller email as a match.
+ * 10. (SKY-003 round 6, P2c) An invite whose expiry is a Firestore
+ *     Timestamp (not a string) in the past does NOT link — the old
+ *     check only evaluated string expiries, so it never expired.
+ * 11. (SKY-003 round 6, P2c) An invite whose Timestamp expiry is in
+ *     the future DOES link — the new expiry handling must not break
+ *     legitimate Timestamp invites.
  */
 import { describe, test, expect, jest, beforeEach } from '@jest/globals';
 import { registerPostSignupLinkRoute } from '../postSignupLinkRoute';
@@ -179,6 +190,33 @@ const defaultSeedDocs: Record<string, any> = {
     role: 'subcontractor',
     status: 'pending',
     expiresAt: '2026-01-01T00:00:00Z',
+  },
+  'portalInvites/invite-no-email': {
+    token: 'invite-token-no-email',
+    contactId: 'contact-9',
+    role: 'subcontractor',
+    status: 'pending',
+    expiresAt: '2027-01-01T00:00:00Z',
+    // NOTE (SKY-003 round 6, P2c): deliberately NO email field — the
+    // old fail-open check treated a missing invite email as a match.
+  },
+  'portalInvites/invite-ts-expired': {
+    token: 'invite-token-ts-expired',
+    contactId: 'contact-9',
+    email: 'nine@test.local',
+    role: 'subcontractor',
+    status: 'pending',
+    // Firestore-Timestamp-shaped expiry in the past: the old check only
+    // evaluated string expiries, so this never expired.
+    expiresAt: { toMillis: () => Date.parse('2026-01-01T00:00:00Z') },
+  },
+  'portalInvites/invite-ts-future': {
+    token: 'invite-token-ts-future',
+    contactId: 'contact-9',
+    email: 'nine@test.local',
+    role: 'subcontractor',
+    status: 'pending',
+    expiresAt: { toMillis: () => Date.parse('2027-06-01T00:00:00Z') },
   },
 };
 
@@ -385,5 +423,95 @@ describe('POST /api/sub/post-signup-link', () => {
     expect(out.payload.role).toBe('sub');
     // The contact was not re-stamped by this call.
     expect(db.store.get('contacts/contact-1').linkedUserId).toBeUndefined();
+  });
+
+  test('invite with a missing invite email does NOT link (SKY-003 round 6, P2c)', async () => {
+    // The old check (!inviteEmail || ...) treated a missing invite email
+    // as a MATCH — any caller presenting this token would be linked to
+    // contact-9. Fail closed: no invite email, no match.
+getVerifyMock().mockImplementation(async (_token: <redacted>
+      uid: 'sub-uid-9',
+      email: 'nine@test.local',
+      email_verified: false,
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(
+      { vendorName: 'Sub Nine', inviteToken: 'invite-token-no-email' },
+      'Bearer <redacted>',
+    );
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.outcome).not.toBe('invite_match');
+    expect(db.store.get('contacts/contact-9').linkedUserId).toBeUndefined();
+    expect(db.store.get('portalInvites/invite-no-email').status).toBe('pending');
+  });
+
+  test('caller with no email does NOT link via invite (SKY-003 round 6, P2c)', async () => {
+    // The old check (!email || ...) treated a missing caller email as a
+    // MATCH — a caller with no email on their token would match any
+    // invite. Fail closed: no caller email, no match.
+getVerifyMock().mockImplementation(async (_token: <redacted>
+      uid: 'sub-uid-9',
+      email_verified: false,
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(
+      { vendorName: 'Sub Nine', inviteToken: 'invite-token-1' },
+      'Bearer <redacted>',
+    );
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.outcome).not.toBe('invite_match');
+    expect(db.store.get('contacts/contact-9').linkedUserId).toBeUndefined();
+    expect(db.store.get('portalInvites/invite-1').status).toBe('pending');
+  });
+
+  test('invite with a non-string (Timestamp) expiry in the past does NOT link (SKY-003 round 6, P2c)', async () => {
+    // The old expiry check only evaluated string expiries, so a
+    // Firestore-Timestamp expiry never expired and the invite stayed
+    // usable forever. The new check evaluates Timestamp/number/Date
+    // forms too.
+getVerifyMock().mockImplementation(async (_token: <redacted>
+      uid: 'sub-uid-9',
+      email: 'nine@test.local',
+      email_verified: false,
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(
+      { vendorName: 'Sub Nine', inviteToken: 'invite-token-ts-expired' },
+      'Bearer <redacted>',
+    );
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.outcome).not.toBe('invite_match');
+    expect(db.store.get('contacts/contact-9').linkedUserId).toBeUndefined();
+    expect(db.store.get('portalInvites/invite-ts-expired').status).toBe('pending');
+  });
+
+  test('invite with a non-string (Timestamp) expiry in the future DOES link (SKY-003 round 6, P2c)', async () => {
+    // Positive control for the new expiry handling: a Timestamp expiry
+    // in the future is a live invite and must still link + consume.
+getVerifyMock().mockImplementation(async (_token: <redacted>
+      uid: 'sub-uid-9',
+      email: 'nine@test.local',
+      email_verified: false,
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(
+      { vendorName: 'Sub Nine', inviteToken: 'invite-token-ts-future' },
+      'Bearer <redacted>',
+    );
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.outcome).toBe('invite_match');
+    expect(out.payload.contactId).toBe('contact-9');
+    const contact = db.store.get('contacts/contact-9');
+    expect(contact.linkedUserId).toBe('sub-uid-9');
+    expect(contact.linkedVia).toBe('invite');
+    expect(db.store.get('portalInvites/invite-ts-future').status).toBe('used');
   });
 });
