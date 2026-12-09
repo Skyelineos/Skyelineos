@@ -5,6 +5,15 @@ on:
       - 'client/src/**'
       - 'functions/src/**'
       - '.github/workflows/production-fix-check.yml'
+      # SKY-003 (Dec 8, 2026): the verify job never ran on rules-only PRs —
+      # a PR touching only these files triggered NO check at all, so the
+      # highest-risk surface (Firestore/Storage rules + indexes) was the
+      # least gated. These files ship to production on merge via the deploy
+      # workflow, so they must trigger verification too.
+      - 'firestore.rules'
+      - 'storage.rules'
+      - 'firestore.indexes.json'
+      - '.firebaserc'
   workflow_dispatch:
 permissions:
   contents: read
