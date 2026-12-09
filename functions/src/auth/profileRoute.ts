@@ -26,42 +26,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
-
-// Shared helper: resolve user profile from Firestore, fallback to token
-// claims. Same logic as the helper previously inline in index.ts; the db
-// is injected so this module stays testable. (SKY-003 round 6, P4 will
-// unify this with the auth-middleware copy.)
-async function resolveUserProfile(
-  db: admin.firestore.Firestore,
-  decodedToken: any,
-): Promise<any> {
-  const uid = decodedToken.uid;
-  try {
-    const userDoc = await db.collection('users').doc(uid).get();
-    if (userDoc.exists) {
-      const data = userDoc.data() as any;
-      return {
-        id: uid,
-        email: data.email || decodedToken.email,
-        role: data.role || 'client',
-        name: data.name || decodedToken.name || decodedToken.email,
-        permissions: data.permissions || (data.role === 'admin' ? ['all'] : ['read']),
-        firebaseUid: uid,
-      };
-    }
-  } catch (e) {
-    console.warn('⚠️ Could not read users collection, using token claims');
-  }
-  // No Firestore profile yet — treat as client with minimal permissions.
-  return {
-    id: uid,
-    email: decodedToken.email,
-    role: 'client',
-    name: decodedToken.name || decodedToken.email,
-    permissions: ['read'],
-    firebaseUid: uid,
-  };
-}
+import { resolveUserProfile } from '../middleware/authMiddleware';
 
 export function registerProfileRoute(app: Express, db: admin.firestore.Firestore): void {
   app.post('/api/auth/profile', async (req: any, res: any) => {

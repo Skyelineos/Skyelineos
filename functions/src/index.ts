@@ -64,18 +64,14 @@ app.use(express.urlencoded({ extended: false }));
 // Declared up here (rather than inline at first use) so that `app.use('/api', authMiddleware)`
 // below can gate the legacy Express routes wholesale. Closes the unauthed
 // /api/** exposure called out in docs/Security_Exposure_Assessment.md.
-async function authMiddleware(req: any, res: any, next: any) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
-  try {
-    const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
-    req.user = decoded;
-    req.userProfile = await resolveUserProfile(decoded);
-    next();
-  } catch {
-    return res.status(401).json({ error: 'Invalid token' });
-  }
-}
+// SKY-003 round 6 (P4): the implementation lives in
+// ./middleware/authMiddleware so the cutoff + profile resolution are
+// regression-testable without importing this file (which boots the
+// whole app at import time). The middleware also enforces the
+// emergency session cutoff (auth_time > 1796582400, same as
+// firestore.rules:18) — a pre-cutoff session is rejected with 401.
+import { createAuthMiddleware, resolveUserProfile } from './middleware/authMiddleware';
+const authMiddleware = createAuthMiddleware(db);
 
 // ── Public route allowlist ────────────────────────────────────────────────────
 // These MUST be registered BEFORE `app.use('/api', authMiddleware)` so they
@@ -1198,35 +1194,9 @@ app.get('/api/dashboard', async (req: any, res: any) => {
   }
 });
 
-// Shared helper: resolve user profile from Firestore, fallback to token claims
-async function resolveUserProfile(decodedToken: any): Promise<any> {
-  const uid = decodedToken.uid;
-  try {
-    const userDoc = await db.collection('users').doc(uid).get();
-    if (userDoc.exists) {
-      const data = userDoc.data();
-      return {
-        id: uid,
-        email: data.email || decodedToken.email,
-        role: data.role || 'client',
-        name: data.name || decodedToken.name || decodedToken.email,
-        permissions: data.permissions || (data.role === 'admin' ? ['all'] : ['read']),
-        firebaseUid: uid,
-      };
-    }
-  } catch (e) {
-    console.warn('⚠️ Could not read users collection, using token claims');
-  }
-  // No Firestore profile yet — treat as client with minimal permissions
-  return {
-    id: uid,
-    email: decodedToken.email,
-    role: 'client',
-    name: decodedToken.name || decodedToken.email,
-    permissions: ['read'],
-    firebaseUid: uid,
-  };
-}
+// resolveUserProfile now lives in ./middleware/authMiddleware
+// (SKY-003 round 6, P4) and is imported at the top of this file;
+// the call sites below pass `db` explicitly.
 
 // Authentication endpoints
 app.post('/api/auth/firebase-exchange', async (req: any, res: any) => {
@@ -1236,7 +1206,7 @@ app.post('/api/auth/firebase-exchange', async (req: any, res: any) => {
       return res.status(400).json({ error: 'Firebase token required' });
     }
     const decodedToken = await admin.auth().verifyIdToken(firebaseToken);
-    const user = await resolveUserProfile(decodedToken);
+    const user = await resolveUserProfile(db, decodedToken);
     console.log(`✅ Firebase token exchange for: ${user.email} (role: ${user.role})`);
     res.json({ user, token: firebaseToken });
   } catch (error) {
@@ -1254,7 +1224,7 @@ async function handleGetUser(req: any, res: any) {
     }
     const token = authHeader.substring(7);
     const decodedToken = await admin.auth().verifyIdToken(token);
-    const user = await resolveUserProfile(decodedToken);
+    const user = await resolveUserProfile(db, decodedToken);
     res.json({ user });
   } catch (error) {
     console.error('❌ Auth verification failed:', error);
@@ -1283,7 +1253,7 @@ app.get('/api/admin/users', async (req: any, res: any) => {
     const authHeader = req.headers.authorization;
     if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
     const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
-    const caller = await resolveUserProfile(decoded);
+    const caller = await resolveUserProfile(db, decoded);
     // Per docs/decisions.md §D-001: projectManager is GC's delegate for project-operational work
     // including sub management. Listing users (for assignment to projects, contracts, etc.) is operational.
     if (caller.role !== 'admin' && caller.role !== 'gc' && caller.role !== 'projectManager') {
@@ -1309,7 +1279,7 @@ app.patch('/api/admin/users/:uid/role', async (req: any, res: any) => {
     const authHeader = req.headers.authorization;
     if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
     const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
-    const caller = await resolveUserProfile(decoded);
+    const caller = await resolveUserProfile(db, decoded);
     if (caller.role !== 'admin') {
       return res.status(403).json({ error: 'Only admins can change roles' });
     }
@@ -1342,7 +1312,7 @@ app.delete('/api/admin/users/:uid', async (req: any, res: any) => {
     const authHeader = req.headers.authorization;
     if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
     const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
-    const caller = await resolveUserProfile(decoded);
+    const caller = await resolveUserProfile(db, decoded);
     if (caller.role !== 'admin') return res.status(403).json({ error: 'Only admins can delete users' });
     const { uid } = req.params;
     await admin.auth().deleteUser(uid);
