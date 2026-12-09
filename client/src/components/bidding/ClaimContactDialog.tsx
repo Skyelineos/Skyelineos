@@ -55,11 +55,14 @@ interface Props {
  * that's actually them — covers the case where the GC entered the sub's
  * contact under a different email than the sub signs in with.
  *
- * When claimed, writes `linkedUserId` on the contact doc. Bid invitations
- * sent to that contact ID will resolve to this user from that point on.
- *
- * V2 (separate function) will offer Replace/Add email merge via a Cloud
- * Function with admin SDK. V1 only sets the link.
+ * SKY-003 round 5 (Finding 3): claiming is SECURE now. An immediate link
+ * happens ONLY when the caller's VERIFIED email matches the contact's
+ * email. Any other claim (different email, or unverified) is QUEUED for
+ * staff review — the dialog shows "sent for review" and does not reload,
+ * because nothing was linked yet. Staff approve it in AdminLinkQueue.
+ * The endpoint no longer overwrites contact emails on a caller's say-so;
+ * the 'replace'/'add' choices are recorded as the requested intent on
+ * the queue entry for staff to decide.
  */
 export function ClaimContactDialog({ open, onClose }: Props) {
   const { user } = useAuth();
@@ -110,14 +113,32 @@ export function ClaimContactDialog({ open, onClose }: Props) {
     }
     setClaiming(c.id);
     try {
-      await callApi('/api/contacts/claim', { contactId: c.id, mode });
+      const result = await callApi('/api/contacts/claim', { contactId: c.id, mode });
+      // SKY-003 round 5 (Finding 3): a different-email claim is queued
+      // for staff review, not linked — say so and do NOT reload (there
+      // is no new linkage to pick up yet).
+      if (result?.outcome === 'queued_for_review') {
+        toast({
+          title: 'Claim sent for review',
+          description: 'The contact email differs from your sign-in email, so Skyeline will review this claim before linking it. You will see the bid invitations once it is approved.',
+          duration: 6000,
+        });
+        setConfirming(null);
+        onClose();
+        return;
+      }
+      if (result?.outcome === 'already_linked') {
+        toast({
+          title: `Already linked`,
+          description: 'This contact is already linked to your account.',
+        });
+        setConfirming(null);
+        onClose();
+        return;
+      }
       toast({
         title: `Claimed ${c.name || c.company || 'profile'}`,
-        description: mode === 'replace'
-          ? `Email overwritten with ${auth.currentUser?.email}.`
-          : mode === 'add'
-          ? `Your email was added as an additional contact.`
-          : 'Bid invitations sent to this contact will now reach you.',
+        description: 'Bid invitations sent to this contact will now reach you.',
       });
       setConfirming(null);
       onClose();

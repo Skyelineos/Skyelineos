@@ -1680,16 +1680,40 @@ app.post('/api/contacts/list-unclaimed-subs', authMiddleware, async (_req: any, 
 });
 
 // Claim a contact with one of three modes: claim | replace | add.
+//
+// SKY-003 round 5 (Finding 3) — SECURE CLAIMING. The old endpoint linked
+// ANY unlinked contact to the caller on their say-so (and 'replace'/'add'
+// overwrote the contact's email), with no email check, no verification,
+// and no role check — and /api/bids/submit treated the linkedUserId stamp
+// as vendor identity, so sub A could claim sub B's contact and bid against
+// B's invitation. Now there are exactly two outcomes:
+//   * VERIFIED-EMAIL MATCH → link immediately (claim). The caller's auth
+//     email is verified AND equals the contact's email. linkedVia is
+//     stamped 'verified_email' — the provenance /api/bids/submit trusts.
+//   * ANYTHING ELSE (unverified, or a different email) → the claim is
+//     QUEUED for staff review (linkReviewQueue, source 'contact_claim',
+//     202). No link is made and the contact's email is never overwritten
+//     by a caller. Staff resolve it in AdminLinkQueue, which stamps
+//     linkedVia 'staff_approved'.
+// The 'replace'/'add' modes are kept as REQUESTED intent (recorded on the
+// queue entry) — the email reconciliation itself happens only through the
+// staff decision. Only subs may claim (the dialog is sub-portal only);
+// staff link contacts directly from the Contacts UI / link review queue.
 app.post('/api/contacts/claim', authMiddleware, async (req: any, res: any) => {
   try {
     const uid: string = req.user.uid;
     const email: string = ((req.user.email || '') as string).toLowerCase().trim();
+    const emailVerified = req.user.email_verified === true;
+    const callerRole = String(req.userProfile?.role || 'client');
     const { contactId, mode } = req.body || {};
     if (!contactId) return res.status(400).json({ error: 'contactId required' });
     if (!['claim', 'replace', 'add'].includes(mode)) {
       return res.status(400).json({ error: "mode must be 'claim', 'replace', or 'add'" });
     }
     if (!email) return res.status(400).json({ error: 'Auth account has no email' });
+    if (!['sub', 'subcontractor'].includes(callerRole)) {
+      return res.status(403).json({ error: 'Only subcontractors can claim a contact' });
+    }
 
     const ref = db.collection('contacts').doc(contactId);
     const snap = await ref.get();
@@ -1701,24 +1725,51 @@ app.post('/api/contacts/claim', authMiddleware, async (req: any, res: any) => {
         error: 'This contact is already linked to another user. Ask the GC to reset it if this is a mistake.',
       });
     }
-
-    const updates: Record<string, any> = {
-      linkedUserId: uid,
-      linkedAt: admin.firestore.FieldValue.serverTimestamp(),
-      claimedBy: email,
-    };
-    if (mode === 'replace') {
-      if (data.email && data.email.toLowerCase() !== email) {
-        updates.previousEmails = admin.firestore.FieldValue.arrayUnion(data.email);
-      }
-      updates.email = email;
-    } else if (mode === 'add') {
-      if (data.email && data.email.toLowerCase() !== email) {
-        updates.additionalEmails = admin.firestore.FieldValue.arrayUnion(email);
-      }
+    if (data.linkedUserId === uid) {
+      return res.json({ ok: true, contactId, outcome: 'already_linked' });
     }
-    await ref.update(updates);
-    res.json({ ok: true, contactId, mode, updatedFields: Object.keys(updates) });
+
+    const contactEmail = String(data.email || '').toLowerCase().trim();
+    if (emailVerified && contactEmail && contactEmail === email) {
+      await ref.update({
+        linkedUserId: uid,
+        linkedAt: admin.firestore.FieldValue.serverTimestamp(),
+        linkedVia: 'verified_email',
+        claimedBy: email,
+      });
+      return res.json({ ok: true, contactId, mode: 'claim', outcome: 'linked' });
+    }
+
+    // Different email (or unverified): queue for staff review. No link,
+    // no email overwrite.
+    const queueDoc = await db.collection('linkReviewQueue').add({
+      userId: uid,
+      userEmail: email || null,
+      userVendorName: data.name || null,
+      userPhone: (req.body || {}).phone || null,
+      userCompany: data.company || null,
+      candidates: [{
+        contactId,
+        vendorName: data.name || '(no name)',
+        email: data.email || null,
+        phone: data.phone || null,
+        company: data.company || null,
+        matchScore: 1,
+        matchReasons: ['explicit claim request (contact email differs from sign-in email or is unverified)'],
+      }],
+      status: 'pending',
+      source: 'contact_claim',
+      requestedContactId: contactId,
+      requestedMode: mode,
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    return res.status(202).json({
+      ok: true,
+      contactId,
+      outcome: 'queued_for_review',
+      linkReviewQueueId: queueDoc.id,
+      message: 'Your claim needs staff review because the contact email differs from your sign-in email. Skyeline will review it shortly.',
+    });
   } catch (e: any) {
     console.error('[contacts/claim]', e);
     res.status(500).json({ error: e.message || String(e) });

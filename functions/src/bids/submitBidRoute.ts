@@ -88,14 +88,31 @@ async function getCallerRole(db: admin.firestore.Firestore, uid: string): Promis
   }
 }
 
-// Contact ids linked to the caller (contacts.linkedUserId == uid). A sub
-// who signed up with a different email than the GC put on their contact
-// card is matched to their vendor row by contact, not by email — the
-// manual-claim case. Fail closed (no contacts on error).
-async function callerContactIds(db: admin.firestore.Firestore, uid: string): Promise<string[]> {
+// Contact ids linked to the caller — TRUSTED links only (SKY-003 round 5,
+// Finding 3). A contacts.linkedUserId stamp is proof of vendor identity
+// ONLY when its provenance is trusted: the link was created by a verified
+// email match, a server-issued invite, or staff approval (linkedVia), or
+// the contact's email matches the caller's VERIFIED email. An arbitrary
+// stamp — e.g. sub A claiming sub B's contact — is ignored, so A cannot
+// bid against B's invitation through a claimed contact. Fail closed (no
+// contacts on error).
+async function callerContactIds(
+  db: admin.firestore.Firestore,
+  uid: string,
+  verifiedEmail: string,
+): Promise<string[]> {
   try {
     const qs = await db.collection('contacts').where('linkedUserId', '==', uid).get();
-    return qs.docs.map((d) => d.id);
+    return qs.docs
+      .filter((d) => {
+        const c = d.data() as any;
+        const via = String(c.linkedVia || '');
+        if (['verified_email', 'staff', 'staff_approved', 'invite'].includes(via)) return true;
+        if (verifiedEmail && typeof c.email === 'string'
+          && c.email.toLowerCase().trim() === verifiedEmail) return true;
+        return false;
+      })
+      .map((d) => d.id);
   } catch (e) {
     console.warn('[submitBidRoute] contacts lookup failed (fail-closed):', e);
     return [];
@@ -112,6 +129,11 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
       const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
       const submitterUid = decoded.uid;
       const submitterEmail = (decoded.email || '').toLowerCase().trim();
+      // The verified email, for the trusted-contact check below. An
+      // unverified email proves nothing — it is passed as '' so the
+      // email fallback in callerContactIds cannot match on it (SKY-003
+      // round 5, Finding 2).
+      const submitterVerifiedEmail = decoded.email_verified === true ? submitterEmail : '';
 
       // SKY-003 round 4 (P0-2): role gate FIRST, before the bid request
       // is even loaded (so a rejected caller learns nothing about
@@ -162,12 +184,15 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
       // Identity precedence (SKY-003 round 3, ChatGPT round-2 review
       // item A): the row identifies its sub three ways, in this order —
       // linkedUserId (strongest: the verified Firebase uid from the ID
-      // token), email, then a linked contact doc (the manual-claim case,
-      // where a sub signed up with a different email). If linkedUserId is
-      // present it is AUTHORITATIVE: an email match cannot override it.
-      // A row with linkedUserId "sub-B" and email "sub-A@example.com"
-      // authorizes NEITHER A (email) NOR anyone but B — the conflict is
-      // fail-closed. The old OR match authorized A through the email.
+      // token), email, then a TRUSTED linked contact doc (a sub who
+      // signed up with a different email than the GC put on their
+      // contact card, linked by verified email / invite / staff approval
+      // — SKY-003 round 5, Finding 3: an arbitrary linkedUserId stamp
+      // is NOT trusted). If linkedUserId is present it is AUTHORITATIVE:
+      // an email match cannot override it. A row with linkedUserId
+      // "sub-B" and email "sub-A@example.com" authorizes NEITHER A
+      // (email) NOR anyone but B — the conflict is fail-closed. The old
+      // OR match authorized A through the email.
       // (SKY-003 round 3, item B): the check is NOT skipped when no row
       // resolved (idx == -1). A non-staff caller with no vendor row is
       // rejected — the bid must satisfy a real invitation. Staff keep the
@@ -187,7 +212,7 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
         } else if (rowEmail !== '' && rowEmail === submitterEmail) {
           authorized = true;
         } else {
-          const contactIds = await callerContactIds(db, submitterUid);
+          const contactIds = await callerContactIds(db, submitterUid, submitterVerifiedEmail);
           authorized = contactIds.includes(row.contactId);
         }
         if (!authorized) {

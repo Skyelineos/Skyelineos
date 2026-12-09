@@ -336,16 +336,16 @@ service cloud.firestore {
         && request.resource.data.linkedUserId == request.auth.uid
         && request.resource.data.get('linkedVia', '') == 'verified_email';
 
-      // Self-link (manual claim): signed-in user can claim an UNLINKED
-      // contact doc (one with no linkedUserId yet) even if the email doesn't
-      // match. Same field constraints — only linkedUserId + linkedAt can be
-      // touched, and the linkedUserId must equal request.auth.uid. This
-      // handles the case where a sub signs up with a different email from
-      // what the GC put on their contact card.
-      allow update: if request.auth != null
-        && !('linkedUserId' in resource.data)
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['linkedUserId', 'linkedAt'])
-        && request.resource.data.linkedUserId == request.auth.uid;
+      // SKY-003 round 5 (Finding 3): the manual-claim clause is REMOVED.
+      // It let any authenticated user claim any UNLINKED contact by
+      // stamping linkedUserId — no email check, no verification, no
+      // approval — and /api/bids/submit treated that stamp as vendor
+      // identity, so sub A could claim sub B's contact and bid against
+      // B's invitation. A different-email claim now goes through the
+      // claim API (/api/contacts/claim): an immediate link only on a
+      // verified-email match, otherwise the link review queue for staff
+      // approval. The auto-link clause above (verified email only) is
+      // the only remaining self-service path.
     }
 
     // CRM pipeline — leads and clients

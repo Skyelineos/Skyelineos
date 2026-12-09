@@ -91,9 +91,13 @@ export function registerLinkQueueResolveRoute(
           return res.status(404).json({ error: 'Contact not found' });
         }
         // Bidirectional link (override any existing linkedUserId — audit captured below)
+        // SKY-003 round 5 (Finding 3): staff approval is a trusted
+        // provenance — stamp linkedVia 'staff_approved' so /api/bids/submit
+        // trusts this link when resolving a vendor row through it.
         await contactRef.set(
           {
             linkedUserId: subUid,
+            linkedVia: 'staff_approved',
             hasPortalAccess: true,
             updatedAt: now,
             linkUpdatedBy: reviewerUid,
@@ -124,6 +128,7 @@ export function registerLinkQueueResolveRoute(
         const contactRef = await db.collection('contacts').add({
           ...newContactData,
           linkedUserId: subUid,
+          linkedVia: 'staff_approved',
           createdAt: now,
           updatedAt: now,
           createdBy: reviewerUid,

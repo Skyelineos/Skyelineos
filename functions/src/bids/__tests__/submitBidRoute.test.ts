@@ -21,8 +21,8 @@
  *     submitting against ANOTHER sub's vendor row — via a spoofed
  *     subContactId or a caller-supplied vendorIndex — gets 403 and nothing
  *     is written (neither the bid nor the vendor row changes). A sub whose
- *     only link to their row is a linked contact doc (manual-claim case)
- *     can still submit.
+ *     only link to their row is a linked contact doc (verified-email /
+ *     invite / staff-approved link) can still submit.
  *  8. (SKY-003 round 3) Identity precedence, fail-closed on conflict: a
  *     row whose linkedUserId names sub B but whose email is sub A's is
  *     rejected for A (the old OR match authorized it); a non-staff caller
@@ -37,6 +37,13 @@
  *     another sub's contact id / uid in the payload stores THEIR OWN
  *     identifiers; a staff paper bid stores the ROW's vendor, never
  *     the GC submitter.
+ * 10. (SKY-003 round 5, Finding 3) A claimed contact is NOT vendor
+ *     identity: sub A claiming sub B's contact (linkedUserId stamp with
+ *     no trusted provenance and a mismatching email) cannot submit
+ *     against B's invitation — 403, nothing written. Only a trusted
+ *     link (linkedVia verified_email / invite / staff / staff_approved,
+ *     or the contact's email matching the caller's VERIFIED email)
+ *     authorizes the contact path.
  *
  * The direct-Firestore write path is covered separately by the emulator
  * rules test (client/src/components/bidding/__tests__/bidsRules.test.tsx),
@@ -54,6 +61,11 @@ jest.mock('firebase-admin', () => {
   const verifyIdToken = jest.fn(async (_token: string) => ({
     uid: 'sub-uid-1',
     email: 'sub@test.local',
+    // SKY-003 round 5 (Finding 2): the route only trusts a VERIFIED
+    // email for the contact-email fallback. The default test identity
+    // is a normal verified user; tests that need an unverified caller
+    // override this.
+    email_verified: true,
   }));
   (globalThis as any).__mockAdmin = { verifyIdToken };
   return {
@@ -250,6 +262,31 @@ const defaultSeedDocs: Record<string, any> = {
   'users/client-uid-1': { role: 'client', email: 'client@test.local' },
   'users/designer-uid-1': { role: 'designer', email: 'designer@test.local' },
   'contacts/contact-9': { linkedUserId: 'sub-uid-9', email: 'nine@test.local' },
+  // SKY-003 round 5 (Finding 3): the CLAIMED contact. Sub A (sub-uid-3)
+  // stamped linkedUserId on sub B's contact — no linkedVia (no trusted
+  // provenance) and the contact's email (other@test.local) is not A's
+  // verified email (attacker@test.local). The old code trusted this
+  // stamp as vendor identity; the new code must ignore it.
+  'contacts/contact-claimed': { linkedUserId: 'sub-uid-3', email: 'other@test.local' },
+};
+
+// Round 5 (Finding 3): the vendor row belongs to sub B (contact-claimed,
+// email other@test.local) — but the contact doc carries a linkedUserId
+// stamp for sub A (sub-uid-3, the attacker) with NO trusted provenance
+// (no linkedVia) and an email that does not match A's verified email.
+// That is the manual-claim stamp the old code trusted as vendor
+// identity. The row must NOT authorize A.
+const seedBidRequestClaimedContact = {
+  vendors: [
+    {
+      contactId: 'contact-claimed',
+      email: 'other@test.local',
+      bidStatus: 'pending',
+    },
+  ],
+  invitedByUserId: 'gc-uid-1',
+  trade: 'Electrical',
+  projectName: 'Test Project',
 };
 
 // Round 4 (P0-2): vendor rows with NO linkedUserId whose emails belong
@@ -297,6 +334,7 @@ describe('POST /api/bids/submit — security sanitizing', () => {
     getVerifyMock().mockImplementation(async (_token: string) => ({
       uid: 'sub-uid-1',
       email: 'sub@test.local',
+      email_verified: true,
     }));
   });
 
@@ -445,14 +483,18 @@ describe('POST /api/bids/submit — security sanitizing', () => {
     expect(brUpdate.vendors[0].bidStatus).toBe('submitted');
   });
 
-  test('contact-linked sub can submit when only the contact matches (manual-claim case)', async () => {
+  test('contact-linked sub can submit when only the contact matches (verified-email contact link)', async () => {
     // The vendor row has no linkedUserId and a different email; the caller
     // is matched to it ONLY through contacts/contact-9 (linkedUserId ==
-    // sub-uid-9). The authorization check must not break this legitimate
-    // path — it is how a sub who signed up with a different email submits.
+    // sub-uid-9). The link is trusted because the contact's email matches
+    // the caller's VERIFIED email (nine@test.local) — the verified-email
+    // fallback in callerContactIds. This is how a sub who signed up with
+    // a different email than the GC put on their contact card submits,
+    // once the link is proven (verified match, invite, or staff approval).
     getVerifyMock().mockImplementation(async (_token: string) => ({
       uid: 'sub-uid-9',
       email: 'nine@test.local',
+      email_verified: true,
     }));
     const { db, handler } = setup(seedBidRequestContactOnly);
     const { req, res } = makeReqRes(
@@ -604,13 +646,40 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     expect(stored.subContactId).toBe('contact-2');
   });
 
-  test('manual-claim submission canonicalizes to the caller, not the payload (SKY-003 round 4, P0-2)', async () => {
+  test('claimed contact is NOT vendor identity: sub A cannot submit against sub B invitation (SKY-003 round 5, Finding 3)', async () => {
+    // Sub A (sub-uid-3, verified, attacker@test.local) claimed sub B's
+    // contact (contacts/contact-claimed carries linkedUserId sub-uid-3
+    // with no linkedVia and an email that is not A's). The row is B's
+    // (contact-claimed, other@test.local). Under the old code the stamp
+    // authorized A through the contact path and the submission went
+    // through (200). Now the untrusted link is ignored — 403, nothing
+    // written, B's row stays pending.
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'sub-uid-3',
+      email: 'attacker@test.local',
+      email_verified: true,
+    }));
+    const { db, handler } = setup(seedBidRequestClaimedContact);
+    const { req, res } = makeReqRes(
+      submitBody({ ...baseBid, subContactId: 'contact-claimed', subId: 'sub-uid-3', subEmail: 'attacker@test.local' }),
+      'Bearer tok',
+    );
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(403);
+    expect(db.written.size).toBe(0);
+    expect(db.updated.size).toBe(0);
+    const br = db.store.get('projects/proj-1/bidRequests/br-1');
+    expect(br.vendors[0].bidStatus).toBe('pending');
+  });
+
+  test('verified-email contact submission canonicalizes to the caller, not the payload (SKY-003 round 4, P0-2)', async () => {
     // The row has no linkedUserId; the caller matches only through the
     // linked contact doc. The payload stamps someone else's uid — the
     // stored bid must still carry the verified caller.
 getVerifyMock().mockImplementation(async (_token: string) => ({
       uid: 'sub-uid-9',
       email: 'nine@test.local',
+      email_verified: true,
     }));
     const { db, handler } = setup(seedBidRequestContactOnly);
     const { req, res } = makeReqRes(
