@@ -21,7 +21,9 @@
     "test:e2e:cleanup": "node scripts/e2e/cleanup.mjs",
     "test:tour": "node scripts/page-tour.mjs",
     "prepare": "husky || true",
-    "test:e2e:critical": "node scripts/e2e/run.mjs --suite critical"
+    "test:e2e:critical": "node scripts/e2e/run.mjs --suite critical",
+    "test:listener-identity": "npx jest client/src/hooks/__tests__/listenerIdentity.test.tsx --runInBand",
+    "test:listener-budget": "firebase emulators:exec --only firestore,auth \"npx jest client/src/components/dashboard/__tests__/signoffQueueCard.readBudget.test.tsx --runInBand\""
   },
   "dependencies": {
     "@axe-core/react": "^4.10.2",

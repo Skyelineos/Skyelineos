@@ -1,0 +1,54 @@
+name: Listener Read-Budget Test
+
+# Runs the SKY-004 regression tests on pull requests touching the listener
+# surface (hooks, dashboard card, auth) or Firestore rules:
+#   - listenerIdentity.test.tsx — hook identity stability, no emulator
+#   - signoffQueueCard.readBudget.test.tsx — real card against the Firestore
+#     + Auth emulators, asserts <=100 docs delivered with exactly 1 attach
+#
+# This is the test that would have caught the Dec 2026 listener loop (~142M
+# reads) before deploy. It is its own workflow (not part of the verify job)
+# so a rules-only PR still gets a check — the verify job's paths filter was
+# widened for the same reason (SKY-003), but build+typecheck cannot catch a
+# resubscribe loop; only this test can.
+#
+# The emulators download their jars on first run (~100MB, cached after).
+# GitHub-hosted ubuntu runners already have Java, which the emulators need.
+on:
+  pull_request:
+    paths:
+      - 'client/src/hooks/**'
+      - 'client/src/components/dashboard/**'
+      - 'client/src/auth/**'
+      - 'client/src/contexts/AdminViewContext.tsx'
+      - 'client/src/lib/firebase.ts'
+      - 'firestore.rules'
+      - 'jest.config.cjs'
+      - 'package.json'
+      - '.github/workflows/listener-read-budget.yml'
+  workflow_dispatch:
+
+jobs:
+  read-budget:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Check Java (Firestore emulator requirement)
+        run: java -version
+
+      - name: Hook identity test (no emulator)
+        run: npm run test:listener-identity
+
+      - name: Read-budget test (Firestore + Auth emulators)
+        run: npm run test:listener-budget
