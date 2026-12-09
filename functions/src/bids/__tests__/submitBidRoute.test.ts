@@ -239,6 +239,13 @@ const defaultSeedDocs: Record<string, any> = {
   'users/sub-uid-1': { role: 'sub', email: 'sub@test.local' },
   'users/sub-uid-2': { role: 'sub', email: 'other@test.local' },
   'users/sub-uid-9': { role: 'sub', email: 'nine@test.local' },
+  // SKY-003 round-4 follow-up (P0-2): sub-uid-3 is seeded as a sub on
+  // purpose. The three row-authorization tests use this caller — without
+  // a user doc the round-4 role gate 403s them before the row check is
+  // ever reached, so they no longer pinned the row check (removing the
+  // row block failed only the conflicting-identity test). With the seed
+  // the gate passes and their 403s must come from the row check.
+  'users/sub-uid-3': { role: 'sub', email: 'attacker@test.local' },
   'users/gc-uid-1': { role: 'gc', email: 'gc@skyelinehomes.com' },
   'users/client-uid-1': { role: 'client', email: 'client@test.local' },
   'users/designer-uid-1': { role: 'designer', email: 'designer@test.local' },
