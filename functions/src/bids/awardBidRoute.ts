@@ -369,7 +369,9 @@ async function checkSubCompliance(
   let verifiedAuthEmail = '';
   try {
     const authUser = await admin.auth().getUser(userSnap.id);
-    if (authUser.email_verified === true && typeof authUser.email === 'string') {
+    // UserRecord uses camelCase emailVerified (unlike the decoded ID
+    // token's snake_case email_verified).
+    if (authUser.emailVerified === true && typeof authUser.email === 'string') {
       verifiedAuthEmail = authUser.email.toLowerCase().trim();
     }
   } catch { /* no Auth record / no verified email — email arm cannot match */ }

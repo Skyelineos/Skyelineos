@@ -61,13 +61,13 @@ jest.mock('firebase-admin', () => {
   // email arm. The default map mirrors the seeded users (all verified);
   // individual tests override it via getUserMock().
   const getUser = jest.fn(async (uid: string) => {
-    const known: Record<string, { email: string; email_verified: boolean }> = {
-      'sub-uid-1': { email: 'sub@test.local', email_verified: true },
-      'sub-uid-2': { email: 'other@test.local', email_verified: true },
-      'gc-uid-1': { email: 'gc@skyelinehomes.com', email_verified: true },
-      'client-uid-1': { email: 'client@test.local', email_verified: true },
-      'designer-uid-1': { email: 'designer@test.local', email_verified: true },
-      'pm-uid-1': { email: 'pm@test.local', email_verified: true },
+    const known: Record<string, { email: string; emailVerified: boolean }> = {
+      'sub-uid-1': { email: 'sub@test.local', emailVerified: true },
+      'sub-uid-2': { email: 'other@test.local', emailVerified: true },
+      'gc-uid-1': { email: 'gc@skyelinehomes.com', emailVerified: true },
+      'client-uid-1': { email: 'client@test.local', emailVerified: true },
+      'designer-uid-1': { email: 'designer@test.local', emailVerified: true },
+      'pm-uid-1': { email: 'pm@test.local', emailVerified: true },
     };
     const rec = known[uid];
     if (!rec) throw new Error('User not found');
@@ -104,13 +104,13 @@ function getUserMock(): jest.Mock {
 // factories run before the module body is evaluated — so the small map
 // is intentionally duplicated there).
 async function defaultGetUser(uid: string) {
-  const known: Record<string, { email: string; email_verified: boolean }> = {
-    'sub-uid-1': { email: 'sub@test.local', email_verified: true },
-    'sub-uid-2': { email: 'other@test.local', email_verified: true },
-    'gc-uid-1': { email: 'gc@skyelinehomes.com', email_verified: true },
-    'client-uid-1': { email: 'client@test.local', email_verified: true },
-    'designer-uid-1': { email: 'designer@test.local', email_verified: true },
-    'pm-uid-1': { email: 'pm@test.local', email_verified: true },
+  const known: Record<string, { email: string; emailVerified: boolean }> = {
+    'sub-uid-1': { email: 'sub@test.local', emailVerified: true },
+    'sub-uid-2': { email: 'other@test.local', emailVerified: true },
+    'gc-uid-1': { email: 'gc@skyelinehomes.com', emailVerified: true },
+    'client-uid-1': { email: 'client@test.local', emailVerified: true },
+    'designer-uid-1': { email: 'designer@test.local', emailVerified: true },
+    'pm-uid-1': { email: 'pm@test.local', emailVerified: true },
   };
   const rec = known[uid];
   if (!rec) throw new Error('User not found');
@@ -878,7 +878,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     // unverified — anyone can register with someone else's unregistered
     // address, so the match proves nothing and the award is blocked.
     getUserMock().mockImplementation(async (uid: string) => {
-      if (uid === 'sub-uid-1') return { uid, email: 'sub@test.local', email_verified: false };
+      if (uid === 'sub-uid-1') return { uid, email: 'sub@test.local', emailVerified: false };
       return defaultGetUser(uid);
     });
     const { db, handler } = setup({
