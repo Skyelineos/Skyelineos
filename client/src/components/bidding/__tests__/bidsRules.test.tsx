@@ -50,7 +50,11 @@
  *     zero/negative amount, and cannot create with an empty bidRequestId.
  *     The GC manual-modal shape (vendor contact id + linked uid,
  *     status 'pending_review') still creates — the invitation check
- *     passes through the contact id.
+ *     passes through the contact id. The client/designer tests ISOLATE
+ *     the isSub() clause: both writers are on br-1's invitedSubIds and
+ *     subUserId == uid, so isSub() is the only failing conjunct —
+ *     reverting that clause alone flips both tests to allowed.
+ *     (Round-3 follow-up fix; the original seeds did not isolate it.)
  *
  * RUN: `npm run test:bids-rules`
  * (firebase emulators:exec --project demo-skyelineos-test --only
@@ -132,6 +136,7 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
   let subUid = '';
   let sub2Uid = '';
   let clientUid = '';
+  let designerUid = '';
 
   // The portal fallback's exact payload shape (SubBidSubmissionForm): the
   // writer is the bid's own sub, so subUserId == the caller's uid.
@@ -156,13 +161,20 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     await seedUser(GC_EMAIL, 'gc');
     await seedUser(PM_EMAIL, 'projectManager');
     clientUid = await seedUser(CLIENT_EMAIL, 'client');
-    await seedUser(DESIGNER_EMAIL, 'designer');
+    designerUid = await seedUser(DESIGNER_EMAIL, 'designer');
     // The bid request every create test points at (projectId 'proj-1',
     // bidRequestId 'br-1'). SKY-003 round 3: the create rule requires it
     // to exist and the writer to be on invitedSubIds — so the seed carries
     // the same flat invitation list sendBidRequestRoute writes (contact
     // ids + linked uids + lowercased emails): the test sub's uid and
     // email, plus the contact id and linked uid the manual modal stamps.
+    // SKY-003 round-3 follow-up: the client and designer uids are ALSO
+    // on the list, on purpose — the client/designer isSub() tests must
+    // isolate the isSub() clause, so the writer must pass the invitation
+    // check and fail ONLY on isSub(). (Before this, the client was denied
+    // by the invitation check anyway and the designer by a uid mismatch,
+    // so neither test proved the clause — reverting isSub() alone would
+    // not have flipped them.)
     await emulatorCreateDoc(FIRESTORE_REST, 'projects/proj-1/bidRequests', 'br-1', {
       invitedSubIds: {
         arrayValue: {
@@ -171,6 +183,8 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
             { stringValue: SUB_EMAIL.toLowerCase() },
             { stringValue: 'contact-1' },
             { stringValue: 'vendor-uid-1' },
+            { stringValue: clientUid },
+            { stringValue: designerUid },
           ],
         },
       },
@@ -268,7 +282,10 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     // ChatGPT round-2 review (04d6cf2): the old rule let ANY signed-in
     // user create a bid by setting subUserId to their own uid. The
     // non-staff branch now requires isSub() — a client (role 'client')
-    // is denied even when every other field is well-formed.
+    // is denied even when every other field is well-formed. Isolation:
+    // the client's uid IS on br-1's invitedSubIds and subUserId == uid,
+    // so the ONLY failing conjunct is isSub() — reverting that clause
+    // alone flips this test to allowed.
     await signIn(CLIENT_EMAIL);
     const { db } = getTestFirebase();
     await expect(
@@ -278,11 +295,17 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
 
   test('designer cannot create a bid even with subUserId set to their own uid (SKY-003 round 3)', async () => {
     // Same branch as the client case: a designer is not staff and not a
-    // sub, so the isSub() requirement denies them.
+    // sub, so the isSub() requirement denies them. Isolation: the test
+    // uses the designer's REAL uid (captured in beforeAll) as subUserId
+    // and the vendor contact id 'contact-1' — both on br-1's
+    // invitedSubIds — so the ONLY failing conjunct is isSub(). (Before
+    // the follow-up fix this test used the literal 'designer-uid-1',
+    // which is not the designer's uid, so it was denied by the uid
+    // mismatch regardless of isSub().)
     await signIn(DESIGNER_EMAIL);
     const { db } = getTestFirebase();
     await expect(
-      addDoc(collection(db, 'bids'), bidPayload({ subContactId: 'contact-1', subUserId: 'designer-uid-1' })),
+      addDoc(collection(db, 'bids'), bidPayload({ subContactId: 'contact-1', subUserId: designerUid })),
     ).rejects.toMatchObject({ code: 'permission-denied' });
   });
 
