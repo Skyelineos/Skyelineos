@@ -1,0 +1,657 @@
+#!/usr/bin/env node
+/**
+ * SKY-003 quick-wins — P6 legacy migration (round-7 rewrite).
+ *
+ * Backfills the three classes of production data that the round-6/7
+ * fail-closed award/submit paths strand until they are fixed:
+ *   1. Contacts with `linkedUserId` but no trusted `linkedVia`
+ *      (legacy links — authorize nothing until re-proven).
+ *   2. Bids without `subUserId` (invisible in My Bids; award may fail
+ *      on stale/conflicting identifiers).
+ *   3. Bids without `bidRequestId` / `projectId`, and bid requests
+ *      without a `vendors` array (award requires a valid request with
+ *      invited vendors — round 6 P3d, round 7 P1 D1).
+ *
+ * SAFETY — read this before running:
+ *   - DRY RUN IS THE DEFAULT. It reads only and writes NOTHING — no run
+ *     doc, no queue entries, no stamps. `--apply` is required to write,
+ *     and `--apply` additionally requires `--confirm-backup` (take a
+ *     Firestore export first) and Tyler's yes on the plan.
+ *   - `--project` is REQUIRED. The production project (`skyelineos`)
+ *     is refused unless `--allow-production` is also passed.
+ *   - Run against STAGING first; production only after staging is clean.
+ *   - Idempotent: re-running is a no-op for already-fixed docs.
+ *   - Every applied change is written to a `migrationRuns/{runId}` audit
+ *     doc (what changed, old value, new value, proof basis, timestamp,
+ *     operator) plus one `migrationRuns/{runId}/flagged/{kind}__{id}`
+ *     doc per flagged item. Unproven links ALSO get a `linkReviewQueue`
+ *     entry (source 'migration') for staff resolution.
+ *   - Exit code 0 = clean (no flagged items); 1 = flagged items remain
+ *     (staff reconciliation needed); 2 = usage / init error.
+ *
+ * Usage:
+ *   node scripts/migrate-bid-ownership.mjs --project <staging|prod> [--apply --confirm-backup [--allow-production]]
+ *   node scripts/migrate-bid-ownership.mjs --help
+ *
+ * Auth: Application Default Credentials (gcloud auth application-default
+ * login) or GOOGLE_APPLICATION_CREDENTIALS pointing at a service account
+ * key with Firestore admin access.
+ *
+ * This file is also importable: the phase functions, arg parser, and
+ * ChunkedWriter are exported for the test driver
+ * (scripts/migrate-bid-ownership.test.mjs), which proves the logic
+ * against an in-memory fake Firestore — including that a committed
+ * batch is never reused.
+ */
+import { initializeApp, applicationDefault } from 'firebase-admin/app';
+import { getFirestore, FieldValue } from 'firebase-admin/firestore';
+import { getAuth } from 'firebase-admin/auth';
+
+export const TRUSTED_LINKED_VIA = new Set(['verified_email', 'invite', 'staff', 'staff_approved']);
+export const PRODUCTION_PROJECT_ID = 'skyelineos';
+export const BATCH_LIMIT = 400;
+
+const USAGE = `Usage: node scripts/migrate-bid-ownership.mjs --project <id> [--apply --confirm-backup [--allow-production]]
+  --project <id>        Firebase project id (REQUIRED; never defaults).
+  --apply               Write changes. Without it, this is a DRY RUN: reads
+                        only, writes nothing, prints the inventory + plan.
+  --confirm-backup      Required with --apply: confirms a Firestore export
+                        (backup) was taken before writing.
+  --allow-production    Required when --project is the production project
+                        (${PRODUCTION_PROJECT_ID}).
+  --help                Show this usage.`;
+
+// ── CLI parsing / validation ──────────────────────────────────────────────
+
+export function parseArgs(argv) {
+  const args = { project: null, apply: false, allowProduction: false, confirmBackup: false, help: false };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--project') {
+      const v = argv[++i];
+      if (!v || v.startsWith('--')) throw new Error('--project requires a project id value');
+      args.project = v;
+    } else if (a === '--apply') args.apply = true;
+    else if (a === '--allow-production') args.allowProduction = true;
+    else if (a === '--confirm-backup') args.confirmBackup = true;
+    else if (a === '--help' || a === '-h') args.help = true;
+    else throw new Error(`Unknown argument: ${a}`);
+  }
+  return args;
+}
+
+export function validateArgs(args) {
+  if (args.help) return;
+  if (!args.project) {
+    throw new Error('--project is required — refusing to run without an explicit project.\n' + USAGE);
+  }
+  if (args.project === PRODUCTION_PROJECT_ID && !args.allowProduction) {
+    throw new Error(
+      `Refusing to run against the production project (${PRODUCTION_PROJECT_ID}) without --allow-production.\n` +
+      'Run against staging first, or re-run with --allow-production (and Tyler\'s yes).',
+    );
+  }
+  if (args.apply && !args.confirmBackup) {
+    throw new Error(
+      '--apply requires --confirm-backup: take a Firestore export (backup) first, then re-run with --confirm-backup.',
+    );
+  }
+}
+
+// ── Chunked writes — a committed batch is NEVER reused ────────────────────
+// (Round-6 draft bug: it reused one WriteBatch after committing it at
+// the 400-write threshold. A committed batch cannot be reused — the
+// Firestore SDK throws. This writer commits, then swaps in a FRESH
+// batch before staging another write.)
+
+export class ChunkedWriter {
+  constructor(db) {
+    this.db = db;
+    this.batch = db.batch();
+    this.pending = 0;
+    this.commits = 0;
+    this.writes = 0;
+  }
+
+  async update(ref, data) {
+    this.batch.update(ref, data);
+    this.pending += 1;
+    this.writes += 1;
+    if (this.pending >= BATCH_LIMIT) await this.flush();
+  }
+
+  async flush() {
+    if (this.pending === 0) return;
+    await this.batch.commit();
+    this.commits += 1;
+    // Fresh batch — the committed one is never touched again.
+    this.batch = this.db.batch();
+    this.pending = 0;
+  }
+}
+
+// ── Shared context ────────────────────────────────────────────────────────
+
+function makeCtx({ db, auth, apply, runId }) {
+  return {
+    db,
+    auth,
+    apply,
+    runId,
+    writer: new ChunkedWriter(db),
+    planned: [], // { kind, docPath, change, proof } — what would/will change
+    flagged: [], // { kind, id, detail } — staff reconciliation
+    changes: [], // applied changes (apply mode only, for the audit doc)
+    queueEntries: [], // linkReviewQueue entries created (apply mode only)
+  };
+}
+
+function logChange(ctx, kind, docPath, change, proof) {
+  ctx.planned.push({ kind, docPath, change, proof });
+}
+function flag(ctx, kind, id, detail) {
+  ctx.flagged.push({ kind, id, detail });
+}
+function recordApplied(ctx, kind, docPath, field, oldValue, newValue, proof) {
+  ctx.changes.push({ kind, docPath, field, oldValue: oldValue ?? null, newValue: newValue ?? null, proof, at: new Date().toISOString() });
+}
+
+const str = (v) => (typeof v === 'string' && v.trim() !== '' ? v.trim() : null);
+
+// ── Phase 0 — Inventory (read-only, always) ──────────────────────────────
+
+export async function phase0Inventory(db) {
+  const inv = {
+    bids: 0, noOwner: [], noRequest: [], noProject: [], conflict: [],
+    contacts: 0, unprovenLinks: [],
+    requests: 0, requestsNoVendors: [],
+  };
+  const bids = await db.collection('bids').get();
+  inv.bids = bids.docs.length;
+  for (const d of bids.docs) {
+    const b = d.data() || {};
+    if (!str(b.subUserId)) inv.noOwner.push(d.id);
+    if (!str(b.bidRequestId)) inv.noRequest.push(d.id);
+    if (!str(b.projectId)) inv.noProject.push(d.id);
+    // Cheap conflict signal (no reads): subUserId vs subId disagree.
+    if (str(b.subUserId) && str(b.subId) && b.subUserId !== b.subId) inv.conflict.push(d.id);
+  }
+  const contacts = await db.collection('contacts').get();
+  inv.contacts = contacts.docs.length;
+  for (const d of contacts.docs) {
+    const c = d.data() || {};
+    if (str(c.linkedUserId) && !TRUSTED_LINKED_VIA.has(str(c.linkedVia) || '')) inv.unprovenLinks.push(d.id);
+  }
+  const requests = await db.collectionGroup('bidRequests').get();
+  inv.requests = requests.docs.length;
+  for (const d of requests.docs) {
+    const r = d.data() || {};
+    if (!Array.isArray(r.vendors) || r.vendors.length === 0) inv.requestsNoVendors.push(d.ref.path);
+  }
+  return inv;
+}
+
+// ── Phase 1 — Legacy-link audit ───────────────────────────────────────────
+// Stamp linkedVia ONLY on proof (verified email / used invite), in that
+// order. Anything unproven is flagged for staff — never auto-blessed.
+// Staff attestation (proof kind 'staff') is a MANUAL step: the audit
+// flags the link and a linkReviewQueue entry is created (apply mode);
+// a staff member stamps linkedVia: 'staff' from their own records.
+
+export async function phase1LinkAudit(db, auth, ctx) {
+  const contacts = await db.collection('contacts').get();
+  for (const d of contacts.docs) {
+    const c = d.data() || {};
+    const linkedUserId = str(c.linkedUserId);
+    if (!linkedUserId || TRUSTED_LINKED_VIA.has(str(c.linkedVia) || '')) continue;
+    let via = null;
+    let proof = null;
+    // Proof 1 — verified email: the linked user's Auth record has
+    // emailVerified === true AND its email equals the contact's email.
+    try {
+      const authUser = await auth.getUser(linkedUserId);
+      if (
+        authUser?.emailVerified === true &&
+        typeof authUser.email === 'string' &&
+        typeof c.email === 'string' &&
+        authUser.email.toLowerCase().trim() === c.email.toLowerCase().trim()
+      ) {
+        via = 'verified_email';
+        proof = 'verified-email match (Auth emailVerified + email equals contact email)';
+      }
+    } catch {
+      // No Auth record — not verified-email proof; try the invite.
+    }
+    // Proof 2 — used invite: a portalInvites doc names this contact,
+    // was claimed by this uid, and is used.
+    if (!via) {
+      const inv = await db
+        .collection('portalInvites')
+        .where('contactId', '==', d.id)
+        .where('claimedByUid', '==', linkedUserId)
+        .where('status', '==', 'used')
+        .limit(1)
+        .get();
+      if (!inv.empty) {
+        via = 'invite';
+        proof = 'used portal invite (contactId + claimedByUid + status used)';
+      }
+    }
+    if (via) {
+      logChange(ctx, 'link', d.ref.path, `linkedVia -> ${via}`, proof);
+      if (ctx.apply) {
+        await ctx.writer.update(d.ref, { linkedVia: via, migrationRunId: ctx.runId });
+        recordApplied(ctx, 'link', d.ref.path, 'linkedVia', c.linkedVia ?? null, via, proof);
+      }
+    } else {
+      flag(ctx, 'link', d.id, `linkedUserId ${linkedUserId} has no proof — staff attestation required (verify the association from the job file or in person, then stamp linkedVia: 'staff')`);
+      if (ctx.apply) {
+        // Dedupe: if a pending migration queue entry already exists for
+        // this contact, do not queue it again (keeps repeat runs clean).
+        // Single-field query only (auto-indexed); source/status are
+        // filtered in code so no composite index is needed.
+        const existing = await db.collection('linkReviewQueue').where('contactId', '==', d.id).get();
+        const alreadyQueued = existing.docs.some(
+          (q) => q.data().source === 'migration' && q.data().status === 'pending',
+        );
+        if (alreadyQueued) {
+          ctx.queueEntries.push({
+            contactId: d.id,
+            note: 'Already queued by an earlier migration run — not re-queued.',
+          });
+        } else {
+          const qref = await db.collection('linkReviewQueue').add({
+            source: 'migration',
+            migrationRunId: ctx.runId,
+            contactId: d.id,
+            userId: linkedUserId,
+            userEmail: typeof c.email === 'string' ? c.email : null,
+            status: 'pending',
+            reason: 'Legacy contact link has no proof (no verified email, no used invite) — staff attestation required.',
+            createdAt: FieldValue.serverTimestamp(),
+          });
+          ctx.queueEntries.push({ queueId: qref.id, contactId: d.id });
+        }
+      }
+    }
+  }
+}
+
+// ── Phase 2 — Bid ownership backfill ──────────────────────────────────────
+// For each bid without subUserId, resolve with the round-6/7 resolver
+// logic: subId → user doc; trusted contact link; submittedByUid if a
+// sub. Exactly ONE agreeing uid wins; anything else is flagged, never
+// guessed. A populated-but-unresolvable identifier (stale subId, a read
+// that throws — round 7 P1 D2) fails closed: the bid is flagged, not
+// awarded or backfilled on a partial read.
+
+export async function phase2BidOwnership(db, ctx) {
+  const bids = await db.collection('bids').get();
+  for (const d of bids.docs) {
+    const b = d.data() || {};
+    if (str(b.subUserId)) continue;
+    const candidates = new Map(); // uid -> source
+    const claim = (uid, src) => {
+      if (uid) candidates.set(uid, (candidates.get(uid) || []).concat(src));
+    };
+    let stale = null;
+    // subId → user doc. A populated subId naming NO user doc is stale
+    // and fails the whole bid closed (it may name a different sub than
+    // the contact link does — awarding on the contact would pay the
+    // wrong vendor).
+    if (str(b.subId)) {
+      try {
+        const s = await db.collection('users').doc(b.subId).get();
+        if (s.exists) claim(b.subId, 'subId');
+        else stale = `subId ${b.subId} names no portal account`;
+      } catch {
+        stale = `subId ${b.subId} could not be read`;
+      }
+    }
+    // Contact link — trusted provenance only; the portal-fallback uid
+    // quirk (subContactId naming a user uid directly) still resolves.
+    if (!stale && str(b.subContactId)) {
+      try {
+        const c = await db.collection('contacts').doc(b.subContactId).get();
+        if (c.exists) {
+          const linked = str(c.data()?.linkedUserId);
+          const via = str(c.data()?.linkedVia);
+          if (linked && via && TRUSTED_LINKED_VIA.has(via)) claim(linked, `contact:${via}`);
+        } else {
+          const u = await db.collection('users').doc(b.subContactId).get();
+          if (u.exists) claim(b.subContactId, 'subContactId-as-uid');
+        }
+      } catch {
+        stale = `subContactId ${b.subContactId} could not be read`;
+      }
+    }
+    // Submitter — only when the submitter is themselves a sub. A read
+    // failure fails closed (round 7 P1 D2), it is never treated as
+    // absent.
+    if (!stale && str(b.submittedByUid)) {
+      try {
+        const s = await db.collection('users').doc(b.submittedByUid).get();
+        if (s.exists && (s.data()?.role === 'sub' || s.data()?.role === 'subcontractor')) {
+          claim(b.submittedByUid, 'submittedByUid');
+        }
+      } catch {
+        stale = `submittedByUid ${b.submittedByUid} could not be read`;
+      }
+    }
+    if (stale) {
+      flag(ctx, 'bid-owner', d.id, `${stale} — staff reconciliation required`);
+    } else if (candidates.size === 1) {
+      const [uid] = [...candidates.keys()];
+      const sources = [...candidates.values()][0].join('+');
+      logChange(ctx, 'bid-owner', d.ref.path, `subUserId -> ${uid} (via ${sources})`, sources);
+      if (ctx.apply) {
+        await ctx.writer.update(d.ref, { subUserId: uid, subId: uid, migrationRunId: ctx.runId });
+        recordApplied(ctx, 'bid-owner', d.ref.path, 'subUserId', null, uid, sources);
+      }
+    } else if (candidates.size > 1) {
+      flag(ctx, 'bid-owner', d.id, `conflicting owners: ${[...candidates.entries()].map(([u, s]) => `${u}(${s.join('+')})`).join(', ')}`);
+    } else {
+      flag(ctx, 'bid-owner', d.id, 'no ownership identifier resolves — staff reconciliation required');
+    }
+  }
+}
+
+// ── Phase 3 — bidRequestId backfill ───────────────────────────────────────
+// For each bid without bidRequestId, match to a bid request by projectId
+// + trade + vendor. Exactly one match wins; zero or multiple are
+// flagged (multiple includes each candidate's createdAt so staff can
+// judge by date proximity — the script never guesses on proximity
+// alone). A bid with no projectId cannot be matched at all — flagged.
+
+export async function phase3BidRequestBackfill(db, ctx) {
+  const requests = await db.collectionGroup('bidRequests').get();
+  // Index requests by project (project id comes from the doc path:
+  // projects/{projectId}/bidRequests/{requestId}).
+  const byProject = new Map();
+  for (const r of requests.docs) {
+    const parts = r.ref.path.split('/');
+    const projectId = parts.length >= 4 ? parts[1] : null;
+    if (!projectId) continue;
+    const entry = { id: r.id, path: r.ref.path, projectId, data: r.data() || {} };
+    if (!byProject.has(projectId)) byProject.set(projectId, []);
+    byProject.get(projectId).push(entry);
+  }
+  const bids = await db.collection('bids').get();
+  for (const d of bids.docs) {
+    const b = d.data() || {};
+    if (str(b.bidRequestId)) continue;
+    const projectId = str(b.projectId);
+    if (!projectId) {
+      flag(ctx, 'bid-request', d.id, 'no projectId — cannot match a bid request without a project');
+      continue;
+    }
+    const inProject = byProject.get(projectId) || [];
+    const bidTrade = typeof b.trade === 'string' ? b.trade.toLowerCase().trim() : '';
+    const bidIds = [str(b.subContactId), str(b.subUserId), str(b.submittedByUid)].filter(Boolean);
+    const bidEmail = typeof b.subEmail === 'string' ? b.subEmail.toLowerCase().trim() : '';
+    const matches = inProject.filter((req) => {
+      const r = req.data;
+      // Trade: must agree when both sides name one.
+      const reqTrade = typeof r.trade === 'string' ? r.trade.toLowerCase().trim() : '';
+      if (bidTrade && reqTrade && bidTrade !== reqTrade) return false;
+      // Vendor: the bid's identifiers must appear on the request —
+      // invitedSubIds (the flat list sendBidRequestRoute writes) or a
+      // vendors[] row (linkedUserId / contactId / email).
+      const invited = Array.isArray(r.invitedSubIds) ? r.invitedSubIds : [];
+      const vendorRows = Array.isArray(r.vendors) ? r.vendors : [];
+      const onInvited = bidIds.some((id) => invited.includes(id));
+      const onVendorRow = vendorRows.some((v) => {
+        if (!v || typeof v !== 'object') return false;
+        return (
+          (str(v.linkedUserId) && bidIds.includes(v.linkedUserId)) ||
+          (str(v.contactId) && bidIds.includes(v.contactId)) ||
+          (bidEmail && typeof v.email === 'string' && v.email.toLowerCase().trim() === bidEmail)
+        );
+      });
+      return onInvited || onVendorRow;
+    });
+    if (matches.length === 1) {
+      const [m] = matches;
+      logChange(ctx, 'bid-request', d.ref.path, `bidRequestId -> ${m.id} (project ${projectId}, trade ${m.data.trade || 'any'})`, 'exact-one match on project + trade + vendor');
+      if (ctx.apply) {
+        await ctx.writer.update(d.ref, { bidRequestId: m.id, migrationRunId: ctx.runId });
+        recordApplied(ctx, 'bid-request', d.ref.path, 'bidRequestId', null, m.id, 'exact-one match on project + trade + vendor');
+      }
+    } else if (matches.length === 0) {
+      flag(ctx, 'bid-request', d.id, `no bid request in project ${projectId} matches this bid (trade ${b.trade || 'unknown'}) — staff reconciliation required`);
+    } else {
+      const detail = matches
+        .map((m) => `${m.id} (createdAt ${createdAtString(m.data.createdAt)})`)
+        .join(', ');
+      flag(ctx, 'bid-request', d.id, `multiple bid requests match (${detail}) — staff must pick by date proximity; the script never guesses`);
+    }
+  }
+}
+
+function createdAtString(v) {
+  if (!v) return 'unknown';
+  try {
+    if (typeof v === 'string') return v.slice(0, 10);
+    if (typeof v === 'number') return new Date(v).toISOString().slice(0, 10);
+    if (typeof v.toDate === 'function') return v.toDate().toISOString().slice(0, 10);
+    if (typeof v.toMillis === 'function') return new Date(v.toMillis()).toISOString().slice(0, 10);
+    if (v.seconds) return new Date(v.seconds * 1000).toISOString().slice(0, 10);
+  } catch { /* fall through */ }
+  return 'unknown';
+}
+
+// ── Phase 4 — vendors[] backfill ──────────────────────────────────────────
+// For each bid request without a vendors array, rebuild it from the bids
+// submitted against it plus the request's invitedSubIds — the same flat
+// list sendBidRequestRoute writes (contact ids + linked uids +
+// lowercased emails). Entries carry linkedUserId / contactId / email
+// as resolvable, plus bidStatus 'pending'. Invite tokens are NOT
+// minted here (they are minted when the request is (re)sent); the
+// invitation check only reads linkedUserId / contactId / email, so the
+// backfilled array is sufficient for awardability. A request with no
+// bids and no resolvable invitees cannot be rebuilt — flagged.
+
+export async function phase4VendorsBackfill(db, ctx) {
+  const requests = await db.collectionGroup('bidRequests').get();
+  const bids = await db.collection('bids').get();
+  const bidsByRequest = new Map();
+  for (const d of bids.docs) {
+    const b = d.data() || {};
+    const reqId = str(b.bidRequestId);
+    if (!reqId) continue;
+    if (!bidsByRequest.has(reqId)) bidsByRequest.set(reqId, []);
+    bidsByRequest.get(reqId).push({ id: d.id, data: b });
+  }
+  for (const r of requests.docs) {
+    const data = r.data() || {};
+    if (Array.isArray(data.vendors) && data.vendors.length > 0) continue;
+    const vendors = new Map(); // key -> vendor row
+    // Dedupe by person, not by identifier string: a bid-derived row
+    // ({contactId, linkedUserId, email}) and an invitedSubIds row for
+    // the same vendor ({linkedUserId, email}) must merge into ONE
+    // vendor entry. Merge fills in fields the existing row lacks; it
+    // never overwrites a field already present.
+    const addVendor = (row) => {
+      const key =
+        str(row.linkedUserId) ||
+        str(row.contactId) ||
+        (typeof row.email === 'string' ? row.email.toLowerCase().trim() : '');
+      if (!key) return;
+      if (!vendors.has(key)) {
+        vendors.set(key, { ...row, bidStatus: 'pending' });
+      } else {
+        const existing = vendors.get(key);
+        for (const [k, v] of Object.entries(row)) {
+          if (existing[k] === undefined || existing[k] === null || existing[k] === '') existing[k] = v;
+        }
+      }
+    };
+    // (a) Bids submitted against this request.
+    for (const { data: b } of bidsByRequest.get(r.id) || []) {
+      const row = {};
+      if (str(b.subContactId)) {
+        try {
+          const c = await db.collection('contacts').doc(b.subContactId).get();
+          if (c.exists) {
+            row.contactId = b.subContactId;
+            if (str(c.data()?.linkedUserId)) row.linkedUserId = c.data().linkedUserId;
+            if (typeof c.data()?.email === 'string') row.email = c.data().email;
+          } else {
+            // subContactId may be a user uid (portal fallback shape).
+            const u = await db.collection('users').doc(b.subContactId).get();
+            if (u.exists) {
+              row.linkedUserId = b.subContactId;
+              if (typeof u.data()?.email === 'string') row.email = u.data().email;
+            } else {
+              row.contactId = b.subContactId;
+            }
+          }
+        } catch {
+          row.contactId = b.subContactId;
+        }
+      }
+      if (str(b.subUserId) && !row.linkedUserId) row.linkedUserId = b.subUserId;
+      if (!row.email && typeof b.subEmail === 'string') row.email = b.subEmail;
+      addVendor(row);
+    }
+    // (b) The request's invitedSubIds — the flat invite list.
+    const invited = Array.isArray(data.invitedSubIds) ? data.invitedSubIds : [];
+    for (const entry of invited) {
+      if (typeof entry !== 'string' || entry.trim() === '') continue;
+      const e = entry.trim();
+      if (e.includes('@')) {
+        addVendor({ email: e.toLowerCase() });
+        continue;
+      }
+      try {
+        const c = await db.collection('contacts').doc(e).get();
+        if (c.exists) {
+          const row = { contactId: e };
+          if (str(c.data()?.linkedUserId)) row.linkedUserId = c.data().linkedUserId;
+          if (typeof c.data()?.email === 'string') row.email = c.data().email;
+          addVendor(row);
+          continue;
+        }
+      } catch { /* fall through to the user-doc check */ }
+      try {
+        const u = await db.collection('users').doc(e).get();
+        if (u.exists) {
+          const row = { linkedUserId: e };
+          if (typeof u.data()?.email === 'string') row.email = u.data().email;
+          addVendor(row);
+        }
+      } catch { /* unresolvable invitee — skipped, noted in the flag below if nothing rebuilds */ }
+    }
+    const rebuilt = [...vendors.values()];
+    if (rebuilt.length === 0) {
+      flag(ctx, 'vendors', r.ref.path, 'no bids and no resolvable invitees — vendors array cannot be rebuilt from nothing; staff reconciliation required');
+    } else {
+      logChange(ctx, 'vendors', r.ref.path, `vendors[] rebuilt with ${rebuilt.length} entr${rebuilt.length === 1 ? 'y' : 'ies'} (from bids + invitedSubIds)`, 'rebuilt from submitted bids + invitedSubIds');
+      if (ctx.apply) {
+        await ctx.writer.update(r.ref, { vendors: rebuilt, migrationRunId: ctx.runId });
+        recordApplied(ctx, 'vendors', r.ref.path, 'vendors', null, `${rebuilt.length} entries`, 'rebuilt from submitted bids + invitedSubIds');
+      }
+    }
+  }
+}
+
+// ── Phase 5 — Verification (re-inventory) ─────────────────────────────────
+
+export async function phase5Verification(db) {
+  return phase0Inventory(db);
+}
+
+// ── Audit records (apply mode only) ───────────────────────────────────────
+
+async function writeAuditRecords(db, ctx, countsBefore, countsAfter) {
+  const runRef = db.collection('migrationRuns').doc(ctx.runId);
+  await runRef.set({
+    runId: ctx.runId,
+    project: ctx.project,
+    mode: 'apply',
+    startedAt: ctx.startedAt,
+    endedAt: new Date().toISOString(),
+    operator: process.env.USER || process.env.USERNAME || 'unknown',
+    countsBefore,
+    countsAfter,
+    plannedChanges: ctx.planned.length,
+    appliedChanges: ctx.changes.length,
+    flagged: ctx.flagged.length,
+    changes: ctx.changes,
+    flaggedItems: ctx.flagged,
+    queueEntries: ctx.queueEntries,
+  });
+  for (const f of ctx.flagged) {
+    const safeId = `${f.kind}__${String(f.id).replace(/[^A-Za-z0-9_-]/g, '_')}`;
+    await runRef.collection('flagged').doc(safeId).set({
+      kind: f.kind,
+      id: f.id,
+      detail: f.detail,
+      runId: ctx.runId,
+      at: new Date().toISOString(),
+    });
+  }
+}
+
+// ── Main ──────────────────────────────────────────────────────────────────
+
+export async function main(argv) {
+  const args = parseArgs(argv);
+  if (args.help) {
+    console.log(USAGE);
+    return 0;
+  }
+  validateArgs(args);
+  const runId = `run-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+  console.log(`migration ${runId} — project ${args.project} — ${args.apply ? 'APPLY' : 'DRY RUN (no writes)'}`);
+  if (args.apply) {
+    console.log('APPLY mode: backup confirmed with --confirm-backup. Writing changes + audit records.');
+  }
+  initializeApp({ credential: applicationDefault(), projectId: args.project });
+  const db = getFirestore();
+  const auth = getAuth();
+  const ctx = makeCtx({ db, auth, apply: args.apply, runId });
+  ctx.project = args.project;
+  ctx.startedAt = new Date().toISOString();
+
+  const countsBefore = await phase0Inventory(db);
+  console.log('Phase 0 inventory (before):', JSON.stringify(countsBefore, null, 2));
+  await phase1LinkAudit(db, auth, ctx);
+  await phase2BidOwnership(db, ctx);
+  await phase3BidRequestBackfill(db, ctx);
+  await phase4VendorsBackfill(db, ctx);
+  await ctx.writer.flush();
+
+  const countsAfter = await phase5Verification(db);
+  console.log('Phase 5 inventory (after):', JSON.stringify(countsAfter, null, 2));
+  console.log(`planned changes: ${ctx.planned.length}, flagged for staff: ${ctx.flagged.length}`);
+  for (const p of ctx.planned) console.log('PLAN:', JSON.stringify(p));
+  for (const f of ctx.flagged) console.log('FLAG:', JSON.stringify(f));
+
+  if (ctx.apply) {
+    await writeAuditRecords(db, ctx, countsBefore, countsAfter);
+    console.log(`Audit records written: migrationRuns/${runId} (+ ${ctx.flagged.length} flagged docs, ${ctx.queueEntries.length} linkReviewQueue entries).`);
+  } else {
+    console.log('Dry run only — nothing was written. Re-run with --apply --confirm-backup (and Tyler\'s yes) to write.');
+  }
+  if (ctx.flagged.length) {
+    console.log(`${ctx.flagged.length} item(s) need staff reconciliation — see FLAG lines above.`);
+    return 1;
+  }
+  return 0;
+}
+
+import { fileURLToPath } from 'node:url';
+
+const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+if (isMain) {
+  main(process.argv.slice(2))
+    .then((code) => process.exit(code))
+    .catch((e) => {
+      console.error('migration failed:', e?.message || e);
+      if (e?.message && /credential|Could not load the default credentials|UNAUTHENTICATED/i.test(e.message)) {
+        console.error('No Google credentials found — run `gcloud auth application-default login` or set GOOGLE_APPLICATION_CREDENTIALS first.');
+      }
+      process.exit(2);
+    });
+}

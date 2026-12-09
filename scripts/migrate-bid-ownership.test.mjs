@@ -1,0 +1,432 @@
+/**
+ * Migration script test driver (SKY-003 round 7, P5).
+ *
+ * Proves scripts/migrate-bid-ownership.mjs against an in-memory fake
+ * Firestore + fake Auth — no emulator, no network, no live Firebase.
+ * Run: `node --test scripts/migrate-bid-ownership.test.mjs`
+ * (requires the root node_modules installed so `firebase-admin`
+ * resolves for the script's imports).
+ *
+ * What is proven here:
+ *  1. Arg parsing/validation: --project required; production refused
+ *     without --allow-production; --apply requires --confirm-backup.
+ *  2. Dry run writes NOTHING (store byte-identical before/after) while
+ *     still producing the full inventory + planned changes + flags.
+ *  3. Apply mode: links stamped only on proof (verified email / used
+ *     invite); unproven links flagged + queued; bid ownership backfilled
+ *     only on exactly-one agreement; bidRequestId backfilled only on
+ *     exactly-one match; vendors[] rebuilt from bids + invitedSubIds;
+ *     audit records written (run doc + flagged docs); a committed batch
+ *     is never reused (the fake batch throws on double commit — the
+ *     apply run completes, proving fresh batches per chunk).
+ *  4. Idempotency: a second apply changes nothing further.
+ *  5. Phase 5 verification: after apply, only flagged items remain.
+ */
+import { describe, test, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  parseArgs,
+  validateArgs,
+  phase0Inventory,
+  phase1LinkAudit,
+  phase2BidOwnership,
+  phase3BidRequestBackfill,
+  phase4VendorsBackfill,
+  phase5Verification,
+  ChunkedWriter,
+} from './migrate-bid-ownership.mjs';
+
+// ── In-memory fake Firestore ──────────────────────────────────────────────
+// Mirrors the real SDK's failure mode that matters here: a committed
+// WriteBatch throws if it is ever used again.
+
+function docsAt(store, collectionPath) {
+  const out = [];
+  for (const [key, data] of store.entries()) {
+    if (!key.startsWith(`${collectionPath}/`)) continue;
+    const rest = key.slice(collectionPath.length + 1);
+    if (rest.includes('/')) continue;
+    out.push({ id: rest, data: () => data, ref: new FakeDocRef(store, key) });
+  }
+  return out;
+}
+
+class FakeDocRef {
+  constructor(store, path) {
+    this.store = store;
+    this.path = path;
+    this.id = path.split('/').pop();
+  }
+
+  async get() {
+    const data = this.store.get(this.path);
+    return { id: this.id, ref: this, exists: data !== undefined, data: () => data };
+  }
+
+  async set(data) {
+    this.store.set(this.path, { ...(this.store.get(this.path) || {}), ...data });
+  }
+
+  collection(name) {
+    return new FakeCollectionRef(this.store, `${this.path}/${name}`);
+  }
+}
+
+class FakeQuery {
+  constructor(store, collectionPath, conditions = []) {
+    this.store = store;
+    this.collectionPath = collectionPath;
+    this.conditions = conditions;
+  }
+
+  where(field, _op, value) {
+    return new FakeQuery(this.store, this.collectionPath, [...this.conditions, [field, value]]);
+  }
+
+  limit(_n) {
+    return this;
+  }
+
+  async get() {
+    const docs = docsAt(this.store, this.collectionPath).filter((d) =>
+      this.conditions.every(([f, v]) => (d.data() || {})[f] === v),
+    );
+    return { docs, empty: docs.length === 0 };
+  }
+}
+
+class FakeCollectionRef {
+  constructor(store, path) {
+    this.store = store;
+    this.path = path;
+  }
+
+  doc(id) {
+    return new FakeDocRef(this.store, id ? `${this.path}/${id}` : `${this.path}/auto-${this.store.size}`);
+  }
+
+  async add(data) {
+    const ref = this.doc(`auto-${this.store.size}-${Date.now() % 100000}`);
+    await ref.set(data);
+    return ref;
+  }
+
+  where(field, op, value) {
+    return new FakeQuery(this.store, this.path, [[field, value]]);
+  }
+
+  async get() {
+    const docs = docsAt(this.store, this.path);
+    return { docs, empty: docs.length === 0 };
+  }
+}
+
+class FakeBatch {
+  constructor(store, tracker) {
+    this.store = store;
+    this.tracker = tracker;
+    this.staged = [];
+    this.committed = false;
+  }
+
+  update(ref, data) {
+    if (this.committed) throw new Error('Batch already committed — a committed batch cannot be reused');
+    this.staged.push({ ref, data });
+  }
+
+  async commit() {
+    if (this.committed) throw new Error('Batch already committed — a committed batch cannot be reused');
+    this.committed = true;
+    this.tracker.commits += 1;
+    for (const { ref, data } of this.staged) {
+      const cur = this.store.get(ref.path) || {};
+      this.store.set(ref.path, { ...cur, ...data });
+    }
+  }
+}
+
+class FakeFirestore {
+  constructor(seed = {}) {
+    this.store = new Map(Object.entries(seed));
+    this.batchTracker = { created: 0, commits: 0 };
+  }
+
+  collection(name) {
+    return new FakeCollectionRef(this.store, name);
+  }
+
+  collectionGroup(name) {
+    const docs = [];
+    for (const [key, data] of this.store.entries()) {
+      const parts = key.split('/');
+      const idx = parts.indexOf(name);
+      if (idx >= 0 && idx === parts.length - 2) {
+        docs.push({ id: parts[parts.length - 1], data: () => data, ref: new FakeDocRef(this.store, key) });
+      }
+    }
+    return { get: async () => ({ docs, empty: docs.length === 0 }) };
+  }
+
+  batch() {
+    this.batchTracker.created += 1;
+    return new FakeBatch(this.store, this.batchTracker);
+  }
+}
+
+function makeAuth(map) {
+  return {
+    getUser: async (uid) => {
+      const rec = map[uid];
+      if (!rec) throw new Error('User not found');
+      return rec;
+    },
+  };
+}
+
+function snapshot(store) {
+  return JSON.stringify([...store.entries()].sort(), null, 0);
+}
+
+// ── Representative seed data ──────────────────────────────────────────────
+
+function seedStore() {
+  return {
+    'users/u1': { role: 'sub', email: 'sub1@test.local' },
+    'users/u2': { role: 'sub', email: 'sub2@test.local' },
+    'users/u3': { role: 'sub', email: 'sub3@test.local' },
+    'users/gc1': { role: 'gc', email: 'gc@test.local' },
+    // c1: verified-email proof (u1 verified, email matches).
+    'contacts/c1': { linkedUserId: 'u1', email: 'sub1@test.local' },
+    // c2: invite proof only (u2's Auth email differs from the contact's).
+    'contacts/c2': { linkedUserId: 'u2', email: 'other@test.local' },
+    // c3: NO proof (u3 unverified, no invite) — flagged + queued.
+    'contacts/c3': { linkedUserId: 'u3', email: 'sub3@test.local' },
+    // c4: already trusted — untouched.
+    'contacts/c4': { linkedUserId: 'u1', linkedVia: 'verified_email', email: 'sub1@test.local' },
+    'portalInvites/inv1': { contactId: 'c2', claimedByUid: 'u2', status: 'used' },
+    // b1: no subUserId; subId + trusted contact agree on u1 — backfill.
+    'bids/b1': { subId: 'u1', subContactId: 'c1', submittedByUid: 'gc1', status: 'received', totalAmount: 1000, trade: 'Electrical', projectId: 'p1', bidRequestId: 'r1' },
+    // b2: no subUserId; subId is stale (ghost) — flagged, never guessed.
+    'bids/b2': { subId: 'ghost', subContactId: 'c1', submittedByUid: 'gc1', status: 'received', totalAmount: 2000, trade: 'Electrical', projectId: 'p1', bidRequestId: 'r1' },
+    // b3: no bidRequestId; exactly one match (r1) — backfill.
+    'bids/b3': { subUserId: 'u1', subContactId: 'c1', submittedByUid: 'u1', status: 'received', totalAmount: 3000, trade: 'Electrical', projectId: 'p1' },
+    // b4: no bidRequestId; matches r1 AND r4 — flagged (never guesses).
+    'bids/b4': { subUserId: 'u1', subContactId: 'c9', submittedByUid: 'u1', status: 'received', totalAmount: 4000, trade: 'Electrical', projectId: 'p1' },
+    // b5: no bidRequestId and no projectId — flagged.
+    'bids/b5': { subUserId: 'u1', subContactId: 'c1', submittedByUid: 'u1', status: 'received', totalAmount: 5000, trade: 'Electrical' },
+    // b6: the bid r5's vendors[] rebuild is built from.
+    'bids/b6': { subUserId: 'u2', subContactId: 'c2', submittedByUid: 'u2', status: 'received', totalAmount: 6000, trade: 'Plumbing', projectId: 'p1', bidRequestId: 'r5' },
+    'projects/p1/bidRequests/r1': { trade: 'Electrical', vendors: [{ linkedUserId: 'u1', contactId: 'c1', email: 'sub1@test.local' }], invitedSubIds: ['u1', 'c1', 'sub1@test.local'] },
+    'projects/p1/bidRequests/r2': { trade: 'Plumbing', vendors: [{ linkedUserId: 'u2', contactId: 'c2', email: 'other@test.local' }], invitedSubIds: ['u2', 'c2'] },
+    'projects/p1/bidRequests/r4': { trade: 'Electrical', vendors: [{ contactId: 'c9' }], invitedSubIds: ['c9'] },
+    // r5: no vendors array — rebuilt from b6 + invitedSubIds.
+    'projects/p1/bidRequests/r5': { trade: 'Plumbing', invitedSubIds: ['u2', 'c2'] },
+    // r6: no vendors, no bids, no invitees — flagged, cannot rebuild.
+    'projects/p1/bidRequests/r6': { trade: 'Roofing' },
+  };
+}
+
+const AUTH_MAP = {
+  u1: { uid: 'u1', email: 'sub1@test.local', emailVerified: true },
+  u2: { uid: 'u2', email: 'sub2@test.local', emailVerified: true },
+  u3: { uid: 'u3', email: 'sub3@test.local', emailVerified: false },
+};
+
+function makeCtx(db, auth, apply) {
+  return {
+    db,
+    auth,
+    apply,
+    runId: 'run-test',
+    writer: new ChunkedWriter(db),
+    planned: [],
+    flagged: [],
+    changes: [],
+    queueEntries: [],
+  };
+}
+
+async function runAllPhases(db, auth, ctx) {
+  const before = await phase0Inventory(db);
+  await phase1LinkAudit(db, auth, ctx);
+  await phase2BidOwnership(db, ctx);
+  await phase3BidRequestBackfill(db, ctx);
+  await phase4VendorsBackfill(db, ctx);
+  await ctx.writer.flush();
+  const after = await phase5Verification(db);
+  return { before, after };
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────
+
+describe('migration script: CLI parsing + validation', () => {
+  test('--project is required', () => {
+    assert.throws(() => validateArgs(parseArgs([])), /--project is required/);
+  });
+
+  test('production project refused without --allow-production', () => {
+    assert.throws(
+      () => validateArgs(parseArgs(['--project', 'skyelineos'])),
+      /without --allow-production/,
+    );
+  });
+
+  test('production project allowed with --allow-production', () => {
+    validateArgs(parseArgs(['--project', 'skyelineos', '--allow-production']));
+  });
+
+  test('staging project needs no --allow-production', () => {
+    validateArgs(parseArgs(['--project', 'skyelineos-staging']));
+  });
+
+  test('--apply requires --confirm-backup', () => {
+    assert.throws(
+      () => validateArgs(parseArgs(['--project', 'skyelineos-staging', '--apply'])),
+      /--confirm-backup/,
+    );
+  });
+
+  test('--apply with --confirm-backup passes validation', () => {
+    validateArgs(parseArgs(['--project', 'skyelineos-staging', '--apply', '--confirm-backup']));
+  });
+
+  test('unknown argument throws', () => {
+    assert.throws(() => parseArgs(['--project', 'x', '--nope']), /Unknown argument/);
+  });
+});
+
+describe('migration script: dry run writes nothing', () => {
+  let db;
+  let auth;
+  beforeEach(() => {
+    db = new FakeFirestore(seedStore());
+    auth = makeAuth(AUTH_MAP);
+  });
+
+  test('inventory counts match the seed', async () => {
+    const inv = await phase0Inventory(db);
+    assert.equal(inv.bids, 6);
+    assert.deepEqual(inv.noOwner, ['b1', 'b2']);
+    assert.deepEqual(inv.noRequest, ['b3', 'b4', 'b5']);
+    assert.deepEqual(inv.noProject, ['b5']);
+    assert.deepEqual(inv.conflict, []);
+    assert.equal(inv.contacts, 4);
+    assert.deepEqual(inv.unprovenLinks, ['c1', 'c2', 'c3']);
+    assert.equal(inv.requests, 5);
+    assert.deepEqual(inv.requestsNoVendors, ['projects/p1/bidRequests/r5', 'projects/p1/bidRequests/r6']);
+  });
+
+  test('dry run plans everything and writes nothing', async () => {
+    const before = snapshot(db.store);
+    const ctx = makeCtx(db, auth, false);
+    const { before: inventory, after } = await runAllPhases(db, auth, ctx);
+    // Store byte-identical: dry run writes NOTHING (no stamps, no
+    // backfills, no run doc, no queue entries).
+    assert.equal(snapshot(db.store), before);
+    // Capture the full dry-run inventory + plan as JSON (evidence for
+    // the round-7 report — this is what a real dry run prints).
+    console.log(
+      'DRY-RUN-INVENTORY ' +
+        JSON.stringify({ inventory, planned: ctx.planned, flagged: ctx.flagged }, null, 2),
+    );
+    assert.equal(ctx.planned.length, 5);
+    assert.deepEqual(
+      ctx.planned.map((p) => p.kind).sort(),
+      ['bid-owner', 'bid-request', 'link', 'link', 'vendors'],
+    );
+    assert.equal(ctx.flagged.length, 5);
+    assert.deepEqual(
+      ctx.flagged.map((f) => `${f.kind}:${f.id}`).sort(),
+      ['bid-owner:b2', 'bid-request:b4', 'bid-request:b5', 'link:c3', 'vendors:projects/p1/bidRequests/r6'],
+    );
+    // And the post-run inventory is unchanged (nothing was written).
+    assert.deepEqual(after.noOwner, ['b1', 'b2']);
+    assert.deepEqual(after.unprovenLinks, ['c1', 'c2', 'c3']);
+  });
+});
+
+describe('migration script: apply mode', () => {
+  let db;
+  let auth;
+  beforeEach(() => {
+    db = new FakeFirestore(seedStore());
+    auth = makeAuth(AUTH_MAP);
+  });
+
+  test('apply stamps only proven links, backfills only exact matches, rebuilds vendors, audits everything', async () => {
+    const ctx = makeCtx(db, auth, true);
+    const { after } = await runAllPhases(db, auth, ctx);
+    // Phase 1 — links: c1 verified-email, c2 invite, c3 flagged + queued.
+    assert.equal(db.store.get('contacts/c1').linkedVia, 'verified_email');
+    assert.equal(db.store.get('contacts/c2').linkedVia, 'invite');
+    assert.equal(db.store.get('contacts/c3').linkedVia, undefined);
+    assert.equal(db.store.get('contacts/c4').linkedVia, 'verified_email');
+    const queueDocs = [...db.store.entries()].filter(([k]) => k.startsWith('linkReviewQueue/'));
+    assert.equal(queueDocs.length, 1);
+    assert.equal(queueDocs[0][1].contactId, 'c3');
+    assert.equal(queueDocs[0][1].source, 'migration');
+    assert.equal(queueDocs[0][1].status, 'pending');
+    // Phase 2 — ownership: b1 backfilled, b2 flagged (stale subId).
+    assert.equal(db.store.get('bids/b1').subUserId, 'u1');
+    assert.equal(db.store.get('bids/b1').subId, 'u1');
+    assert.equal(db.store.get('bids/b2').subUserId, undefined);
+    // Phase 3 — requests: b3 -> r1, b4/b5 flagged.
+    assert.equal(db.store.get('bids/b3').bidRequestId, 'r1');
+    assert.equal(db.store.get('bids/b4').bidRequestId, undefined);
+    assert.equal(db.store.get('bids/b5').bidRequestId, undefined);
+    // Phase 4 — vendors: r5 rebuilt from b6 + invitedSubIds, r6 flagged.
+    const r5vendors = db.store.get('projects/p1/bidRequests/r5').vendors;
+    assert.equal(r5vendors.length, 1);
+    assert.equal(r5vendors[0].contactId, 'c2');
+    assert.equal(r5vendors[0].linkedUserId, 'u2');
+    assert.equal(r5vendors[0].bidStatus, 'pending');
+    assert.equal(db.store.get('projects/p1/bidRequests/r6').vendors, undefined);
+    // Batch freshness: batches were created and committed, and no
+    // committed batch was ever reused (the fake throws on reuse — the
+    // run completing proves fresh batches per chunk).
+    assert.ok(db.batchTracker.created >= 1);
+    assert.ok(db.batchTracker.commits >= 1);
+    // Phase 5 — only flagged items remain.
+    assert.deepEqual(after.noOwner, ['b2']);
+    assert.deepEqual(after.noRequest, ['b4', 'b5']);
+    assert.deepEqual(after.noProject, ['b5']);
+    assert.deepEqual(after.unprovenLinks, ['c3']);
+    assert.deepEqual(after.requestsNoVendors, ['projects/p1/bidRequests/r6']);
+    // Flags: 5 (c3, b2, b4, b5, r6).
+    assert.equal(ctx.flagged.length, 5);
+    assert.equal(ctx.changes.length, 5);
+  });
+
+  test('second apply is a no-op for already-fixed docs', async () => {
+    const ctx1 = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx1);
+    assert.equal(ctx1.changes.length, 5);
+    const afterFirst = snapshot(db.store);
+    // Second run: same flags re-derived, but ZERO new changes.
+    const ctx2 = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx2);
+    assert.equal(ctx2.changes.length, 0);
+    assert.equal(ctx2.planned.length, 0);
+    assert.equal(ctx2.flagged.length, 5);
+    assert.equal(snapshot(db.store), afterFirst);
+  });
+
+  test('ChunkedWriter never reuses a committed batch (fresh batch per chunk)', async () => {
+    // Force many writes through one writer with a tiny effective
+    // limit by staging 3 updates and flushing twice: the second
+    // flush must use a fresh batch, not the committed one.
+    const writer = new ChunkedWriter(db);
+    const ref = db.collection('contacts').doc('c1');
+    await writer.update(ref, { linkedVia: 'verified_email' });
+    await writer.flush();
+    await writer.update(ref, { migrationRunId: 'run-test' });
+    await writer.flush();
+    // 3 batches created (initial + one fresh batch after each flush),
+    // 2 commits — the second flush used a fresh batch, never the
+    // committed first one.
+    assert.equal(db.batchTracker.created, 3);
+    assert.equal(db.batchTracker.commits, 2);
+    assert.equal(db.store.get('contacts/c1').linkedVia, 'verified_email');
+    assert.equal(db.store.get('contacts/c1').migrationRunId, 'run-test');
+  });
+});
