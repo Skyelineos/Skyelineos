@@ -135,10 +135,55 @@ service cloud.firestore {
         && request.auth.uid in get(/databases/$(database)/documents/projects/$(pid)).data.assignedUserIds;
     }
 
-    // Users — each user reads/writes their own profile; admins can write any profile
+    // Users — field-level profile ownership (SKY-003 round 4, ChatGPT
+    // third review, Finding 1).
+    //
+    // The old rule let ANY signed-in user write ANY field on their own
+    // user doc (`allow write` with no field restriction) while
+    // getUserRole() reads `role` straight from that doc — a LIVE
+    // privilege-escalation hole on main: a client could promote
+    // themselves to gc/admin and every role check in this file (plus
+    // /api/bids/award, which reads role from the same doc) would trust
+    // it. Now:
+    //  * admins (isAdmin()) may create/update/delete any profile —
+    //    this covers UserManagement's cross-user writes (role, active,
+    //    status, navDisabled, archived, trade);
+    //  * a user CREATING their own profile (first sign-in /
+    //    registration — AuthContext, SignIn, firebase-auth signUp) may
+    //    only set ordinary signup fields, with `role` bounded to the
+    //    roles those flows can legitimately assign (client, designer,
+    //    sub, pending_team, pending_gc) and `linkedContactId` either
+    //    empty or a contact card whose email matches their auth email;
+    //  * a user UPDATING their own profile may only touch the
+    //    ordinary-profile allowlist (notification prefs + consent
+    //    stamps, FCM tokens, updatedAt). Role, compliance fields,
+    //    linkedContactId, and admin-managed flags change ONLY through
+    //    the Admin SDK (Cloud Functions) or an admin.
+    // Recorded side effect: the TeamAccessRequestsCard approve button
+    // (staff dashboard, visible to GC/PM) writes role='admin' on
+    // ANOTHER user's doc — that now fails for non-admins (loud toast,
+    // the card's existing error path). Approving a team member into
+    // admin is an admin-only act; the card UI should be gated to
+    // admins or the approval moved server-side (SKY-006).
     match /users/{userId} {
       allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
-      allow write: if isAdmin() || request.auth.uid == userId;
+      allow create, update, delete: if isAdmin();
+      allow create: if request.auth.uid == userId
+        && request.resource.data.keys().hasOnly(['email', 'name', 'fullName', 'firstName', 'lastName', 'role', 'permissions', 'firebaseUid', 'linkedContactId', 'provider', 'active', 'status', 'isActive', 'createdAt', 'updatedAt', 'company', 'trade', 'tradeIsCustom', 'projectAddress', 'projectCity', 'linkedClientId', 'isProspect', 'requestedPermissions', 'smsOptIn', 'smsOptInAt', 'smsOptInMethod'])
+        && 'role' in request.resource.data
+        && request.resource.data.role in ['client', 'designer', 'sub', 'pending_team', 'pending_gc']
+        && request.resource.data.get('permissions', []) == []
+        && (request.auth.token.email == null
+            || !('email' in request.resource.data)
+            || request.resource.data.email.lower() == request.auth.token.email.lower())
+        && (!('linkedContactId' in request.resource.data)
+            || request.resource.data.linkedContactId == null
+            || (request.resource.data.linkedContactId is string
+                && exists(/databases/$(database)/documents/contacts/$(request.resource.data.linkedContactId))
+                && get(/databases/$(database)/documents/contacts/$(request.resource.data.linkedContactId)).data.get('email', '') is string
+                && get(/databases/$(database)/documents/contacts/$(request.resource.data.linkedContactId)).data.get('email', '').lower() == request.auth.token.email.lower()));
+      allow update: if request.auth.uid == userId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['notificationPrefs', 'smsConsentAt', 'smsConsentSource', 'fcmTokens', 'pushUpdatedAt', 'updatedAt']);
     }
 
     // Projects — admin/GC do everything; a PM is scoped to assigned jobs;

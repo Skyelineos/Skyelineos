@@ -68,7 +68,7 @@
  */
 import { describe, test, expect, jest, beforeAll } from '@jest/globals';
 import { getAuth, signInWithEmailAndPassword } from 'firebase/auth';
-import { addDoc, collection, doc, getDoc, updateDoc } from 'firebase/firestore';
+import { addDoc, collection, doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
 import {
   assertEmulatorSafe,
   emulatorSignUp,
@@ -511,5 +511,150 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
       code: 'permission-denied',
     });
     expect(clientUid).toBeTruthy();
+  });
+});
+
+describe('SKY-003 round 4 (P0-1): user profile rules — no self-promotion', () => {
+  // The old users rule let ANY signed-in user write ANY field on their
+  // own user doc, including `role` — while getUserRole() reads role
+  // straight from that doc (ChatGPT third review, Finding 1). A client
+  // could promote themselves to gc/admin and every role check would
+  // trust it. The rule is now field-level: admins write anything; a
+  // user creating their own profile may only set ordinary signup fields
+  // with a bounded role; a user updating their own profile may only
+  // touch notification prefs / consent stamps / FCM tokens.
+  const ADMIN2_EMAIL = 'admin-r4-rules-test@skyelineos.test';
+  const CLIENT2_EMAIL = 'client2-r4-rules-test@skyelineos.test';
+  const CLIENT3_EMAIL = 'client3-r4-rules-test@skyelineos.test';
+  const DESIGNER2_EMAIL = 'designer2-r4-rules-test@skyelineos.test';
+  const SUB4_EMAIL = 'sub4-r4-rules-test@skyelineos.test';
+  const FRESH1_EMAIL = 'fresh1-r4-rules-test@skyelineos.test';
+  const FRESH2_EMAIL = 'fresh2-r4-rules-test@skyelineos.test';
+  const FRESH3_EMAIL = 'fresh3-r4-rules-test@skyelineos.test';
+
+  let client2Uid = '';
+  let client3Uid = '';
+  let designer2Uid = '';
+  let sub4Uid = '';
+
+  beforeAll(async () => {
+    assertEmulatorSafe(EMULATOR_PROJECT);
+    await seedUser(ADMIN2_EMAIL, 'admin');
+    client2Uid = await seedUser(CLIENT2_EMAIL, 'client');
+    client3Uid = await seedUser(CLIENT3_EMAIL, 'client');
+    designer2Uid = await seedUser(DESIGNER2_EMAIL, 'designer');
+    sub4Uid = await seedUser(SUB4_EMAIL, 'sub');
+    // Contact card whose email matches the fresh1 user — used by the
+    // create-with-linkedContactId tests.
+    await emulatorCreateDoc(FIRESTORE_REST, 'contacts', 'contact-r4-fresh1', {
+      email: { stringValue: FRESH1_EMAIL.toLowerCase() },
+      role: { stringValue: 'client' },
+    });
+  });
+
+  test('client cannot promote themselves to gc', async () => {
+    await signIn(CLIENT2_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(updateDoc(doc(db, 'users', client2Uid), { role: 'gc' })).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  test('designer cannot promote themselves to admin', async () => {
+    await signIn(DESIGNER2_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(updateDoc(doc(db, 'users', designer2Uid), { role: 'admin' })).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  test('sub cannot set compliance fields on their own profile', async () => {
+    await signIn(SUB4_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      updateDoc(doc(db, 'users', sub4Uid), {
+        w9Filed: true,
+        insuranceCurrent: true,
+        agreementSigned: true,
+        contractorLicenseNumber: 'LIC-1',
+      }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('client cannot change their own linkedContactId', async () => {
+    await signIn(CLIENT2_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      updateDoc(doc(db, 'users', client2Uid), { linkedContactId: 'contact-someone-else' }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('legitimate profile updates still work (notification prefs + FCM token)', async () => {
+    await signIn(CLIENT2_EMAIL);
+    const { db } = getTestFirebase();
+    await updateDoc(doc(db, 'users', client2Uid), {
+      notificationPrefs: { email: true },
+      fcmTokens: ['tok-1'],
+    });
+    const snap = await getDoc(doc(db, 'users', client2Uid));
+    expect((snap.data() as any)?.notificationPrefs?.email).toBe(true);
+  });
+
+  test('self-create with role admin is denied', async () => {
+    const uid = await emulatorSignUp(AUTH_REST, FRESH3_EMAIL, PASSWORD);
+    await signIn(FRESH3_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      setDoc(doc(db, 'users', uid), { email: FRESH3_EMAIL, name: 'Fresh Three', role: 'admin' }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('self-create with role client is allowed', async () => {
+    const uid = await emulatorSignUp(AUTH_REST, FRESH2_EMAIL, PASSWORD);
+    await signIn(FRESH2_EMAIL);
+    const { db } = getTestFirebase();
+    await setDoc(doc(db, 'users', uid), { email: FRESH2_EMAIL, name: 'Fresh Two', role: 'client' });
+    const snap = await getDoc(doc(db, 'users', uid));
+    expect((snap.data() as any)?.role).toBe('client');
+  });
+
+  test('self-create with a linkedContactId matching their email is allowed', async () => {
+    const uid = await emulatorSignUp(AUTH_REST, FRESH1_EMAIL, PASSWORD);
+    await signIn(FRESH1_EMAIL);
+    const { db } = getTestFirebase();
+    await setDoc(doc(db, 'users', uid), {
+      email: FRESH1_EMAIL,
+      name: 'Fresh One',
+      role: 'client',
+      linkedContactId: 'contact-r4-fresh1',
+    });
+    const snap = await getDoc(doc(db, 'users', uid));
+    expect((snap.data() as any)?.linkedContactId).toBe('contact-r4-fresh1');
+  });
+
+  test('self-create with a linkedContactId for someone else is denied', async () => {
+    // FRESH2's doc already exists from the earlier create test, so use a
+    // brand-new auth user whose email does NOT match contact-r4-fresh1.
+    const uid = await emulatorSignUp(AUTH_REST, 'fresh4-r4-rules-test@skyelineos.test', PASSWORD);
+    await signIn('fresh4-r4-rules-test@skyelineos.test');
+    const { db } = getTestFirebase();
+    await expect(
+      setDoc(doc(db, 'users', uid), {
+        email: 'fresh4-r4-rules-test@skyelineos.test',
+        name: 'Fresh Four',
+        role: 'client',
+        linkedContactId: 'contact-r4-fresh1',
+      }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('admin CAN change another user role (UserManagement path still works)', async () => {
+    // Runs last in this describe: it changes client3's role, so no later
+    // test may depend on client3 still being a client.
+    await signIn(ADMIN2_EMAIL);
+    const { db } = getTestFirebase();
+    await updateDoc(doc(db, 'users', client3Uid), { role: 'gc' });
+    const snap = await getDoc(doc(db, 'users', client3Uid));
+    expect((snap.data() as any)?.role).toBe('gc');
   });
 });
