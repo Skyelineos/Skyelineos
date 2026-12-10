@@ -20,13 +20,14 @@
  *    purpose, so the test proves the session was accepted without ever
  *    reaching Resend / Twilio / QuickBooks.
  *
- * Routes NOT covered by direct handler tests here (see the round-9
- * report): the five inline handlers in functions/src/index.ts
+ * The five formerly inline handlers in functions/src/index.ts
  * (POST /api/auth/firebase-exchange, GET /api/auth/me + /api/auth/profile,
- * GET/PATCH/DELETE /api/admin/users) — they live in the app entry point
- * and cannot be imported without bootstrapping the whole app; they are
- * covered by the route inventory + the global-middleware proof. The
- * public Intuit webhook stays HMAC-authenticated and is untouched.
+ * GET/PATCH/DELETE /api/admin/users) are covered below too — they were
+ * extracted into importable modules in the round-9 follow-up (F2)
+ * (functions/src/auth/authExchangeRoute.ts,
+ * functions/src/auth/adminUsersRoute.ts) precisely so they could be
+ * tested here. The public Intuit webhook stays HMAC-authenticated and
+ * is untouched.
  * QBO staff routes already had cutoff tests since round 7
  * (functions/src/qbo/__tests__/webhookRoute.test.ts), and the global
  * middleware itself since round 7
@@ -46,6 +47,8 @@ import { registerSendPortalInviteRoute } from '../email/sendPortalInviteRoute';
 import { registerBidRequestRoute } from '../bids/sendBidRequestRoute';
 import { registerBidPackageDispatchRoute } from '../bids/bidPackageDispatchRoute';
 import { registerQboPaymentLink } from '../qbo/paymentLink';
+import { registerAuthExchangeRoutes } from '../auth/authExchangeRoute';
+import { registerAdminUsersRoutes } from '../auth/adminUsersRoute';
 
 const PRE_CUTOFF = 1700000000; // a session from before the emergency cutoff
 const POST_CUTOFF = 1796582401; // one second after the cutoff (1796582400)
@@ -68,7 +71,12 @@ jest.mock('firebase-admin', () => {
   firestoreFn.FieldValue = { serverTimestamp: () => 'SERVER_TIMESTAMP' };
   firestoreFn.Timestamp = { fromDate: (d: Date) => d };
   return {
-    auth: () => ({ verifyIdToken }),
+    auth: () => ({
+      verifyIdToken,
+      // DELETE /api/admin/users calls this; a no-op keeps the
+      // post-cutoff leg on the handler's own 200 path.
+      deleteUser: jest.fn(async (_uid: string) => {}),
+    }),
     firestore: firestoreFn,
   };
 });
@@ -627,5 +635,188 @@ describe('POST /api/qbo/draw-payment-link', () => {
     const { req, res } = makeReqRes({}, 'Bearer tok');
     await handler(req, res);
     expect(res._get().statusCode).toBe(400);
+  });
+});
+
+// --- Formerly inline index.ts handlers (round-9 follow-up, F2) -------------
+// Extracted into functions/src/auth/authExchangeRoute.ts and
+// functions/src/auth/adminUsersRoute.ts so they can be tested directly.
+// firebase-exchange is the critical one: its BODY token is never seen
+// by the global gate, so the in-handler cutoff check is the sole
+// protection for that token.
+
+describe('POST /api/auth/firebase-exchange', () => {
+  function getHandler() {
+    const { db } = setup();
+    const { app, routes } = makeApp();
+    registerAuthExchangeRoutes(app as any, db as any);
+    return routes.find((r) => r.path === '/api/auth/firebase-exchange')!.handlers[0];
+  }
+
+  test('pre-cutoff BODY token is rejected (401) even with a header session present', async () => {
+    // The handler never reads the Authorization header — the body token
+    // is the only token it checks — so the header here is decorative:
+    // a pre-cutoff body token must 401 no matter what session the
+    // caller arrived with. (The verifyIdToken mock returns one decoded
+    // token per test, so setToken(PRE_CUTOFF) is the body token here.)
+    setToken(PRE_CUTOFF);
+    const handler = getHandler();
+    const { req, res } = makeReqRes({ firebaseToken: 'old-body-token' }, 'Bearer valid-header-token');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(401);
+    expect(res._get().payload.error).toMatch(/Session expired/);
+  });
+
+  test('post-cutoff body token is accepted (200, profile echoed back)', async () => {
+    const handler = getHandler();
+    const { req, res } = makeReqRes({ firebaseToken: 'new-body-token' }, 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    expect(res._get().payload.user.role).toBe('gc');
+    expect(res._get().payload.token).toBe('new-body-token');
+  });
+
+  test('missing body token is rejected (400)', async () => {
+    const handler = getHandler();
+    const { req, res } = makeReqRes({}, 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(400);
+  });
+});
+
+describe('GET /api/auth/me', () => {
+  function getHandler() {
+    const { db } = setup();
+    const { app, routes } = makeApp();
+    registerAuthExchangeRoutes(app as any, db as any);
+    return routes.find((r) => r.path === '/api/auth/me')!.handlers[0];
+  }
+
+  test('pre-cutoff session is rejected (401)', async () => {
+    setToken(PRE_CUTOFF);
+    const handler = getHandler();
+    const { req, res } = makeReqRes({}, 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(401);
+    expect(res._get().payload.error).toMatch(/Session expired/);
+  });
+
+  test('post-cutoff session is accepted (200, profile)', async () => {
+    const handler = getHandler();
+    const { req, res } = makeReqRes({}, 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    expect(res._get().payload.user.role).toBe('gc');
+  });
+});
+
+describe('GET /api/auth/profile', () => {
+  function getHandler() {
+    const { db } = setup();
+    const { app, routes } = makeApp();
+    registerAuthExchangeRoutes(app as any, db as any);
+    return routes.find((r) => r.path === '/api/auth/profile')!.handlers[0];
+  }
+
+  test('pre-cutoff session is rejected (401)', async () => {
+    setToken(PRE_CUTOFF);
+    const handler = getHandler();
+    const { req, res } = makeReqRes({}, 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(401);
+    expect(res._get().payload.error).toMatch(/Session expired/);
+  });
+
+  test('post-cutoff session is accepted (200, profile)', async () => {
+    const handler = getHandler();
+    const { req, res } = makeReqRes({}, 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    expect(res._get().payload.user.role).toBe('gc');
+  });
+});
+
+describe('GET /api/admin/users', () => {
+  function getHandler() {
+    const { db } = setup();
+    const { app, routes } = makeApp();
+    registerAdminUsersRoutes(app as any, db as any);
+    return routes.find((r) => r.path === '/api/admin/users')!.handlers[0];
+  }
+
+  test('pre-cutoff session is rejected (401)', async () => {
+    setToken(PRE_CUTOFF);
+    const handler = getHandler();
+    const { req, res } = makeReqRes({}, 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(401);
+    expect(res._get().payload.error).toMatch(/Session expired/);
+  });
+
+  test('post-cutoff staff session is accepted (200, user list)', async () => {
+    const handler = getHandler();
+    const { req, res } = makeReqRes({}, 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    expect(Array.isArray(res._get().payload)).toBe(true);
+    expect(res._get().payload.length).toBe(4);
+  });
+});
+
+describe('PATCH /api/admin/users/:uid/role', () => {
+  function getHandler() {
+    const { db } = setup();
+    const { app, routes } = makeApp();
+    registerAdminUsersRoutes(app as any, db as any);
+    return routes.find((r) => r.path === '/api/admin/users/:uid/role')!.handlers[0];
+  }
+
+  test('pre-cutoff admin session is rejected (401, no role change)', async () => {
+    // Admin uid on purpose: without the cutoff check this request
+    // would succeed (200, role changed), so the 401 pins the check.
+    setToken(PRE_CUTOFF, 'admin-uid-1', 'admin@skyelinehomes.com');
+    const handler = getHandler();
+    const { req, res } = makeReqRes({ role: 'gc' }, 'Bearer tok', { uid: 'sub-uid-1' });
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(401);
+    expect(res._get().payload.error).toMatch(/Session expired/);
+  });
+
+  test('post-cutoff admin session is accepted (200, role updated)', async () => {
+    setToken(POST_CUTOFF, 'admin-uid-1', 'admin@skyelinehomes.com');
+    const handler = getHandler();
+    const { req, res } = makeReqRes({ role: 'gc' }, 'Bearer tok', { uid: 'sub-uid-1' });
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    expect(res._get().payload).toEqual({ success: true, uid: 'sub-uid-1', role: 'gc' });
+  });
+});
+
+describe('DELETE /api/admin/users/:uid', () => {
+  function getHandler() {
+    const { db } = setup();
+    const { app, routes } = makeApp();
+    registerAdminUsersRoutes(app as any, db as any);
+    return routes.find((r) => r.path === '/api/admin/users/:uid')!.handlers[0];
+  }
+
+  test('pre-cutoff admin session is rejected (401, user not deleted)', async () => {
+    // Admin uid on purpose: without the cutoff check this request
+    // would succeed (200, user deleted), so the 401 pins the check.
+    setToken(PRE_CUTOFF, 'admin-uid-1', 'admin@skyelinehomes.com');
+    const handler = getHandler();
+    const { req, res } = makeReqRes({}, 'Bearer tok', { uid: 'sub-uid-1' });
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(401);
+    expect(res._get().payload.error).toMatch(/Session expired/);
+  });
+
+  test('post-cutoff admin session is accepted (200, user deleted)', async () => {
+    setToken(POST_CUTOFF, 'admin-uid-1', 'admin@skyelinehomes.com');
+    const handler = getHandler();
+    const { req, res } = makeReqRes({}, 'Bearer tok', { uid: 'sub-uid-1' });
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    expect(res._get().payload).toEqual({ success: true, uid: 'sub-uid-1' });
   });
 });
