@@ -427,7 +427,39 @@ async function checkSubCompliance(
   let invited = false;
   for (const v of vendors) {
     if (!v || typeof v !== 'object') continue;
-    if (v.linkedUserId && v.linkedUserId === userSnap.id) { invited = true; break; }
+    if (v.linkedUserId && v.linkedUserId === userSnap.id) {
+      // SKY-003 round 8 (ChatGPT seventh review, test 3): the uid arm
+      // used to trust a vendor row's linkedUserId outright. A row whose
+      // uid came from an unproven legacy contact link (no trusted
+      // linkedVia, no verified-email match) could therefore authorize
+      // an award the sub was never properly invited to. When the row
+      // ALSO names a contact, that contact must prove the uid with
+      // trusted provenance — a trusted linkedVia, or the resolved
+      // sub's verified Auth email matching the contact email (the same
+      // two bases contactLinkTrusted() uses). A failed or missing
+      // contact read does NOT authorize this row (fail closed for the
+      // row; the other rows and arms are still tried). A row with NO
+      // contactId keeps the plain uid match: there is no link to
+      // distrust, and the migration audit is the control for
+      // contact-less rows.
+      if (v.contactId) {
+        let contactProves = false;
+        try {
+          const cSnap = await db.collection('contacts').doc(String(v.contactId)).get();
+          if (cSnap.exists) {
+            const c = cSnap.data() as any;
+            const trustedVia = TRUSTED_LINKED_VIA.has(String(c?.linkedVia || ''));
+            const emailProves =
+              verifiedAuthEmail !== '' &&
+              typeof c?.email === 'string' &&
+              c.email.toLowerCase().trim() === verifiedAuthEmail;
+            contactProves = c?.linkedUserId === userSnap.id && (trustedVia || emailProves);
+          }
+        } catch { contactProves = false; }
+        if (!contactProves) continue;
+      }
+      invited = true; break;
+    }
     if (v.contactId && v.contactId === bid.subContactId && resolution.contactClaim === 'trusted') { invited = true; break; }
     if (verifiedAuthEmail && typeof v.email === 'string' && v.email.toLowerCase().trim() === verifiedAuthEmail) { invited = true; break; }
   }

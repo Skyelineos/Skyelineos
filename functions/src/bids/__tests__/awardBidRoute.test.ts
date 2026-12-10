@@ -550,6 +550,53 @@ const defaultSeedDocs: Record<string, any> = {
     projectName: 'Missing Project',
     subName: 'Sub One',
   },
+  // SKY-003 round 8 (Issue 7.3): vendor-row provenance for the award
+  // invitation check. Both contacts link to the compliant sub-uid-1
+  // with NO linkedVia (unproven legacy links). They differ in ONE
+  // thing: contact-untrusted-1's email is stale (does not match the
+  // sub's verified Auth email), so NOTHING proves the link; 
+  // contact-email-proven's email IS the sub's verified Auth email,
+  // which is a legitimate provenance base. Both vendor rows carry
+  // linkedUserId + contactId and NO email, so the email arm cannot
+  // match — only the uid arm (plus the contactId arm) is in play.
+  'contacts/contact-untrusted-1': { linkedUserId: 'sub-uid-1', email: 'stale@test.local' },
+  'contacts/contact-email-proven': { linkedUserId: 'sub-uid-1', email: 'sub@test.local' },
+  'projects/proj-1/bidRequests/br-untrusted-vendor': {
+    status: 'pending',
+    trade: 'Electrical',
+    vendors: [{ linkedUserId: 'sub-uid-1', contactId: 'contact-untrusted-1' }],
+  },
+  'projects/proj-1/bidRequests/br-email-proven': {
+    status: 'pending',
+    trade: 'Electrical',
+    vendors: [{ linkedUserId: 'sub-uid-1', contactId: 'contact-email-proven' }],
+  },
+  'bids/bid-award-untrusted-vendor': {
+    bidRequestId: 'br-untrusted-vendor',
+    projectId: 'proj-1',
+    subUserId: 'sub-uid-1',
+    subId: 'sub-uid-1',
+    subContactId: 'contact-untrusted-1',
+    submittedByUid: 'sub-uid-1',
+    status: 'received',
+    totalAmount: 5000,
+    trade: 'Electrical',
+    projectName: 'Test Project',
+    subName: 'Sub One',
+  },
+  'bids/bid-award-email-proven': {
+    bidRequestId: 'br-email-proven',
+    projectId: 'proj-1',
+    subUserId: 'sub-uid-1',
+    subId: 'sub-uid-1',
+    subContactId: 'contact-email-proven',
+    submittedByUid: 'sub-uid-1',
+    status: 'received',
+    totalAmount: 5000,
+    trade: 'Electrical',
+    projectName: 'Test Project',
+    subName: 'Sub One',
+  },
 };
 
 function setup(seedDocs: Record<string, any> = defaultSeedDocs, throwPaths: string[] = []) {
@@ -1009,6 +1056,43 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
       ]),
     );
     expect(db.store.get('bids/bid-email-only-invite').status).toBe('received');
+  });
+
+  test('vendor row with an untrusted link is NOT accepted for award (SKY-003 round 8, Issue 7.3 / ChatGPT test 3)', async () => {
+    // The vendors[] row names the compliant sub-uid-1 via linkedUserId,
+    // but the ONLY backing is contact-untrusted-1: a legacy link with
+    // no linkedVia and a stale email that does not match the sub's
+    // verified Auth email. The old uid arm trusted the row outright
+    // and this award SUCCEEDED; the new arm requires the contact to
+    // prove the uid, so the award must fail on the invitation. The
+    // bid itself is untouched.
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes({ bidId: 'bid-award-untrusted-vendor', projectId: 'proj-1', bidRequestId: 'br-untrusted-vendor' }, 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.missingItems).toEqual(
+      expect.arrayContaining([
+        'Bid invitation (the awarded vendor is not on this bid invitation — check the invitation before awarding)',
+      ]),
+    );
+    expect(db.store.get('bids/bid-award-untrusted-vendor').status).toBe('received');
+  });
+
+  test('vendor row whose contact email matches the verified Auth email IS accepted for award (SKY-003 round 8, Issue 7.3 control)', async () => {
+    // Same shape as the untrusted-row test — linkedUserId + contactId,
+    // no linkedVia, no row email — but contact-email-proven's email IS
+    // the resolved sub's verified Auth email, which is a legitimate
+    // provenance base (the same base contactLinkTrusted() uses). The
+    // fix must not over-block: this award succeeds.
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes({ bidId: 'bid-award-email-proven', projectId: 'proj-1', bidRequestId: 'br-email-proven' }, 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.ok).toBe(true);
+    expect(out.payload.awardedSubUid).toBe('sub-uid-1');
+    expect(db.store.get('bids/bid-award-email-proven').status).toBe('awarded');
   });
 
   test('bid with no bid request anywhere fails closed — the invitation check is required (SKY-003 round 6, P3d)', async () => {
