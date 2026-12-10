@@ -81,6 +81,11 @@
  *     subContactId must link to the stamped subUserId (or both fields
  *     name the same uid, or subUserId is '' for an unlinked vendor).
  *     A conflicting pair is denied at create.
+ * 14. (SKY-003 round 10, C2) The My Bids query carries the explicit
+ *     ownerDisputed == false filter (the read rule requires it, so a
+ *     query without it is denied as a whole once a disputed bid exists
+ *     for the sub). ownerDisputed is locked for PM/sub updates — only
+ *     GC/admin clear it while reconciling a disputed bid.
  *
  * RUN: `npm run test:bids-rules`
  * (firebase emulators:exec --project demo-skyelineos-test --only
@@ -1438,6 +1443,113 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();
     const snap = await getDoc(doc(db, 'bids', 'disputed-bid-3'));
+    expect(snap.exists()).toBe(true);
+  });
+
+  // SKY-003 round 10 (C2, ChatGPT ninth review): the sub read rule
+  // also requires ownerDisputed != true, so the portal's My Bids query
+  // must carry the explicit ownerDisputed == false filter — a query
+  // that cannot satisfy the rule is denied as a whole, and My Bids
+  // came back empty. The explicit-false model: writers stamp false
+  // on every undisputed bid (API route, manual modal, migration), so
+  // the filter matches exactly the bids the sub may see.
+  test('sub My Bids query with ownerDisputed == false returns valid bids and excludes disputed bids (SKY-003 round 10, C2)', async () => {
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'mybids-valid-1', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      projectId: { stringValue: 'proj-1' },
+      bidRequestId: { stringValue: 'br-1' },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+      ownerDisputed: { booleanValue: false },
+    });
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'mybids-disputed-1', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      projectId: { stringValue: 'proj-1' },
+      bidRequestId: { stringValue: 'br-1' },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '2000' },
+      ownerDisputed: { booleanValue: true },
+    });
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    // The portal's exact query shape (SubcontractorPortal.tsx).
+    const snap = await getDocs(
+      query(collection(db, 'bids'), where('subUserId', '==', subUid), where('ownerDisputed', '==', false)),
+    );
+    const ids = snap.docs.map(d => d.id);
+    expect(ids).toContain('mybids-valid-1');
+    expect(ids).not.toContain('mybids-disputed-1');
+    // The OLD query (no ownerDisputed filter) is denied as a whole:
+    // it could return the disputed bid, so the rule cannot satisfy
+    // it. This is the regression the filter fixes.
+    await expect(
+      getDocs(query(collection(db, 'bids'), where('subUserId', '==', subUid))),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('a sub cannot flip ownerDisputed on their own bid via update (SKY-003 round 10, C2)', async () => {
+    // The marker is staff-only: a sub must never be able to clear a
+    // dispute to regain access, or set one to hide a bid. The seed
+    // bid is undisputed (ownerDisputed: false), so the ONLY failing
+    // conjunct is the lock list — the sub disjunct would otherwise
+    // admit a content update.
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'mybids-lock-1', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      projectId: { stringValue: 'proj-1' },
+      bidRequestId: { stringValue: 'br-1' },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+      ownerDisputed: { booleanValue: false },
+    });
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      updateDoc(doc(db, 'bids', 'mybids-lock-1'), { ownerDisputed: true }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    // The write did not land.
+    await signIn(GC_EMAIL);
+    const snap = await getDoc(doc(db, 'bids', 'mybids-lock-1'));
+    expect((snap.data() as any)?.ownerDisputed).toBe(false);
+  });
+
+  test('a PM cannot flip ownerDisputed on an assigned-project bid via update (SKY-003 round 10, C2)', async () => {
+    // Same lock, PM branch: the PM is assigned to proj-1, so the
+    // ONLY failing conjunct is the lock list.
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      updateDoc(doc(db, 'bids', 'mybids-lock-1'), { ownerDisputed: true }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    await signIn(GC_EMAIL);
+    const snap = await getDoc(doc(db, 'bids', 'mybids-lock-1'));
+    expect((snap.data() as any)?.ownerDisputed).toBe(false);
+  });
+
+  test('GC CAN clear ownerDisputed on a disputed bid (SKY-003 round 10, C2)', async () => {
+    // Staff reconciliation path: the GC branch has no ownerDisputed
+    // lock, so a GC can clear the marker — and the sub can read the
+    // bid again afterwards.
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'mybids-disputed-2', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      projectId: { stringValue: 'proj-1' },
+      bidRequestId: { stringValue: 'br-1' },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+      ownerDisputed: { booleanValue: true },
+    });
+    await signIn(GC_EMAIL);
+    const { db } = getTestFirebase();
+    await updateDoc(doc(db, 'bids', 'mybids-disputed-2'), { ownerDisputed: false });
+    await signIn(SUB_EMAIL);
+    const snap = await getDoc(doc(db, 'bids', 'mybids-disputed-2'));
     expect(snap.exists()).toBe(true);
   });
 

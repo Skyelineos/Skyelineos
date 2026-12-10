@@ -785,7 +785,12 @@ service cloud.firestore {
             && request.resource.data.totalAmount is number
             && request.resource.data.totalAmount > 0
             && request.resource.data.totalAmount < 100000000
-            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'visibleToClient', 'subUserId', 'subContactId', 'subId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId']))
+            // SKY-003 round 10 (C2): 'ownerDisputed' is locked for PMs
+            // and subs alike — only GC/admin clear the marker while
+            // reconciling a disputed bid (the GC branch above, or the
+            // migration). A PM must never clear it to regain access
+            // to a disputed bid.
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'visibleToClient', 'subUserId', 'subContactId', 'subId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId', 'ownerDisputed']))
         // SKY-003 round 4 (P0-3): the sub update keys on subUserId, the
         // one authoritative owner (see the read rule above) — and a sub
         // may revise bid CONTENT only. Ownership, project association,
@@ -828,7 +833,7 @@ service cloud.firestore {
             && request.resource.data.totalAmount is number
             && request.resource.data.totalAmount > 0
             && request.resource.data.totalAmount < 100000000
-            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'visibleToClient', 'subUserId', 'subContactId', 'subId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId'])); // sub can revise content only — status and visibility are staff-controlled, and the amount must stay a positive finite number under $100M
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'visibleToClient', 'subUserId', 'subContactId', 'subId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId', 'ownerDisputed'])); // sub can revise content only — status and visibility are staff-controlled, the amount must stay a positive finite number under $100M, and the dispute marker is staff-only (round 10, C2)
       // SKY-003 round 8 (ChatGPT seventh review, Issue 2): the delete
       // rule was `allow delete: if isGC();` and isGC() includes
       // project managers — a PM could delete an AWARDED bid. Deletion

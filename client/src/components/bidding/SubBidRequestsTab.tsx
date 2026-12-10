@@ -222,13 +222,16 @@ export function SubBidRequestsTab() {
 
   // Subscribe to my own submitted bids (same union of identifiers).
   useEffect(() => {
-    // The bids rule only authorizes subContactId == request.auth.uid for a sub,
-    // so a collection-group list must query by the signed-in uid alone (anything
-    // broader is rejected wholesale, same as bidRequests above).
+    // SKY-003 round 10 (C2): the bids rule authorizes subs by
+    // `subUserId` — the old filter queried the legacy `subContactId`
+    // and matched nothing (the rule would deny it anyway). Same
+    // explicit-false model as the portal's My Bids query: only
+    // undisputed bids count as submitted for this sub.
     if (!selfUid) return;
     const q = query(
-      collectionGroup(db, 'bids'),
-      where('subContactId', 'in', [selfUid]),
+      collection(db, 'bids'),
+      where('subUserId', '==', selfUid),
+      where('ownerDisputed', '==', false),
     );
     const unsub = onSnapshot(q, snap => {
       const ids = new Set<string>();

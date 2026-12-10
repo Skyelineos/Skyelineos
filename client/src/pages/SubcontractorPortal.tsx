@@ -219,7 +219,17 @@ export default function SubcontractorPortal() {
     // failure instead of swallowing it. (Historical bids that lack
     // subUserId are unreadable to their sub until the SKY-006 backfill
     // stamps it — see the round-5 report.)
-    const qBids = query(collection(db, 'bids'), where('subUserId', '==', effectiveUid));
+    // SKY-003 round 10 (C2): the sub read rule also requires
+    // ownerDisputed != true, so the query must carry the explicit
+    // ownerDisputed == false filter — a query that cannot satisfy the
+    // rule is denied as a whole, and My Bids came back empty again.
+    // Disputed bids are staff-only until reconciled; they never
+    // appear in a sub's list.
+    const qBids = query(
+      collection(db, 'bids'),
+      where('subUserId', '==', effectiveUid),
+      where('ownerDisputed', '==', false),
+    );
     unsubs.push(onSnapshot(qBids, snap => {
       setBids(snap.docs.map(d => ({ id: d.id, ...d.data() } as FSBid)));
     }, (err) => {

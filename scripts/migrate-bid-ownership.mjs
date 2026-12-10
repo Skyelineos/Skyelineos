@@ -427,8 +427,13 @@ export async function phase2BidOwnership(db, ctx) {
     // disputed bids to subs; GC/admin can still read and fix them),
     // and a later run that verifies the (reconciled) subUserId clears
     // it. Dry run plans the stamp/clear but writes nothing. The stamp
-    // is idempotent: an already-disputed bid is not re-stamped, and a
-    // verified bid without the marker is not touched.
+    // is idempotent: an already-disputed bid is not re-stamped.
+    // SKY-003 round 10 (C2): the explicit-false model — a verified bid
+    // WITHOUT the marker gets ownerDisputed: false stamped explicitly
+    // (the My Bids query filters ownerDisputed == false, so a bid
+    // with no marker at all would be excluded from its owner's list).
+    // Every bid the run reviews and finds undisputed gets the marker
+    // written, not just bids that had a true marker to clear.
     if (populatedSubUserId) {
       let verified = false;
       if (stale) {
@@ -451,14 +456,18 @@ export async function phase2BidOwnership(db, ctx) {
         flag(ctx, 'bid-owner', d.id, `populated subUserId ${populatedSubUserId} has no independent proof (no subId, trusted contact link, or sub submitter agrees with it) — staff reconciliation required`);
       }
       if (verified) {
-        // The (reconciled) owner checks out — lift a dispute marker a
-        // previous run stamped, so the true owner can read/update
-        // their bid again.
-        if (b.ownerDisputed === true) {
+        // The (reconciled) owner checks out — stamp ownerDisputed:
+        // false EXPLICITLY (SKY-003 round 10, C2: the explicit-false
+        // model). The My Bids query filters ownerDisputed == false,
+        // so a bid with no marker at all would be excluded from its
+        // owner's list — every bid this run reviews and finds
+        // undisputed gets the marker written, not just bids that had
+        // a true marker to clear.
+        if (b.ownerDisputed !== false) {
           logChange(ctx, 'bid-owner', d.ref.path, 'ownerDisputed -> false (populated subUserId verified)', 'owner-verified-after-dispute');
           if (ctx.apply) {
             await ctx.writer.update(d.ref, { ownerDisputed: false, migrationRunId: ctx.runId });
-            recordApplied(ctx, 'bid-owner', d.ref.path, 'ownerDisputed', true, false, 'populated subUserId verified after reconciliation');
+            recordApplied(ctx, 'bid-owner', d.ref.path, 'ownerDisputed', b.ownerDisputed ?? null, false, 'populated subUserId verified after reconciliation');
           }
         }
       } else if (b.ownerDisputed !== true) {
@@ -479,16 +488,19 @@ export async function phase2BidOwnership(db, ctx) {
       // relied on downstream in this run, so record it as verified.
       ctx.verifiedSubUserIds.add(d.ref.path);
       logChange(ctx, 'bid-owner', d.ref.path, `subUserId -> ${uid} (via ${sources})`, sources);
+      // SKY-003 round 10 (C2): the backfilled owner is proven, so the
+      // bid is undisputed by construction — stamp ownerDisputed: false
+      // explicitly (the explicit-false model), not just when a true
+      // marker needs clearing.
+      if (b.ownerDisputed !== false) {
+        logChange(ctx, 'bid-owner', d.ref.path, 'ownerDisputed -> false (owner proven by backfill)', 'owner-proven-by-backfill');
+      }
       if (ctx.apply) {
-        const update = { subUserId: uid, subId: uid, migrationRunId: ctx.runId };
-        // Defensive: a bid that somehow carries a dispute marker from
-        // an earlier run (e.g. staff cleared subUserId by hand) gets
-        // it lifted now that the owner is proven.
-        if (b.ownerDisputed === true) update.ownerDisputed = false;
+        const update = { subUserId: uid, subId: uid, ownerDisputed: false, migrationRunId: ctx.runId };
         await ctx.writer.update(d.ref, update);
         recordApplied(ctx, 'bid-owner', d.ref.path, 'subUserId', null, uid, sources);
-        if (b.ownerDisputed === true) {
-          recordApplied(ctx, 'bid-owner', d.ref.path, 'ownerDisputed', true, false, 'owner proven by backfill');
+        if (b.ownerDisputed !== false) {
+          recordApplied(ctx, 'bid-owner', d.ref.path, 'ownerDisputed', b.ownerDisputed ?? null, false, 'owner proven by backfill');
         }
       }
     } else if (candidates.size > 1) {

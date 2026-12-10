@@ -337,10 +337,13 @@ describe('migration script: dry run writes nothing', () => {
       'DRY-RUN-INVENTORY ' +
         JSON.stringify({ inventory, planned: ctx.planned, flagged: ctx.flagged }, null, 2),
     );
-    assert.equal(ctx.planned.length, 5);
+    // SKY-003 round 10 (C2): 10 planned, not 5 — the five
+    // explicit-false stamps are planned too (b1's backfill + b3/b4/b5/b6
+    // verified). Dry run still writes nothing.
+    assert.equal(ctx.planned.length, 10);
     assert.deepEqual(
       ctx.planned.map((p) => p.kind).sort(),
-      ['bid-owner', 'bid-request', 'link', 'link', 'vendors'],
+      ['bid-owner', 'bid-owner', 'bid-owner', 'bid-owner', 'bid-owner', 'bid-owner', 'bid-request', 'link', 'link', 'vendors'],
     );
     assert.equal(ctx.flagged.length, 5);
     assert.deepEqual(
@@ -402,7 +405,9 @@ describe('migration script: apply mode', () => {
     assert.deepEqual(after.requestsNoVendors, ['projects/p1/bidRequests/r6']);
     // Flags: 5 (c3, b2, b4, b5, r6).
     assert.equal(ctx.flagged.length, 5);
-    assert.equal(ctx.changes.length, 5);
+    // SKY-003 round 10 (C2): 10 changes, not 5 — the five
+    // explicit-false stamps (b1's backfill + b3/b4/b5/b6 verified).
+    assert.equal(ctx.changes.length, 10);
   });
 
   test('writeAuditRecords writes the run doc + one flagged doc per flagged item (SKY-003 round-7 follow-up, F4)', async () => {
@@ -421,10 +426,12 @@ describe('migration script: apply mode', () => {
     assert.equal(runDoc.runId, 'run-test');
     assert.equal(runDoc.mode, 'apply');
     assert.equal(runDoc.startedAt, '2026-12-09T00:00:00.000Z');
-    assert.equal(runDoc.plannedChanges, 5);
-    assert.equal(runDoc.appliedChanges, 5);
+    // SKY-003 round 10 (C2): 10 changes, not 5 — the five
+    // explicit-false stamps (b1's backfill + b3/b4/b5/b6 verified).
+    assert.equal(runDoc.plannedChanges, 10);
+    assert.equal(runDoc.appliedChanges, 10);
     assert.equal(runDoc.flagged, 5);
-    assert.equal(runDoc.changes.length, 5);
+    assert.equal(runDoc.changes.length, 10);
     assert.equal(runDoc.flaggedItems.length, 5);
     assert.equal(runDoc.queueEntries.length, 1);
     // A change carries old/new values + proof basis.
@@ -462,7 +469,11 @@ describe('migration script: apply mode', () => {
   test('second apply is a no-op for already-fixed docs', async () => {
     const ctx1 = makeCtx(db, auth, true);
     await runAllPhases(db, auth, ctx1);
-    assert.equal(ctx1.changes.length, 5);
+    // SKY-003 round 10 (C2): 10, not 5 — the five explicit-false
+    // stamps are new (b1's backfill + b3/b4/b5/b6 verified). The stamp
+    // is idempotent: a second run finds ownerDisputed already false
+    // and writes nothing.
+    assert.equal(ctx1.changes.length, 10);
     const afterFirst = snapshot(db.store);
     // Second run: same flags re-derived, but ZERO new changes.
     const ctx2 = makeCtx(db, auth, true);
@@ -755,8 +766,17 @@ describe('migration script: round-8 follow-up — ownerDisputed marker (Claude v
     // The subUserId itself is never overwritten — the stamp is the
     // enforcement; staff reconciliation owns the value.
     assert.equal(db.store.get('bids/b-disputed').subUserId, 'u2');
-    // A verified bid that was never disputed gets no marker at all.
-    assert.equal(db.store.get('bids/b-ok').ownerDisputed, undefined);
+    // SKY-003 round 10 (C2): the explicit-false model — a verified bid
+    // that was never disputed now gets ownerDisputed: false stamped
+    // explicitly (the My Bids query filters ownerDisputed == false, so
+    // a bid with no marker at all would be excluded from its owner's
+    // list). This deliberately reverses the round-8 expectation that
+    // the marker stays absent.
+    assert.equal(db.store.get('bids/b-ok').ownerDisputed, false);
+    assert.ok(
+      ctx.changes.some((c) => c.field === 'ownerDisputed' && c.docPath === 'bids/b-ok' && c.newValue === false),
+      'explicit-false stamp recorded in the audit trail',
+    );
     assert.equal(ctx.flagged.some((f) => f.kind === 'bid-owner' && f.id === 'b-ok'), false);
   });
 
@@ -771,9 +791,12 @@ describe('migration script: round-8 follow-up — ownerDisputed marker (Claude v
     assert.equal(db.store.get('bids/b-disputed').ownerDisputed, undefined);
     assert.equal(db.store.get('bids/b-clean').ownerDisputed, true);
     // But the plan still shows both the stamp and the clear, and the
-    // flag is still raised for staff.
+    // flag is still raised for staff. Round 10 (C2): the plan also
+    // shows the explicit-false stamp for the verified bid that never
+    // carried a marker (b-ok).
     assert.ok(ctx.planned.some((p) => p.docPath === 'bids/b-disputed' && /ownerDisputed -> true/.test(p.change)));
     assert.ok(ctx.planned.some((p) => p.docPath === 'bids/b-clean' && /ownerDisputed -> false/.test(p.change)));
+    assert.ok(ctx.planned.some((p) => p.docPath === 'bids/b-ok' && /ownerDisputed -> false/.test(p.change)));
     assert.ok(ctx.flagged.find((f) => f.kind === 'bid-owner' && f.id === 'b-disputed'));
   });
 
@@ -791,6 +814,27 @@ describe('migration script: round-8 follow-up — ownerDisputed marker (Claude v
     assert.ok(
       ctx.changes.some((c) => c.field === 'ownerDisputed' && c.docPath === 'bids/b-clean' && c.newValue === false),
       'clear recorded in the audit trail',
+    );
+  });
+
+  test('a backfilled bid gets ownerDisputed: false stamped explicitly (SKY-003 round 10, C2)', async () => {
+    // A bid with NO subUserId whose owner is proven by exactly-one
+    // agreement (subId + trusted contact + submitter all say u1) is
+    // undisputed by construction — the backfill stamps the explicit
+    // false marker alongside the backfilled uid, so the bid shows up
+    // in the owner's My Bids query.
+    const db = new FakeFirestore({
+      ...disputeSeed(),
+      'bids/b-backfill': { subId: 'u1', subContactId: 'c1', submittedByUid: 'u1', status: 'received', totalAmount: 100, trade: 'Electrical', projectId: 'p1', bidRequestId: 'r1' },
+    });
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    assert.equal(db.store.get('bids/b-backfill').subUserId, 'u1');
+    assert.equal(db.store.get('bids/b-backfill').ownerDisputed, false);
+    assert.ok(
+      ctx.changes.some((c) => c.field === 'ownerDisputed' && c.docPath === 'bids/b-backfill' && c.newValue === false),
+      'explicit-false stamp recorded in the audit trail',
     );
   });
 });
