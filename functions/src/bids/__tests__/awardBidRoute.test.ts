@@ -598,6 +598,25 @@ const defaultSeedDocs: Record<string, any> = {
     projectName: 'Test Project',
     subName: 'Sub One',
   },
+  // SKY-003 round 10 (D2): a bid whose owner is disputed — the
+  // migration stamped ownerDisputed: true when the populated
+  // subUserId failed verification. The named sub is compliant and
+  // the invitation is fine on purpose: the ONLY thing blocking the
+  // award must be the dispute marker.
+  'bids/bid-disputed': {
+    bidRequestId: 'br-1',
+    projectId: 'proj-1',
+    subUserId: 'sub-uid-1',
+    subId: 'sub-uid-1',
+    subContactId: 'contact-1',
+    submittedByUid: 'sub-uid-1',
+    status: 'received',
+    totalAmount: 5000,
+    trade: 'Electrical',
+    projectName: 'Test Project',
+    subName: 'Sub One',
+    ownerDisputed: true,
+  },
 };
 
 function setup(seedDocs: Record<string, any> = defaultSeedDocs, throwPaths: string[] = []) {
@@ -708,6 +727,46 @@ getVerifyMock().mockImplementation(async (_token: string) => ({ uid, email, auth
     await handler(req, res);
     expect(res._get().statusCode).toBe(401);
     expect(db.store.get('bids/bid-1').status).toBe('received');
+  });
+
+  test('GC cannot award a bid stamped ownerDisputed (SKY-003 round 10, D2)', async () => {
+    // The migration stamps ownerDisputed: true when a populated
+    // subUserId fails verification — the bid's owner is unproven, so
+    // it can never be awarded, even though the named sub is compliant
+    // and the invitation is fine. Staff must reconcile the owner
+    // first; the bid stays unawarded.
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(awardBody('bid-disputed'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.error).toMatch(/disputed/i);
+    expect(out.payload.missingItems).toEqual(
+      expect.arrayContaining(['Bid ownership (disputed — reconcile before awarding)']),
+    );
+    expect(db.store.get('bids/bid-disputed').status).toBe('received');
+  });
+
+  test('PM cannot queue an award for a bid stamped ownerDisputed (SKY-003 round 10, D2)', async () => {
+    // A disputed bid cannot even be queued — executeAward would reject
+    // it at approval time, so queuing it only creates a dead request.
+    // No pendingSubAssignments doc is created for the bid.
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
+      uid: 'pm-uid-1',
+      email: 'pm@test.local',
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(awardBody('bid-disputed'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.error).toMatch(/disputed/i);
+    expect(db.store.get('bids/bid-disputed').status).toBe('received');
+    const queuedForBid = [...db.store.entries()].filter(
+      ([key, doc]: [string, any]) => key.startsWith('pendingSubAssignments/') && doc?.bidId === 'bid-disputed',
+    );
+    expect(queuedForBid).toHaveLength(0);
   });
 
   // SKY-003 round 9 (Issue 2): the award handler verifies its own token
@@ -1404,6 +1463,28 @@ describe('POST /api/pending-sub-assignments/:id/approve and /deny (SKY-003 round
     );
     expect(db.store.get('pendingSubAssignments/req-bad').status).toBe('pending');
     expect(db.store.get('bids/bid-paper-bad').status).toBe('pending_review');
+  });
+
+  test('approve fails for a bid that became disputed after queuing and leaves the request pending (SKY-003 round 10, D2)', async () => {
+    // The PM queued the award while the owner verified; the migration
+    // has since stamped the bid ownerDisputed. executeAward rejects
+    // it at approval time, so the request stays pending for staff to
+    // reconcile — it is not resolved and the bid is not awarded.
+    const { db, approveHandler } = setup({
+      ...seedWithPending(),
+      'pendingSubAssignments/req-disputed': {
+        bidId: 'bid-disputed', projectId: 'proj-1', bidRequestId: 'br-1',
+        status: 'pending', requestedByUid: 'pm-uid-1',
+      },
+    });
+    const { req, res } = makeReqRes({}, 'Bearer x');
+    req.params = { id: 'req-disputed' };
+    await approveHandler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.error).toMatch(/disputed/i);
+    expect(db.store.get('pendingSubAssignments/req-disputed').status).toBe('pending');
+    expect(db.store.get('bids/bid-disputed').status).toBe('received');
   });
 
   test('PM cannot approve their own queued request (403)', async () => {

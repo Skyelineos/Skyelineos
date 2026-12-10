@@ -522,6 +522,23 @@ async function executeAward(
   const bid = bidSnap.data() as any;
   if (bid.status === 'awarded') return { ok: false, status: 409, error: 'Bid is already awarded' };
 
+  // SKY-003 round 10 (ChatGPT ninth review, D2): a bid whose owner is
+  // disputed (the migration stamps ownerDisputed: true when a populated
+  // subUserId fails verification) can NEVER be awarded — not directly
+  // and not through a queued approval. The approve path runs through
+  // executeAward, so this one check covers both: a bid that becomes
+  // disputed after a PM queued it is rejected at approval time, and
+  // the request stays pending. Staff must reconcile the owner first;
+  // a later migration run clears the marker once the owner verifies.
+  if (bid.ownerDisputed === true) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Bid ownership is disputed — the subcontractor owner could not be verified. Ask staff to reconcile the bid before awarding.',
+      missingItems: ['Bid ownership (disputed — reconcile before awarding)'],
+    };
+  }
+
   // SKY-003 round 7 (P2 — ChatGPT sixth review): the award endpoint
   // independently validates the amount before awarding. The direct-write
   // rules now lock a sub out of changing status/visibility/amount, but
@@ -759,6 +776,14 @@ export function registerAwardBidRoute(
         if (!bidSnap.exists) return res.status(404).json({ error: 'Bid not found' });
         const bid = bidSnap.data() as any;
         if (bid.status === 'awarded') return res.status(409).json({ error: 'Bid is already awarded' });
+
+        // SKY-003 round 10 (D2): a disputed bid cannot even be QUEUED
+        // for approval — executeAward would reject it at approval time,
+        // so queuing it only creates a dead request. Fail here, before
+        // any pendingSubAssignments doc is created.
+        if (bid.ownerDisputed === true) {
+          return res.status(400).json({ error: 'Bid ownership is disputed — the subcontractor owner could not be verified. Ask staff to reconcile the bid before awarding.' });
+        }
 
         // SKY-003 round 8 (ChatGPT seventh review, Issue 2): a PM may
         // request an award ONLY on a project they are assigned to.
