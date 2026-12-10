@@ -165,6 +165,16 @@ export async function phase0Inventory(db) {
     bids: 0, noOwner: [], noRequest: [], noProject: [], conflict: [],
     contacts: 0, unprovenLinks: [],
     requests: 0, requestsNoVendors: [],
+    // SKY-003 round 8 (invitation TTL): portal invites with NO
+    // expiresAt that are still pending — old invites created before
+    // the 30-day default existed. They remain valid until used or
+    // revoked (isInviteExpired treats a missing expiry as
+    // non-expiring); this list is the staff reissue queue — reissue
+    // each one (which stamps a fresh 30-day expiry) or revoke it.
+    // Used/revoked invites are not listed (they can no longer be
+    // redeemed). New invites are NOT listed: createPortalInvite
+    // always stamps expiresAt = now + 30 days.
+    invitesNoExpiry: [],
   };
   const bids = await db.collection('bids').get();
   inv.bids = bids.docs.length;
@@ -187,6 +197,13 @@ export async function phase0Inventory(db) {
   for (const d of requests.docs) {
     const r = d.data() || {};
     if (!Array.isArray(r.vendors) || r.vendors.length === 0) inv.requestsNoVendors.push(d.ref.path);
+  }
+  const invites = await db.collection('portalInvites').get();
+  for (const d of invites.docs) {
+    const v = d.data() || {};
+    if ((v.status === 'pending' || !v.status) && (v.expiresAt === undefined || v.expiresAt === null || v.expiresAt === '')) {
+      inv.invitesNoExpiry.push(d.ref.path);
+    }
   }
   return inv;
 }

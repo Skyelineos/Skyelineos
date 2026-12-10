@@ -218,6 +218,17 @@ const defaultSeedDocs: Record<string, any> = {
     status: 'pending',
     expiresAt: { toMillis: () => Date.parse('2027-06-01T00:00:00Z') },
   },
+  'portalInvites/invite-no-expiry': {
+    token: 'invite-token-no-expiry',
+    contactId: 'contact-9',
+    email: 'nine@test.local',
+    role: 'subcontractor',
+    status: 'pending',
+    // NOTE (SKY-003 round 8, invitation TTL): deliberately NO
+    // expiresAt field — an old invite created before the 30-day
+    // default existed. isInviteExpired() treats a missing expiry as
+    // non-expiring, so this invite still links (see the test below).
+  },
 };
 
 function setup(seedDocs: Record<string, any> = defaultSeedDocs) {
@@ -383,6 +394,34 @@ describe('POST /api/sub/post-signup-link', () => {
     const out = res._get();
     expect(out.payload.outcome).not.toBe('invite_match');
     expect(db.store.get('contacts/contact-9').linkedUserId).toBeUndefined();
+  });
+
+  test('invite with NO expiresAt still links (grandfathered old invite — SKY-003 round 8, invitation TTL)', async () => {
+    // isInviteExpired() treats a missing expiresAt as non-expiring.
+    // That is INTENTIONAL grandfathering, not a bug: old invites
+    // created before the 30-day default existed remain valid until
+    // used or revoked — the round-8 decision was NOT to auto-revoke
+    // or reissue them. New invites always carry an explicit 30-day
+    // expiry (createPortalInvite stamps expiresAt = now + 30 days on
+    // every new portal invite; bid invite tokens carry replyBy + 14
+    // days). Staff finds old no-expiry invites in the migration's
+    // phase-0 inventory (invitesNoExpiry) and reissues them one by
+    // one. If this behavior is ever changed to fail closed, this test
+    // must be updated deliberately, not silently.
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'sub-uid-9',
+      email: 'nine@test.local',
+      email_verified: false,
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(
+      { vendorName: 'Sub Nine', inviteToken: 'invite-token-no-expiry' },
+      'Bearer tok',
+    );
+    await handler(req, res);
+    const out = res._get();
+    expect(out.payload.outcome).toBe('invite_match');
+    expect(db.store.get('contacts/contact-9').linkedUserId).toBe('sub-uid-9');
   });
 
   test('fuzzy match still queues for staff review (no link)', async () => {

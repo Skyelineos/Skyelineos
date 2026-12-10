@@ -645,6 +645,18 @@ describe('migration script: round 8 — F5 repair (ChatGPT seventh review)', () 
     assert.ok(ctx.flagged.find((f) => f.kind === 'vendors' && f.id === 'projects/p1/bidRequests/r-merge' && /bare uid/.test(f.detail)));
   });
 
+  test('phase 0 inventory lists pending invites with no expiry (the staff reissue queue)', async () => {
+    // Old invites created before the 30-day default are the only ones
+    // listed; used invites and invites WITH an expiry are not.
+    const db = new FakeFirestore({
+      'portalInvites/old-pending': { token: 't1', contactId: 'c1', email: 'a@test.local', status: 'pending' },
+      'portalInvites/old-used': { token: 't2', contactId: 'c1', email: 'a@test.local', status: 'used' },
+      'portalInvites/new-one': { token: 't3', contactId: 'c1', email: 'a@test.local', status: 'pending', expiresAt: '2027-01-01T00:00:00Z' },
+    });
+    const inv = await phase0Inventory(db);
+    assert.deepEqual(inv.invitesNoExpiry, ['portalInvites/old-pending']);
+  });
+
   test('verified subUserId IS used by the fallback; stale subUserId is not', async () => {
     const db = new FakeFirestore(r8Seed());
     const auth = makeAuth(AUTH_MAP);
