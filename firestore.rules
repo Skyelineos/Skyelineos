@@ -177,6 +177,24 @@ service cloud.firestore {
         && request.auth.uid in get(/databases/$(database)/documents/projects/$(pid)).data.assignedUserIds;
     }
 
+    // SKY-003 round 8 (ChatGPT seventh review, Issue 2: PM project
+    // isolation): a project manager is scoped to the projects they
+    // are assigned to. assignedUserIds lives on the project doc (the
+    // app's own portals query projects by assignedUserIds
+    // array-contains uid), so the rule reads it back with one get()
+    // plus one exists(). A missing project doc, a missing field, or
+    // a uid not on the list all fail closed. Callers pass
+    // resource.data.get('projectId', '') so a bid/request without a
+    // projectId fails the `pid != ''` check instead of erroring the
+    // evaluation. GC/admin do NOT go through this helper — they keep
+    // full access through isGCOnly().
+    function pmAssignedTo(pid) {
+      return isProjectManager()
+        && pid is string && pid != ''
+        && exists(/databases/$(database)/documents/projects/$(pid))
+        && request.auth.uid in get(/databases/$(database)/documents/projects/$(pid)).data.get('assignedUserIds', []);
+    }
+
     // Users — field-level profile ownership (SKY-003 round 4, ChatGPT
     // third review, Finding 1).
     //
@@ -516,7 +534,16 @@ service cloud.firestore {
       // unreadable to their sub; GCs can still read them, and the
       // API route can backfill subUserId from subId/submittedByUid.
       // SKY-006 data fix if Tyler wants it.)
-      allow read: if isGC()
+      // SKY-003 round 8 (ChatGPT seventh review, Issue 2: PM project
+      // isolation): isGC() includes project managers, so a PM could
+      // previously read EVERY bid through the staff branch. PMs now
+      // read only bids on projects they are assigned to
+      // (assignedUserIds on the project doc); GC/admin keep full
+      // access through isGCOnly(). Subs still read only their own
+      // bids. A bid without a projectId is unreadable to a PM
+      // (pmAssignedTo fails closed on '').
+      allow read: if isGCOnly()
+        || (isProjectManager() && pmAssignedTo(resource.data.get('projectId', '')))
         || (isSub() && resource.data.get('subUserId', '') == request.auth.uid);
       // Must be signed in; cannot self-award at creation time. (Was `if true`,
       // which allowed unauthenticated writes to the bids collection.)
@@ -715,7 +742,8 @@ service cloud.firestore {
         // sub disjunct below. PMs can still update notes etc. on a
         // received bid; editing an awarded bid stays GC-only (the GC
         // branch above).
-        || (isProjectManager() && request.resource.data.status != 'awarded'
+        || (isProjectManager() && pmAssignedTo(resource.data.get('projectId', ''))
+            && request.resource.data.status != 'awarded'
             && request.resource.data.get('visibleToClient', false) != true
             && 'totalAmount' in request.resource.data
             && request.resource.data.totalAmount is number
@@ -759,7 +787,12 @@ service cloud.firestore {
             && request.resource.data.totalAmount > 0
             && request.resource.data.totalAmount < 100000000
             && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'visibleToClient', 'subUserId', 'subContactId', 'subId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId'])); // sub can revise content only — status and visibility are staff-controlled, and the amount must stay a positive finite number under $100M
-      allow delete: if isGC();
+      // SKY-003 round 8 (ChatGPT seventh review, Issue 2): the delete
+      // rule was `allow delete: if isGC();` and isGC() includes
+      // project managers — a PM could delete an AWARDED bid. Deletion
+      // is now GC/admin only (isGCOnly()). A PM who needs a bid
+      // removed asks the GC/admin; the award flow itself never deletes.
+      allow delete: if isGCOnly();
     }
 
     // Pending sub assignments — a Project Manager's bid-award request awaiting

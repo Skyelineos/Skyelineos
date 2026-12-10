@@ -78,7 +78,7 @@
  */
 import { describe, test, expect, jest, beforeAll } from '@jest/globals';
 import { getAuth, signInWithEmailAndPassword } from 'firebase/auth';
-import { addDoc, collection, doc, getDoc, setDoc, updateDoc, query, where, getDocs } from 'firebase/firestore';
+import { addDoc, collection, deleteDoc, doc, getDoc, setDoc, updateDoc, query, where, getDocs } from 'firebase/firestore';
 import {
   assertEmulatorSafe,
   emulatorSignUp,
@@ -146,6 +146,7 @@ async function seedUser(email: string, role: string): Promise<string> {
 describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
   let subUid = '';
   let sub2Uid = '';
+  let pmUid = '';
   let clientUid = '';
   let designerUid = '';
 
@@ -189,9 +190,22 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     subUid = await seedUser(SUB_EMAIL, 'sub');
     sub2Uid = await seedUser(SUB2_EMAIL, 'sub');
     await seedUser(GC_EMAIL, 'gc');
-    await seedUser(PM_EMAIL, 'projectManager');
+    pmUid = await seedUser(PM_EMAIL, 'projectManager');
     clientUid = await seedUser(CLIENT_EMAIL, 'client');
     designerUid = await seedUser(DESIGNER_EMAIL, 'designer');
+
+    // SKY-003 round 8 (Issue 2): the project docs the PM-scoping
+    // rules read. The test PM is assigned to proj-1 only; proj-2
+    // exists but does not list them. Every PM update/read test below
+    // that expects success runs against proj-1.
+    await emulatorCreateDoc(FIRESTORE_REST, 'projects', 'proj-1', {
+      assignedUserIds: { arrayValue: { values: [{ stringValue: pmUid }] } },
+      name: { stringValue: 'Rules Test Project' },
+    });
+    await emulatorCreateDoc(FIRESTORE_REST, 'projects', 'proj-2', {
+      assignedUserIds: { arrayValue: { values: [{ stringValue: sub2Uid }] } },
+      name: { stringValue: 'Other Project' },
+    });
     // The bid request every create test points at (projectId 'proj-1',
     // bidRequestId 'br-1'). SKY-003 round 3: the create rule requires it
     // to exist and the writer to be on invitedSubIds — so the seed carries
@@ -601,9 +615,14 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
   test('PM cannot publish a bid (SKY-003 round 2)', async () => {
     // A PM passes isGC() but not isGCOnly(); the publish clause is
     // GC-only, and the PM update clause forbids setting the flag.
+    // (SKY-003 round 8: the seed carries projectId 'proj-1' so the PM
+    // IS assigned — the flag lock stays the ONLY failing conjunct,
+    // not the new assignment check.)
     await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'received-bid-2', {
       status: { stringValue: 'received' },
       subContactId: { stringValue: subUid },
+      projectId: { stringValue: 'proj-1' },
+      bidRequestId: { stringValue: 'br-1' },
       trade: { stringValue: 'Electrical' },
       totalAmount: { integerValue: '1000' },
     });
@@ -993,6 +1012,129 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     ).rejects.toMatchObject({ code: 'permission-denied' });
     const snap = await getDoc(doc(db, 'bids', 'received-pm-bid-2'));
     expect((snap.data() as any)?.totalAmount).toBe(1000);
+  });
+
+  // SKY-003 round 8 (Issue 2 — ChatGPT seventh review, PM project
+  // isolation): isGC() includes project managers, so a PM could
+  // previously read every bid and delete any bid, and request awards
+  // on any project. PMs are now scoped to their assigned projects
+  // (assignedUserIds on the project doc; the test PM is assigned to
+  // proj-1 only) and cannot delete bids at all.
+  test('PM CAN read a bid on a project they are assigned to (SKY-003 round 8, Issue 2)', async () => {
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'pm-read-assigned-1', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      projectId: { stringValue: 'proj-1' },
+      bidRequestId: { stringValue: 'br-1' },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    const snap = await getDoc(doc(db, 'bids', 'pm-read-assigned-1'));
+    expect(snap.exists()).toBe(true);
+  });
+
+  test('PM cannot read a bid on a project they are not assigned to (SKY-003 round 8, Issue 2)', async () => {
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'pm-read-unassigned-1', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      projectId: { stringValue: 'proj-2' },
+      bidRequestId: { stringValue: 'br-1' },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(getDoc(doc(db, 'bids', 'pm-read-unassigned-1'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  test('PM cannot delete an awarded bid (SKY-003 round 8, Issue 2)', async () => {
+    // The delete rule was `allow delete: if isGC();` and isGC()
+    // includes project managers — a PM could delete an awarded bid.
+    // Deletion is now GC/admin only. The bid is on proj-1, where the
+    // PM IS assigned, so assignment is not what denies this — the
+    // delete rule itself is.
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'pm-delete-awarded-1', {
+      status: { stringValue: 'awarded' },
+      complianceVerifiedAt: { timestampValue: '2026-12-08T00:00:00Z' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      projectId: { stringValue: 'proj-1' },
+      bidRequestId: { stringValue: 'br-1' },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(deleteDoc(doc(db, 'bids', 'pm-delete-awarded-1'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+    const snap = await getDoc(doc(db, 'bids', 'pm-delete-awarded-1'));
+    expect(snap.exists()).toBe(true);
+  });
+
+  test("PM cannot delete another vendor's bid (SKY-003 round 8, Issue 2)", async () => {
+    // Even a received bid on an assigned project, owned by another
+    // sub: deletion is GC/admin only.
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'pm-delete-other-1', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: sub2Uid },
+      subContactId: { stringValue: sub2Uid },
+      projectId: { stringValue: 'proj-1' },
+      bidRequestId: { stringValue: 'br-1' },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(deleteDoc(doc(db, 'bids', 'pm-delete-other-1'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+    const snap = await getDoc(doc(db, 'bids', 'pm-delete-other-1'));
+    expect(snap.exists()).toBe(true);
+  });
+
+  test('GC CAN still delete a bid (SKY-003 round 8, Issue 2)', async () => {
+    // Positive control: isGCOnly() still lets the GC delete.
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'gc-delete-1', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      projectId: { stringValue: 'proj-1' },
+      bidRequestId: { stringValue: 'br-1' },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
+    await signIn(GC_EMAIL);
+    const { db } = getTestFirebase();
+    await deleteDoc(doc(db, 'bids', 'gc-delete-1'));
+    const snap = await getDoc(doc(db, 'bids', 'gc-delete-1'));
+    expect(snap.exists()).toBe(false);
+  });
+
+  test('PM cannot update a bid on a project they are not assigned to (SKY-003 round 8, Issue 2)', async () => {
+    // The PM update disjunct now requires assignment: a notes-only
+    // edit on a received bid in proj-2 is denied, even though the
+    // same edit on proj-1 passes (see the F1 control above).
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'pm-update-unassigned-1', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      projectId: { stringValue: 'proj-2' },
+      bidRequestId: { stringValue: 'br-1' },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      updateDoc(doc(db, 'bids', 'pm-update-unassigned-1'), { notes: 'pm note' }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
   });
 
   test('client cannot read a bid even with visibleToClient: true (exposure is latent)', async () => {

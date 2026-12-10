@@ -274,6 +274,11 @@ const defaultSeedDocs: Record<string, any> = {
   'users/client-uid-1': { role: 'client', email: 'client@test.local' },
   'users/designer-uid-1': { role: 'designer', email: 'designer@test.local' },
   'users/pm-uid-1': { role: 'projectManager', email: 'pm@test.local' },
+  // SKY-003 round 8 (Issue 2): the PM assignment record. pm-uid-1 is
+  // assigned to proj-1 only. proj-2 exists but does not list them;
+  // proj-3 has no project doc at all (a missing doc fails closed).
+  'projects/proj-1': { assignedUserIds: ['pm-uid-1'] },
+  'projects/proj-2': { assignedUserIds: [] },
   'contacts/contact-1': { linkedUserId: 'sub-uid-1', linkedVia: 'verified_email', email: 'sub@test.local' },
   'contacts/contact-2': { linkedUserId: 'sub-uid-2', linkedVia: 'verified_email', email: 'other@test.local' },
   // Portal bid, compliant vendor, submitted by the sub themselves.
@@ -516,6 +521,35 @@ const defaultSeedDocs: Record<string, any> = {
     projectName: 'Test Project',
     subName: 'Sub One',
   },
+  // SKY-003 round 8 (Issue 2): bids on other projects for the PM
+  // scoping tests. Same compliant vendor as bid-1; the PM is not
+  // assigned to proj-2, and proj-3 has no project doc at all.
+  'bids/bid-proj-2': {
+    bidRequestId: 'br-2',
+    projectId: 'proj-2',
+    subUserId: 'sub-uid-1',
+    subId: 'sub-uid-1',
+    subContactId: 'contact-1',
+    submittedByUid: 'sub-uid-1',
+    status: 'received',
+    totalAmount: 5000,
+    trade: 'Electrical',
+    projectName: 'Other Project',
+    subName: 'Sub One',
+  },
+  'bids/bid-proj-3': {
+    bidRequestId: 'br-3',
+    projectId: 'proj-3',
+    subUserId: 'sub-uid-1',
+    subId: 'sub-uid-1',
+    subContactId: 'contact-1',
+    submittedByUid: 'sub-uid-1',
+    status: 'received',
+    totalAmount: 5000,
+    trade: 'Electrical',
+    projectName: 'Missing Project',
+    subName: 'Sub One',
+  },
 };
 
 function setup(seedDocs: Record<string, any> = defaultSeedDocs, throwPaths: string[] = []) {
@@ -643,6 +677,47 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     const queued = db.store.get('pendingSubAssignments/new-req-id');
     expect(queued.bidId).toBe('bid-1');
     expect(queued.status).toBe('pending');
+  });
+
+  test('PM cannot request an award on a project they are not assigned to (SKY-003 round 8, Issue 2)', async () => {
+    // proj-2 exists but its assignedUserIds does not include the PM.
+    // Note the request body still claims projectId 'proj-1' (an
+    // assigned project) — the check uses the BID's own projectId,
+    // so the claim does not help. Refused with 403 and no queue row
+    // is created for this bid.
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'pm-uid-1',
+      email: 'pm@test.local',
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(awardBody('bid-proj-2'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(403);
+    expect(db.store.get('bids/bid-proj-2').status).toBe('received');
+    const queuedForBid = [...db.store.entries()].filter(
+      ([key, doc]: [string, any]) => key.startsWith('pendingSubAssignments/') && doc?.bidId === 'bid-proj-2',
+    );
+    expect(queuedForBid).toHaveLength(0);
+  });
+
+  test('PM cannot request an award when the project doc is missing (SKY-003 round 8, Issue 2)', async () => {
+    // proj-3 has no project doc at all — "no record" fails closed
+    // instead of being treated as "assigned".
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'pm-uid-1',
+      email: 'pm@test.local',
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(awardBody('bid-proj-3'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(403);
+    expect(db.store.get('bids/bid-proj-3').status).toBe('received');
+    const queuedForBid = [...db.store.entries()].filter(
+      ([key, doc]: [string, any]) => key.startsWith('pendingSubAssignments/') && doc?.bidId === 'bid-proj-3',
+    );
+    expect(queuedForBid).toHaveLength(0);
   });
 
   test('bid whose owner is not a sub cannot be awarded (vendor-role guard)', async () => {

@@ -43,6 +43,33 @@ const STAFF_ROLES = new Set(['gc', 'admin', 'projectManager']);
 // Who can finalize an award directly, and who can approve a PM's request.
 // PMs deliberately excluded — their awards go through the approval queue.
 const APPROVER_ROLES = new Set(['gc', 'admin']);
+
+/**
+ * SKY-003 round 8 (ChatGPT seventh review, Issue 2: award project
+ * scoping): a PM may request an award ONLY on a project they are
+ * assigned to. The project doc's assignedUserIds IS the assignment
+ * record — the app's own portals query projects by assignedUserIds
+ * array-contains uid. A missing project doc, a missing/non-array
+ * field, or a uid not on the list all fail closed (false). GC/admin
+ * never call this — they award on any project. Subs/designers/clients
+ * have no award authority at all (the STAFF_ROLES gate rejects them
+ * before this is reached).
+ */
+async function isPmAssignedToProject(
+  db: admin.firestore.Firestore,
+  projectId: string,
+  uid: string,
+): Promise<boolean> {
+  if (!projectId || !uid) return false;
+  try {
+    const snap = await db.collection('projects').doc(projectId).get();
+    if (!snap.exists) return false;
+    const assigned = (snap.data() as any)?.assignedUserIds;
+    return Array.isArray(assigned) && assigned.includes(uid);
+  } catch {
+    return false;
+  }
+}
 // SKY-003 round 6 (P3): the trusted contact-provenance values — the
 // same set the Firestore rules (P2b), submitBidRoute (round 5), and the
 // link routes stamp. A contact association counts as a claim about who
@@ -693,6 +720,17 @@ export function registerAwardBidRoute(
         if (!bidSnap.exists) return res.status(404).json({ error: 'Bid not found' });
         const bid = bidSnap.data() as any;
         if (bid.status === 'awarded') return res.status(409).json({ error: 'Bid is already awarded' });
+
+        // SKY-003 round 8 (ChatGPT seventh review, Issue 2): a PM may
+        // request an award ONLY on a project they are assigned to.
+        // The check uses the BID's own projectId, never the caller's
+        // claim (data.projectId is still validated against the bid
+        // inside executeAward at approval time). A missing project
+        // doc fails closed — no queue row is created.
+        const assigned = await isPmAssignedToProject(db, String(bid.projectId ?? ''), reviewerUid);
+        if (!assigned) {
+          return res.status(403).json({ error: 'You are not assigned to this project' });
+        }
 
         // Don't queue duplicates for the same bid.
         const dupe = await db.collection('pendingSubAssignments')
