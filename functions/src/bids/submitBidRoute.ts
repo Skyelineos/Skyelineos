@@ -27,6 +27,8 @@ import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { fireTrigger } from '../notifications/fireTrigger';
 import { computeBidPricing } from './bidPricing';
 import { isPmAssignedToProject } from './pmAssignment';
+import { vendorRowIdentifiesSub } from './vendorIdentity';
+import type { VendorIdentity } from './vendorIdentity';
 
 interface SubmitBidPayload {
   bidRequestId: string;
@@ -52,6 +54,11 @@ function pickVendorIndex(
   if (typeof hint.vendorIndex === 'number' && vendors[hint.vendorIndex]) {
     return hint.vendorIndex;
   }
+  // SKY-003 round 10 (D1): row resolution uses the ONE shared vendor
+  // identity resolver (vendorIdentity.ts) — the same precedence the
+  // award route enforces. A populated linkedUserId is authoritative:
+  // a row whose uid names another sub is never resolved through its
+  // email, even when the email matches the caller.
   // SKY-003 round-6 follow-up (Claude P2a gap): the uid arm matches
   // ONLY when the row's contactId is one of the caller's TRUSTED
   // contact associations (hint.contactIds = callerContactIdList:
@@ -66,23 +73,6 @@ function pickVendorIndex(
   // callers carry an empty trusted list (they resolve by vendorIndex —
   // the documented paper-trail path — or their own verified email);
   // the uid arm never matches for them, which is fine.
-  if (hint.uid) {
-    const i = vendors.findIndex(
-      (v) =>
-        v
-        && v.linkedUserId === hint.uid
-        && typeof v.contactId === 'string'
-        && v.contactId !== ''
-        && hint.contactIds !== undefined
-        && hint.contactIds.includes(v.contactId),
-    );
-    if (i >= 0) return i;
-  }
-  if (hint.email) {
-    const e = hint.email.toLowerCase().trim();
-    const i = vendors.findIndex(v => v && typeof v.email === 'string' && v.email.toLowerCase().trim() === e);
-    if (i >= 0) return i;
-  }
   // SKY-003 round 5 (Finding 4): the vendor row is resolved through the
   // caller's SECURELY VERIFIED contact association — the contact ids the
   // server resolved from trusted links (verified email / invite / staff
@@ -93,13 +83,22 @@ function pickVendorIndex(
   // sub who registered with a different email than the GC's contact
   // record resolve their own row — through the verified association,
   // not through a payload field they control.
-  if (hint.contactIds && hint.contactIds.length > 0) {
-    const i = vendors.findIndex(
-      (v) => v && typeof v.contactId === 'string' && hint.contactIds!.includes(v.contactId),
-    );
-    if (i >= 0) return i;
-  }
-  return -1;
+  const identity: VendorIdentity = {
+    uid: hint.uid ?? '',
+    verifiedEmail: (hint.email ?? '').toLowerCase().trim(),
+    trustedContactIds: hint.contactIds ?? [],
+  };
+  return vendors.findIndex((v) => {
+    if (!v || typeof v !== 'object') return false;
+    const linkedUid = typeof v.linkedUserId === 'string' ? v.linkedUserId : '';
+    const rowContactId = typeof v.contactId === 'string' ? v.contactId : '';
+    // The uid arm needs contact proof (see the P2a note above); rows
+    // with no linked UID carry no veto — the email/contact arms decide.
+    const contactProvesUid = linkedUid !== ''
+      ? (rowContactId !== '' ? (hint.contactIds ?? []).includes(rowContactId) : false)
+      : undefined;
+    return vendorRowIdentifiesSub(v, identity, { contactProvesUid });
+  });
 }
 
 // Staff roles, mirroring functions/src/communications/staffAuth.ts
@@ -301,33 +300,34 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
           return res.status(403).json({ error: 'No vendor invitation found for your account' });
         }
         const row = vendors[idx];
+        // SKY-003 round 10 (D1): authorization uses the ONE shared
+        // vendor identity resolver (vendorIdentity.ts) — the same
+        // precedence the award route enforces. A populated linkedUserId
+        // is authoritative: the row must name the submitter, and no
+        // email/contact claim rescues a conflicting uid.
+        // SKY-003 round-6 follow-up (Claude P2a gap): the linkedUserId
+        // arm authorizes ONLY when the row's contactId is one of the
+        // caller's trusted contact associations (callerContactIdList).
+        // A legacy link with no linkedVia never lands in that list, so
+        // it authorizes nothing here; a row with no contactId fails
+        // closed. There is no fall-through to the email/contact arms
+        // when a linkedUserId is present — the uid is authoritative
+        // when present, and an unproven uid is a conflict, not a weaker
+        // claim (round 3, item A).
+        // SKY-003 round 6 (P2a): email authorization requires a
+        // VERIFIED email. An unverified caller whose (unproven) email
+        // matches the row is NOT authorized — they must resolve
+        // through a trusted contact association instead.
         const rowLinked = typeof row.linkedUserId === 'string' ? row.linkedUserId : '';
-        const rowEmail = typeof row.email === 'string' ? row.email.toLowerCase().trim() : '';
-        let authorized = false;
-        if (rowLinked !== '') {
-          // SKY-003 round-6 follow-up (Claude P2a gap): the linkedUserId
-          // arm authorizes ONLY when the row's contactId is one of the
-          // caller's trusted contact associations (callerContactIdList —
-          // see pickVendorIndex). A legacy link with no linkedVia never
-          // lands in that list, so it authorizes nothing here; a row
-          // with no contactId fails closed. There is no fall-through to
-          // the email/contact arms when a linkedUserId is present — the
-          // uid is authoritative when present, and an unproven uid is a
-          // conflict, not a weaker claim (round 3, item A).
-          const rowContactId = typeof row.contactId === 'string' ? row.contactId : '';
-          authorized =
-            rowLinked === submitterUid
-            && rowContactId !== ''
-            && callerContactIdList.includes(rowContactId);
-        } else if (rowEmail !== '' && submitterVerifiedEmail !== '' && rowEmail === submitterVerifiedEmail) {
-          // SKY-003 round 6 (P2a): email authorization requires a
-          // VERIFIED email. An unverified caller whose (unproven) email
-          // matches the row is NOT authorized — they must resolve
-          // through a trusted contact association instead.
-          authorized = true;
-        } else {
-          authorized = callerContactIdList.includes(row.contactId);
-        }
+        const rowContactId = typeof row.contactId === 'string' ? row.contactId : '';
+        const contactProvesUid = rowLinked !== ''
+          ? (rowContactId !== '' ? callerContactIdList.includes(rowContactId) : false)
+          : undefined;
+        const authorized = vendorRowIdentifiesSub(row, {
+          uid: submitterUid,
+          verifiedEmail: submitterVerifiedEmail,
+          trustedContactIds: callerContactIdList,
+        }, { contactProvesUid });
         if (!authorized) {
           return res.status(403).json({ error: 'You can only submit a bid for your own vendor invitation' });
         }

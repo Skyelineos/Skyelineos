@@ -1120,6 +1120,33 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     expect(db.store.get('bids/bid-award-email-proven').status).toBe('awarded');
   });
 
+  test('award rejects a conflicting linked UID despite a matching verified email (SKY-003 round 10, D1)', async () => {
+    // The vendor row's linkedUserId names sub-uid-2, but its email is
+    // sub-uid-1's VERIFIED Auth email. The old invitation loop fell
+    // through to the email arm and admitted sub-uid-1; the shared
+    // resolver makes the populated linked UID authoritative, so no
+    // weaker claim rescues the conflict — the award is blocked on the
+    // invitation, and the bid stays unawarded.
+    const { db, handler } = setup({
+      ...defaultSeedDocs,
+      'projects/proj-1/bidRequests/br-1': {
+        status: 'pending',
+        trade: 'Electrical',
+        vendors: [{ linkedUserId: 'sub-uid-2', email: 'sub@test.local', contactId: 'contact-2' }],
+      },
+    });
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer x');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.missingItems).toEqual(
+      expect.arrayContaining([
+        'Bid invitation (the awarded vendor is not on this bid invitation — check the invitation before awarding)',
+      ]),
+    );
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+  });
+
   test('bid with no bid request anywhere fails closed — the invitation check is required (SKY-003 round 6, P3d)', async () => {
     // The bid carries no bidRequestId and the caller passes none. The
     // old code skipped the invitation check entirely and awarded; now

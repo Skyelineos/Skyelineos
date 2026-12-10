@@ -501,6 +501,35 @@ describe('POST /api/bids/submit — security sanitizing', () => {
     expect(br.vendors[1].bidStatus).toBe('pending');
   });
 
+  test('conflicting row is skipped in resolution when it is the only row with the caller email (SKY-003 round 10, D1)', async () => {
+    // Same conflict as the vendorIndex test, but WITHOUT a hint: the
+    // shared resolver must not resolve the conflicting row through its
+    // email at all — no row resolves, and the 403 comes from the
+    // no-row check (not from the authorization check). The caller's
+    // email appears ONLY on the conflicting row, so there is no other
+    // row to fall back to.
+    const { db, handler } = setup({
+      vendors: [
+        {
+          linkedUserId: 'sub-uid-2',
+          email: 'sub@test.local',
+          contactId: 'contact-2',
+          bidStatus: 'pending',
+        },
+      ],
+      invitedByUserId: 'gc-uid-1',
+      trade: 'Electrical',
+      projectName: 'Test Project',
+    });
+    const { req, res } = makeReqRes(submitBody({ ...baseBid }), 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(403);
+    expect(db.written.size).toBe(0);
+    expect(db.updated.size).toBe(0);
+    const br = db.store.get('projects/proj-1/bidRequests/br-1');
+    expect(br.vendors[0].bidStatus).toBe('pending');
+  });
+
   test('no resolved vendor row: non-staff caller is rejected (403, nothing written)', async () => {
     // SKY-003 round 3 (B): the old check was skipped when idx == -1, so a
     // non-staff caller could submit a bid with no vendor row resolved

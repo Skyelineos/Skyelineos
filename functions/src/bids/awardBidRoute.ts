@@ -23,6 +23,8 @@ import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { fireTrigger } from '../notifications/fireTrigger';
 import { generatePo } from './generatePoRoute';
 import { isPmAssignedToProject } from './pmAssignment';
+import { vendorRowIdentifiesSub } from './vendorIdentity';
+import type { VendorIdentity } from './vendorIdentity';
 
 interface AwardPayload {
   bidId: string;
@@ -404,28 +406,48 @@ async function checkSubCompliance(
       verifiedAuthEmail = authUser.email.toLowerCase().trim();
     }
   } catch { /* no Auth record / no verified email — email arm cannot match */ }
+  // SKY-003 round 10 (D1): the invitation check uses the ONE shared
+  // vendor identity resolver (vendorIdentity.ts) — the same precedence
+  // the submit route enforces. A populated linkedUserId is
+  // AUTHORITATIVE: a row whose uid names a different sub is not an
+  // invitation for the resolved vendor, even when the row's email
+  // matches their verified Auth email (the old loop fell through to
+  // the email arm and admitted it). No weaker claim rescues a
+  // conflicting populated identifier.
   let invited = false;
+  const identity: VendorIdentity = {
+    uid: userSnap.id,
+    verifiedEmail: verifiedAuthEmail,
+    bidContactId: typeof bid.subContactId === 'string' ? bid.subContactId : '',
+    bidContactTrusted: resolution.contactClaim === 'trusted',
+  };
   for (const v of vendors) {
     if (!v || typeof v !== 'object') continue;
-    if (v.linkedUserId && v.linkedUserId === userSnap.id) {
-      // SKY-003 round 8 (ChatGPT seventh review, test 3): the uid arm
-      // used to trust a vendor row's linkedUserId outright. A row whose
-      // uid came from an unproven legacy contact link (no trusted
-      // linkedVia, no verified-email match) could therefore authorize
-      // an award the sub was never properly invited to. When the row
-      // ALSO names a contact, that contact must prove the uid with
-      // trusted provenance — a trusted linkedVia, or the resolved
-      // sub's verified Auth email matching the contact email (the same
-      // two bases contactLinkTrusted() uses). A failed or missing
-      // contact read does NOT authorize this row (fail closed for the
-      // row; the other rows and arms are still tried). A row with NO
-      // contactId keeps the plain uid match: there is no link to
-      // distrust, and the migration audit is the control for
-      // contact-less rows.
-      if (v.contactId) {
-        let contactProves = false;
+    // The row's contact, when the row names the resolved vendor's uid,
+    // must prove it (SKY-003 round 8, ChatGPT seventh review, test 3):
+    // the uid arm used to trust a vendor row's linkedUserId outright.
+    // A row whose uid came from an unproven legacy contact link (no
+    // trusted linkedVia, no verified-email match) could therefore
+    // authorize an award the sub was never properly invited to. When
+    // the row ALSO names a contact, that contact must prove the uid
+    // with trusted provenance — a trusted linkedVia, or the resolved
+    // sub's verified Auth email matching the contact email (the same
+    // two bases contactLinkTrusted() uses). A failed or missing contact
+    // read does NOT authorize this row (fail closed for the row; the
+    // other rows and arms are still tried). A row with NO contactId
+    // keeps the plain uid match: there is no link to distrust, and
+    // the migration audit is the control for contact-less rows. Rows
+    // with no linked UID carry no contact veto — the email and
+    // bid-contact arms decide, as before.
+    const rowLinkedUid = typeof v.linkedUserId === 'string' ? v.linkedUserId : '';
+    const rowContactId = typeof v.contactId === 'string' ? v.contactId : '';
+    let contactProvesUid: boolean | undefined;
+    if (rowLinkedUid !== '' && rowLinkedUid === userSnap.id) {
+      contactProvesUid = true;
+      if (rowContactId !== '') {
+        contactProvesUid = false;
         try {
-          const cSnap = await db.collection('contacts').doc(String(v.contactId)).get();
+          const cSnap = await db.collection('contacts').doc(rowContactId).get();
           if (cSnap.exists) {
             const c = cSnap.data() as any;
             const trustedVia = TRUSTED_LINKED_VIA.has(String(c?.linkedVia || ''));
@@ -433,15 +455,12 @@ async function checkSubCompliance(
               verifiedAuthEmail !== '' &&
               typeof c?.email === 'string' &&
               c.email.toLowerCase().trim() === verifiedAuthEmail;
-            contactProves = c?.linkedUserId === userSnap.id && (trustedVia || emailProves);
+            contactProvesUid = c?.linkedUserId === userSnap.id && (trustedVia || emailProves);
           }
-        } catch { contactProves = false; }
-        if (!contactProves) continue;
+        } catch { contactProvesUid = false; }
       }
-      invited = true; break;
     }
-    if (v.contactId && v.contactId === bid.subContactId && resolution.contactClaim === 'trusted') { invited = true; break; }
-    if (verifiedAuthEmail && typeof v.email === 'string' && v.email.toLowerCase().trim() === verifiedAuthEmail) { invited = true; break; }
+    if (vendorRowIdentifiesSub(v, identity, { contactProvesUid })) { invited = true; break; }
   }
   if (!invited) {
     return {
