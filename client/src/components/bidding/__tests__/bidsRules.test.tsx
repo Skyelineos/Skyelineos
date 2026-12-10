@@ -95,6 +95,7 @@ const GC_EMAIL = 'gc-rules-test@skyelineos.test';
 const PM_EMAIL = 'pm-rules-test@skyelineos.test';
 const CLIENT_EMAIL = 'client-rules-test@skyelineos.test';
 const DESIGNER_EMAIL = 'designer-rules-test@skyelineos.test';
+const UNVERIFIED_EMAIL = 'unverified-sub@skyelineos.test';
 const PASSWORD = 'rules-test-password-1';
 
 const FIRESTORE_REST = `http://127.0.0.1:8080/v1/projects/${EMULATOR_PROJECT}/databases/(default)/documents`;
@@ -193,6 +194,11 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     pmUid = await seedUser(PM_EMAIL, 'projectManager');
     clientUid = await seedUser(CLIENT_EMAIL, 'client');
     designerUid = await seedUser(DESIGNER_EMAIL, 'designer');
+    // SKY-003 round 8 (Issue 3): a sub whose ONLY invitation is an
+    // email match — their uid is NOT on any invitedSubIds. Their Auth
+    // email starts UNVERIFIED (seedUser never verifies), so the email
+    // branch must deny them until the email is verified.
+    await seedUser(UNVERIFIED_EMAIL, 'sub');
 
     // SKY-003 round 8 (Issue 2): the project docs the PM-scoping
     // rules read. The test PM is assigned to proj-1 only; proj-2
@@ -232,6 +238,10 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
             { stringValue: 'contact-sub-1' },
             { stringValue: 'contact-sub-2' },
             { stringValue: 'contact-sub-3' },
+            // SKY-003 round 8 (Issue 3): the unverified-email control
+            // — this address is on the list, but its owner is not
+            // verified and their uid is nowhere on it.
+            { stringValue: UNVERIFIED_EMAIL.toLowerCase() },
           ],
         },
       },
@@ -252,6 +262,31 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
       },
       trade: { stringValue: 'Electrical' },
       projectName: { stringValue: 'Rules Test Project' },
+    });
+
+    // SKY-003 round 8 (Issue 3): bid requests on OTHER projects for
+    // the read-scoping tests. proj-2 lists only sub2 as assigned (so
+    // neither the PM nor the designer is assigned to it); proj-3
+    // lists the designer (the positive control for the designer
+    // branch). br-2's invitedSubIds carries the DESIGNER's email —
+    // the email-match case on an unassigned project.
+    await emulatorCreateDoc(FIRESTORE_REST, 'projects', 'proj-3', {
+      assignedUserIds: { arrayValue: { values: [{ stringValue: designerUid }] } },
+      name: { stringValue: 'Designer Project' },
+    });
+    await emulatorCreateDoc(FIRESTORE_REST, 'projects/proj-2/bidRequests', 'br-2', {
+      invitedSubIds: {
+        arrayValue: { values: [{ stringValue: DESIGNER_EMAIL.toLowerCase() }] },
+      },
+      trade: { stringValue: 'Electrical' },
+      projectName: { stringValue: 'Other Project' },
+    });
+    await emulatorCreateDoc(FIRESTORE_REST, 'projects/proj-3/bidRequests', 'br-3', {
+      invitedSubIds: {
+        arrayValue: { values: [{ stringValue: subUid }] },
+      },
+      trade: { stringValue: 'Electrical' },
+      projectName: { stringValue: 'Designer Project' },
     });
     // SKY-003 round 4 (P0-3): contact docs linked to each test sub, so
     // the create-binding tests can distinguish "a contact id that IS
@@ -1135,6 +1170,80 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     await expect(
       updateDoc(doc(db, 'bids', 'pm-update-unassigned-1'), { notes: 'pm note' }),
     ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  // SKY-003 round 8 (Issue 3 — ChatGPT seventh review, bid-request
+  // reads): the old rule let any signed-in user whose UID or email
+  // appeared in invitedSubIds read a bid request, and the email
+  // branch did not require email_verified — so an unverified account
+  // using an invited vendor's email could read the request. The email
+  // branch now requires email_verified == true, and the designer
+  // branch is restricted to assigned projects. (The old duplicate
+  // bidRequests block with an unscoped isDesigner() read is removed —
+  // rules union across match blocks, so it would have bypassed this
+  // scoping.)
+  test('an unverified email cannot read a bid request merely through an email match (SKY-003 round 8, Issue 3)', async () => {
+    // This user's email IS on br-1's invitedSubIds, but their Auth
+    // email is unverified and their uid is nowhere on the list — so
+    // neither the uid branch nor the email branch admits them.
+    await signIn(UNVERIFIED_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(getDoc(doc(db, 'projects', 'proj-1', 'bidRequests', 'br-1'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  test('a verified email CAN read a bid request through an email match (SKY-003 round 8, Issue 3)', async () => {
+    // Positive control: the SAME user, after verifying their email,
+    // reads br-1 through the email branch. Verification is the only
+    // difference from the test above.
+    await emulatorVerifyEmail(AUTH_REST, UNVERIFIED_EMAIL, PASSWORD);
+    await signIn(UNVERIFIED_EMAIL);
+    const { db } = getTestFirebase();
+    const snap = await getDoc(doc(db, 'projects', 'proj-1', 'bidRequests', 'br-1'));
+    expect(snap.exists()).toBe(true);
+  });
+
+  test('a designer cannot read a bid request on a project they are not assigned to, even with an email match (SKY-003 round 8, Issue 3)', async () => {
+    // br-2 is on proj-2 (the designer is not assigned there) and its
+    // invitedSubIds carries the designer's email — but the designer's
+    // Auth email is unverified, so the email branch fails, and the
+    // designer branch fails on assignment. Neither branch admits them.
+    await signIn(DESIGNER_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(getDoc(doc(db, 'projects', 'proj-2', 'bidRequests', 'br-2'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  test('a designer CAN read a bid request on a project they are assigned to (SKY-003 round 8, Issue 3)', async () => {
+    // Positive control: the designer IS assigned to proj-3, so the
+    // designer branch admits them to br-3 (their uid and email are
+    // not on its invitedSubIds — assignment alone carries this read).
+    await signIn(DESIGNER_EMAIL);
+    const { db } = getTestFirebase();
+    const snap = await getDoc(doc(db, 'projects', 'proj-3', 'bidRequests', 'br-3'));
+    expect(snap.exists()).toBe(true);
+  });
+
+  test('a PM cannot read a bid request on a project they are not assigned to (SKY-003 round 8, Issue 3)', async () => {
+    // The PM branch fails (not assigned to proj-2), and the PM cannot
+    // slip through the designer branch either — isDesigner() includes
+    // staff, but isOnProjectFs('proj-2') is false for them.
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(getDoc(doc(db, 'projects', 'proj-2', 'bidRequests', 'br-2'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  test('a PM CAN read a bid request on a project they are assigned to (SKY-003 round 8, Issue 3)', async () => {
+    // Positive control: the PM is assigned to proj-1, so the PM branch
+    // admits them to br-1.
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    const snap = await getDoc(doc(db, 'projects', 'proj-1', 'bidRequests', 'br-1'));
+    expect(snap.exists()).toBe(true);
   });
 
   test('client cannot read a bid even with visibleToClient: true (exposure is latent)', async () => {

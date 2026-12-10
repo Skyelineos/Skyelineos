@@ -1066,13 +1066,14 @@ service cloud.firestore {
     }
 
     // Project sub-collections: selections, schedules
-    // Bid requests — audit log of outgoing bid requests to vendors
-    // (Cloud Function writes these; GC/designer read; nobody else)
-    match /projects/{projectId}/bidRequests/{requestId} {
-      allow read: if isGC() || isDesigner();
-      // Only Cloud Functions (admin SDK) write here; clients shouldn't.
-      allow write: if false;
-    }
+    // NOTE (SKY-003 round 8): a bidRequests match block used to live
+    // here (allow read: if isGC() || isDesigner(); allow write: if
+    // false). It is REMOVED, not moved: rules UNION across match
+    // blocks for the same path, so its unscoped designer read would
+    // have bypassed the project scoping on the single governing block
+    // below. The block below now governs bidRequests read + write
+    // alone (its write rule still lets GC create/update; the API
+    // route is the normal writer).
 
     // Bid invite tokens — root-level lookup table for magic-link bid responses.
     // Per docs/sub-portal-design.md Slice 1. The token IS the auth for
@@ -1312,11 +1313,27 @@ service cloud.firestore {
     // queries — the rule can silently reject docs without surfacing an error,
     // making "no bids show" debugging impossible. Being explicitly invited
     // (by uid or auth email) is already a sufficient access gate.
+    // Bid requests — audit log of outgoing bid requests to vendors.
+    // SKY-003 round 8 (ChatGPT seventh review, Issue 2/3): the old
+    // duplicate block (allow read: if isGC() || isDesigner()) is
+    // REMOVED — rules union across match blocks, so its unscoped
+    // designer read bypassed any scoping here. The single rule below
+    // now governs: GC/admin read everything; a PM reads only requests
+    // on projects they are assigned to; a designer reads only requests
+    // on projects they are assigned to (isOnProjectFs); an invited sub
+    // reads by uid, or by email ONLY when their Auth email is verified
+    // — an unverified account using an invited vendor's email gets
+    // nothing. Order matters for collectionGroup queries: subs hit the
+    // invited branch (no get()) before any get()-bearing branch is
+    // evaluated, so their collectionGroup query stays get()-free.
     match /projects/{projectId}/bidRequests/{requestId} {
-      allow read: if isGC() || isDesigner()
+      allow read: if isGCOnly()
+        || (isProjectManager() && pmAssignedTo(projectId))
+        || (isDesigner() && isOnProjectFs(projectId))
         || (isSignedIn() && (
               request.auth.uid in resource.data.invitedSubIds
-              || (request.auth.token.email != null
+              || (emailVerified()
+                  && request.auth.token.email != null
                   && request.auth.token.email.lower() in resource.data.invitedSubIds)
             ));
       allow create, update: if isGC();
