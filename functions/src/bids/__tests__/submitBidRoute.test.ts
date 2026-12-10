@@ -65,6 +65,11 @@
  *     access preserved). The project is read from the bid request
  *     itself — a stored projectId disagreeing with the request's path
  *     fails closed with 400.
+ * 14. (SKY-003 round 10, C1) Server-controlled ownership
+ *     canonicalization: a staff paper bid whose vendor resolves to no
+ *     vendor row is stored ownerDisputed: true (labels kept, never
+ *     exposed to an arbitrary sub); a resolved staff or sub submission
+ *     stamps ownerDisputed: false explicitly.
  *
  * The direct-Firestore write path is covered separately by the emulator
  * rules test (client/src/components/bidding/__tests__/bidsRules.test.tsx),
@@ -594,6 +599,9 @@ describe('POST /api/bids/submit — security sanitizing', () => {
     const stored = db.written.get('bids/new-bid-id');
     expect(stored.status).toBe('received');
     expect(stored.submittedByUid).toBe('sub-uid-1');
+    // SKY-003 round 10 (C1): a resolved submission stamps
+    // ownerDisputed: false explicitly.
+    expect(stored.ownerDisputed).toBe(false);
     const brUpdate = db.updated.get('projects/proj-1/bidRequests/br-1');
     expect(brUpdate.vendors[0].bidStatus).toBe('submitted');
     expect(brUpdate.vendors[0].bidResponseId).toBe('new-bid-id');
@@ -703,6 +711,56 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     expect(stored.subUserId).toBe('sub-uid-2');
     expect(stored.subId).toBe('sub-uid-2');
     expect(stored.subContactId).toBe('contact-2');
+  });
+
+  test('staff submission without a resolvable vendor is stored ownerDisputed (SKY-003 round 10, C1)', async () => {
+    // A staff paper bid for a vendor who is on NO vendor row: the
+    // supplied identifiers are only labels, and the bid is stamped
+    // ownerDisputed: true — the sub read rule denies disputed bids,
+    // so it can never be exposed to an arbitrary sub until staff
+    // reconciles it and a later migration run clears the marker. No
+    // vendor row is flipped (there is none to flip).
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
+      uid: 'gc-uid-1',
+      email: 'gc@skyelinehomes.com',
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(
+      submitBody({ ...baseBid, subContactId: 'contact-ghost', subUserId: 'ghost-uid-9', subId: 'ghost-uid-9', subEmail: 'ghost@test.local' }),
+      'Bearer x',
+    );
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    const stored = db.written.get('bids/new-bid-id');
+    expect(stored.ownerDisputed).toBe(true);
+    // Labels kept, so staff can see who the paper bid was FOR — but
+    // the ghost uid names no real sub, and the dispute marker keeps
+    // it out of every sub's My Bids.
+    expect(stored.subUserId).toBe('ghost-uid-9');
+    expect(stored.subContactId).toBe('contact-ghost');
+    expect(stored.submittedByUid).toBe('gc-uid-1');
+    const brUpdate = db.updated.get('projects/proj-1/bidRequests/br-1');
+    expect(brUpdate).toBeDefined();
+    expect(brUpdate.vendors).toBeUndefined();
+  });
+
+  test('staff submission with a resolvable vendor is stored undisputed (SKY-003 round 10, C1)', async () => {
+    // Positive control: the same staff paper-trail path, but the
+    // vendor IS on a row — the bid canonicalizes to the row vendor
+    // and stamps ownerDisputed: false explicitly.
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
+      uid: 'gc-uid-1',
+      email: 'gc@skyelinehomes.com',
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(submitBody({ ...baseBid }, { vendorIndex: 1 }), 'Bearer x');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    const stored = db.written.get('bids/new-bid-id');
+    expect(stored.ownerDisputed).toBe(false);
+    expect(stored.subUserId).toBe('sub-uid-2');
   });
 
   test('claimed contact is NOT vendor identity: sub A cannot submit against sub B invitation (SKY-003 round 5, Finding 3)', async () => {

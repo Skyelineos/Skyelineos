@@ -384,6 +384,19 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
         }
       }
 
+      // SKY-003 round 10 (ChatGPT ninth review, C1): server-controlled
+      // ownership canonicalization. A staff paper bid whose vendor
+      // could NOT be resolved to a trusted row (idx < 0) keeps the
+      // supplied identifiers only as labels and is stamped
+      // ownerDisputed: true — the sub read rule denies disputed bids,
+      // so it can never be exposed to an arbitrary sub until staff
+      // reconciles it and a later migration run clears the marker. A
+      // resolved row stamps ownerDisputed: false explicitly (the
+      // round-10 explicit-false model, Blocker 4). The stamp is
+      // computed here, after the spread, so a client-supplied
+      // ownerDisputed can never survive.
+      bidPayload.ownerDisputed = idx < 0;
+
       // Authoritative pricing recompute. For line-item bids we NEVER trust the
       // client's totalAmount — we recompute it from the persisted line items
       // and the sub's declared build-up (overhead/profit/tax), then store an

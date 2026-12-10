@@ -699,6 +699,24 @@ service cloud.firestore {
         // (pmAssignedTo on the payload's own projectId — the same
         // field the invitation check above already uses, so a PM
         // cannot claim another project in the payload).
+        // SKY-003 round 10 (ChatGPT ninth review, C1): the two
+        // ownership identifiers must name the SAME subcontractor. The
+        // invitation check above is OR-based, so a staff write could
+        // stamp subContactId for sub A and subUserId for sub B — and
+        // the sub read rule trusts subUserId, so B would see A's bid.
+        // When subUserId is populated, the pair must be consistent:
+        // either both fields name the same uid (the legacy fallback
+        // shape, where the "contact" IS the uid), or the contact doc
+        // named by subContactId exists and links to that same uid.
+        // subUserId == '' passes: no sub can read the bid (the read
+        // rule requires subUserId == uid), so it is staff-only until
+        // reconciled — the manual modal stamps '' for an unlinked
+        // vendor, and the API route stamps ownerDisputed: true for
+        // the same shape.
+        && (request.resource.data.subUserId == ''
+            || request.resource.data.subContactId == request.resource.data.subUserId
+            || (exists(/databases/$(database)/documents/contacts/$(request.resource.data.subContactId))
+                && get(/databases/$(database)/documents/contacts/$(request.resource.data.subContactId)).data.get('linkedUserId', '') == request.resource.data.subUserId))
         && (isGCOnly() || (isProjectManager() && pmAssignedTo(request.resource.data.projectId)));
       // SKY-003 round 3 — NO DIRECT TRANSITION INTO 'AWARDED'. A direct
       // browser write may NEVER flip a bid to status 'awarded', even with

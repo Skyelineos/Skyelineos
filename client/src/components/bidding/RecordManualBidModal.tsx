@@ -173,6 +173,12 @@ export function RecordManualBidModal({
         // don't have to special-case manual bids.
         subContactId: vendor.subContactId || '',
         subUserId: vendor.linkedUserId || '',
+        // SKY-003 round 10 (ChatGPT ninth review, C1 + C2): the vendor
+        // comes from the request's own vendors[], so this bid's owner
+        // is resolved — stamp it undisputed explicitly (the
+        // explicit-false model). A manual bid whose identifiers cannot
+        // be paired is denied by the create rule instead.
+        ownerDisputed: false,
         subName: vendor.vendorName || 'Unknown',
         subCompany: '',
         subEmail: vendor.email || '',

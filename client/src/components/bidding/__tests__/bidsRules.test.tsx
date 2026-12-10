@@ -76,6 +76,11 @@
  *     A PM CAN create and update one on an assigned project; delete
  *     is GC/admin only even there. GC can create, update, and delete
  *     a bid request on any project.
+ * 13. (SKY-003 round 10, C1) A manual bid's subContactId/subUserId
+ *     must name the same subcontractor: the contact doc named by
+ *     subContactId must link to the stamped subUserId (or both fields
+ *     name the same uid, or subUserId is '' for an unlinked vendor).
+ *     A conflicting pair is denied at create.
  *
  * RUN: `npm run test:bids-rules`
  * (firebase emulators:exec --project demo-skyelineos-test --only
@@ -341,6 +346,18 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
       email: { stringValue: SUB_EMAIL.toLowerCase() },
       linkedUserId: { stringValue: subUid },
     });
+    // SKY-003 round 10 (C1): the manual-modal placeholder pair the
+    // GC/PM create tests use — 'contact-1' linked to 'vendor-uid-1',
+    // both on br-1's invitedSubIds. The create rule's pair-consistency
+    // check requires the contact doc to link to the stamped uid, so
+    // the fixture pair must be a real, consistent pair (not a bare
+    // placeholder), or the success tests below would fail on the pair
+    // check instead of proving their own clause.
+    await emulatorCreateDoc(FIRESTORE_REST, 'contacts', 'contact-1', {
+      email: { stringValue: 'vendor1@test.local' },
+      linkedUserId: { stringValue: 'vendor-uid-1' },
+      linkedVia: { stringValue: 'verified_email' },
+    });
   });
 
   test('sub direct create with visibleToClient: true is denied', async () => {
@@ -446,6 +463,53 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     const ref = await addDoc(
       collection(db, 'bids'),
       bidPayload({ status: 'pending_review', subContactId: 'contact-1', subUserId: 'vendor-uid-1' }),
+    );
+    expect(ref.id).toBeTruthy();
+  });
+
+  // SKY-003 round 10 (C1, ChatGPT ninth review): the create rule's
+  // invitation check is OR-based, so a staff write could stamp
+  // subContactId for sub A and subUserId for sub B — and the sub read
+  // rule trusts subUserId, so B would see A's bid. The pair check now
+  // requires both identifiers to resolve to the same subcontractor:
+  // the contact doc named by subContactId must link to the stamped
+  // subUserId (or both fields name the same uid, or subUserId is '').
+  test('GC manual create with conflicting subContactId/subUserId is denied (SKY-003 round 10, C1)', async () => {
+    // contact-sub-2 links to sub2, but the stamped subUserId is the
+    // test sub — the pair names two different subs. The invitation
+    // check passes on purpose (both identifiers are on br-1's
+    // invitedSubIds), so the denial must come ONLY from the pair check.
+    await signIn(GC_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      addDoc(
+        collection(db, 'bids'),
+        bidPayload({ status: 'pending_review', subContactId: 'contact-sub-2', subUserId: subUid }),
+      ),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('GC manual create with a matching contact/uid pair succeeds (SKY-003 round 10, C1)', async () => {
+    // Positive control: contact-sub-1 links to the test sub, and the
+    // stamped subUserId is the test sub — the pair names one sub.
+    await signIn(GC_EMAIL);
+    const { db } = getTestFirebase();
+    const ref = await addDoc(
+      collection(db, 'bids'),
+      bidPayload({ status: 'pending_review', subContactId: 'contact-sub-1', subUserId: subUid }),
+    );
+    expect(ref.id).toBeTruthy();
+  });
+
+  test('GC manual create with subUserId empty (unlinked vendor) succeeds as staff-only (SKY-003 round 10, C1)', async () => {
+    // The manual modal stamps '' for an unlinked vendor. No sub can
+    // read the bid (the read rule requires subUserId == uid), so it
+    // is staff-only until reconciled — the pair check passes it.
+    await signIn(GC_EMAIL);
+    const { db } = getTestFirebase();
+    const ref = await addDoc(
+      collection(db, 'bids'),
+      bidPayload({ status: 'pending_review', subContactId: 'contact-sub-1', subUserId: '' }),
     );
     expect(ref.id).toBeTruthy();
   });
