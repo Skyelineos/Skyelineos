@@ -95,6 +95,16 @@ service cloud.firestore {
       return isSignedIn() && (getUserRole() == 'sub' || isStaff());
     }
 
+    // isSubOnly() — STRICT sub-only predicate. isSub() also admits
+    // staff (admin/GC/PM) via isStaff(), so it cannot gate a branch
+    // that must exclude unassigned PMs. SKY-003 round 10 (e): the
+    // bid-request invitation branch uses this — an unassigned PM whose
+    // uid/email is on invitedSubIds must be denied, and only a role
+    // of exactly 'sub' may use the invitation.
+    function isSubOnly() {
+      return isSignedIn() && getUserRole() == 'sub';
+    }
+
     // SKY-003 round 5 (Findings 1 + 2): verified-email contact linkage.
     //
     // Anyone can register a Firebase account with someone else's
@@ -1355,11 +1365,17 @@ service cloud.firestore {
     // the invitedSubIds array — the GC writes the array with the recipient's
     // contact ID + linkedUserId + email so any of those keys resolves.
     //
-    // Note: we deliberately do NOT call isSub() here. Role lookups use a
-    // get() inside the rule, which Firestore restricts for collectionGroup
-    // queries — the rule can silently reject docs without surfacing an error,
-    // making "no bids show" debugging impossible. Being explicitly invited
-    // (by uid or auth email) is already a sufficient access gate.
+    // SKY-003 round 10 (e, ChatGPT ninth review): the invitation branch
+    // is restricted to the subcontractor role (isSubOnly() — role
+    // exactly 'sub'; isSub() also admits staff, so it cannot exclude
+    // an unassigned PM). The old note below deliberately skipped any
+    // role check because collectionGroup LIST queries cannot evaluate
+    // get()-based role checks — but without it, a client, designer,
+    // or unassigned PM whose uid or email happened to be on
+    // invitedSubIds could read the bid request. The client no longer
+    // uses a collectionGroup query for bid requests (per-project
+    // queries support get()-based rules), so the role check is safe
+    // here.
     // Bid requests — audit log of outgoing bid requests to vendors.
     // SKY-003 round 8 (ChatGPT seventh review, Issue 2/3): the old
     // duplicate block (allow read: if isGC() || isDesigner()) is
@@ -1367,17 +1383,25 @@ service cloud.firestore {
     // designer read bypassed any scoping here. The single rule below
     // now governs: GC/admin read everything; a PM reads only requests
     // on projects they are assigned to; a designer reads only requests
-    // on projects they are assigned to (isOnProjectFs); an invited sub
+    // on projects they are assigned to (isOnProjectFs); an invited SUB
     // reads by uid, or by email ONLY when their Auth email is verified
     // — an unverified account using an invited vendor's email gets
-    // nothing. Order matters for collectionGroup queries: subs hit the
-    // invited branch (no get()) before any get()-bearing branch is
-    // evaluated, so their collectionGroup query stays get()-free.
+    // nothing. SKY-003 round 10 (e): the invited branch requires
+    // isSubOnly() (role exactly 'sub' — isSub() also admits staff),
+    // so a client, designer, or unassigned PM cannot slip through it
+    // via invitedSubIds — and the client queries bidRequests per
+    // project (not collectionGroup), where get()-based role checks work.
     match /projects/{projectId}/bidRequests/{requestId} {
       allow read: if isGCOnly()
         || (isProjectManager() && pmAssignedTo(projectId))
         || (isDesigner() && isOnProjectFs(projectId))
-        || (isSignedIn() && (
+        // SKY-003 round 10 (e, ChatGPT ninth review): the invitation
+        // branch is restricted to the subcontractor role — without
+        // the role check, a client, designer, or unassigned PM whose
+        // uid or email happened to be on invitedSubIds could read the
+        // bid request. isSubOnly(), not isSub(): isSub() also admits
+        // staff (admin/GC/PM), so it would not exclude an unassigned PM.
+        || (isSubOnly() && (
               request.auth.uid in resource.data.invitedSubIds
               || (emailVerified()
                   && request.auth.token.email != null

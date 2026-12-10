@@ -1370,6 +1370,65 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     expect(snap.exists()).toBe(true);
   });
 
+  // SKY-003 round 10 (e, ChatGPT ninth review): the invitation branch
+  // of the bid-request read rule required only isSignedIn() plus a uid
+  // or email match on invitedSubIds — so a client, designer, or
+  // unassigned PM whose uid happened to be on the list could read the
+  // bid request. The branch now requires isSubOnly() (role exactly
+  // 'sub' — isSub() also admits staff, so it would NOT exclude an
+  // unassigned PM). Each test below isolates that clause: the reader's
+  // uid IS on the seeded invitedSubIds, and every other branch fails
+  // for them, so the denial must come ONLY from the role check.
+  // (br-1's seed carries clientUid + designerUid on purpose; br-pm's
+  // seed carries pmUid on purpose.)
+  test('a client cannot read a bid request via invitedSubIds (SKY-003 round 10, e)', async () => {
+    // The client's uid IS on br-1's invitedSubIds — before round 10
+    // the uid branch admitted them. There is no client branch, so the
+    // denial now comes only from the role check.
+    await signIn(CLIENT_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(getDoc(doc(db, 'projects', 'proj-1', 'bidRequests', 'br-1'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  test('a designer cannot read a bid request via invitedSubIds on an unassigned project (SKY-003 round 10, e)', async () => {
+    // The designer's uid IS on br-1's invitedSubIds — before round 10
+    // the uid branch admitted them. The designer branch fails (not
+    // assigned to proj-1), so the denial comes only from the role check.
+    // (Distinct from the round-8 br-2 test, where the designer's email
+    // was unverified and the email branch failed on verification.)
+    await signIn(DESIGNER_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(getDoc(doc(db, 'projects', 'proj-1', 'bidRequests', 'br-1'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  test('an unassigned PM cannot read a bid request via invitedSubIds (SKY-003 round 10, e)', async () => {
+    // The PM's uid IS on br-pm's invitedSubIds (proj-2, where the PM
+    // is NOT assigned) — before round 10 the uid branch admitted them.
+    // The PM branch fails on assignment and the designer branch fails
+    // on isOnProjectFs, so the denial comes only from the role check.
+    // This is why the branch uses isSubOnly(), not isSub(): isSub()
+    // admits staff (admin/GC/PM), so it would NOT exclude this PM.
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(getDoc(doc(db, 'projects', 'proj-2', 'bidRequests', 'br-pm'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  test('an invited sub CAN still read a bid request via invitedSubIds (SKY-003 round 10, e)', async () => {
+    // Positive control: the test sub's uid is on br-1's invitedSubIds
+    // and their role is exactly 'sub', so the restricted invitation
+    // branch still admits them.
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    const snap = await getDoc(doc(db, 'projects', 'proj-1', 'bidRequests', 'br-1'));
+    expect(snap.exists()).toBe(true);
+  });
+
   // SKY-003 round-8 follow-up (Fix 1, Claude verification): round 8
   // only DETECTED a stale populated subUserId (the migration flagged
   // it) — but the rules still authorized whoever the stored subUserId
