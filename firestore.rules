@@ -1352,8 +1352,19 @@ service cloud.firestore {
                   && request.auth.token.email != null
                   && request.auth.token.email.lower() in resource.data.invitedSubIds)
             ));
-      allow create, update: if isGC();
-      allow delete: if isAdmin() || isGC();
+      // SKY-003 round-8 follow-up (Fix 2, Claude verification): round 8
+      // scoped bid-request READS only; create/update/delete were still
+      // isGC() / isAdmin() || isGC(), and isGC() includes PMs — a PM
+      // could create, update, or delete a bid request on a project
+      // they are not assigned to (e.g. rewrite invitedSubIds on an
+      // unassigned project's request). Writes are now scoped the same
+      // way as reads: GC/admin anywhere, PM only on assigned projects
+      // (projectId comes from the match path, so it governs creates
+      // too — a create cannot claim a different project). Delete is
+      // GC/admin only — a PM who needs a request removed asks the
+      // GC/admin (same precedent as the bids delete rule).
+      allow create, update: if isGCOnly() || (isProjectManager() && pmAssignedTo(projectId));
+      allow delete: if isAdmin() || isGCOnly();
     }
 
     // Bid Packages — wrap multiple bidRequests (one per trade) under one

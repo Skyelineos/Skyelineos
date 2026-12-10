@@ -71,6 +71,11 @@
  *     populated subUserId fails verification, and the rules deny
  *     disputed bids to subs. GC can still read (and fix) a disputed
  *     bid; ownerDisputed: false restores the sub's read.
+ * 12. (SKY-003 round-8 follow-up, Fix 2) A PM cannot create, update,
+ *     or delete a bid request on a project they are not assigned to.
+ *     A PM CAN create and update one on an assigned project; delete
+ *     is GC/admin only even there. GC can create, update, and delete
+ *     a bid request on any project.
  *
  * RUN: `npm run test:bids-rules`
  * (firebase emulators:exec --project demo-skyelineos-test --only
@@ -1326,6 +1331,98 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     const { db } = getTestFirebase();
     const snap = await getDoc(doc(db, 'bids', 'disputed-bid-3'));
     expect(snap.exists()).toBe(true);
+  });
+
+  // SKY-003 round-8 follow-up (Fix 2, Claude verification): round 8
+  // scoped bid-request READS only; create/update/delete were still
+  // isGC() / isAdmin() || isGC(), and isGC() includes PMs — a PM
+  // could create, update, or delete a bid request on a project they
+  // are not assigned to. Writes are now scoped the same way as reads
+  // (GC/admin anywhere, PM only on assigned projects); delete is
+  // GC/admin only.
+  test('a PM cannot create a bid request on a project they are not assigned to (SKY-003 round-8 follow-up, Fix 2)', async () => {
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      setDoc(doc(db, 'projects', 'proj-2', 'bidRequests', 'br-pm-new'), {
+        invitedSubIds: [subUid],
+        trade: 'Electrical',
+        projectName: 'Other Project',
+      }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('a PM CAN create a bid request on a project they are assigned to (SKY-003 round-8 follow-up, Fix 2)', async () => {
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    await setDoc(doc(db, 'projects', 'proj-1', 'bidRequests', 'br-pm-assigned'), {
+      invitedSubIds: [subUid],
+      trade: 'Electrical',
+      projectName: 'Rules Test Project',
+    });
+    const snap = await getDoc(doc(db, 'projects', 'proj-1', 'bidRequests', 'br-pm-assigned'));
+    expect(snap.exists()).toBe(true);
+  });
+
+  test('a PM cannot update a bid request on a project they are not assigned to (SKY-003 round-8 follow-up, Fix 2)', async () => {
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      updateDoc(doc(db, 'projects', 'proj-2', 'bidRequests', 'br-2'), { notes: 'pm note' }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('a PM CAN update a bid request on a project they are assigned to (SKY-003 round-8 follow-up, Fix 2)', async () => {
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    await updateDoc(doc(db, 'projects', 'proj-1', 'bidRequests', 'br-1'), { notes: 'pm note' });
+    const snap = await getDoc(doc(db, 'projects', 'proj-1', 'bidRequests', 'br-1'));
+    expect((snap.data() as any)?.notes).toBe('pm note');
+  });
+
+  test('a PM cannot delete a bid request, even on a project they are assigned to (SKY-003 round-8 follow-up, Fix 2)', async () => {
+    // Delete is GC/admin only (same precedent as the bids delete
+    // rule) — a PM who needs a request removed asks the GC/admin.
+    // br-pm-del is seeded on proj-1, where the PM IS assigned, so
+    // assignment is not what denies this.
+    await emulatorCreateDoc(FIRESTORE_REST, 'projects/proj-1/bidRequests', 'br-pm-del', {
+      invitedSubIds: { arrayValue: { values: [{ stringValue: subUid }] } },
+      trade: { stringValue: 'Electrical' },
+      projectName: { stringValue: 'Rules Test Project' },
+    });
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(deleteDoc(doc(db, 'projects', 'proj-1', 'bidRequests', 'br-pm-del'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+    const snap = await getDoc(doc(db, 'projects', 'proj-1', 'bidRequests', 'br-pm-del'));
+    expect(snap.exists()).toBe(true);
+  });
+
+  test('a PM cannot delete a bid request on a project they are not assigned to (SKY-003 round-8 follow-up, Fix 2)', async () => {
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(deleteDoc(doc(db, 'projects', 'proj-2', 'bidRequests', 'br-2'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+    const snap = await getDoc(doc(db, 'projects', 'proj-2', 'bidRequests', 'br-2'));
+    expect(snap.exists()).toBe(true);
+  });
+
+  test('GC CAN create, update, and delete a bid request on any project (SKY-003 round-8 follow-up, Fix 2)', async () => {
+    // Positive control: GC/admin keep full write access anywhere —
+    // proj-2, where the PM is not assigned.
+    await signIn(GC_EMAIL);
+    const { db } = getTestFirebase();
+    await setDoc(doc(db, 'projects', 'proj-2', 'bidRequests', 'br-gc-tmp'), {
+      invitedSubIds: [subUid],
+      trade: 'Electrical',
+      projectName: 'Other Project',
+    });
+    await updateDoc(doc(db, 'projects', 'proj-2', 'bidRequests', 'br-gc-tmp'), { notes: 'gc note' });
+    await deleteDoc(doc(db, 'projects', 'proj-2', 'bidRequests', 'br-gc-tmp'));
+    const snap = await getDoc(doc(db, 'projects', 'proj-2', 'bidRequests', 'br-gc-tmp'));
+    expect(snap.exists()).toBe(false);
   });
 
   test('client cannot read a bid even with visibleToClient: true (exposure is latent)', async () => {
