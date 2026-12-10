@@ -657,6 +657,37 @@ describe('migration script: round 8 — F5 repair (ChatGPT seventh review)', () 
     assert.deepEqual(inv.invitesNoExpiry, ['portalInvites/old-pending']);
   });
 
+  test('phase 0 inventory lists non-expiring magic-link tokens whose vendor has not responded (SKY-003 round 9, (f))', async () => {
+    // bidTokenEndpoint treats a token doc WITHOUT expiresAt as not
+    // expired, so legacy token docs are a second non-expiring
+    // invitation surface the portal-invite scan misses. Only live
+    // ones are listed: the vendor row must not be submitted/declined.
+    // Tokens WITH an expiry are not listed; tokens whose request
+    // cannot be found ARE listed (staff should revoke what they
+    // cannot explain). The token value itself is never in the list.
+    const db = new FakeFirestore({
+      'projects/p1/bidRequests/r1': {
+        vendors: [
+          { vendorName: 'Sub One', email: 'one@test.local', bidStatus: 'pending' },
+          { vendorName: 'Sub Two', email: 'two@test.local', bidStatus: 'submitted' },
+          { vendorName: 'Sub Three', email: 'three@test.local', bidStatus: 'declined' },
+        ],
+      },
+      'bidInviteTokens/tok-pending': { projectId: 'p1', bidRequestId: 'r1', vendorIndex: 0 },
+      'bidInviteTokens/tok-submitted': { projectId: 'p1', bidRequestId: 'r1', vendorIndex: 1 },
+      'bidInviteTokens/tok-declined': { projectId: 'p1', bidRequestId: 'r1', vendorIndex: 2 },
+      'bidInviteTokens/tok-with-expiry': { projectId: 'p1', bidRequestId: 'r1', vendorIndex: 0, expiresAt: '2027-01-01T00:00:00Z' },
+      'bidInviteTokens/tok-orphan': { projectId: 'p1', bidRequestId: 'r-missing', vendorIndex: 0 },
+    });
+    const inv = await phase0Inventory(db);
+    assert.deepEqual(inv.bidTokensNoExpiry, [
+      { projectId: 'p1', bidRequestId: 'r1', vendorIndex: 0, vendorEmail: 'one@test.local', vendorName: 'Sub One' },
+      { projectId: 'p1', bidRequestId: 'r-missing', vendorIndex: 0, vendorEmail: null, vendorName: null },
+    ]);
+    // The token values themselves never appear in the inventory.
+    assert.equal(JSON.stringify(inv.bidTokensNoExpiry).includes('tok-'), false);
+  });
+
   test('verified subUserId IS used by the fallback; stale subUserId is not', async () => {
     const db = new FakeFirestore(r8Seed());
     const auth = makeAuth(AUTH_MAP);

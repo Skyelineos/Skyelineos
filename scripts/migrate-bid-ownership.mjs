@@ -175,6 +175,23 @@ export async function phase0Inventory(db) {
     // redeemed). New invites are NOT listed: createPortalInvite
     // always stamps expiresAt = now + 30 days.
     invitesNoExpiry: [],
+    // SKY-003 round 9 (f): the magic-link token docs in
+    // bidInviteTokens are a SECOND non-expiring invitation surface
+    // the portal-invite scan misses. bidTokenEndpoint treats a token
+    // doc WITHOUT expiresAt as not expired (expiresAt &&
+    // expiresAt.toMillis() < now), so a legacy token doc with no
+    // expiry is a live, non-expiring invitation. Listed ONLY while
+    // its vendor still has not responded — the token doc's
+    // projectId/bidRequestId/vendorIndex join to the bid request's
+    // vendors[] row, and rows with bidStatus 'submitted' or
+    // 'declined' are skipped (the link is spent either way). Token
+    // docs whose request or vendor row cannot be found are listed
+    // too — staff should revoke what they cannot explain, not
+    // silently drop it. The token VALUE is never printed here (the
+    // doc id IS the bearer token); staff find the token by
+    // project + request + vendor index. Nothing is auto-revoked or
+    // reissued by this migration.
+    bidTokensNoExpiry: [],
   };
   const bids = await db.collection('bids').get();
   inv.bids = bids.docs.length;
@@ -204,6 +221,30 @@ export async function phase0Inventory(db) {
     if ((v.status === 'pending' || !v.status) && (v.expiresAt === undefined || v.expiresAt === null || v.expiresAt === '')) {
       inv.invitesNoExpiry.push(d.ref.path);
     }
+  }
+  const tokens = await db.collection('bidInviteTokens').get();
+  for (const d of tokens.docs) {
+    const t = d.data() || {};
+    if (t.expiresAt !== undefined && t.expiresAt !== null && t.expiresAt !== '') continue;
+    const detail = {
+      projectId: str(t.projectId),
+      bidRequestId: str(t.bidRequestId),
+      vendorIndex: typeof t.vendorIndex === 'number' ? t.vendorIndex : null,
+      vendorEmail: null,
+      vendorName: null,
+    };
+    let live = true;
+    if (detail.projectId && detail.bidRequestId && detail.vendorIndex !== null) {
+      const brSnap = await db.collection('projects').doc(detail.projectId).collection('bidRequests').doc(detail.bidRequestId).get();
+      const br = brSnap.exists ? brSnap.data() || {} : null;
+      const row = Array.isArray(br?.vendors) ? br.vendors[detail.vendorIndex] : undefined;
+      if (row) {
+        detail.vendorEmail = str(row.email);
+        detail.vendorName = str(row.vendorName);
+        if (row.bidStatus === 'submitted' || row.bidStatus === 'declined') live = false;
+      }
+    }
+    if (live) inv.bidTokensNoExpiry.push(detail);
   }
   return inv;
 }
@@ -949,6 +990,19 @@ export async function main(argv) {
 
   const countsBefore = await phase0Inventory(db);
   console.log('Phase 0 inventory (before):', JSON.stringify(countsBefore, null, 2));
+  // SKY-003 round 9 (f): surface the non-expiring invitation lists
+  // where staff will see them — a dedicated section, not buried in
+  // the Phase 0 JSON blob above. Nothing is auto-revoked or reissued
+  // by this run; staff reissue each one (stamps a fresh 30-day
+  // expiry) or revoke it.
+  const noExpiryTotal = countsBefore.invitesNoExpiry.length + countsBefore.bidTokensNoExpiry.length;
+  if (noExpiryTotal > 0) {
+    console.log(`Non-expiring invitations needing staff review (${noExpiryTotal}): reissue each (stamps a fresh 30-day expiry) or revoke it — this run changes nothing.`);
+    for (const p of countsBefore.invitesNoExpiry) console.log('NO-EXPIRY portal invite:', p);
+    for (const t of countsBefore.bidTokensNoExpiry) console.log('NO-EXPIRY magic-link token:', JSON.stringify(t));
+  } else {
+    console.log('Non-expiring invitations needing staff review (0): none.');
+  }
   await phase1LinkAudit(db, auth, ctx);
   await phase2BidOwnership(db, ctx);
   await phase3BidRequestBackfill(db, ctx);
