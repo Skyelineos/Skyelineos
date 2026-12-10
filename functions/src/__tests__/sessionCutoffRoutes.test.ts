@@ -521,6 +521,34 @@ describe('POST /api/send-portal-invite', () => {
   });
 });
 
+describe('POST /api/send-portal-invite-sms', () => {
+  function getHandler() {
+    const { db } = setup();
+    const { app, routes } = makeApp();
+    registerSendPortalInviteRoute(app as any, db as any);
+    return routes.find((r) => r.path === '/api/send-portal-invite-sms')!.handlers[0];
+  }
+
+  test('pre-cutoff session is rejected (401, no SMS sent)', async () => {
+    setToken(PRE_CUTOFF);
+    const handler = getHandler();
+    const { req, res } = makeReqRes(
+      { token: 't', phone: '+12085551234' },
+      'Bearer tok',
+    );
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(401);
+    expect(res._get().payload.error).toMatch(/Session expired/);
+  });
+
+  test('post-cutoff staff session is accepted (400 on missing token — Twilio never reached)', async () => {
+    const handler = getHandler();
+    const { req, res } = makeReqRes({ phone: '+12085551234' }, 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(400);
+  });
+});
+
 describe('POST /api/bid-requests/send', () => {
   function getHandler() {
     const { db } = setup();
