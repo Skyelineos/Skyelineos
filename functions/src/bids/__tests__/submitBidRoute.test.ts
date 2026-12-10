@@ -58,6 +58,13 @@
  *     or missing totals get 400 and nothing is written; a positive
  *     total still submits. Line-item bids are unaffected (their total
  *     is recomputed from the line items).
+ * 13. (SKY-003 round 9, Issue 1) A projectManager may submit only on
+ *     a project they are assigned to: PM submit on an assigned project
+ *     succeeds; PM submit on an unassigned project gets 403 and nothing
+ *     is written; GC submit on any project still works (company-wide
+ *     access preserved). The project is read from the bid request
+ *     itself — a stored projectId disagreeing with the request's path
+ *     fails closed with 400.
  *
  * The direct-Firestore write path is covered separately by the emulator
  * rules test (client/src/components/bidding/__tests__/bidsRules.test.tsx),
@@ -934,5 +941,91 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     await handler(req, res);
     expect(res._get().statusCode).toBe(200);
     expect(db.written.get('bids/new-bid-id').totalAmount).toBe(12500);
+  });
+
+  // SKY-003 round 9 (Issue 1, ChatGPT eighth review): projectManager
+  // is in STAFF_ROLES, so the vendor-row authorization block is skipped
+  // for staff — with no assignment check a PM could record a bid
+  // against an UNASSIGNED project's invitation. The check reads the
+  // project from the bid request itself and requires the PM's uid in
+  // that project's assignedUserIds, before any write. GC/admin keep
+  // company-wide access.
+  const pmSeedDocs: Record<string, any> = {
+    ...defaultSeedDocs,
+    'users/pm-uid-1': { role: 'projectManager', email: 'pm@test.local' },
+    'projects/proj-1': { assignedUserIds: ['pm-uid-1'] },
+    'projects/proj-2': { assignedUserIds: ['gc-uid-1'] },
+    'projects/proj-2/bidRequests/br-2': {
+      ...seedBidRequest,
+      projectId: 'proj-2',
+    },
+  };
+
+  test('PM submit on an assigned project succeeds (200) — staff paper-trail path', async () => {
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'pm-uid-1',
+      email: 'pm@test.local',
+      email_verified: true,
+    }));
+    const { db, handler } = setup(
+      { ...seedBidRequest, projectId: 'proj-1' },
+      pmSeedDocs,
+    );
+    const { req, res } = makeReqRes(submitBody({ ...baseBid }, { vendorIndex: 1 }), 'Bearer tok');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.ok).toBe(true);
+    const stored = db.written.get('bids/new-bid-id');
+    expect(stored.submittedByUid).toBe('pm-uid-1');
+    expect(stored.subUserId).toBe('sub-uid-2');
+    const brUpdate = db.updated.get('projects/proj-1/bidRequests/br-1');
+    expect(brUpdate.vendors[1].bidStatus).toBe('submitted');
+  });
+
+  test('PM submit on an unassigned project is rejected (403, nothing written)', async () => {
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'pm-uid-1',
+      email: 'pm@test.local',
+      email_verified: true,
+    }));
+    const { db, handler } = setup(seedBidRequest, pmSeedDocs);
+    const { req, res } = makeReqRes(
+      { bidRequestId: 'br-2', projectId: 'proj-2', bid: { ...baseBid } },
+      'Bearer tok',
+    );
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(403);
+    expect(res._get().payload.error).toMatch(/not assigned/);
+    expect(db.written.size).toBe(0);
+    expect(db.updated.size).toBe(0);
+    const br = db.store.get('projects/proj-2/bidRequests/br-2');
+    expect(br.vendors[0].bidStatus).toBe('pending');
+  });
+
+  test('GC submit on an unassigned-to-PM project still succeeds (200) — company-wide access preserved', async () => {
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      uid: 'gc-uid-1',
+      email: 'gc@skyelinehomes.com',
+      email_verified: true,
+    }));
+    const { db, handler } = setup(seedBidRequest, pmSeedDocs);
+    const { req, res } = makeReqRes(
+      { bidRequestId: 'br-2', projectId: 'proj-2', bid: { ...baseBid } },
+      'Bearer tok',
+    );
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    expect(db.written.get('bids/new-bid-id')).toBeDefined();
+  });
+
+  test('bid request whose stored projectId disagrees with its path fails closed (400, nothing written)', async () => {
+    const { db, handler } = setup({ ...seedBidRequest, projectId: 'proj-2' });
+    const { req, res } = makeReqRes(submitBody({ ...baseBid }), 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(400);
+    expect(res._get().payload.error).toMatch(/project mismatch/);
+    expect(db.written.size).toBe(0);
+    expect(db.updated.size).toBe(0);
   });
 });

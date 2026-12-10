@@ -25,6 +25,7 @@ import type { Express } from 'express';
 import * as admin from 'firebase-admin';
 import { fireTrigger } from '../notifications/fireTrigger';
 import { computeBidPricing } from './bidPricing';
+import { isPmAssignedToProject } from './pmAssignment';
 
 interface SubmitBidPayload {
   bidRequestId: string;
@@ -199,6 +200,39 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
         return res.status(404).json({ error: 'Bid request not found' });
       }
       const br = bidRequestSnap.data() as any;
+
+      // SKY-003 round 9 (Issue 1, ChatGPT eighth review): the bid
+      // request's project comes from the REQUEST ITSELF, never the
+      // caller's claim. The doc stores projectId (sendBidRequestRoute
+      // writes it); it must agree with the path it was loaded from —
+      // a stored projectId naming a different project is corrupt data
+      // and fails closed. A request predating the stored field falls
+      // back to the path parent, which is equally authoritative
+      // (the doc was fetched from that path).
+      const requestProjectId =
+        typeof br.projectId === 'string' && br.projectId !== '' ? br.projectId : body.projectId;
+      if (
+        typeof br.projectId === 'string' && br.projectId !== ''
+        && br.projectId !== body.projectId
+      ) {
+        return res.status(400).json({ error: 'Bid request project mismatch' });
+      }
+
+      // SKY-003 round 9 (Issue 1): projectManager is in STAFF_ROLES,
+      // so for staff callers the vendor-row authorization block below
+      // is skipped — with no PM assignment check, a PM could
+      // record/submit a bid against an UNASSIGNED project's
+      // invitation. A PM may submit only on a project they are
+      // assigned to (projects/{id}.assignedUserIds); GC/admin keep
+      // company-wide access. This runs BEFORE any vendor-row
+      // resolution or write, so a rejected PM submission changes
+      // neither the bid nor the vendor record.
+      if (callerRole === 'projectManager') {
+        const assigned = await isPmAssignedToProject(db, requestProjectId, submitterUid);
+        if (!assigned) {
+          return res.status(403).json({ error: 'You are not assigned to this project' });
+        }
+      }
       const vendors: any[] = Array.isArray(br.vendors) ? [...br.vendors] : [];
 
       // Identify which vendor row this submission satisfies. The contact

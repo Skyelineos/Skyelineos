@@ -21,6 +21,7 @@ import type { Express } from 'express';
 import * as admin from 'firebase-admin';
 import { fireTrigger } from '../notifications/fireTrigger';
 import { generatePo } from './generatePoRoute';
+import { isPmAssignedToProject } from './pmAssignment';
 
 interface AwardPayload {
   bidId: string;
@@ -44,32 +45,10 @@ const STAFF_ROLES = new Set(['gc', 'admin', 'projectManager']);
 // PMs deliberately excluded — their awards go through the approval queue.
 const APPROVER_ROLES = new Set(['gc', 'admin']);
 
-/**
- * SKY-003 round 8 (ChatGPT seventh review, Issue 2: award project
- * scoping): a PM may request an award ONLY on a project they are
- * assigned to. The project doc's assignedUserIds IS the assignment
- * record — the app's own portals query projects by assignedUserIds
- * array-contains uid. A missing project doc, a missing/non-array
- * field, or a uid not on the list all fail closed (false). GC/admin
- * never call this — they award on any project. Subs/designers/clients
- * have no award authority at all (the STAFF_ROLES gate rejects them
- * before this is reached).
- */
-async function isPmAssignedToProject(
-  db: admin.firestore.Firestore,
-  projectId: string,
-  uid: string,
-): Promise<boolean> {
-  if (!projectId || !uid) return false;
-  try {
-    const snap = await db.collection('projects').doc(projectId).get();
-    if (!snap.exists) return false;
-    const assigned = (snap.data() as any)?.assignedUserIds;
-    return Array.isArray(assigned) && assigned.includes(uid);
-  } catch {
-    return false;
-  }
-}
+// SKY-003 round 8 (ChatGPT seventh review, Issue 2: award project
+// scoping): a PM may request an award ONLY on a project they are
+// assigned to — see isPmAssignedToProject in ./pmAssignment (shared
+// with the bid-submission flow since round 9, Issue 1).
 // SKY-003 round 6 (P3): the trusted contact-provenance values — the
 // same set the Firestore rules (P2b), submitBidRoute (round 5), and the
 // link routes stamp. A contact association counts as a claim about who
