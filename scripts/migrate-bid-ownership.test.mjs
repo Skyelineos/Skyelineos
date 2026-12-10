@@ -21,6 +21,13 @@
  *     apply run completes, proving fresh batches per chunk).
  *  4. Idempotency: a second apply changes nothing further.
  *  5. Phase 5 verification: after apply, only flagged items remain.
+ *  6. (SKY-003 round 8, F5 repair) A stale populated subUserId is
+ *     flagged, never trusted or copied; a raw UID in invitedSubIds
+ *     is not copied without proof; existing nonempty vendors[] are
+ *     audited and left untouched when untrusted; phase 3 never infers
+ *     a bid request from an unverified stale subUserId; the merge
+ *     cannot inject an unproven uid into a contact row; a verified
+ *     subUserId IS used by the fallback.
  */
 import { describe, test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -483,6 +490,180 @@ describe('migration script: apply mode', () => {
     assert.equal(db.batchTracker.commits, 2);
     assert.equal(db.store.get('contacts/c1').linkedVia, 'verified_email');
     assert.equal(db.store.get('contacts/c1').migrationRunId, 'run-test');
+  });
+});
+
+describe('migration script: round 8 — F5 repair (ChatGPT seventh review)', () => {
+  // The seventh review found three bypasses in the round-7 F5 fix:
+  // (a) a raw UID entry in invitedSubIds was copied into vendors[]
+  // with no proof; (b) a stale populated bid subUserId was copied by
+  // the fallback because phase 2 SKIPPED populated subUserId
+  // entirely; (c) existing nonempty vendors[] arrays were never
+  // audited. Phase 3 could also infer a bid request from an
+  // unverified stale subUserId. Each test below isolates one bypass
+  // and would FAIL on the round-7 code.
+  function r8Seed() {
+    return {
+      'users/u1': { role: 'sub', email: 'sub1@test.local' },
+      'users/u2': { role: 'sub', email: 'sub2@test.local' },
+      'users/u3': { role: 'sub', email: 'sub3@test.local' },
+      'users/gc1': { role: 'gc', email: 'gc@test.local' },
+      // c1: verified-email proof (u1 verified, email matches).
+      'contacts/c1': { linkedUserId: 'u1', email: 'sub1@test.local' },
+      // c2: invite proof only (used invite inv1).
+      'contacts/c2': { linkedUserId: 'u2', email: 'other@test.local' },
+      // c3: NO proof (u3 unverified, no invite).
+      'contacts/c3': { linkedUserId: 'u3', email: 'sub3@test.local' },
+      // c7: no linkedUserId at all — the contact that cannot supply a uid.
+      'contacts/c7': { email: 'vendor7@test.local' },
+      'portalInvites/inv1': { contactId: 'c2', claimedByUid: 'u2', status: 'used' },
+      // r1: the request the true owner (u1) was invited to; existing
+      // vendors[] is trusted — the audit control (no flag, untouched).
+      'projects/p1/bidRequests/r1': { trade: 'Electrical', vendors: [{ linkedUserId: 'u1', contactId: 'c1', email: 'sub1@test.local' }], invitedSubIds: ['u1', 'c1', 'sub1@test.local'] },
+      // r-stale: rebuilt from b-stale (whose subUserId lies about u2).
+      // invitedSubIds is empty on purpose: the rebuild is purely
+      // bid-driven, and an empty list keeps r-stale out of phase 3's
+      // match set for b-noreq (otherwise c1 would match it too and
+      // the phase-3 test would see two matches instead of one).
+      'projects/p1/bidRequests/r-stale': { trade: 'Electrical', invitedSubIds: [] },
+      // r-uid: invited ONLY by a bare uid with no proof.
+      'projects/p1/bidRequests/r-uid': { trade: 'Electrical', invitedSubIds: ['u3'] },
+      // r-uid-ok: bare uid WITH proof (trusted contact c2 + the
+      // invited email matching u2's verified Auth email).
+      'projects/p1/bidRequests/r-uid-ok': { trade: 'Electrical', invitedSubIds: ['u2', 'sub2@test.local'] },
+      // r-existing: vendors[] already carries an unproven uid.
+      'projects/p1/bidRequests/r-existing': { trade: 'Electrical', vendors: [{ linkedUserId: 'u3', contactId: 'c3', email: 'sub3@test.local' }], invitedSubIds: ['u3', 'c3'] },
+      // r-stale2: the trap request for phase 3 — only the stale uid
+      // is on its list.
+      'projects/p1/bidRequests/r-stale2': { trade: 'Electrical', invitedSubIds: ['u2'] },
+      // r-merge: bare uid + unproven contact sharing one email.
+      'projects/p1/bidRequests/r-merge': { trade: 'Electrical', invitedSubIds: ['u3', 'c3'] },
+      // r-fallback / r-fallback-stale: rebuilt from a bid whose
+      // contact cannot supply a uid, so the row's linkedUserId can
+      // only come from the bid subUserId fallback.
+      'projects/p1/bidRequests/r-fallback': { trade: 'Electrical', invitedSubIds: ['c7'] },
+      'projects/p1/bidRequests/r-fallback-stale': { trade: 'Electrical', invitedSubIds: ['c7'] },
+      // b-stale: populated subUserId u2, but subId + submitter + the
+      // trusted contact all agree the owner is u1.
+      'bids/b-stale': { subUserId: 'u2', subId: 'u1', subContactId: 'c1', submittedByUid: 'u1', status: 'received', totalAmount: 100, trade: 'Electrical', projectId: 'p1', bidRequestId: 'r-stale' },
+      // b-noreq: same stale shape, but with NO bidRequestId — phase 3
+      // must not let the stale u2 divert it to r-stale2.
+      'bids/b-noreq': { subUserId: 'u2', subId: 'u1', subContactId: 'c1', submittedByUid: 'u1', status: 'received', totalAmount: 100, trade: 'Electrical', projectId: 'p1' },
+      // b-fallback: VERIFIED subUserId u1 (subId + submitter agree),
+      // contact c7 cannot supply a uid.
+      'bids/b-fallback': { subUserId: 'u1', subId: 'u1', subContactId: 'c7', submittedByUid: 'u1', status: 'received', totalAmount: 100, trade: 'Electrical', projectId: 'p1', bidRequestId: 'r-fallback' },
+      // b-fallback-stale: STALE subUserId u2, same contact.
+      'bids/b-fallback-stale': { subUserId: 'u2', subId: 'u1', subContactId: 'c7', submittedByUid: 'u1', status: 'received', totalAmount: 100, trade: 'Electrical', projectId: 'p1', bidRequestId: 'r-fallback-stale' },
+    };
+  }
+
+  test('stale populated subUserId is flagged and never copied into vendors[]', async () => {
+    const db = new FakeFirestore(r8Seed());
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    // Phase 2 flags the disagreement — and never overwrites it.
+    const ownerFlag = ctx.flagged.find((f) => f.kind === 'bid-owner' && f.id === 'b-stale');
+    assert.ok(ownerFlag, 'b-stale flagged by phase 2');
+    assert.match(ownerFlag.detail, /disagrees with proven owner u1/);
+    assert.equal(db.store.get('bids/b-stale').subUserId, 'u2');
+    // Phase 4 rebuilds r-stale from the trusted contact (u1) — the
+    // stale u2 appears nowhere in the rebuilt array.
+    const vendors = db.store.get('projects/p1/bidRequests/r-stale').vendors;
+    assert.equal(vendors.length, 1);
+    assert.equal(vendors[0].linkedUserId, 'u1');
+    assert.equal(vendors[0].contactId, 'c1');
+    assert.equal(vendors.some((v) => v.linkedUserId === 'u2'), false);
+  });
+
+  test('raw UID entry in invitedSubIds is not copied without proof; proven UID is', async () => {
+    const db = new FakeFirestore(r8Seed());
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    // r-uid: u3 has no trusted link and no verified email — the entry
+    // contributes nothing, is flagged, and no vendors[] is written.
+    assert.equal(db.store.get('projects/p1/bidRequests/r-uid').vendors, undefined);
+    const uidFlag = ctx.flagged.find((f) => f.kind === 'vendors' && f.id === 'projects/p1/bidRequests/r-uid');
+    assert.ok(uidFlag, 'bare uid entry flagged');
+    assert.match(uidFlag.detail, /bare uid/);
+    // r-uid-ok: u2 IS proven (trusted contact c2 + the invited email
+    // matching u2's verified Auth email) — one merged row, uid kept.
+    const okVendors = db.store.get('projects/p1/bidRequests/r-uid-ok').vendors;
+    assert.equal(okVendors.length, 1);
+    assert.equal(okVendors[0].linkedUserId, 'u2');
+    assert.equal(okVendors[0].email, 'sub2@test.local');
+  });
+
+  test('existing vendors[] with an untrusted UID is flagged and left untouched', async () => {
+    const db = new FakeFirestore(r8Seed());
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    // The array is byte-identical to the seed — no auto-repair.
+    assert.deepEqual(
+      db.store.get('projects/p1/bidRequests/r-existing').vendors,
+      [{ linkedUserId: 'u3', contactId: 'c3', email: 'sub3@test.local' }],
+    );
+    const auditFlag = ctx.flagged.find((f) => f.kind === 'vendors' && f.id === 'projects/p1/bidRequests/r-existing');
+    assert.ok(auditFlag, 'untrusted existing row flagged');
+    assert.match(auditFlag.detail, /untrusted/);
+    assert.match(auditFlag.detail, /left untouched/);
+    // Control: r1's trusted existing row draws no flag.
+    assert.equal(ctx.flagged.some((f) => f.id === 'projects/p1/bidRequests/r1'), false);
+  });
+
+  test('phase 3 does not infer a bid request from an unverified stale subUserId', async () => {
+    const db = new FakeFirestore(r8Seed());
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    // The stale u2 would match r-stale2 on its own; the proven
+    // identifiers (c1, u1) match r1. Exactly one match wins — r1,
+    // the request the true owner was invited to. On round-7 code the
+    // bid matched BOTH and was flagged with no backfill.
+    assert.equal(db.store.get('bids/b-noreq').bidRequestId, 'r1');
+    assert.equal(ctx.flagged.some((f) => f.kind === 'bid-request' && f.id === 'b-noreq'), false);
+    assert.ok(ctx.flagged.find((f) => f.kind === 'bid-owner' && f.id === 'b-noreq'), 'stale subUserId still flagged by phase 2');
+  });
+
+  test('merge of an untrusted UID-derived row with a contact-derived row sharing an email cannot inject the UID', async () => {
+    const db = new FakeFirestore(r8Seed());
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    // Old code: the 'u3' entry built {linkedUserId u3, email
+    // sub3@test.local} and merged it into the c3 row on the shared
+    // email, baking the untrusted uid into the contact's row. Now the
+    // uid entry is skipped + flagged, and the row is contact/email
+    // only.
+    const vendors = db.store.get('projects/p1/bidRequests/r-merge').vendors;
+    assert.equal(vendors.length, 1);
+    assert.equal(vendors[0].contactId, 'c3');
+    assert.equal(vendors[0].email, 'sub3@test.local');
+    assert.equal(vendors[0].linkedUserId, undefined);
+    assert.ok(ctx.flagged.find((f) => f.kind === 'vendors' && f.id === 'projects/p1/bidRequests/r-merge' && /bare uid/.test(f.detail)));
+  });
+
+  test('verified subUserId IS used by the fallback; stale subUserId is not', async () => {
+    const db = new FakeFirestore(r8Seed());
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    // b-fallback's contact cannot supply a uid, so the row's
+    // linkedUserId can only come from the verified fallback.
+    const okVendors = db.store.get('projects/p1/bidRequests/r-fallback').vendors;
+    assert.equal(okVendors.length, 1);
+    assert.equal(okVendors[0].contactId, 'c7');
+    assert.equal(okVendors[0].linkedUserId, 'u1');
+    assert.equal(ctx.flagged.some((f) => f.kind === 'bid-owner' && f.id === 'b-fallback'), false);
+    // b-fallback-stale: the same shape with a STALE subUserId — the
+    // fallback is gated, so the row carries no uid at all.
+    const staleVendors = db.store.get('projects/p1/bidRequests/r-fallback-stale').vendors;
+    assert.equal(staleVendors.length, 1);
+    assert.equal(staleVendors[0].contactId, 'c7');
+    assert.equal(staleVendors[0].linkedUserId, undefined);
+    assert.ok(ctx.flagged.find((f) => f.kind === 'bid-owner' && f.id === 'b-fallback-stale'));
   });
 });
 
