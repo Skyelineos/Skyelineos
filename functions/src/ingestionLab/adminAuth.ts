@@ -8,6 +8,7 @@
 // On success, sets req.user = decoded token and calls next().
 
 import * as admin from 'firebase-admin';
+import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 
 export async function adminOnly(req: any, res: any, next: any): Promise<void> {
   const authHeader = req.headers.authorization;
@@ -17,6 +18,14 @@ export async function adminOnly(req: any, res: any, next: any): Promise<void> {
   }
   try {
     const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+    // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+    // here too — this middleware verifies its own token, so it must not
+    // depend on the global /api middleware having run first. A
+    // pre-cutoff session is rejected before any role check.
+    if (!isSessionAfterCutoff(decoded)) {
+      res.status(401).json({ error: 'Session expired — please sign in again' });
+      return;
+    }
     const profile = await admin.firestore().collection('users').doc(decoded.uid).get();
     const role = profile.exists ? (profile.data() || {}).role : null;
     if (role !== 'admin') {

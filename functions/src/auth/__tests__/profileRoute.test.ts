@@ -28,6 +28,7 @@ import { registerProfileRoute } from '../profileRoute';
 // --- firebase-admin mock ---
 jest.mock('firebase-admin', () => {
 const verifyIdToken = jest.fn(async (_token: string) => ({
+    auth_time: 1796582401,
     uid: 'fresh-uid-1',
     email: 'fresh@test.local',
     email_verified: false,
@@ -110,6 +111,7 @@ function setup(seedDocs: Record<string, any> = {}) {
 beforeEach(() => {
   getVerifyMock().mockReset();
   getVerifyMock().mockImplementation(async (_token: string) => ({
+    auth_time: 1796582401,
     uid: 'fresh-uid-1',
     email: 'fresh@test.local',
     email_verified: false,
@@ -157,6 +159,7 @@ describe('POST /api/auth/profile', () => {
 
   test('existing profile is never modified here — a POST with role admin leaves a stored sub doc untouched', async () => {
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-1',
       email: 'sub@test.local',
       email_verified: true,
@@ -179,6 +182,26 @@ describe('POST /api/auth/profile', () => {
     const { req, res } = makeReqRes({ name: 'Nobody', role: 'admin' });
     await handler(req, res);
     expect(res._get().statusCode).toBe(401);
+    expect(db.store.size).toBe(0);
+  });
+
+  // SKY-003 round 9 (Issue 2): the handler verifies its own token and
+  // must enforce the emergency session cutoff itself — a session from
+  // before the cutoff is rejected with 401 before any profile write,
+  // even though the token is otherwise valid. A post-cutoff session is
+  // accepted (every other test in this file).
+  test('pre-cutoff session is rejected (401, nothing written)', async () => {
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1700000000,
+      uid: 'fresh-uid-1',
+      email: 'fresh@test.local',
+      email_verified: false,
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes({ name: 'Nobody', role: 'admin' }, 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(401);
+    expect(res._get().payload.error).toMatch(/Session expired/);
     expect(db.store.size).toBe(0);
   });
 });

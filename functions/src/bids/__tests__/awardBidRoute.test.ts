@@ -54,6 +54,7 @@ import { registerAwardBidRoute } from '../awardBidRoute';
 // on globalThis so individual tests can change the authenticated identity.
 jest.mock('firebase-admin', () => {
   const verifyIdToken = jest.fn(async (_token: string) => ({
+    auth_time: 1796582401,
     uid: 'gc-uid-1',
     email: 'gc@skyelinehomes.com',
   }));
@@ -620,6 +621,7 @@ function awardBody(bidId: string) {
 beforeEach(() => {
   jest.clearAllMocks();
   getVerifyMock().mockImplementation(async (_token: string) => ({
+    auth_time: 1796582401,
     uid: 'gc-uid-1',
     email: 'gc@skyelinehomes.com',
   }));
@@ -691,7 +693,7 @@ describe('POST /api/bids/award', () => {
       ['designer-uid-1', 'designer@test.local'],
       ['sub-uid-1', 'sub@test.local'],
     ] as const) {
-getVerifyMock().mockImplementation(async (_token: string) => ({ uid, email }));
+getVerifyMock().mockImplementation(async (_token: string) => ({ uid, email, auth_time: 1796582401 }));
       const { db, handler } = setup();
       const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer x');
       await handler(req, res);
@@ -708,8 +710,29 @@ getVerifyMock().mockImplementation(async (_token: string) => ({ uid, email }));
     expect(db.store.get('bids/bid-1').status).toBe('received');
   });
 
+  // SKY-003 round 9 (Issue 2): the award handler verifies its own token
+  // and must enforce the emergency session cutoff itself — a session
+  // from before the cutoff is rejected with 401 before any award write,
+  // even though the token is otherwise valid. A post-cutoff session is
+  // accepted (every other test in this file).
+  test('pre-cutoff session is rejected (401, bid untouched)', async () => {
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1700000000,
+      uid: 'gc-uid-1',
+      email: 'gc@skyelinehomes.com',
+      email_verified: true,
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(401);
+    expect(res._get().payload.error).toMatch(/Session expired/);
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+  });
+
   test('PM award queues an approval request instead of awarding', async () => {
 getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'pm-uid-1',
       email: 'pm@test.local',
     }));
@@ -733,6 +756,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     // so the claim does not help. Refused with 403 and no queue row
     // is created for this bid.
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'pm-uid-1',
       email: 'pm@test.local',
     }));
@@ -752,6 +776,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     // proj-3 has no project doc at all — "no record" fails closed
     // instead of being treated as "assigned".
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'pm-uid-1',
       email: 'pm@test.local',
     }));
@@ -1356,6 +1381,7 @@ describe('POST /api/pending-sub-assignments/:id/approve and /deny (SKY-003 round
 
   test('PM cannot approve their own queued request (403)', async () => {
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'pm-uid-1',
       email: 'pm@test.local',
     }));
@@ -1385,6 +1411,7 @@ describe('POST /api/pending-sub-assignments/:id/approve and /deny (SKY-003 round
 
   test('sub cannot deny (403)', async () => {
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-1',
       email: 'sub@test.local',
     }));

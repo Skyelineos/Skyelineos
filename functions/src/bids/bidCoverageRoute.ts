@@ -20,6 +20,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import {
   CONSTRUCTION_PHASES,
   type ConstructionPhase,
@@ -144,6 +145,14 @@ export function registerBidCoverageRoute(
         return res.status(401).json({ error: 'Sign in required' });
       }
       const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+      // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+      // inside this handler too — it verifies its own token, so it must
+      // not depend on the global /api middleware having run first. A
+      // pre-cutoff session is rejected with 401 before any role check
+      // or write.
+      if (!isSessionAfterCutoff(decoded)) {
+        return res.status(401).json({ error: 'Session expired — please sign in again' });
+      }
       const userSnap = await db.collection('users').doc(decoded.uid).get();
       const role = userSnap.exists ? (userSnap.data() as any)?.role : null;
       if (!role || !STAFF_ROLES.has(String(role))) {

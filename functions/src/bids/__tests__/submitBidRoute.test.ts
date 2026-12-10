@@ -80,6 +80,7 @@ import { registerSubmitBidRoute } from '../submitBidRoute';
 // globalThis so individual tests can change the authenticated identity.
 jest.mock('firebase-admin', () => {
   const verifyIdToken = jest.fn(async (_token: string) => ({
+    auth_time: 1796582401,
     uid: 'sub-uid-1',
     email: 'sub@test.local',
     // SKY-003 round 5 (Finding 2): the route only trusts a VERIFIED
@@ -370,6 +371,7 @@ describe('POST /api/bids/submit — security sanitizing', () => {
   beforeEach(() => {
     getVerifyMock().mockReset();
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-1',
       email: 'sub@test.local',
       email_verified: true,
@@ -446,6 +448,7 @@ describe('POST /api/bids/submit — security sanitizing', () => {
     // comes from the no-row check. Either way nothing is written and B's
     // row stays pending.
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-3',
       email: 'attacker@test.local',
       email_verified: true,
@@ -463,6 +466,7 @@ describe('POST /api/bids/submit — security sanitizing', () => {
   test('cross-vendor via vendorIndex: sub A cannot flip sub B row (403, nothing written)', async () => {
     // Same attack through the caller-supplied vendorIndex hint.
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-3',
       email: 'attacker@test.local',
     }));
@@ -498,6 +502,7 @@ describe('POST /api/bids/submit — security sanitizing', () => {
     // (bid written, no row flipped). Now a non-staff submission with no
     // resolved row is rejected outright.
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-3',
       email: 'attacker@test.local',
     }));
@@ -540,6 +545,7 @@ describe('POST /api/bids/submit — security sanitizing', () => {
     // a different email than the GC put on their contact card submits,
     // once the link is proven (verified match, invite, or staff approval).
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-9',
       email: 'nine@test.local',
       email_verified: true,
@@ -595,6 +601,7 @@ describe('POST /api/bids/submit — security sanitizing', () => {
 
   test('staff submission on a sub behalf works (documented paper-trail path)', async () => {
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'gc-uid-1',
       email: 'gc@skyelinehomes.com',
     }));
@@ -616,6 +623,7 @@ describe('POST /api/bids/submit — security sanitizing', () => {
     // the submission went through (200). Now the role gate rejects them
     // before the row is even considered.
 getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'client-uid-1',
       email: 'client@test.local',
     }));
@@ -629,6 +637,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
 
   test('designer whose email matches an invited vendor row still gets 403 (SKY-003 round 4, P0-2)', async () => {
 getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'designer-uid-1',
       email: 'designer@test.local',
     }));
@@ -644,6 +653,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     // Fail closed: a missing role is not a sub. The email matches row 0,
     // so the old code authorized this caller through the email match.
 getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'ghost-uid-1',
       email: 'client@test.local',
     }));
@@ -680,6 +690,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     // otherwise the award flow would check the GC's compliance instead
     // of the vendor's (ChatGPT third review, award-endpoint issue).
 getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'gc-uid-1',
       email: 'gc@skyelinehomes.com',
     }));
@@ -703,6 +714,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     // associations) and authorizes nothing — 403, nothing written, B's
     // row stays pending.
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-3',
       email: 'attacker@test.local',
       email_verified: true,
@@ -725,6 +737,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     // linked contact doc. The payload stamps someone else's uid — the
     // stored bid must still carry the verified caller.
 getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-9',
       email: 'nine@test.local',
       email_verified: true,
@@ -750,6 +763,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     // email only, and this caller has none. 403, nothing written, the
     // row stays pending.
 getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-unv',
       email: 'unverified@test.local',
       email_verified: false,
@@ -787,6 +801,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     // the email. The email match is a real invitation check here — the
     // submission succeeds and the row flips to submitted.
 getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-unv',
       email: 'unverified@test.local',
       email_verified: true,
@@ -833,6 +848,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     // cannot match, and the contact arm has nothing trusted — 403,
     // nothing written, B's row stays pending.
 getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-3',
       email: 'attacker@test.local',
       email_verified: true,
@@ -870,6 +886,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     // associations, so the uid arm resolves and authorizes it — 200,
     // the bid canonicalizes to the caller, and the row flips.
 getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-3',
       email: 'attacker@test.local',
       email_verified: true,
@@ -963,6 +980,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
 
   test('PM submit on an assigned project succeeds (200) — staff paper-trail path', async () => {
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'pm-uid-1',
       email: 'pm@test.local',
       email_verified: true,
@@ -985,6 +1003,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
 
   test('PM submit on an unassigned project is rejected (403, nothing written)', async () => {
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'pm-uid-1',
       email: 'pm@test.local',
       email_verified: true,
@@ -1005,6 +1024,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
 
   test('GC submit on an unassigned-to-PM project still succeeds (200) — company-wide access preserved', async () => {
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'gc-uid-1',
       email: 'gc@skyelinehomes.com',
       email_verified: true,
@@ -1025,6 +1045,27 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     await handler(req, res);
     expect(res._get().statusCode).toBe(400);
     expect(res._get().payload.error).toMatch(/project mismatch/);
+    expect(db.written.size).toBe(0);
+    expect(db.updated.size).toBe(0);
+  });
+
+  // SKY-003 round 9 (Issue 2): the handler verifies its own token and
+  // must enforce the emergency session cutoff itself — a session from
+  // before the cutoff is rejected with 401 before any bid or vendor-row
+  // write, even though the token is otherwise valid. A post-cutoff
+  // session is accepted (every other test in this file).
+  test('pre-cutoff session is rejected (401, nothing written)', async () => {
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1700000000,
+      uid: 'sub-uid-1',
+      email: 'sub@test.local',
+      email_verified: true,
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(submitBody({ ...baseBid }), 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(401);
+    expect(res._get().payload.error).toMatch(/Session expired/);
     expect(db.written.size).toBe(0);
     expect(db.updated.size).toBe(0);
   });

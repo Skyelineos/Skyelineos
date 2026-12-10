@@ -28,6 +28,7 @@ import { registerLinkQueueResolveRoute } from '../linkQueueResolveRoute';
 // --- firebase-admin mock ---
 jest.mock('firebase-admin', () => {
 const verifyIdToken = jest.fn(async (_token: string) => ({
+    auth_time: 1796582401,
     uid: 'gc-uid-1',
     email: 'gc@test.local',
     email_verified: true,
@@ -157,6 +158,7 @@ function setup(seedDocs: Record<string, any> = defaultSeedDocs) {
 beforeEach(() => {
   getVerifyMock().mockReset();
   getVerifyMock().mockImplementation(async (_token: string) => ({
+    auth_time: 1796582401,
     uid: 'gc-uid-1',
     email: 'gc@test.local',
     email_verified: true,
@@ -262,6 +264,7 @@ describe('POST /api/sub/link-queue/:id/resolve', () => {
 
   test('non-staff caller gets 403', async () => {
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-1',
       email: 'sub@test.local',
       email_verified: true,
@@ -278,6 +281,27 @@ describe('POST /api/sub/link-queue/:id/resolve', () => {
     const { req, res } = makeReqRes({ action: 'link', contactId: 'contact-1' }, 'Bearer x', 'queue-resolved');
     await handler(req, res);
     expect(res._get().statusCode).toBe(409);
+    expect(db.store.get('users/sub-uid-1').role).toBe('client');
+  });
+
+  // SKY-003 round 9 (Issue 2): the handler verifies its own token and
+  // must enforce the emergency session cutoff itself — a session from
+  // before the cutoff is rejected with 401 before any link is resolved,
+  // even though the token is otherwise valid. A post-cutoff session is
+  // accepted (every other test in this file).
+  test('pre-cutoff session is rejected (401, queue entry untouched)', async () => {
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1700000000,
+      uid: 'gc-uid-1',
+      email: 'gc@test.local',
+      email_verified: true,
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes({ action: 'link', contactId: 'contact-1' }, 'Bearer x', 'queue-1');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(401);
+    expect(res._get().payload.error).toMatch(/Session expired/);
+    expect(db.store.get('linkReviewQueue/queue-1').status).toBe('pending');
     expect(db.store.get('users/sub-uid-1').role).toBe('client');
   });
 });

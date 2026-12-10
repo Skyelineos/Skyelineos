@@ -70,7 +70,7 @@ app.use(express.urlencoded({ extended: false }));
 // whole app at import time). The middleware also enforces the
 // emergency session cutoff (auth_time > 1796582400, same as
 // firestore.rules:18) — a pre-cutoff session is rejected with 401.
-import { createAuthMiddleware, resolveUserProfile } from './middleware/authMiddleware';
+import { createAuthMiddleware, isSessionAfterCutoff, resolveUserProfile } from './middleware/authMiddleware';
 const authMiddleware = createAuthMiddleware(db);
 
 // ── Public route allowlist ────────────────────────────────────────────────────
@@ -1208,6 +1208,14 @@ app.post('/api/auth/firebase-exchange', async (req: any, res: any) => {
       return res.status(400).json({ error: 'Firebase token required' });
     }
     const decodedToken = await admin.auth().verifyIdToken(firebaseToken);
+    // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+    // inside this handler too — it verifies its own token, so it must
+    // not depend on the global /api middleware having run first. A
+    // pre-cutoff session is rejected with 401 before any role check
+    // or write.
+    if (!isSessionAfterCutoff(decodedToken)) {
+      return res.status(401).json({ error: 'Session expired — please sign in again' });
+    }
     const user = await resolveUserProfile(db, decodedToken);
     console.log(`✅ Firebase token exchange for: ${user.email} (role: ${user.role})`);
     res.json({ user, token: firebaseToken });
@@ -1226,6 +1234,14 @@ async function handleGetUser(req: any, res: any) {
     }
     const token = authHeader.substring(7);
     const decodedToken = await admin.auth().verifyIdToken(token);
+    // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+    // inside this handler too — it verifies its own token, so it must
+    // not depend on the global /api middleware having run first. A
+    // pre-cutoff session is rejected with 401 before any role check
+    // or write.
+    if (!isSessionAfterCutoff(decodedToken)) {
+      return res.status(401).json({ error: 'Session expired — please sign in again' });
+    }
     const user = await resolveUserProfile(db, decodedToken);
     res.json({ user });
   } catch (error) {
@@ -1255,6 +1271,14 @@ app.get('/api/admin/users', async (req: any, res: any) => {
     const authHeader = req.headers.authorization;
     if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
     const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+    // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+    // inside this handler too — it verifies its own token, so it must
+    // not depend on the global /api middleware having run first. A
+    // pre-cutoff session is rejected with 401 before any role check
+    // or write.
+    if (!isSessionAfterCutoff(decoded)) {
+      return res.status(401).json({ error: 'Session expired — please sign in again' });
+    }
     const caller = await resolveUserProfile(db, decoded);
     // Per docs/decisions.md §D-001: projectManager is GC's delegate for project-operational work
     // including sub management. Listing users (for assignment to projects, contracts, etc.) is operational.
@@ -1281,6 +1305,14 @@ app.patch('/api/admin/users/:uid/role', async (req: any, res: any) => {
     const authHeader = req.headers.authorization;
     if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
     const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+    // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+    // inside this handler too — it verifies its own token, so it must
+    // not depend on the global /api middleware having run first. A
+    // pre-cutoff session is rejected with 401 before any role check
+    // or write.
+    if (!isSessionAfterCutoff(decoded)) {
+      return res.status(401).json({ error: 'Session expired — please sign in again' });
+    }
     const caller = await resolveUserProfile(db, decoded);
     if (caller.role !== 'admin') {
       return res.status(403).json({ error: 'Only admins can change roles' });
@@ -1314,6 +1346,14 @@ app.delete('/api/admin/users/:uid', async (req: any, res: any) => {
     const authHeader = req.headers.authorization;
     if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
     const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+    // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+    // inside this handler too — it verifies its own token, so it must
+    // not depend on the global /api middleware having run first. A
+    // pre-cutoff session is rejected with 401 before any role check
+    // or write.
+    if (!isSessionAfterCutoff(decoded)) {
+      return res.status(401).json({ error: 'Session expired — please sign in again' });
+    }
     const caller = await resolveUserProfile(db, decoded);
     if (caller.role !== 'admin') return res.status(403).json({ error: 'Only admins can delete users' });
     const { uid } = req.params;

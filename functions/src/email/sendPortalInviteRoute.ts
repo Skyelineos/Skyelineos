@@ -1,5 +1,6 @@
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { Resend } from 'resend';
 import twilio from 'twilio';
 import { toE164, isSmsOptedOut } from '../notifications/sms';
@@ -50,6 +51,14 @@ export function registerSendPortalInviteRoute(
         return res.status(401).json({ error: 'No token provided' });
       }
       const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+      // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+      // inside this handler too — it verifies its own token, so it must
+      // not depend on the global /api middleware having run first. A
+      // pre-cutoff session is rejected with 401 before any role check
+      // or write.
+      if (!isSessionAfterCutoff(decoded)) {
+        return res.status(401).json({ error: 'Session expired — please sign in again' });
+      }
       const profile = await db.collection('users').doc(decoded.uid).get();
       const role = profile.exists ? (profile.data() || {}).role : null;
       if (!ALLOWED_ROLES.has(role)) {
@@ -153,6 +162,14 @@ export function registerSendPortalInviteRoute(
         return res.status(401).json({ error: 'No token provided' });
       }
       const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+      // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+      // inside this handler too — it verifies its own token, so it must
+      // not depend on the global /api middleware having run first. A
+      // pre-cutoff session is rejected with 401 before any role check
+      // or write.
+      if (!isSessionAfterCutoff(decoded)) {
+        return res.status(401).json({ error: 'Session expired — please sign in again' });
+      }
       const profile = await db.collection('users').doc(decoded.uid).get();
       const role = profile.exists ? (profile.data() || {}).role : null;
       if (!ALLOWED_ROLES.has(role)) {

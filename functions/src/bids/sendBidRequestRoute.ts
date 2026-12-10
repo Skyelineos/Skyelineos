@@ -17,6 +17,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { Resend } from 'resend';
 import twilio from 'twilio';
 import crypto from 'crypto';
@@ -493,6 +494,14 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
       }
       const idToken = authHeader.substring(7);
       const decoded = await admin.auth().verifyIdToken(idToken);
+      // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+      // inside this handler too — it verifies its own token, so it must
+      // not depend on the global /api middleware having run first. A
+      // pre-cutoff session is rejected with 401 before any role check
+      // or write.
+      if (!isSessionAfterCutoff(decoded)) {
+        return res.status(401).json({ error: 'Session expired — please sign in again' });
+      }
       const uid = decoded.uid;
 
       const data = req.body as RequestPayload;

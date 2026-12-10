@@ -26,6 +26,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { resolveUserProfile } from '../middleware/authMiddleware';
 
 export function registerProfileRoute(app: Express, db: admin.firestore.Firestore): void {
@@ -37,6 +38,14 @@ export function registerProfileRoute(app: Express, db: admin.firestore.Firestore
       }
       const token = authHeader.substring(7);
       const decodedToken = await admin.auth().verifyIdToken(token);
+      // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+      // inside this handler too — it verifies its own token, so it must
+      // not depend on the global /api middleware having run first. A
+      // pre-cutoff session is rejected with 401 before any role check
+      // or write.
+      if (!isSessionAfterCutoff(decodedToken)) {
+        return res.status(401).json({ error: 'Session expired — please sign in again' });
+      }
       const uid = decodedToken.uid;
       // SKY-003 round 6 (P1): NEVER accept a role from the request body.
       // The body may carry a display name only. A fresh profile is always

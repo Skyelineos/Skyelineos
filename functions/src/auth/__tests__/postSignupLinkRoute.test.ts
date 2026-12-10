@@ -42,6 +42,7 @@ import { registerPostSignupLinkRoute } from '../postSignupLinkRoute';
 // --- firebase-admin mock ---
 jest.mock('firebase-admin', () => {
   const verifyIdToken = jest.fn(async (_token: string) => ({
+    auth_time: 1796582401,
     uid: 'sub-uid-1',
     email: 'sub@test.local',
     email_verified: true,
@@ -242,6 +243,7 @@ function setup(seedDocs: Record<string, any> = defaultSeedDocs) {
 beforeEach(() => {
   getVerifyMock().mockReset();
   getVerifyMock().mockImplementation(async (_token: string) => ({
+    auth_time: 1796582401,
     uid: 'sub-uid-1',
     email: 'sub@test.local',
     email_verified: true,
@@ -272,6 +274,7 @@ describe('POST /api/sub/post-signup-link', () => {
     // no role upgrade. The fuzzy path may queue (no sub contacts match
     // the name/phone), but the contact must stay unlinked.
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-1',
       email: 'sub@test.local',
       email_verified: false,
@@ -291,6 +294,7 @@ describe('POST /api/sub/post-signup-link', () => {
 
   test('verified email match does NOT steal a contact linked to another uid', async () => {
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'attacker-uid-1',
       email: 'victim@test.local',
       email_verified: true,
@@ -317,6 +321,7 @@ describe('POST /api/sub/post-signup-link', () => {
     // token is the attestation. The invite names nine@test.local and
     // contact-9; the caller signs in as nine@test.local.
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-9',
       email: 'nine@test.local',
       email_verified: false,
@@ -364,6 +369,7 @@ describe('POST /api/sub/post-signup-link', () => {
 
   test('already-used invite token does NOT link', async () => {
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-9',
       email: 'nine@test.local',
       email_verified: false,
@@ -381,6 +387,7 @@ describe('POST /api/sub/post-signup-link', () => {
 
   test('expired invite token does NOT link', async () => {
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-9',
       email: 'nine@test.local',
       email_verified: false,
@@ -409,6 +416,7 @@ describe('POST /api/sub/post-signup-link', () => {
     // one. If this behavior is ever changed to fail closed, this test
     // must be updated deliberately, not silently.
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-9',
       email: 'nine@test.local',
       email_verified: false,
@@ -428,6 +436,7 @@ describe('POST /api/sub/post-signup-link', () => {
     // No email match (unverified + different email), no invite — but the
     // name + phone match the sub-9 contact, so it queues.
     getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-1',
       email: 'unknown@test.local',
       email_verified: false,
@@ -469,6 +478,7 @@ describe('POST /api/sub/post-signup-link', () => {
     // as a MATCH — any caller presenting this token would be linked to
     // contact-9. Fail closed: no invite email, no match.
 getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-9',
       email: 'nine@test.local',
       email_verified: false,
@@ -491,6 +501,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     // MATCH — a caller with no email on their token would match any
     // invite. Fail closed: no caller email, no match.
 getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-9',
       email_verified: false,
     }));
@@ -513,6 +524,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     // usable forever. The new check evaluates Timestamp/number/Date
     // forms too.
 getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-9',
       email: 'nine@test.local',
       email_verified: false,
@@ -534,6 +546,7 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     // Positive control for the new expiry handling: a Timestamp expiry
     // in the future is a live invite and must still link + consume.
 getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
       uid: 'sub-uid-9',
       email: 'nine@test.local',
       email_verified: false,
@@ -552,5 +565,26 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     expect(contact.linkedUserId).toBe('sub-uid-9');
     expect(contact.linkedVia).toBe('invite');
     expect(db.store.get('portalInvites/invite-ts-future').status).toBe('used');
+  });
+
+  // SKY-003 round 9 (Issue 2): the handler verifies its own token and
+  // must enforce the emergency session cutoff itself — a session from
+  // before the cutoff is rejected with 401 before any contact is
+  // linked, even though the token is otherwise valid. A post-cutoff
+  // session is accepted (every other test in this file).
+  test('pre-cutoff session is rejected (401, nothing written)', async () => {
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1700000000,
+      uid: 'sub-uid-1',
+      email: 'sub@test.local',
+      email_verified: true,
+    }));
+    const { db, handler } = setup();
+    const before = JSON.stringify([...db.store.entries()]);
+    const { req, res } = makeReqRes({ vendorName: 'Sub One' }, 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(401);
+    expect(res._get().payload.error).toMatch(/Session expired/);
+    expect(JSON.stringify([...db.store.entries()])).toBe(before);
   });
 });
