@@ -618,6 +618,17 @@ service cloud.firestore {
         && 'totalAmount' in request.resource.data
         && request.resource.data.totalAmount is number
         && request.resource.data.totalAmount > 0
+        // SKY-003 round 8 (ChatGPT seventh review, Issue 4): the amount
+        // must also be FINITE and within a realistic business bound.
+        // `> 0` alone admits +Infinity: Firestore stores IEEE-754
+        // doubles, the client SDK serializes Infinity to
+        // {doubleValue: 'Infinity'}, and Infinity > 0 is true in
+        // rules — so a sub could create a bid with totalAmount:
+        // Infinity through the direct-write path (and a PM through
+        // their update path). $100,000,000 is far above any realistic
+        // bid on a ~$2.7M home and rejects Infinity. The award
+        // endpoint re-validates with Number.isFinite() independently.
+        && request.resource.data.totalAmount < 100000000
         && (!('submittedByUid' in request.resource.data)
             || request.resource.data.submittedByUid == request.auth.uid)
         // SKY-003 round 3 (ChatGPT round-2 review, 04d6cf2): the bid
@@ -709,6 +720,7 @@ service cloud.firestore {
             && 'totalAmount' in request.resource.data
             && request.resource.data.totalAmount is number
             && request.resource.data.totalAmount > 0
+            && request.resource.data.totalAmount < 100000000
             && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'visibleToClient', 'subUserId', 'subContactId', 'subId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId']))
         // SKY-003 round 4 (P0-3): the sub update keys on subUserId, the
         // one authoritative owner (see the read rule above) — and a sub
@@ -731,17 +743,22 @@ service cloud.firestore {
         // Now: status and visibility can only change through staff (the
         // GC publish clause above; the server-side award), and the
         // amount must stay a positive number on every update. NaN is a
-        // number but NaN > 0 is false, so it fails here; Infinity
-        // cannot be stored in Firestore at all (the SDK rejects it
-        // before the write reaches the rules). The award endpoint
-        // re-validates the amount independently before awarding.
+        // number but NaN > 0 is false, so it fails here. CORRECTION
+        // (SKY-003 round 8): the old comment claiming "Infinity cannot
+        // be stored in Firestore at all" was WRONG — the client SDK
+        // serializes Infinity to {doubleValue: 'Infinity'} and
+        // Infinity > 0 is true in rules, so Infinity passed this
+        // check. The `< 100000000` bound below (same as the create
+        // branch and the PM disjunct) is what rejects it. The award
+        // endpoint re-validates the amount independently before awarding.
         || (isSub() && resource.data.get('subUserId', '') == request.auth.uid
             && request.resource.data.status != 'awarded'
             && request.resource.data.get('visibleToClient', false) != true
             && 'totalAmount' in request.resource.data
             && request.resource.data.totalAmount is number
             && request.resource.data.totalAmount > 0
-            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'visibleToClient', 'subUserId', 'subContactId', 'subId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId'])); // sub can revise content only — status and visibility are staff-controlled, and the amount must stay a positive number
+            && request.resource.data.totalAmount < 100000000
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'visibleToClient', 'subUserId', 'subContactId', 'subId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId'])); // sub can revise content only — status and visibility are staff-controlled, and the amount must stay a positive finite number under $100M
       allow delete: if isGC();
     }
 

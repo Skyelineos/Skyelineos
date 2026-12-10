@@ -51,15 +51,17 @@
  *     awards. A GC CAN still edit an already-awarded bid without
  *     touching the flag, and CAN still publish an awarded + stamped bid
  *     by changing ONLY the flag.
- * 10. (SKY-003 round 3) Create hardening: a client or designer cannot
- *     create a bid even with subUserId set to their own uid (the
- *     non-staff branch now requires isSub()); a sub cannot create
- *     against a bid request that does not exist, cannot create when they
- *     were never invited (not on invitedSubIds), cannot create with a
- *     zero/negative amount, and cannot create with an empty bidRequestId.
- *     The GC manual-modal shape (vendor contact id + linked uid,
- *     status 'pending_review') still creates — the invitation check
- *     passes through the contact id. (Round 8: the client/designer
+ * 10. (SKY-003 round 3; superseded by round 8) A client or designer
+ *     cannot create a bid even with subUserId set to their own uid.
+ *     Round 3 proved it through the non-staff branch's isSub()
+ *     requirement; round 8 removed that branch, so they are now
+ *     denied because direct create is staff-only. A sub cannot
+ *     create against a bid request that does not exist, cannot create
+ *     when they were never invited (not on invitedSubIds), cannot
+ *     create with a zero/negative amount, and cannot create with an
+ *     empty bidRequestId. The GC manual-modal shape (vendor contact
+ *     id + linked uid, status 'pending_review') still creates — the
+ *     invitation check passes through the contact id. (Round 8: the client/designer
  *     tests no longer isolate an isSub() clause — there is no
  *     non-staff create branch anymore; they are denied because
  *     direct create is staff-only.)
@@ -149,6 +151,8 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
 
   // The portal fallback's exact payload shape (SubBidSubmissionForm): the
   // writer is the bid's own sub, so subUserId == the caller's uid.
+  // (SKY-003 round 8: the fallback is gone — the payload shape is kept
+  // for the denial tests, which prove the shape no longer writes.)
   function bidPayload(overrides: Record<string, unknown> = {}) {
     return {
       bidRequestId: 'br-1',
@@ -160,6 +164,23 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
       status: 'received',
       ...overrides,
     };
+  }
+
+  // SKY-003 round 8: subs can no longer create bids directly (API-only
+  // submission), so update tests seed the sub's received bid through
+  // the REST admin path instead of addDoc-as-sub. The seed mirrors
+  // bidPayload() exactly: status 'received', owned by the test sub,
+  // totalAmount 1000, not client-visible.
+  async function seedSubReceivedBid(id: string) {
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', id, {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      projectId: { stringValue: 'proj-1' },
+      bidRequestId: { stringValue: 'br-1' },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
   }
 
   beforeAll(async () => {
@@ -352,14 +373,41 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     expect(ref.id).toBeTruthy();
   });
 
+  test('GC cannot create a bid with totalAmount Infinity (SKY-003 round 8, Issue 4)', async () => {
+    // The create branch is the only direct-create branch left, so it
+    // is where the finite bound is proven on create: the GC manual
+    // modal shape with totalAmount Infinity is denied. (The sub
+    // direct-create path is closed entirely in round 8, so a sub
+    // Infinity create is denied for the same staff-only reason —
+    // the bound itself is pinned here and on the sub/PM update
+    // branches below.)
+    await signIn(GC_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      addDoc(collection(db, 'bids'), bidPayload({ status: 'pending_review', subContactId: 'contact-1', subUserId: 'vendor-uid-1', totalAmount: Infinity })),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('GC CAN create a bid with a large but finite totalAmount (SKY-003 round 8, Issue 4)', async () => {
+    // Positive control for the $100,000,000 bound: $50,000,000 is far
+    // above any realistic bid on a ~$2.7M home and still passes. If
+    // the bound is ever lowered below a real bid, this test is the
+    // one that catches it.
+    await signIn(GC_EMAIL);
+    const { db } = getTestFirebase();
+    const ref = await addDoc(
+      collection(db, 'bids'),
+      bidPayload({ status: 'pending_review', subContactId: 'contact-1', subUserId: 'vendor-uid-1', totalAmount: 50000000 }),
+    );
+    expect(ref.id).toBeTruthy();
+  });
+
   test('client cannot create a bid even with subUserId set to their own uid (SKY-003 round 3)', async () => {
     // ChatGPT round-2 review (04d6cf2): the old rule let ANY signed-in
-    // user create a bid by setting subUserId to their own uid. The
-    // non-staff branch now requires isSub() — a client (role 'client')
-    // is denied even when every other field is well-formed. Isolation:
-    // the client's uid IS on br-1's invitedSubIds and subUserId == uid,
-    // so the ONLY failing conjunct is isSub() — reverting that clause
-    // alone flips this test to allowed.
+    // user create a bid by setting subUserId to their own uid. (SKY-003
+    // round 8: there is no non-staff create branch anymore — direct
+    // create is staff-only — so a client is denied because they are
+    // not staff, even when every other field is well-formed.)
     await signIn(CLIENT_EMAIL);
     const { db } = getTestFirebase();
     await expect(
@@ -368,14 +416,10 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
   });
 
   test('designer cannot create a bid even with subUserId set to their own uid (SKY-003 round 3)', async () => {
-    // Same branch as the client case: a designer is not staff and not a
-    // sub, so the isSub() requirement denies them. Isolation: the test
-    // uses the designer's REAL uid (captured in beforeAll) as subUserId
-    // and the vendor contact id 'contact-1' — both on br-1's
-    // invitedSubIds — so the ONLY failing conjunct is isSub(). (Before
-    // the follow-up fix this test used the literal 'designer-uid-1',
-    // which is not the designer's uid, so it was denied by the uid
-    // mismatch regardless of isSub().)
+    // Same as the client case: a designer is not staff, so the
+    // staff-only direct create denies them. (SKY-003 round 8: the
+    // isSub() isolation claim in the old comment no longer applies —
+    // there is no non-staff create branch.)
     await signIn(DESIGNER_EMAIL);
     const { db } = getTestFirebase();
     await expect(
@@ -437,10 +481,10 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
   });
 
   test('sub cannot flip their own bid client-visible with an update', async () => {
+    await seedSubReceivedBid('own-bid-flip-1');
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();
-    const ref = await addDoc(collection(db, 'bids'), bidPayload());
-    await expect(updateDoc(doc(db, 'bids', ref.id), { visibleToClient: true })).rejects.toMatchObject({
+    await expect(updateDoc(doc(db, 'bids', 'own-bid-flip-1'), { visibleToClient: true })).rejects.toMatchObject({
       code: 'permission-denied',
     });
   });
@@ -708,20 +752,20 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
   });
 
   test('sub cannot rewrite ownership fields on update (SKY-003 round 4, P0-3)', async () => {
+    await seedSubReceivedBid('own-bid-ownership-1');
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();
-    const ref = await addDoc(collection(db, 'bids'), bidPayload());
-    await expect(updateDoc(doc(db, 'bids', ref.id), { subUserId: sub2Uid })).rejects.toMatchObject({
+    await expect(updateDoc(doc(db, 'bids', 'own-bid-ownership-1'), { subUserId: sub2Uid })).rejects.toMatchObject({
       code: 'permission-denied',
     });
     await expect(
-      updateDoc(doc(db, 'bids', ref.id), { subContactId: 'contact-sub-2' }),
+      updateDoc(doc(db, 'bids', 'own-bid-ownership-1'), { subContactId: 'contact-sub-2' }),
     ).rejects.toMatchObject({ code: 'permission-denied' });
-    await expect(updateDoc(doc(db, 'bids', ref.id), { projectId: 'proj-2' })).rejects.toMatchObject({
+    await expect(updateDoc(doc(db, 'bids', 'own-bid-ownership-1'), { projectId: 'proj-2' })).rejects.toMatchObject({
       code: 'permission-denied',
     });
     await expect(
-      updateDoc(doc(db, 'bids', ref.id), { complianceVerifiedAt: new Date('2026-12-09T00:00:00Z') }),
+      updateDoc(doc(db, 'bids', 'own-bid-ownership-1'), { complianceVerifiedAt: new Date('2026-12-09T00:00:00Z') }),
     ).rejects.toMatchObject({ code: 'permission-denied' });
   });
 
@@ -731,24 +775,24 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     // subUserId/subContactId. The bid is the sub's own (status
     // 'received', not client-visible), so the ONLY failing conjunct is
     // the lock.
+    await seedSubReceivedBid('own-bid-subid-1');
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();
-    const ref = await addDoc(collection(db, 'bids'), bidPayload());
-    await expect(updateDoc(doc(db, 'bids', ref.id), { subId: sub2Uid })).rejects.toMatchObject({
+    await expect(updateDoc(doc(db, 'bids', 'own-bid-subid-1'), { subId: sub2Uid })).rejects.toMatchObject({
       code: 'permission-denied',
     });
-    const snap = await getDoc(doc(db, 'bids', ref.id));
+    const snap = await getDoc(doc(db, 'bids', 'own-bid-subid-1'));
     expect((snap.data() as any)?.subId).not.toBe(sub2Uid);
   });
 
   test('sub CAN still revise their own bid content (SKY-003 round 4, P0-3)', async () => {
     // The ownership lock must not break legitimate revisions: a sub
     // changing their price and notes on their own bid still passes.
+    await seedSubReceivedBid('own-bid-revise-1');
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();
-    const ref = await addDoc(collection(db, 'bids'), bidPayload());
-    await updateDoc(doc(db, 'bids', ref.id), { totalAmount: 1500, notes: 'revised price' });
-    const snap = await getDoc(doc(db, 'bids', ref.id));
+    await updateDoc(doc(db, 'bids', 'own-bid-revise-1'), { totalAmount: 1500, notes: 'revised price' });
+    const snap = await getDoc(doc(db, 'bids', 'own-bid-revise-1'));
     expect((snap.data() as any)?.totalAmount).toBe(1500);
     expect((snap.data() as any)?.notes).toBe('revised price');
   });
@@ -791,11 +835,11 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     // bid) passed. The flag is now in the sub lock list, so any change
     // to it fails. The bid is the sub's own received bid, so the ONLY
     // failing conjunct is the visibility lock.
+    await seedSubReceivedBid('own-bid-flag-1');
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();
-    const ref = await addDoc(collection(db, 'bids'), bidPayload());
     await expect(
-      updateDoc(doc(db, 'bids', ref.id), { visibleToClient: false }),
+      updateDoc(doc(db, 'bids', 'own-bid-flag-1'), { visibleToClient: false }),
     ).rejects.toMatchObject({ code: 'permission-denied' });
   });
 
@@ -804,31 +848,41 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     // it — a sub could rewrite their price to -500 or 0 after
     // submitting. Each attempt is isolated: the bid is the sub's own
     // received bid, so the ONLY failing conjunct is the amount guard.
+    await seedSubReceivedBid('own-bid-amount-1');
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();
-    const ref = await addDoc(collection(db, 'bids'), bidPayload());
     await expect(
-      updateDoc(doc(db, 'bids', ref.id), { totalAmount: -500 }),
+      updateDoc(doc(db, 'bids', 'own-bid-amount-1'), { totalAmount: -500 }),
     ).rejects.toMatchObject({ code: 'permission-denied' });
     await expect(
-      updateDoc(doc(db, 'bids', ref.id), { totalAmount: 0 }),
+      updateDoc(doc(db, 'bids', 'own-bid-amount-1'), { totalAmount: 0 }),
     ).rejects.toMatchObject({ code: 'permission-denied' });
-    const snap = await getDoc(doc(db, 'bids', ref.id));
+    const snap = await getDoc(doc(db, 'bids', 'own-bid-amount-1'));
     expect((snap.data() as any)?.totalAmount).toBe(1000);
   });
 
-  test('sub cannot set a non-finite totalAmount on update (SKY-003 round 7, P2)', async () => {
+  test('sub cannot set a non-finite totalAmount on update (SKY-003 round 7, P2; round 8, Issue 4)', async () => {
     // NaN is a number, but NaN > 0 is false, so the amount guard
-    // denies it. (Infinity cannot be stored in Firestore at all — the
-    // SDK rejects it before the write reaches the rules — so NaN is
-    // the non-finite value the rules must catch.)
+    // denies it. CORRECTION (round 8): the old comment claiming
+    // "Infinity cannot be stored in Firestore at all — the SDK
+    // rejects it" was WRONG. The SDK serializes Infinity to
+    // {doubleValue: 'Infinity'} and Infinity > 0 is true in rules,
+    // so before the round-8 `< 100000000` bound an Infinity update
+    // PASSED. NaN, +Infinity, and -Infinity are all denied now, and
+    // the stored amount is unchanged after each attempt.
+    await seedSubReceivedBid('own-bid-nonfinite-1');
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();
-    const ref = await addDoc(collection(db, 'bids'), bidPayload());
     await expect(
-      updateDoc(doc(db, 'bids', ref.id), { totalAmount: Number.NaN }),
+      updateDoc(doc(db, 'bids', 'own-bid-nonfinite-1'), { totalAmount: Number.NaN }),
     ).rejects.toMatchObject({ code: 'permission-denied' });
-    const snap = await getDoc(doc(db, 'bids', ref.id));
+    await expect(
+      updateDoc(doc(db, 'bids', 'own-bid-nonfinite-1'), { totalAmount: Infinity }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    await expect(
+      updateDoc(doc(db, 'bids', 'own-bid-nonfinite-1'), { totalAmount: -Infinity }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    const snap = await getDoc(doc(db, 'bids', 'own-bid-nonfinite-1'));
     expect((snap.data() as any)?.totalAmount).toBe(1000);
   });
 
@@ -914,6 +968,30 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     const snap = await getDoc(doc(db, 'bids', 'received-pm-bid-1'));
     expect((snap.data() as any)?.notes).toBe('pm note');
     expect((snap.data() as any)?.status).toBe('received');
+    expect((snap.data() as any)?.totalAmount).toBe(1000);
+  });
+
+  test('PM cannot set totalAmount to Infinity on update (SKY-003 round 8, Issue 4)', async () => {
+    // The PM disjunct carries the same finite bound as the sub
+    // disjunct: Infinity > 0 is true in rules and the SDK stores
+    // Infinity, so without the `< 100000000` bound this update
+    // passed. The bid is a received bid on proj-1, so the ONLY
+    // failing conjunct is the amount bound.
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'received-pm-bid-2', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      projectId: { stringValue: 'proj-1' },
+      bidRequestId: { stringValue: 'br-1' },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+    });
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      updateDoc(doc(db, 'bids', 'received-pm-bid-2'), { totalAmount: Infinity }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    const snap = await getDoc(doc(db, 'bids', 'received-pm-bid-2'));
     expect((snap.data() as any)?.totalAmount).toBe(1000);
   });
 
