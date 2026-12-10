@@ -11,13 +11,20 @@
  *     Dec 8 fixes round). Before the guard, any signed-in user could do it
  *     — the API route strips the flag, but direct Firestore writes bypass
  *     the API.
- *  2. A direct create WITHOUT the flag is still ALLOWED — the direct-write
- *     path itself is narrowed, not closed (SKY-003 round 2): the writer
- *     must be staff or the bid's own sub (subUserId == uid), the payload
- *     must carry bidRequestId/projectId/subContactId/totalAmount with the
- *     right types and a non-award status, and no security metadata may be
- *     smuggled. That remaining path is a SKY-006 item (the direct-Firestore
- *     fallback in SubBidSubmissionForm still uses it).
+ *  2. (SKY-003 round 8: API-only submission, ChatGPT seventh review,
+ *     Issue 1) A direct create by a SUB is now DENIED, even with the
+ *     old portal-fallback shape that rounds 2–6 allowed. Bids are
+ *     submitted ONLY through /api/bids/submit, which checks trusted
+ *     contact provenance and vendor-row authorization; the direct
+ *     path could be satisfied by a uid inherited through a legacy
+ *     contact link, and the portal fallback fired exactly when the
+ *     API rejected the submission. Staff (GC) direct create is still
+ *     allowed — RecordManualBidModal runs as the GC user.
+ *  2b. (SKY-003 round 8, Issue 1) A sub whose uid sits in a request's
+ *     invitedSubIds ONLY through legacy inheritance (br-stale: no
+ *     vendor row, no contact — the uid propagated from a legacy
+ *     contact's unproven linkedUserId) cannot create a bid directly.
+ *     Under the old narrowed rule that write succeeded.
  *  3. A sub updating their own bid to set visibleToClient: true is DENIED.
  *  4. A GC direct create with visibleToClient: true is DENIED (the create
  *     guard applies to all roles).
@@ -25,9 +32,11 @@
  *     is no client read carve-out for bids on main. The exposure the guard
  *     closes is LATENT: it becomes live only when PR #127's client Bids
  *     tab ships.
- *  6. (SKY-003 round 2) The .get('visibleToClient', false) default: a
- *     create with the flag set to false explicitly is allowed — the portal
- *     fallback's exact shape.
+ *  6. (SKY-003 round 2, superseded by round 8) The
+ *     .get('visibleToClient', false) default used to keep the portal
+ *     fallback's exact shape working; round 8 removed the fallback,
+ *     so a create with the flag set to false explicitly is now
+ *     denied for subs just like a create without the flag.
  *  7. (SKY-003 round 2) GC publish is constrained: a GC CANNOT make a
  *     received, non-compliant bid client-visible, but CAN publish an
  *     awarded + compliance-verified bid. A PM cannot publish at all.
@@ -50,11 +59,10 @@
  *     zero/negative amount, and cannot create with an empty bidRequestId.
  *     The GC manual-modal shape (vendor contact id + linked uid,
  *     status 'pending_review') still creates — the invitation check
- *     passes through the contact id. The client/designer tests ISOLATE
- *     the isSub() clause: both writers are on br-1's invitedSubIds and
- *     subUserId == uid, so isSub() is the only failing conjunct —
- *     reverting that clause alone flips both tests to allowed.
- *     (Round-3 follow-up fix; the original seeds did not isolate it.)
+ *     passes through the contact id. (Round 8: the client/designer
+ *     tests no longer isolate an isSub() clause — there is no
+ *     non-staff create branch anymore; they are denied because
+ *     direct create is staff-only.)
  *
  * RUN: `npm run test:bids-rules`
  * (firebase emulators:exec --project demo-skyelineos-test --only
@@ -195,6 +203,21 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
       trade: { stringValue: 'Electrical' },
       projectName: { stringValue: 'Rules Test Project' },
     });
+
+    // SKY-003 round 8 (Issue 1): a request whose invitedSubIds carries a
+    // uid ONLY through legacy inheritance — sub2 was never invited to
+    // this request (no vendor row, no contact), but a legacy contact for
+    // another sub, stamped with an unproven linkedUserId pointing at
+    // sub2, propagated sub2's uid onto the list at invite time. Under
+    // the old narrowed rule a direct create by sub2 against this
+    // request SUCCEEDED; under API-only it is denied.
+    await emulatorCreateDoc(FIRESTORE_REST, 'projects/proj-1/bidRequests', 'br-stale', {
+      invitedSubIds: {
+        arrayValue: { values: [{ stringValue: sub2Uid }] },
+      },
+      trade: { stringValue: 'Electrical' },
+      projectName: { stringValue: 'Rules Test Project' },
+    });
     // SKY-003 round 4 (P0-3): contact docs linked to each test sub, so
     // the create-binding tests can distinguish "a contact id that IS
     // mine" from "a contact id that is someone else's". Both contact
@@ -230,22 +253,44 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     });
   });
 
-  test('sub direct create without the flag is still allowed (direct path stays open)', async () => {
+  test('sub direct create is denied even without the flag (SKY-003 round 8: API-only submission)', async () => {
+    // Round 8 closed the direct-write path for subs entirely: bids are
+    // submitted ONLY through /api/bids/submit, which checks trusted
+    // contact provenance and vendor-row authorization. The old
+    // portal-fallback shape below used to be allowed; now it is denied
+    // even though every round-2–6 check would have passed it.
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();
-    const ref = await addDoc(collection(db, 'bids'), bidPayload());
-    expect(ref.id).toBeTruthy();
+    await expect(addDoc(collection(db, 'bids'), bidPayload())).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
   });
 
-  test('sub direct create with visibleToClient: false explicitly is allowed (portal fallback shape)', async () => {
-    // SKY-003 round 2: the .get('visibleToClient', false) default must not
-    // break the exact payload the portal fallback writes (it sets the flag
-    // to false explicitly). This and the no-flag test above are the two
-    // shapes that must keep working.
+  test('sub direct create with visibleToClient: false explicitly is denied (SKY-003 round 8: API-only submission)', async () => {
+    // Same closure as the no-flag test above: the portal fallback shape
+    // (flag set to false explicitly) no longer writes directly.
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();
-    const ref = await addDoc(collection(db, 'bids'), bidPayload({ visibleToClient: false }));
-    expect(ref.id).toBeTruthy();
+    await expect(addDoc(collection(db, 'bids'), bidPayload({ visibleToClient: false }))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  test('a sub whose uid is in invitedSubIds only through a legacy link cannot create a bid directly (SKY-003 round 8, Issue 1)', async () => {
+    // The stale-UID inheritance case (ChatGPT seventh review, Issue 1):
+    // br-stale's invitedSubIds carries sub2's uid — the way a legacy
+    // contact for another sub, with an unproven linkedUserId pointing
+    // at sub2, propagates sub2's uid onto the request at invite time.
+    // Under the old narrowed rule this write SUCCEEDED (uid on the
+    // list + the portal-fallback shape passes the binding), while the
+    // API route would have rejected sub2 for having no trusted
+    // association to that invitation. API-only closes it: no direct
+    // create for any sub, invited or not.
+    await signIn(SUB2_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      addDoc(collection(db, 'bids'), bidPayload({ bidRequestId: 'br-stale', subContactId: sub2Uid, subUserId: sub2Uid })),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
   });
 
   test('sub cannot create a bid for someone else (SKY-003 round 2)', async () => {
@@ -525,17 +570,17 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     });
   });
 
-  test('sub CAN create a bid with a contact id linked to them (SKY-003 round 4, P0-3)', async () => {
-    // Positive control for the binding: subContactId is a real contact
-    // id (not the caller's uid), but that contact's linkedUserId IS the
-    // caller — the binding passes through the contact link.
+  test('sub direct create via a linked contact id is denied (SKY-003 round 8: API-only submission)', async () => {
+    // Round 4 proved the binding here (contact-sub-1 links to the
+    // caller); round 8 closes the direct path entirely, so the same
+    // payload is now denied. The binding logic lives on in the API
+    // route (submitBidRoute: trusted-contact resolution + vendor-row
+    // authorization) — that is the only submission path.
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();
-    const ref = await addDoc(
-      collection(db, 'bids'),
-      bidPayload({ subContactId: 'contact-sub-1', subUserId: subUid }),
-    );
-    expect(ref.id).toBeTruthy();
+    await expect(
+      addDoc(collection(db, 'bids'), bidPayload({ subContactId: 'contact-sub-1', subUserId: subUid })),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
   });
 
   test('sub cannot create a bid naming another sub as subContactId (SKY-003 round 4, P0-3)', async () => {

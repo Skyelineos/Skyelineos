@@ -1,7 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import {
   collection,
-  addDoc,
   serverTimestamp,
   query,
   where,
@@ -17,7 +16,6 @@ import {
 import { db, storage, auth as firebaseAuth } from '@/lib/firebase';
 import { useAuth } from '@/hooks/use-auth';
 import { useToast } from '@/hooks/use-toast';
-import { fireTrigger } from '@/lib/notifications';
 import { apiRequest } from '@/lib/queryClient';
 import {
   Card,
@@ -669,6 +667,15 @@ export function SubBidSubmissionForm({
       delete (apiPayload as any).submittedAt;
       delete (apiPayload as any).agreementAcknowledgedAt;
 
+      // SKY-003 round 8 (API-only submission, ChatGPT seventh review,
+      // Issue 1): bids are submitted ONLY through /api/bids/submit.
+      // The old fallback wrote the bid directly to Firestore when the
+      // API was unreachable or rejected the submission — and apiRequest
+      // throws on ANY non-2xx response, so an API 403 (unproven
+      // invitation) fell through to a direct write whose weaker
+      // invitedSubIds check then let the bid in. There is no direct
+      // fallback anymore: a failed submission shows an error and the
+      // form stays open for retry. Nothing is half-recorded.
       let serverWroteIt = false;
       try {
         if (firebaseAuth.currentUser) {
@@ -683,32 +690,13 @@ export function SubBidSubmissionForm({
           if (resp && (resp as any).ok) serverWroteIt = true;
         }
       } catch (apiErr) {
-        console.warn(
-          '[SubBidSubmissionForm] /api/bids/submit failed, falling back to direct Firestore:',
-          apiErr
-        );
+        console.warn('[SubBidSubmissionForm] /api/bids/submit failed:', apiErr);
       }
 
       if (!serverWroteIt) {
-        // Fallback path: original behavior. Loop closure on the bidRequest
-        // won't happen, but the bid is at least captured.
-        await addDoc(collection(db, 'bids'), bidPayload);
-
-        // Wave-2: route through fireTrigger — the GC who requested the bid
-        // is the pinned recipient.
-        await fireTrigger({
-          kind: 'bid_received',
-          projectId: request.projectId,
-          targetUserIds: [request.invitedByUserId],
-          payload: {
-            subName: user.name || 'Subcontractor',
-            trade: request.trade,
-            total: total.toLocaleString(),
-            projectName: '',
-            link: `/projects/${request.projectId}/bids`,
-            bidRequestId: request.id,
-          },
-        });
+        throw new Error(
+          'Bid could not be submitted — the server could not be reached or rejected the submission. Check your connection and try again. Your bid was not saved.',
+        );
       }
 
       toast({
