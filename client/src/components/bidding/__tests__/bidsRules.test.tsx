@@ -275,6 +275,23 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
       projectName: { stringValue: 'Rules Test Project' },
     });
 
+    // SKY-003 round 9 (Issue 1): a request on proj-2 — where the test
+    // PM is NOT assigned — whose invitedSubIds carries the PM's uid
+    // and a vendor contact id. The PM create test must pass the
+    // invitation check and fail ONLY on the PM-scoping clause.
+    await emulatorCreateDoc(FIRESTORE_REST, 'projects/proj-2/bidRequests', 'br-pm', {
+      invitedSubIds: {
+        arrayValue: {
+          values: [
+            { stringValue: pmUid },
+            { stringValue: 'contact-pm-1' },
+          ],
+        },
+      },
+      trade: { stringValue: 'Electrical' },
+      projectName: { stringValue: 'Other Project' },
+    });
+
     // SKY-003 round 8 (Issue 3): bid requests on OTHER projects for
     // the read-scoping tests. proj-2 lists only sub2 as assigned (so
     // neither the PM nor the designer is assigned to it); proj-3
@@ -425,6 +442,33 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     // this is also the proof that the invitation check passes through the
     // vendor's CONTACT id — 'contact-1' is on br-1's invitedSubIds.
     await signIn(GC_EMAIL);
+    const { db } = getTestFirebase();
+    const ref = await addDoc(
+      collection(db, 'bids'),
+      bidPayload({ status: 'pending_review', subContactId: 'contact-1', subUserId: 'vendor-uid-1' }),
+    );
+    expect(ref.id).toBeTruthy();
+  });
+
+  test('PM cannot create a bid directly on an unassigned project (SKY-003 round 9, Issue 1)', async () => {
+    // The manual modal runs as staff; isGC() includes PMs, so the old
+    // create rule admitted a PM recording a bid on ANY project. The
+    // invitation check passes here on purpose ('contact-pm-1' is on
+    // br-pm's invitedSubIds) — the denial must come ONLY from the
+    // PM-scoping clause.
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      addDoc(
+        collection(db, 'bids'),
+        bidPayload({ projectId: 'proj-2', bidRequestId: 'br-pm', status: 'pending_review', subContactId: 'contact-pm-1', subUserId: 'vendor-uid-1' }),
+      ),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('PM CAN create a bid directly on an assigned project (SKY-003 round 9, Issue 1)', async () => {
+    // Same manual-modal shape on proj-1, where the test PM is assigned.
+    await signIn(PM_EMAIL);
     const { db } = getTestFirebase();
     const ref = await addDoc(
       collection(db, 'bids'),

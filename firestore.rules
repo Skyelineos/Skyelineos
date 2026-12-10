@@ -691,7 +691,15 @@ service cloud.firestore {
         // resolution, vendor-row authorization). A direct create is
         // staff-only now: the manual modal runs as the GC user and
         // stamps the VENDOR's contact id + linked uid, not the writer's.
-        && isGC();
+        // SKY-003 round 9 (Issue 1, ChatGPT eighth review): isGC()
+        // includes project managers, so the staff branch above also
+        // admitted a PM recording a bid on an UNASSIGNED project
+        // through the manual modal. GC/admin keep company-wide access;
+        // a PM may create only on a project they are assigned to
+        // (pmAssignedTo on the payload's own projectId — the same
+        // field the invitation check above already uses, so a PM
+        // cannot claim another project in the payload).
+        && (isGCOnly() || (isProjectManager() && pmAssignedTo(request.resource.data.projectId)));
       // SKY-003 round 3 — NO DIRECT TRANSITION INTO 'AWARDED'. A direct
       // browser write may NEVER flip a bid to status 'awarded', even with
       // a compliance stamp attached: a GC could fabricate status +
