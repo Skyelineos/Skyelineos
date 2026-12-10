@@ -8,8 +8,14 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
     }
 
+    // EMERGENCY SESSION CUTOFF — Dec 6, 2026. Only sessions that started
+    // after 18:40 UTC today may read or write. This cuts off every session
+    // open before then, including the runaway tab behind the Firestore
+    // spike. Anyone signs back in and gets a fresh session. Remove this
+    // clause after the listener loop is fixed.
     function isSignedIn() {
-      return request.auth != null;
+      return request.auth != null
+        && request.auth.token.auth_time > 1796582400;
     }
 
     function isAdmin() {
