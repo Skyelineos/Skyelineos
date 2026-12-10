@@ -61,6 +61,19 @@ A `projectManager` should only be able to see/touch the jobs they're assigned to
      reads must not be denied outright in the meantime (would break PM
      workflows for most clients); the award API scoping above is the
      money control.
+     HARD GATE (Claude round-8 verification — deferrable, not optional):
+     fix this BEFORE the first PM account is created or onboarded, and
+     BEFORE any commercial deployment where PMs sit outside Tyler's
+     company. Concrete next step: (a) denormalize `projectIds[]` onto
+     client docs, maintained at project creation/link time
+     (`CreateProjectModal`, `NewClientModal`, and any project-link
+     path); (b) a backfill migration deriving each client's projects
+     from the projects collection; (c) rules — PM read allowed only
+     where an assigned project intersects the client's `projectIds[]`;
+     (d) emulator tests with two PMs and two clients. PRE-MERGE MANUAL
+     CHECK: confirm no PM-role account exists in production (the
+     verification could not check live Firebase; check the Firebase
+     console user list before merging).
    - Same `isGC()` delete pattern also exists on three design collections
      (`styleComparisons`, `styleInspiration`, `selectionRecommendations`)
      — out of scope for the bid round, noted here.

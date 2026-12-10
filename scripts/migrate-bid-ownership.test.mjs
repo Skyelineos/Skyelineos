@@ -679,6 +679,91 @@ describe('migration script: round 8 — F5 repair (ChatGPT seventh review)', () 
   });
 });
 
+describe('migration script: round-8 follow-up — ownerDisputed marker (Claude verification, Fix 1)', () => {
+  // The round-8 F5 repair only DETECTED a stale populated subUserId
+  // (flagged it for staff) — but the Firestore rules still authorized
+  // whoever the stored subUserId named, so the wrong sub could read a
+  // competitor's pricing and rewrite the bid while staff reconciled
+  // it. Phase 2 now stamps ownerDisputed: true on the bid in apply
+  // mode (the rules deny disputed bids to subs), and a later run that
+  // verifies the (reconciled) subUserId clears it. Dry run plans the
+  // stamp/clear but writes nothing.
+  function disputeSeed() {
+    return {
+      'users/u1': { role: 'sub', email: 'sub1@test.local' },
+      'users/u2': { role: 'sub', email: 'sub2@test.local' },
+      'users/gc1': { role: 'gc', email: 'gc@test.local' },
+      // c1: verified-email proof (u1 verified, email matches) — phase 1
+      // stamps linkedVia, so phase 2's contact check also agrees on u1.
+      'contacts/c1': { linkedUserId: 'u1', email: 'sub1@test.local' },
+      // b-disputed: populated subUserId u2, but subId + submitter +
+      // the trusted contact all agree the owner is u1.
+      'bids/b-disputed': { subUserId: 'u2', subId: 'u1', subContactId: 'c1', submittedByUid: 'u1', status: 'received', totalAmount: 100, trade: 'Electrical', projectId: 'p1', bidRequestId: 'r1' },
+      // b-clean: VERIFIED populated subUserId u1, carrying a marker
+      // from a previous run (staff reconciled the owner) — the clear
+      // path.
+      'bids/b-clean': { subUserId: 'u1', subId: 'u1', subContactId: 'c1', submittedByUid: 'u1', status: 'received', totalAmount: 100, trade: 'Electrical', projectId: 'p1', bidRequestId: 'r1', ownerDisputed: true },
+      // b-ok: verified, never disputed — the marker must not appear.
+      'bids/b-ok': { subUserId: 'u1', subId: 'u1', subContactId: 'c1', submittedByUid: 'u1', status: 'received', totalAmount: 100, trade: 'Electrical', projectId: 'p1', bidRequestId: 'r1' },
+      'projects/p1/bidRequests/r1': { trade: 'Electrical', vendors: [{ linkedUserId: 'u1', contactId: 'c1', email: 'sub1@test.local' }], invitedSubIds: ['u1', 'c1', 'sub1@test.local'] },
+    };
+  }
+
+  test('apply mode stamps ownerDisputed on a bid whose populated subUserId fails verification', async () => {
+    const db = new FakeFirestore(disputeSeed());
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    // The stamp lands on the flagged bid, alongside the bid-owner flag.
+    assert.equal(db.store.get('bids/b-disputed').ownerDisputed, true);
+    assert.ok(ctx.flagged.find((f) => f.kind === 'bid-owner' && f.id === 'b-disputed'), 'stale bid still flagged');
+    assert.ok(
+      ctx.changes.some((c) => c.field === 'ownerDisputed' && c.docPath === 'bids/b-disputed' && c.newValue === true),
+      'stamp recorded in the audit trail',
+    );
+    // The subUserId itself is never overwritten — the stamp is the
+    // enforcement; staff reconciliation owns the value.
+    assert.equal(db.store.get('bids/b-disputed').subUserId, 'u2');
+    // A verified bid that was never disputed gets no marker at all.
+    assert.equal(db.store.get('bids/b-ok').ownerDisputed, undefined);
+    assert.equal(ctx.flagged.some((f) => f.kind === 'bid-owner' && f.id === 'b-ok'), false);
+  });
+
+  test('dry run plans the stamp but writes nothing', async () => {
+    const db = new FakeFirestore(disputeSeed());
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, false);
+    const before = snapshot(db.store);
+    await runAllPhases(db, auth, ctx);
+    // Store byte-identical: no stamp, no clear.
+    assert.equal(snapshot(db.store), before);
+    assert.equal(db.store.get('bids/b-disputed').ownerDisputed, undefined);
+    assert.equal(db.store.get('bids/b-clean').ownerDisputed, true);
+    // But the plan still shows both the stamp and the clear, and the
+    // flag is still raised for staff.
+    assert.ok(ctx.planned.some((p) => p.docPath === 'bids/b-disputed' && /ownerDisputed -> true/.test(p.change)));
+    assert.ok(ctx.planned.some((p) => p.docPath === 'bids/b-clean' && /ownerDisputed -> false/.test(p.change)));
+    assert.ok(ctx.flagged.find((f) => f.kind === 'bid-owner' && f.id === 'b-disputed'));
+  });
+
+  test('a later run that verifies the reconciled subUserId clears the marker', async () => {
+    const db = new FakeFirestore(disputeSeed());
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    // b-clean's owner checks out (subId + submitter + trusted contact
+    // all agree on u1) — the marker lifts, no flag, and the true
+    // owner can read/update their bid again (rules side is pinned by
+    // the emulator tests).
+    assert.equal(db.store.get('bids/b-clean').ownerDisputed, false);
+    assert.equal(ctx.flagged.some((f) => f.kind === 'bid-owner' && f.id === 'b-clean'), false);
+    assert.ok(
+      ctx.changes.some((c) => c.field === 'ownerDisputed' && c.docPath === 'bids/b-clean' && c.newValue === false),
+      'clear recorded in the audit trail',
+    );
+  });
+});
+
 describe('migration script: phase 4 does not bake unproven links into vendors[] (SKY-003 round-7 follow-up, F5)', () => {
   // The award's invitation check trusts a vendor row's linkedUserId
   // outright, so phase 4 must only copy a contact's linkedUserId when

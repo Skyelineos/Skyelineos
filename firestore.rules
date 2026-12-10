@@ -542,9 +542,19 @@ service cloud.firestore {
       // access through isGCOnly(). Subs still read only their own
       // bids. A bid without a projectId is unreadable to a PM
       // (pmAssignedTo fails closed on '').
+      // SKY-003 round-8 follow-up (Fix 1, Claude verification): a bid
+      // whose populated subUserId failed migration verification is
+      // stamped ownerDisputed: true, and the sub named in it cannot
+      // read or update it until staff reconciles the owner and a later
+      // migration run clears the marker. Detection alone is not
+      // prevention: until reconciliation, the wrong sub could read a
+      // competitor's pricing and rewrite its content through the rules.
+      // GC/admin (and PMs on assigned projects) can still read and fix
+      // a disputed bid — the marker gates only the sub branches.
       allow read: if isGCOnly()
         || (isProjectManager() && pmAssignedTo(resource.data.get('projectId', '')))
-        || (isSub() && resource.data.get('subUserId', '') == request.auth.uid);
+        || (isSub() && resource.data.get('subUserId', '') == request.auth.uid
+            && resource.data.get('ownerDisputed', false) != true);
       // Must be signed in; cannot self-award at creation time. (Was `if true`,
       // which allowed unauthenticated writes to the bids collection.)
       // SKY-003 (Dec 8, 2026): a direct write could also set
@@ -779,7 +789,13 @@ service cloud.firestore {
         // check. The `< 100000000` bound below (same as the create
         // branch and the PM disjunct) is what rejects it. The award
         // endpoint re-validates the amount independently before awarding.
+        // SKY-003 round-8 follow-up (Fix 1, Claude verification): the
+        // sub update is also denied on a disputed bid — see the read
+        // rule above. The marker gates only the sub disjunct; staff
+        // (GC publish/PM notes) can still edit a disputed bid while
+        // it is being reconciled.
         || (isSub() && resource.data.get('subUserId', '') == request.auth.uid
+            && resource.data.get('ownerDisputed', false) != true
             && request.resource.data.status != 'awarded'
             && request.resource.data.get('visibleToClient', false) != true
             && 'totalAmount' in request.resource.data

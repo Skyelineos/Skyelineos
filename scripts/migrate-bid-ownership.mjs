@@ -379,7 +379,17 @@ export async function phase2BidOwnership(db, ctx) {
       }
     }
     // ── Populated subUserId: verify, never trust, never overwrite. ──
+    // SKY-003 round-8 follow-up (Fix 1, Claude verification): a stale
+    // subUserId must not AUTHORIZE read/update at the rules layer
+    // while staff reconciles it — detection is not prevention. Apply
+    // mode stamps ownerDisputed: true on the bid (the rules deny
+    // disputed bids to subs; GC/admin can still read and fix them),
+    // and a later run that verifies the (reconciled) subUserId clears
+    // it. Dry run plans the stamp/clear but writes nothing. The stamp
+    // is idempotent: an already-disputed bid is not re-stamped, and a
+    // verified bid without the marker is not touched.
     if (populatedSubUserId) {
+      let verified = false;
       if (stale) {
         flag(ctx, 'bid-owner', d.id, `populated subUserId ${populatedSubUserId} cannot be verified: ${stale} — staff reconciliation required`);
       } else if (candidates.size === 1) {
@@ -390,6 +400,7 @@ export async function phase2BidOwnership(db, ctx) {
           // owner. Record it so phases 3 and 4 may rely on it. No
           // write — the value is already correct.
           ctx.verifiedSubUserIds.add(d.ref.path);
+          verified = true;
         } else {
           flag(ctx, 'bid-owner', d.id, `populated subUserId ${populatedSubUserId} disagrees with proven owner ${uid} (via ${sources}) — staff reconciliation required; the script never overwrites a populated subUserId`);
         }
@@ -397,6 +408,24 @@ export async function phase2BidOwnership(db, ctx) {
         flag(ctx, 'bid-owner', d.id, `populated subUserId ${populatedSubUserId} cannot be verified: conflicting owners: ${[...candidates.entries()].map(([u, s]) => `${u}(${s.join('+')})`).join(', ')} — staff reconciliation required`);
       } else {
         flag(ctx, 'bid-owner', d.id, `populated subUserId ${populatedSubUserId} has no independent proof (no subId, trusted contact link, or sub submitter agrees with it) — staff reconciliation required`);
+      }
+      if (verified) {
+        // The (reconciled) owner checks out — lift a dispute marker a
+        // previous run stamped, so the true owner can read/update
+        // their bid again.
+        if (b.ownerDisputed === true) {
+          logChange(ctx, 'bid-owner', d.ref.path, 'ownerDisputed -> false (populated subUserId verified)', 'owner-verified-after-dispute');
+          if (ctx.apply) {
+            await ctx.writer.update(d.ref, { ownerDisputed: false, migrationRunId: ctx.runId });
+            recordApplied(ctx, 'bid-owner', d.ref.path, 'ownerDisputed', true, false, 'populated subUserId verified after reconciliation');
+          }
+        }
+      } else if (b.ownerDisputed !== true) {
+        logChange(ctx, 'bid-owner', d.ref.path, 'ownerDisputed -> true (populated subUserId failed verification)', 'stale-owner-dispute');
+        if (ctx.apply) {
+          await ctx.writer.update(d.ref, { ownerDisputed: true, migrationRunId: ctx.runId });
+          recordApplied(ctx, 'bid-owner', d.ref.path, 'ownerDisputed', b.ownerDisputed ?? null, true, 'populated subUserId failed verification — disputed until staff reconciles');
+        }
       }
       continue;
     }
@@ -410,8 +439,16 @@ export async function phase2BidOwnership(db, ctx) {
       ctx.verifiedSubUserIds.add(d.ref.path);
       logChange(ctx, 'bid-owner', d.ref.path, `subUserId -> ${uid} (via ${sources})`, sources);
       if (ctx.apply) {
-        await ctx.writer.update(d.ref, { subUserId: uid, subId: uid, migrationRunId: ctx.runId });
+        const update = { subUserId: uid, subId: uid, migrationRunId: ctx.runId };
+        // Defensive: a bid that somehow carries a dispute marker from
+        // an earlier run (e.g. staff cleared subUserId by hand) gets
+        // it lifted now that the owner is proven.
+        if (b.ownerDisputed === true) update.ownerDisputed = false;
+        await ctx.writer.update(d.ref, update);
         recordApplied(ctx, 'bid-owner', d.ref.path, 'subUserId', null, uid, sources);
+        if (b.ownerDisputed === true) {
+          recordApplied(ctx, 'bid-owner', d.ref.path, 'ownerDisputed', true, false, 'owner proven by backfill');
+        }
       }
     } else if (candidates.size > 1) {
       flag(ctx, 'bid-owner', d.id, `conflicting owners: ${[...candidates.entries()].map(([u, s]) => `${u}(${s.join('+')})`).join(', ')}`);

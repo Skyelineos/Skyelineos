@@ -65,6 +65,12 @@
  *     tests no longer isolate an isSub() clause — there is no
  *     non-staff create branch anymore; they are denied because
  *     direct create is staff-only.)
+ * 11. (SKY-003 round-8 follow-up, Fix 1) A bid stamped
+ *     ownerDisputed: true cannot be read or updated by the sub named
+ *     in its subUserId — the migration stamps the marker when a
+ *     populated subUserId fails verification, and the rules deny
+ *     disputed bids to subs. GC can still read (and fix) a disputed
+ *     bid; ownerDisputed: false restores the sub's read.
  *
  * RUN: `npm run test:bids-rules`
  * (firebase emulators:exec --project demo-skyelineos-test --only
@@ -1243,6 +1249,82 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     await signIn(PM_EMAIL);
     const { db } = getTestFirebase();
     const snap = await getDoc(doc(db, 'projects', 'proj-1', 'bidRequests', 'br-1'));
+    expect(snap.exists()).toBe(true);
+  });
+
+  // SKY-003 round-8 follow-up (Fix 1, Claude verification): round 8
+  // only DETECTED a stale populated subUserId (the migration flagged
+  // it) — but the rules still authorized whoever the stored subUserId
+  // named, so the wrong sub could read a competitor's pricing and
+  // rewrite the bid while staff reconciled it. Apply mode now stamps
+  // ownerDisputed: true on the bid, and the sub named in its
+  // subUserId cannot read or update it until staff reconciles the
+  // owner and a later run clears the marker. GC/admin (and PMs on
+  // assigned projects) can still read and fix a disputed bid.
+  test('a sub cannot read a bid stamped ownerDisputed, even though its subUserId names them (SKY-003 round-8 follow-up, Fix 1)', async () => {
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'disputed-bid-1', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      projectId: { stringValue: 'proj-1' },
+      bidRequestId: { stringValue: 'br-1' },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+      ownerDisputed: { booleanValue: true },
+    });
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(getDoc(doc(db, 'bids', 'disputed-bid-1'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+    // GC can still read (and fix) a disputed bid.
+    await signIn(GC_EMAIL);
+    const snap = await getDoc(doc(db, 'bids', 'disputed-bid-1'));
+    expect(snap.exists()).toBe(true);
+  });
+
+  test('a sub cannot update a bid stamped ownerDisputed (SKY-003 round-8 follow-up, Fix 1)', async () => {
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'disputed-bid-2', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      projectId: { stringValue: 'proj-1' },
+      bidRequestId: { stringValue: 'br-1' },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+      ownerDisputed: { booleanValue: true },
+    });
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(updateDoc(doc(db, 'bids', 'disputed-bid-2'), { totalAmount: 1500 })).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+    // Prove the write did not land by reading as the GC (the sub
+    // cannot read a disputed bid either, so a sub-side read proves
+    // nothing here).
+    await signIn(GC_EMAIL);
+    const snap = await getDoc(doc(db, 'bids', 'disputed-bid-2'));
+    expect((snap.data() as any)?.totalAmount).toBe(1000);
+  });
+
+  test('a bid whose ownerDisputed marker is cleared is readable again (SKY-003 round-8 follow-up, Fix 1)', async () => {
+    // Positive control: ownerDisputed: false — what the migration
+    // writes when a later run verifies the reconciled subUserId —
+    // restores the sub's read. The migration test pins the clearing;
+    // this pins the rules side.
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'disputed-bid-3', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      projectId: { stringValue: 'proj-1' },
+      bidRequestId: { stringValue: 'br-1' },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+      ownerDisputed: { booleanValue: false },
+    });
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    const snap = await getDoc(doc(db, 'bids', 'disputed-bid-3'));
     expect(snap.exists()).toBe(true);
   });
 
