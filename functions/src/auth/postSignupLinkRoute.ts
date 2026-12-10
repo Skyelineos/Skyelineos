@@ -43,7 +43,12 @@
 //       happens AFTER account creation, and an invited sub must land in
 //       their portal (as their role) before verifying. The email match
 //       is fail-closed (missing invite email or caller email = NO
-//       match) and the expiry is evaluated in every stored form.
+//       match) and the expiry is evaluated in every stored form — and
+//       a MISSING or unparseable expiry FAILS CLOSED (treated as
+//       expired). SKY-003 round 10 (F1) reverses the round-8
+//       grandfathering of no-expiry invites: a non-expiring
+//       invitation capability is itself the vulnerability. Staff
+//       reissue legitimate old invitations with a fresh 30-day expiry.
 //   (B) Staff-created associations without verified email (linkedVia
 //       'staff' / 'staff_approved', via ensureContactAuth /
 //       linkQueueResolveRoute). Trust basis: a staff member (GC/PM —
@@ -59,6 +64,7 @@
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
+import { isInviteExpired } from '../lib/expiry';
 
 interface PostSignupPayload {
   vendorName?: string;
@@ -86,37 +92,6 @@ export function roleFromContactRole(contactRole: string | undefined): 'sub' | 'd
     default:
       return null;
   }
-}
-
-/**
- * Is a portal invite expired? (SKY-003 round 6, P2c.)
- *
- * Evaluates `expiresAt` in EVERY form it can take — ISO string,
- * epoch-millis number, Date, or Firestore Timestamp (toMillis/toDate).
- * The old check only looked at strings, so a Timestamp or numeric
- * expiry was silently ignored (the invite never expired). A
- * present-but-unparseable expiry FAILS CLOSED (treated as expired);
- * an absent expiry means the invite does not expire.
- */
-function isInviteExpired(expiresAt: unknown): boolean {
-  if (expiresAt === undefined || expiresAt === null || expiresAt === '') return false;
-  let ms: number | null = null;
-  if (typeof expiresAt === 'string') {
-    const parsed = Date.parse(expiresAt);
-    ms = Number.isFinite(parsed) ? parsed : null;
-  } else if (typeof expiresAt === 'number') {
-    ms = Number.isFinite(expiresAt) ? expiresAt : null;
-  } else if (expiresAt instanceof Date) {
-    ms = expiresAt.getTime();
-  } else if (typeof (expiresAt as any)?.toMillis === 'function') {
-    const t = (expiresAt as any).toMillis();
-    ms = typeof t === 'number' && Number.isFinite(t) ? t : null;
-  } else if (typeof (expiresAt as any)?.toDate === 'function') {
-    const d = (expiresAt as any).toDate();
-    ms = d instanceof Date ? d.getTime() : null;
-  }
-  if (ms === null) return true;
-  return ms < Date.now();
 }
 
 interface FuzzyCandidate {
@@ -280,52 +255,117 @@ export function registerPostSignupLinkRoute(
           // SKY-003 round 6 (P2c): the expiry is evaluated in EVERY
           // stored form (string / Timestamp / number / Date) — the old
           // check only looked at strings, so a Timestamp expiry never
-          // expired. And the email match FAILS CLOSED on any missing
-          // value: the old expression (!inviteEmail || !email || ...)
-          // accepted a missing invitation email OR a missing caller
-          // email as a MATCH — an invite with no recorded email would
-          // link any caller.
+          // expired. SKY-003 round 10 (F1): a MISSING or unparseable
+          // expiry FAILS CLOSED (isInviteExpired returns true) — the
+          // round-8 grandfathering of no-expiry invites is reversed.
+          // And the email match FAILS CLOSED on any missing value: the
+          // old expression (!inviteEmail || !email || ...) accepted a
+          // missing invitation email OR a missing caller email as a
+          // MATCH — an invite with no recorded email would link any
+          // caller.
           const expired = isInviteExpired(inv.expiresAt);
           const emailMatches = inviteEmail !== '' && email !== '' && inviteEmail === email;
           if (inv.status === 'pending' && !expired && emailMatches) {
-            let contactDoc: admin.firestore.DocumentSnapshot | null = null;
+            // Resolve the contact OUTSIDE the transaction (by the
+            // invite's contactId, else by the caller's email). The
+            // transaction below re-reads the resolved contact by ref,
+            // so a link that lands between the lookup and the
+            // transaction is still caught.
+            let contactId: string | null = null;
             if (typeof inv.contactId === 'string' && inv.contactId) {
               const c = await db.collection('contacts').doc(inv.contactId).get();
-              if (c.exists) contactDoc = c;
+              if (c.exists) contactId = c.id;
             }
-            if (!contactDoc && email) {
+            if (!contactId && email) {
               const byEmail = await db.collection('contacts')
                 .where('email', '==', email)
                 .limit(1)
                 .get();
-              if (!byEmail.empty) contactDoc = byEmail.docs[0];
+              if (!byEmail.empty) contactId = byEmail.docs[0].id;
             }
-            if (contactDoc) {
-              const linkedTo = (contactDoc.data() as any)?.linkedUserId;
-              if (linkedTo && linkedTo !== uid) {
-                console.warn('[post-signup-link] invite contact already linked to another uid:', contactDoc.id);
-              } else {
-                // Prefer the CONTACT's role for the upgrade; fall back to
-                // the invite's recorded role when the contact has none.
-                const contactData = contactDoc.data() as any;
-                if (!contactData.role && inv.role) {
-                  await contactDoc.ref.update({ role: inv.role });
-                  contactDoc = await db.collection('contacts').doc(contactDoc.id).get();
-                }
-                const linked = await linkContact(contactDoc, 'invite');
-                // Consume the invite so the one-time token cannot be reused.
-                await inviteDoc.ref.update({
-                  status: 'used',
-                  claimedAt: admin.firestore.FieldValue.serverTimestamp(),
-                  claimedByUid: uid,
+            if (contactId) {
+              // SKY-003 round 10 (F1): ATOMIC redemption. The old
+              // code linked the contact, upgraded the user, and
+              // consumed the invite as three separate writes — two
+              // callers redeeming the same one-time token at once
+              // could BOTH link (each read the invite while it was
+              // still pending). Everything now runs inside one
+              // transaction: the invite is re-read (still pending,
+              // unexpired, email still matches), the contact is
+              // re-read (still not linked to another uid), the user
+              // is re-read (role decision from current state), and
+              // the three writes land together or not at all. A
+              // validation abort falls through to the fuzzy path,
+              // exactly as a failed invite check did before; only a
+              // genuine Firestore error becomes a 500.
+              const INVITE_TX_ABORT = 'invite-tx-abort';
+              try {
+                const linked = await db.runTransaction(async (tx: any) => {
+                  const invSnap = await tx.get(inviteDoc.ref);
+                  const invNow = invSnap.exists ? (invSnap.data() as any) : null;
+                  if (!invNow) throw new Error(INVITE_TX_ABORT);
+                  const emailNow = String(invNow.email || '').toLowerCase().trim();
+                  if (
+                    invNow.status !== 'pending'
+                    || isInviteExpired(invNow.expiresAt)
+                    || emailNow === '' || emailNow !== email
+                  ) throw new Error(INVITE_TX_ABORT);
+                  const contactRef = db.collection('contacts').doc(contactId as string);
+                  const contactSnap = await tx.get(contactRef);
+                  if (!contactSnap.exists) throw new Error(INVITE_TX_ABORT);
+                  const contactData = contactSnap.data() as any;
+                  const linkedTo = contactData?.linkedUserId;
+                  if (linkedTo && linkedTo !== uid) throw new Error(INVITE_TX_ABORT);
+                  const userRef = db.collection('users').doc(uid);
+                  const userSnap = await tx.get(userRef);
+                  const currentUser = userSnap.exists ? (userSnap.data() as any) : null;
+                  // Prefer the CONTACT's role for the upgrade; fall
+                  // back to the invite's recorded role when the
+                  // contact has none.
+                  const newRole = roleFromContactRole(contactData.role || invNow.role);
+                  const contactUpdate: Record<string, any> = {
+                    linkedUserId: uid,
+                    linkedVia: 'invite',
+                    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                  };
+                  if (!contactData.role && invNow.role) contactUpdate.role = invNow.role;
+                  tx.update(contactRef, contactUpdate);
+                  const userUpdate: Record<string, any> = {
+                    linkedContactId: contactId,
+                    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                  };
+                  let role: string | null = currentUser?.role || null;
+                  if (newRole && newRole !== 'client' && currentUser?.role === 'client') {
+                    userUpdate.role = newRole;
+                    role = newRole;
+                  }
+                  tx.set(userRef, userUpdate, { merge: true });
+                  // Consume the invite so the one-time token cannot be reused.
+                  tx.update(inviteDoc.ref, {
+                    status: 'used',
+                    claimedAt: admin.firestore.FieldValue.serverTimestamp(),
+                    claimedByUid: uid,
+                  });
+                  return { contactId: contactId as string, contactName: contactData.name, role };
                 });
                 return res.json({
                   ok: true,
                   outcome: 'invite_match',
                   contactId: linked.contactId,
-                  contactName: (contactDoc.data() as any).name,
+                  contactName: linked.contactName,
                   role: linked.role,
                 });
+              } catch (e: any) {
+                if (e?.message === INVITE_TX_ABORT) {
+                  // The invite is no longer redeemable (used, expired,
+                  // email changed, contact linked elsewhere, or contact
+                  // gone) — fall through to the fuzzy path, as before.
+                  // A concurrent redeemer already won; staff can
+                  // reconcile via the link review queue.
+                  console.warn('[post-signup-link] invite no longer redeemable in transaction:', inviteDoc.id);
+                } else {
+                  throw e;
+                }
               }
             }
           }

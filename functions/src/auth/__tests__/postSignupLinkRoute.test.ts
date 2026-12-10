@@ -35,6 +35,15 @@
  * 11. (SKY-003 round 6, P2c) An invite whose Timestamp expiry is in
  *     the future DOES link — the new expiry handling must not break
  *     legitimate Timestamp invites.
+ * 12. (SKY-003 round 10, F1) An invite with NO expiresAt does NOT link
+ *     — the round-8 grandfathering is REVERSED: a missing expiry fails
+ *     closed (treated as expired). Empty, null, and malformed expiries
+ *     fail closed the same way. Staff reissue legitimate old invites
+ *     with a fresh 30-day expiry.
+ * 13. (SKY-003 round 10, F1) Concurrent redemption of the same
+ *     one-time invite: exactly one caller wins — the transaction
+ *     serializes the redemptions and the second aborts on re-reading
+ *     the invite as 'used'.
  */
 import { describe, test, expect, jest, beforeEach } from '@jest/globals';
 import { registerPostSignupLinkRoute } from '../postSignupLinkRoute';
@@ -100,6 +109,28 @@ function makeReqRes(body: any, authHeader?: string) {
 function makeDb(seedDocs: Record<string, any> = {}) {
   const store = new Map<string, any>();
   for (const [path, data] of Object.entries(seedDocs)) store.set(path, data);
+  // SKY-003 round 10 (F1): runTransaction with a promise-chain mutex
+  // so concurrent redemptions of the same one-time invite serialize —
+  // the second transaction re-reads the invite AFTER the first has
+  // committed it to 'used' and aborts. The fake has no snapshot
+  // isolation (tx.get reads the live store), but serializing the whole
+  // transaction body through the mutex gives the same observable
+  // result: exactly one redeemer wins. Real Firestore provides true
+  // serializability on top of this.
+  let mutex: Promise<void> = Promise.resolve();
+  const runTransaction = async (fn: (tx: any) => Promise<any>) => {
+    const run = async () => {
+      const tx = {
+        get: async (ref: any) => ref.get(),
+        set: async (ref: any, data: any, opts?: any) => ref.set(data, opts),
+        update: async (ref: any, data: any) => ref.update(data),
+      };
+      return fn(tx);
+    };
+    const p = mutex.then(run, run);
+    mutex = p.then(() => undefined, () => undefined);
+    return p;
+  };
   const docRef = (path: string) => ({
     id: path.split('/').pop() as string,
     path,
@@ -153,6 +184,7 @@ function makeDb(seedDocs: Record<string, any> = {}) {
   return {
     store,
     collection: (name: string) => collectionRef(name),
+    runTransaction,
   };
 }
 
@@ -225,11 +257,42 @@ const defaultSeedDocs: Record<string, any> = {
     email: 'nine@test.local',
     role: 'subcontractor',
     status: 'pending',
-    // NOTE (SKY-003 round 8, invitation TTL): deliberately NO
-    // expiresAt field — an old invite created before the 30-day
-    // default existed. isInviteExpired() treats a missing expiry as
-    // non-expiring, so this invite still links (see the test below).
+    // NOTE (SKY-003 round 10, F1): deliberately NO expiresAt field —
+    // an old invite created before the 30-day default existed. Round 8
+    // grandfathered it (missing expiry = non-expiring); round 10
+    // REVERSES that — a missing expiry fails closed (treated as
+    // expired), so this invite must NOT link (see the test below).
+    // Staff reissue it with a fresh 30-day expiry.
   },
+  'portalInvites/invite-expires-empty': {
+    token: 'invite-token-expires-empty',
+    contactId: 'contact-9',
+    email: 'nine@test.local',
+    role: 'subcontractor',
+    status: 'pending',
+    expiresAt: '',
+  },
+  'portalInvites/invite-expires-null': {
+    token: 'invite-token-expires-null',
+    contactId: 'contact-9',
+    email: 'nine@test.local',
+    role: 'subcontractor',
+    status: 'pending',
+    expiresAt: null,
+  },
+  'portalInvites/invite-expires-malformed': {
+    token: 'invite-token-expires-malformed',
+    contactId: 'contact-9',
+    email: 'nine@test.local',
+    role: 'subcontractor',
+    status: 'pending',
+    expiresAt: 'not-a-date',
+  },
+  // Second caller for the round-10 concurrency test: a DIFFERENT uid
+  // with the SAME email as sub-uid-9 (the fake permits it; the point
+  // is that both callers pass the invite's email match and only the
+  // transaction decides the winner).
+  'users/sub-uid-10': { role: 'client', email: 'nine@test.local' },
 };
 
 function setup(seedDocs: Record<string, any> = defaultSeedDocs) {
@@ -403,18 +466,12 @@ describe('POST /api/sub/post-signup-link', () => {
     expect(db.store.get('contacts/contact-9').linkedUserId).toBeUndefined();
   });
 
-  test('invite with NO expiresAt still links (grandfathered old invite — SKY-003 round 8, invitation TTL)', async () => {
-    // isInviteExpired() treats a missing expiresAt as non-expiring.
-    // That is INTENTIONAL grandfathering, not a bug: old invites
-    // created before the 30-day default existed remain valid until
-    // used or revoked — the round-8 decision was NOT to auto-revoke
-    // or reissue them. New invites always carry an explicit 30-day
-    // expiry (createPortalInvite stamps expiresAt = now + 30 days on
-    // every new portal invite; bid invite tokens carry replyBy + 14
-    // days). Staff finds old no-expiry invites in the migration's
-    // phase-0 inventory (invitesNoExpiry) and reissues them one by
-    // one. If this behavior is ever changed to fail closed, this test
-    // must be updated deliberately, not silently.
+  test('invite with NO expiresAt does NOT link — fail closed (SKY-003 round 10, F1)', async () => {
+    // DELIBERATE behavior change (round 10 reverses the round-8
+    // grandfathering): a missing expiresAt is treated as expired, so
+    // this old invite cannot be redeemed. The ninth review found a
+    // non-expiring invitation capability is itself the vulnerability.
+    // Staff reissue legitimate old invites with a fresh 30-day expiry.
     getVerifyMock().mockImplementation(async (_token: string) => ({
       auth_time: 1796582401,
       uid: 'sub-uid-9',
@@ -428,8 +485,99 @@ describe('POST /api/sub/post-signup-link', () => {
     );
     await handler(req, res);
     const out = res._get();
-    expect(out.payload.outcome).toBe('invite_match');
-    expect(db.store.get('contacts/contact-9').linkedUserId).toBe('sub-uid-9');
+    expect(out.payload.outcome).not.toBe('invite_match');
+    expect(db.store.get('contacts/contact-9').linkedUserId).toBeUndefined();
+    expect(db.store.get('portalInvites/invite-no-expiry').status).toBe('pending');
+  });
+
+  test('invite with an EMPTY expiresAt does NOT link (SKY-003 round 10, F1)', async () => {
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
+      uid: 'sub-uid-9',
+      email: 'nine@test.local',
+      email_verified: false,
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(
+      { vendorName: 'Sub Nine', inviteToken: 'invite-token-expires-empty' },
+      'Bearer tok',
+    );
+    await handler(req, res);
+    expect(res._get().payload.outcome).not.toBe('invite_match');
+    expect(db.store.get('contacts/contact-9').linkedUserId).toBeUndefined();
+    expect(db.store.get('portalInvites/invite-expires-empty').status).toBe('pending');
+  });
+
+  test('invite with a NULL expiresAt does NOT link (SKY-003 round 10, F1)', async () => {
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
+      uid: 'sub-uid-9',
+      email: 'nine@test.local',
+      email_verified: false,
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(
+      { vendorName: 'Sub Nine', inviteToken: 'invite-token-expires-null' },
+      'Bearer tok',
+    );
+    await handler(req, res);
+    expect(res._get().payload.outcome).not.toBe('invite_match');
+    expect(db.store.get('contacts/contact-9').linkedUserId).toBeUndefined();
+    expect(db.store.get('portalInvites/invite-expires-null').status).toBe('pending');
+  });
+
+  test('invite with a MALFORMED expiresAt does NOT link (SKY-003 round 10, F1)', async () => {
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
+      uid: 'sub-uid-9',
+      email: 'nine@test.local',
+      email_verified: false,
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(
+      { vendorName: 'Sub Nine', inviteToken: 'invite-token-expires-malformed' },
+      'Bearer tok',
+    );
+    await handler(req, res);
+    expect(res._get().payload.outcome).not.toBe('invite_match');
+    expect(db.store.get('contacts/contact-9').linkedUserId).toBeUndefined();
+    expect(db.store.get('portalInvites/invite-expires-malformed').status).toBe('pending');
+  });
+
+  test('concurrent redemption of the same one-time invite: exactly one caller wins (SKY-003 round 10, F1)', async () => {
+    // Two different uids present the SAME valid invite token at the
+    // same time (both pass the email match — the fake gives them the
+    // same email). Before round 10 the three writes were separate, so
+    // both could link; now the transaction serializes them and the
+    // second re-reads the invite as 'used' and aborts. Assert exactly
+    // one winner without assuming which caller the scheduler runs
+    // first: one outcome is invite_match, the other is not; the
+    // contact is linked to the winner, the invite is consumed by the
+    // winner, and the loser stays unlinked.
+    getVerifyMock().mockImplementation(async (token: string) => ({
+      auth_time: 1796582401,
+      uid: token === 'tok-a' ? 'sub-uid-9' : 'sub-uid-10',
+      email: 'nine@test.local',
+      email_verified: false,
+    }));
+    const { db, handler } = setup();
+    const callA = makeReqRes({ vendorName: 'Sub Nine', inviteToken: 'invite-token-1' }, 'Bearer tok-a');
+    const callB = makeReqRes({ vendorName: 'Sub Nine', inviteToken: 'invite-token-1' }, 'Bearer tok-b');
+    const [outA, outB] = await Promise.all([
+      handler(callA.req, callA.res).then(() => callA.res._get()),
+      handler(callB.req, callB.res).then(() => callB.res._get()),
+    ]);
+    const outcomes = [outA.payload.outcome, outB.payload.outcome];
+    expect(outcomes.filter(o => o === 'invite_match')).toHaveLength(1);
+    const winnerUid = outA.payload.outcome === 'invite_match' ? 'sub-uid-9' : 'sub-uid-10';
+    const loserUid = winnerUid === 'sub-uid-9' ? 'sub-uid-10' : 'sub-uid-9';
+    expect(db.store.get('contacts/contact-9').linkedUserId).toBe(winnerUid);
+    expect(db.store.get('contacts/contact-9').linkedVia).toBe('invite');
+    const invite = db.store.get('portalInvites/invite-1');
+    expect(invite.status).toBe('used');
+    expect(invite.claimedByUid).toBe(winnerUid);
+    expect(db.store.get(`users/${winnerUid}`).linkedContactId).toBe('contact-9');
+    expect(db.store.get(`users/${loserUid}`).linkedContactId).toBeUndefined();
   });
 
   test('fuzzy match still queues for staff review (no link)', async () => {

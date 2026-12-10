@@ -165,32 +165,33 @@ export async function phase0Inventory(db) {
     bids: 0, noOwner: [], noRequest: [], noProject: [], conflict: [],
     contacts: 0, unprovenLinks: [],
     requests: 0, requestsNoVendors: [],
-    // SKY-003 round 8 (invitation TTL): portal invites with NO
-    // expiresAt that are still pending — old invites created before
-    // the 30-day default existed. They remain valid until used or
-    // revoked (isInviteExpired treats a missing expiry as
-    // non-expiring); this list is the staff reissue queue — reissue
-    // each one (which stamps a fresh 30-day expiry) or revoke it.
-    // Used/revoked invites are not listed (they can no longer be
-    // redeemed). New invites are NOT listed: createPortalInvite
-    // always stamps expiresAt = now + 30 days.
+    // SKY-003 round 8 (invitation TTL), REVERSED round 10 (F1):
+    // portal invites with NO expiresAt that are still pending — old
+    // invites created before the 30-day default existed. They NO
+    // LONGER redeem: postSignupLinkRoute fails closed on a missing
+    // expiry (treated as expired). This list is the staff reissue
+    // queue — reissue each one (which stamps a fresh 30-day expiry)
+    // or revoke it. Used/revoked invites are not listed (they can no
+    // longer be redeemed). New invites are NOT listed:
+    // createPortalInvite always stamps expiresAt = now + 30 days.
     invitesNoExpiry: [],
-    // SKY-003 round 9 (f): the magic-link token docs in
-    // bidInviteTokens are a SECOND non-expiring invitation surface
-    // the portal-invite scan misses. bidTokenEndpoint treats a token
-    // doc WITHOUT expiresAt as not expired (expiresAt &&
-    // expiresAt.toMillis() < now), so a legacy token doc with no
-    // expiry is a live, non-expiring invitation. Listed ONLY while
-    // its vendor still has not responded — the token doc's
-    // projectId/bidRequestId/vendorIndex join to the bid request's
-    // vendors[] row, and rows with bidStatus 'submitted' or
-    // 'declined' are skipped (the link is spent either way). Token
-    // docs whose request or vendor row cannot be found are listed
-    // too — staff should revoke what they cannot explain, not
-    // silently drop it. The token VALUE is never printed here (the
-    // doc id IS the bearer token); staff find the token by
-    // project + request + vendor index. Nothing is auto-revoked or
-    // reissued by this migration.
+    // SKY-003 round 9 (f), redemption CLOSED round 10 (F1): the
+    // magic-link token docs in bidInviteTokens are a SECOND
+    // non-expiring invitation surface the portal-invite scan misses.
+    // bidTokenEndpoint now returns 410 Gone for a token doc without
+    // a valid expiry, so a legacy token doc with no expiry can no
+    // longer be redeemed — but the list is still the staff
+    // reissue/revoke queue, since the vendor's link is dead until
+    // reissued. Listed ONLY while its vendor still has not
+    // responded — the token doc's projectId/bidRequestId/vendorIndex
+    // join to the bid request's vendors[] row, and rows with
+    // bidStatus 'submitted' or 'declined' are skipped (the link is
+    // spent either way). Token docs whose request or vendor row
+    // cannot be found are listed too — staff should revoke what they
+    // cannot explain, not silently drop it. The token VALUE is never
+    // printed here (the doc id IS the bearer token); staff find the
+    // token by project + request + vendor index. Nothing is
+    // auto-revoked or reissued by this migration.
     bidTokensNoExpiry: [],
   };
   const bids = await db.collection('bids').get();
