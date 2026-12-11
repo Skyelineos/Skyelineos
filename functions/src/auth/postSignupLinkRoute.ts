@@ -310,15 +310,46 @@ export function registerPostSignupLinkRoute(
                     || isInviteExpired(invNow.expiresAt)
                     || emailNow === '' || emailNow !== email
                   ) throw new Error(INVITE_TX_ABORT);
+                  // SKY-003 round 11 (Fix 5 — complete invitation
+                  // transaction validation, ChatGPT tenth review): the
+                  // contact ID was selected OUTSIDE the transaction. If
+                  // the invitation was reassigned (contactId changed)
+                  // between the lookup and this transaction, the old
+                  // contact must NOT be linked: when the invitation
+                  // still names a contactId, it must still name the
+                  // selected one.
+                  const invContactIdNow = typeof invNow.contactId === 'string' ? invNow.contactId : '';
+                  if (invContactIdNow !== '' && invContactIdNow !== contactId) throw new Error(INVITE_TX_ABORT);
                   const contactRef = db.collection('contacts').doc(contactId as string);
                   const contactSnap = await tx.get(contactRef);
                   if (!contactSnap.exists) throw new Error(INVITE_TX_ABORT);
                   const contactData = contactSnap.data() as any;
+                  // SKY-003 round 11 (Fix 5): when the contact came
+                  // from the email fallback (the invitation names no
+                  // contactId), the contact's email must still match
+                  // the caller's email inside the transaction — a
+                  // contact whose email changed mid-flight is not the
+                  // contact the invitation proved.
+                  if (invContactIdNow === '') {
+                    const contactEmailNow = String(contactData?.email || '').toLowerCase().trim();
+                    if (contactEmailNow === '' || contactEmailNow !== email) throw new Error(INVITE_TX_ABORT);
+                  }
                   const linkedTo = contactData?.linkedUserId;
                   if (linkedTo && linkedTo !== uid) throw new Error(INVITE_TX_ABORT);
                   const userRef = db.collection('users').doc(uid);
                   const userSnap = await tx.get(userRef);
                   const currentUser = userSnap.exists ? (userSnap.data() as any) : null;
+                  // SKY-003 round 11 (Fix 5): the user is re-read, but
+                  // an existing conflicting linkedContactId was never
+                  // checked again before the user update. Two different
+                  // invitations targeting conflicting associations for
+                  // the same UID could both pass the top idempotency
+                  // check before either linked, and the second would
+                  // silently overwrite the first. Abort if the user is
+                  // already linked to a DIFFERENT contact; allow if it
+                  // already names this contact (idempotent re-run).
+                  const currentLinked = currentUser?.linkedContactId;
+                  if (currentLinked && currentLinked !== contactId) throw new Error(INVITE_TX_ABORT);
                   // Prefer the CONTACT's role for the upgrade; fall
                   // back to the invite's recorded role when the
                   // contact has none.

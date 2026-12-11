@@ -580,6 +580,132 @@ describe('POST /api/sub/post-signup-link', () => {
     expect(db.store.get(`users/${loserUid}`).linkedContactId).toBeUndefined();
   });
 
+  test('invitation reassigned between lookup and transaction does NOT link the old contact (SKY-003 round 11, Fix 5)', async () => {
+    // The contact ID is selected OUTSIDE the transaction. If the GC
+    // reassigns the invitation to a different contact after the
+    // lookup but before the transaction commits, the old contact
+    // must NOT be linked. The reassignment is simulated by wrapping
+    // the fake's runTransaction: the handler has already resolved
+    // contact-9 by the time it calls runTransaction, so mutating the
+    // invite there is exactly the mid-flight window.
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
+      uid: 'sub-uid-9',
+      email: 'nine@test.local',
+      email_verified: false,
+    }));
+    const { db, handler } = setup();
+    const origRunTx = (db as any).runTransaction;
+    (db as any).runTransaction = async (fn: any) => {
+      const invite = db.store.get('portalInvites/invite-1');
+      db.store.set('portalInvites/invite-1', { ...invite, contactId: 'contact-1' });
+      return origRunTx(fn);
+    };
+    const { req, res } = makeReqRes(
+      { vendorName: 'Sub Nine', inviteToken: 'invite-token-1' },
+      'Bearer <redacted>',
+    );
+    await handler(req, res);
+    const out = res._get();
+    expect(out.payload.outcome).toBe('queued_for_review');
+    // Neither contact was linked to this uid, and the invite was not
+    // consumed (it still names contact-1 and stays pending for staff
+    // to reconcile).
+    expect(db.store.get('contacts/contact-9').linkedUserId).toBeUndefined();
+    expect(db.store.get('contacts/contact-1').linkedUserId).toBeUndefined();
+    expect(db.store.get('users/sub-uid-9').linkedContactId).toBeUndefined();
+    expect(db.store.get('portalInvites/invite-1').status).toBe('pending');
+  });
+
+  test('email-fallback contact whose email changes mid-flight does NOT link (SKY-003 round 11, Fix 5)', async () => {
+    // The invitation names NO contactId, so the contact is resolved
+    // by the caller's email outside the transaction. If the contact's
+    // email changes between that lookup and the transaction, the
+    // contact is no longer the one the invitation proved — the link
+    // must abort. Simulated the same way: the wrapper mutates the
+    // contact's email inside runTransaction, after the lookup.
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
+      uid: 'sub-uid-9',
+      email: 'nine@test.local',
+      email_verified: false,
+    }));
+    const seedDocs = {
+      ...defaultSeedDocs,
+      'portalInvites/invite-3': {
+        token: 'invite-token-3',
+        email: 'nine@test.local',
+        role: 'subcontractor',
+        status: 'pending',
+        expiresAt: '2027-01-01T00:00:00Z',
+        // NOTE: deliberately NO contactId — the contact is resolved
+        // by the email fallback.
+      },
+    };
+    const { db, handler } = setup(seedDocs);
+    const origRunTx = (db as any).runTransaction;
+    (db as any).runTransaction = async (fn: any) => {
+      const contact = db.store.get('contacts/contact-9');
+      db.store.set('contacts/contact-9', { ...contact, email: 'changed@test.local' });
+      return origRunTx(fn);
+    };
+    const { req, res } = makeReqRes(
+      { vendorName: 'Sub Nine', inviteToken: 'invite-token-3' },
+      'Bearer <redacted>',
+    );
+    await handler(req, res);
+    const out = res._get();
+    expect(out.payload.outcome).toBe('queued_for_review');
+    expect(db.store.get('contacts/contact-9').linkedUserId).toBeUndefined();
+    expect(db.store.get('users/sub-uid-9').linkedContactId).toBeUndefined();
+    expect(db.store.get('portalInvites/invite-3').status).toBe('pending');
+  });
+
+  test('two different invitations targeting conflicting associations for the same UID: exactly one links (SKY-003 round 11, Fix 5)', async () => {
+    // The same uid presents TWO different valid invite tokens at once
+    // — invite-1 names contact-9, invite-2 names contact-1, both for
+    // the same email. Both pass the top idempotency check before
+    // either links; the transaction serializes them and the second
+    // re-reads the user as already linked to a DIFFERENT contact and
+    // aborts. Exactly one invite_match; the user ends linked to
+    // exactly one contact and the other invite stays pending.
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
+      uid: 'sub-uid-9',
+      email: 'nine@test.local',
+      email_verified: false,
+    }));
+    const seedDocs = {
+      ...defaultSeedDocs,
+      'portalInvites/invite-2': {
+        token: 'invite-token-2',
+        contactId: 'contact-1',
+        email: 'nine@test.local',
+        role: 'subcontractor',
+        status: 'pending',
+        expiresAt: '2027-01-01T00:00:00Z',
+      },
+    };
+    const { db, handler } = setup(seedDocs);
+    const callOne = async (token: string) => {
+      const { req, res } = makeReqRes({ vendorName: 'Sub Nine', inviteToken: token }, 'Bearer <redacted>');
+      await handler(req, res);
+      return res._get();
+    };
+    const [out1, out2] = await Promise.all([callOne('invite-token-1'), callOne('invite-token-2')]);
+    const outcomes = [out1.payload.outcome, out2.payload.outcome];
+    expect(outcomes.filter(o => o === 'invite_match')).toHaveLength(1);
+    const linkedContact = db.store.get('users/sub-uid-9').linkedContactId;
+    expect(['contact-9', 'contact-1']).toContain(linkedContact);
+    const otherContact = linkedContact === 'contact-9' ? 'contact-1' : 'contact-9';
+    expect(db.store.get(`contacts/${linkedContact}`).linkedUserId).toBe('sub-uid-9');
+    expect(db.store.get(`contacts/${otherContact}`).linkedUserId).toBeUndefined();
+    const usedInvite = linkedContact === 'contact-9' ? 'portalInvites/invite-1' : 'portalInvites/invite-2';
+    const pendingInvite = linkedContact === 'contact-9' ? 'portalInvites/invite-2' : 'portalInvites/invite-1';
+    expect(db.store.get(usedInvite).status).toBe('used');
+    expect(db.store.get(pendingInvite).status).toBe('pending');
+  });
+
   test('fuzzy match still queues for staff review (no link)', async () => {
     // No email match (unverified + different email), no invite — but the
     // name + phone match the sub-9 contact, so it queues.
