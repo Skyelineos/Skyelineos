@@ -407,6 +407,14 @@ export async function phase1LinkAudit(db, auth, ctx) {
 // in ctx.verifiedSubUserIds for phases 3 and 4; anything unverified is
 // flagged and never trusted downstream. A populated subUserId is never
 // overwritten by this script.
+// SKY-003 round 12 (Fix 1): the sources are tiered — PROVEN vs
+// CORROBORATING (see phase2BidOwnership). A disputed marker is never
+// cleared, and an owner is never backfilled, on the agreement of two
+// copied UID fields alone: both server-side recording paths derive
+// subId and subUserId from the same vendor-row UID, so their agreement
+// is not independent evidence. Only a proven claim (a trusted contact
+// association, or a trustworthy original subcontractor submission)
+// verifies an owner.
 
 export async function phase2BidOwnership(db, ctx) {
   // SKY-003 round 8 (F5): the old code SKIPPED every bid with a
@@ -423,14 +431,36 @@ export async function phase2BidOwnership(db, ctx) {
     const b = d.data() || {};
     const populatedSubUserId = str(b.subUserId);
     const candidates = new Map(); // uid -> source
-    const claim = (uid, src) => {
-      if (uid) candidates.set(uid, (candidates.get(uid) || []).concat(src));
+    // SKY-003 round 12 (Fix 1): evidence tiers. A claim is PROVEN
+    // only when it rests on evidence independent of the bid's own
+    // copied UID fields — a trusted contact association (the contact
+    // doc + Auth prove the link, including a link phase 1 proved in
+    // this run), or a trustworthy original subcontractor submission
+    // (the authenticated submitter is themselves a sub). subId and
+    // the portal-fallback subContactId-as-uid are CORROBORATING
+    // only: both server-side recording paths copy subId and
+    // subUserId from the same vendor-row UID, so their agreement
+    // proves nothing on its own. A disputed marker is never cleared
+    // on UID agreement alone; a bid with no proven claim stays
+    // disputed until staff reconciles it. Staff reconciliation
+    // expresses itself as a trusted contact link (phase 1 stamps
+    // linkedVia 'staff'/'staff_approved' from the job file) or a
+    // sub's own submission — there is no separate reconciliation
+    // record the migration can accept.
+    const provenUids = new Set();
+    const claim = (uid, src, proven = false) => {
+      if (!uid) return;
+      candidates.set(uid, (candidates.get(uid) || []).concat(src));
+      if (proven) provenUids.add(uid);
     };
     let stale = null;
     // subId → user doc. A populated subId naming NO user doc is stale
     // and fails the whole bid closed (it may name a different sub than
     // the contact link does — awarding on the contact would pay the
-    // wrong vendor).
+    // wrong vendor). A subId naming a user doc is CORROBORATING only
+    // (round 12, Fix 1): the recording paths copy subId from the
+    // same vendor-row UID as subUserId, so it cannot verify the owner
+    // on its own.
     if (str(b.subId)) {
       try {
         const s = await db.collection('users').doc(b.subId).get();
@@ -442,13 +472,19 @@ export async function phase2BidOwnership(db, ctx) {
     }
     // Contact link — trusted provenance only; the portal-fallback uid
     // quirk (subContactId naming a user uid directly) still resolves.
+    // A PROVEN contact link is independent evidence: the contact doc
+    // lives outside the bid, and its link is proven by the stored
+    // linkedVia, by phase 1 in this run (its stamp is staged, not
+    // flushed yet), or by a verified Auth email matching the
+    // contact's email. A bare linkedUserId stamp with no proof is NOT
+    // evidence — it is the claim this migration is auditing.
     if (!stale && str(b.subContactId)) {
       try {
         const c = await db.collection('contacts').doc(b.subContactId).get();
         if (c.exists) {
           const linked = str(c.data()?.linkedUserId);
-          const via = str(c.data()?.linkedVia);
-          if (linked && via && TRUSTED_LINKED_VIA.has(via)) claim(linked, `contact:${via}`);
+          const basis = linked ? await contactProofLabel(ctx.auth, c.data(), b.subContactId, ctx) : null;
+          if (linked && basis) claim(linked, basis, true);
         } else {
           const u = await db.collection('users').doc(b.subContactId).get();
           if (u.exists) claim(b.subContactId, 'subContactId-as-uid');
@@ -459,12 +495,14 @@ export async function phase2BidOwnership(db, ctx) {
     }
     // Submitter — only when the submitter is themselves a sub. A read
     // failure fails closed (round 7 P1 D2), it is never treated as
-    // absent.
+    // absent. A sub's own submission is PROVEN evidence: the server
+    // stamped submittedByUid from the verified ID token, not from a
+    // caller-supplied field.
     if (!stale && str(b.submittedByUid)) {
       try {
         const s = await db.collection('users').doc(b.submittedByUid).get();
         if (s.exists && (s.data()?.role === 'sub' || s.data()?.role === 'subcontractor')) {
-          claim(b.submittedByUid, 'submittedByUid');
+          claim(b.submittedByUid, 'submittedByUid', true);
         }
       } catch {
         stale = `submittedByUid ${b.submittedByUid} could not be read`;
@@ -492,7 +530,16 @@ export async function phase2BidOwnership(db, ctx) {
       } else if (candidates.size === 1) {
         const [uid] = [...candidates.keys()];
         const sources = [...candidates.values()][0].join('+');
-        if (uid === populatedSubUserId) {
+        if (!provenUids.has(uid)) {
+          // SKY-003 round 12 (Fix 1): the only agreeing identifier
+          // is a copied UID field (subId / subContactId-as-uid).
+          // Both server-side recording paths derive subId and
+          // subUserId from the same vendor-row UID, so their
+          // agreement proves nothing — never clear a disputed
+          // marker on it. The bid stays disputed until staff
+          // reconciles it with independent evidence.
+          flag(ctx, 'bid-owner', d.id, `populated subUserId ${populatedSubUserId} has no independent proof (only ${sources} agrees with it — both recording paths copy subId and subUserId from the same vendor-row UID) — staff reconciliation required`);
+        } else if (uid === populatedSubUserId) {
           // Verified: the populated value agrees with the one proven
           // owner. Record it so phases 3 and 4 may rely on it. No
           // write — the value is already correct.
@@ -535,23 +582,32 @@ export async function phase2BidOwnership(db, ctx) {
     } else if (candidates.size === 1) {
       const [uid] = [...candidates.keys()];
       const sources = [...candidates.values()][0].join('+');
-      // Proven by exactly-one agreement: the backfilled uid may be
-      // relied on downstream in this run, so record it as verified.
-      ctx.verifiedSubUserIds.add(d.ref.path);
-      logChange(ctx, 'bid-owner', d.ref.path, `subUserId -> ${uid} (via ${sources})`, sources);
-      // SKY-003 round 10 (C2): the backfilled owner is proven, so the
-      // bid is undisputed by construction — stamp ownerDisputed: false
-      // explicitly (the explicit-false model), not just when a true
-      // marker needs clearing.
-      if (b.ownerDisputed !== false) {
-        logChange(ctx, 'bid-owner', d.ref.path, 'ownerDisputed -> false (owner proven by backfill)', 'owner-proven-by-backfill');
-      }
-      if (ctx.apply) {
-        const update = { subUserId: uid, subId: uid, ownerDisputed: false, migrationRunId: ctx.runId };
-        await ctx.writer.update(d.ref, update);
-        recordApplied(ctx, 'bid-owner', d.ref.path, 'subUserId', null, uid, sources);
+      if (!provenUids.has(uid)) {
+        // SKY-003 round 12 (Fix 1): no independent proof — only a
+        // copied UID field names this owner. Do not backfill: a
+        // backfill on subId alone would launder the recording
+        // path's own UID into a "verified" owner, and phase 4 would
+        // then copy it into vendors[] as if proven.
+        flag(ctx, 'bid-owner', d.id, `owner ${uid} has no independent proof (only ${sources} names it — both recording paths copy subId and subUserId from the same vendor-row UID) — staff reconciliation required`);
+      } else {
+        // Proven by exactly-one agreement: the backfilled uid may be
+        // relied on downstream in this run, so record it as verified.
+        ctx.verifiedSubUserIds.add(d.ref.path);
+        logChange(ctx, 'bid-owner', d.ref.path, `subUserId -> ${uid} (via ${sources})`, sources);
+        // SKY-003 round 10 (C2): the backfilled owner is proven, so the
+        // bid is undisputed by construction — stamp ownerDisputed: false
+        // explicitly (the explicit-false model), not just when a true
+        // marker needs clearing.
         if (b.ownerDisputed !== false) {
-          recordApplied(ctx, 'bid-owner', d.ref.path, 'ownerDisputed', b.ownerDisputed ?? null, false, 'owner proven by backfill');
+          logChange(ctx, 'bid-owner', d.ref.path, 'ownerDisputed -> false (owner proven by backfill)', 'owner-proven-by-backfill');
+        }
+        if (ctx.apply) {
+          const update = { subUserId: uid, subId: uid, ownerDisputed: false, migrationRunId: ctx.runId };
+          await ctx.writer.update(d.ref, update);
+          recordApplied(ctx, 'bid-owner', d.ref.path, 'subUserId', null, uid, sources);
+          if (b.ownerDisputed !== false) {
+            recordApplied(ctx, 'bid-owner', d.ref.path, 'ownerDisputed', b.ownerDisputed ?? null, false, 'owner proven by backfill');
+          }
         }
       }
     } else if (candidates.size > 1) {
@@ -715,31 +771,67 @@ async function isContactTrusted(auth, contact, contactId, ctx) {
   if (contactId && ctx?.provenLinkContactIds?.has(contactId)) return true;
   return contactLinkTrusted(auth, contact);
 }
+
+// SKY-003 round 12 (Fix 1): the provenance label for a contact link
+// that PROVES its uid, or null when the link is unproven. Same three
+// bases as isContactTrusted, but named so phase 2 can say exactly
+// what proved the owner: a trusted stored linkedVia, a link phase 1
+// proved in THIS run (its stamp is staged, not yet flushed), or a
+// verified Auth email matching the contact's email. A bare
+// linkedUserId stamp with no proof returns null — it is the claim
+// being audited, not evidence.
+async function contactProofLabel(auth, contact, contactId, ctx) {
+  const via = str(contact?.linkedVia);
+  if (via && TRUSTED_LINKED_VIA.has(via)) return `contact:${via}`;
+  if (contactId && ctx?.provenLinkContactIds?.has(contactId)) return 'contact:phase1-proven';
+  if (await contactLinkTrusted(auth, contact)) return 'contact:verified-email';
+  return null;
+}
 // standing alone (a raw invitedSubIds entry, or a subContactId that
 // names a user doc directly) proves nothing by itself — it may have
 // been inherited from a legacy contact's unproven linkedUserId stamp.
-// Two independent proofs count, the same two bases phase 1 uses:
-//  1. a trusted contact link names this uid (some contact with
-//     linkedUserId == uid AND contactLinkTrusted), or
-//  2. the uid's Auth email is verified AND equals emailHint — an email
-//     the invitation was actually sent to (an email entry in the same
-//     request's invitedSubIds, or the bid's own subEmail).
+// Two proofs count, the same two bases phase 1 uses — but BOTH are
+// REQUEST-SPECIFIC (SKY-003 round 12, Fix 2): they must prove the
+// uid was invited to THIS particular bid request, not merely that
+// the uid is a known sub somewhere.
+//  1. a trusted contact link names this uid AND the contact is tied
+//     to this invitation: its id is one of the invitation's own
+//     entries (tiedContactIds — a contact id in this request's
+//     invitedSubIds), or its email equals emailHint (an email this
+//     invitation was sent to: an email entry in the same request's
+//     invitedSubIds, the row's email, or the bid's own subEmail).
+//     The old version accepted ANY trusted contact — a contact
+//     from a different project could rehabilitate an untrusted
+//     invitation UID (the br-stale condition: the stale uid's own
+//     unrelated trusted contact admitted it into
+//     trustedInvitedSubIds while branch (a) quarantined it).
+//  2. the uid's Auth email is verified AND equals emailHint — an
+//     email the invitation was actually sent to.
 // Without a hint, proof 2 cannot run: a verified email alone proves
 // the account owns an email, not that the email was the invitee.
+// With no tie and no hint, proof 1 cannot run either: a bare uid
+// with no invitation-specific evidence is unproven, fail closed.
 // Returns false on any read failure (fail closed).
-async function uidProven(auth, contactsByUid, uid, emailHint, ctx) {
+async function uidProven(auth, contactsByUid, uid, emailHint, ctx, tiedContactIds) {
   if (!uid) return false;
+  const hint = emailHint ? String(emailHint).toLowerCase().trim() : '';
   const linked = contactsByUid.get(uid) || [];
   for (const { id, data } of linked) {
-    if (await isContactTrusted(auth, data, id, ctx)) return true;
+    if (!(await isContactTrusted(auth, data, id, ctx))) continue;
+    // Request-specific tie only: the contact is itself an invited
+    // entry on this request, or its email is the email this
+    // invitation was sent to. An unrelated trusted contact — one
+    // that belongs to a different invitation — does not count.
+    if (tiedContactIds && tiedContactIds.has(id)) return true;
+    if (hint && typeof data.email === 'string' && data.email.toLowerCase().trim() === hint) return true;
   }
-  if (emailHint) {
+  if (hint) {
     try {
       const authUser = await auth.getUser(uid);
       if (
         authUser?.emailVerified === true &&
         typeof authUser.email === 'string' &&
-        authUser.email.toLowerCase().trim() === emailHint.toLowerCase().trim()
+        authUser.email.toLowerCase().trim() === hint
       ) return true;
     } catch {
       // No Auth record — unproven.
@@ -922,6 +1014,15 @@ export async function phase4VendorsBackfill(db, ctx) {
     const invitedEmails = invited
       .filter((x) => typeof x === 'string' && x.includes('@'))
       .map((x) => x.toLowerCase().trim());
+    // SKY-003 round 12 (Fix 2): the contact ids in this same list
+    // are the request-specific tie for uidProven()'s proof 1 — a
+    // trusted contact linked to the uid counts only when the contact
+    // itself was invited on THIS request (or its email is an invited
+    // email). An unrelated trusted contact on another request does
+    // not prove this invitation.
+    const invitedContactIds = new Set(
+      invited.filter((x) => typeof x === 'string' && contactsById.has(x.trim())).map((x) => x.trim()),
+    );
     for (const entry of invited) {
       if (typeof entry !== 'string' || entry.trim() === '') continue;
       const e = entry.trim();
@@ -950,17 +1051,19 @@ export async function phase4VendorsBackfill(db, ctx) {
           // SKY-003 round 8 (F5): a raw UID invitation entry is NOT
           // trusted vendor ownership by itself — it may have been
           // inherited from a legacy contact's unproven stamp. Copy it
-          // ONLY when uidProven (a trusted contact link names it, or
-          // its verified Auth email equals an email this request was
-          // sent to). Otherwise the entry contributes nothing and is
+          // ONLY when uidProven (a trusted contact link names it AND
+          // the contact is tied to this request, or its verified Auth
+          // email equals an email this request was sent to).
+          // Otherwise the entry contributes nothing and is
           // flagged — staff re-proves the invitation from the job file.
           // (The no-hint call runs proof 1 — the trusted contact
-          // link — on its own; the hint loop then tries proof 2
-          // against each invited email.)
-          let proven = await uidProven(ctx.auth, contactsByUid, e, null, ctx);
+          // link, tied to this request's invited contact ids — on
+          // its own; the hint loop then tries proof 2 against each
+          // invited email.)
+          let proven = await uidProven(ctx.auth, contactsByUid, e, null, ctx, invitedContactIds);
           if (!proven) {
             for (const hint of invitedEmails) {
-              if (await uidProven(ctx.auth, contactsByUid, e, hint, ctx)) { proven = true; break; }
+              if (await uidProven(ctx.auth, contactsByUid, e, hint, ctx, invitedContactIds)) { proven = true; break; }
             }
           }
           if (proven) {
@@ -1000,10 +1103,13 @@ export async function phase4VendorsBackfill(db, ctx) {
 // Proof is the same as phase 4's audit, through the same helpers:
 // a vendors[] row's uid counts when its contact proves it
 // (isContactTrusted) or, for a contact-less row, when uidProven
-// (trusted contact link, or verified Auth email matching the row's
+// (a trusted contact link tied to this request — its email matches
+// the row's email — or a verified Auth email matching the row's
 // email); a raw uid entry in invitedSubIds counts only when
-// uidProven (trusted contact link, or verified Auth email matching an
-// email this request was sent to). Unproven uids are QUARANTINED
+// uidProven (a trusted contact link tied to this request — the
+// contact is itself an invited entry, or its email is an invited
+// email — or a verified Auth email matching an email this request
+// was sent to). Unproven uids are QUARANTINED
 // into `quarantinedInvitedUids` on the request (the staff record of
 // what was removed from authorization) — `invitedSubIds` itself is
 // left intact: it is now a display/invite record, not an
@@ -1012,6 +1118,17 @@ export async function phase4VendorsBackfill(db, ctx) {
 // no-op. No new flags are raised here: every unproven uid was already
 // flagged by phase 4's audit/rebuild (same proof, same run) — the
 // quarantine field + the planned/applied change record is the action.
+// SKY-003 round 12 (Fix 2): the two sets are disjoint by
+// construction. A uid proven by EITHER branch was invited to this
+// request — its proof is request-specific (a row's contact, or an
+// invited email) — so it is trusted and never quarantined.
+// Quarantine records only uids NO branch proved. (The eleventh
+// review was right that dual-listing is a contradictory
+// authorization decision; the fix is not to let quarantine
+// override a genuine proof — that would deny a sub genuinely
+// invited by email whose row contact is unproven — but to make
+// admission itself request-specific, so a uid is quarantined only
+// when NOTHING proved it was invited here.)
 export async function phase4bTrustedInvites(db, ctx) {
   const requests = await db.collectionGroup('bidRequests').get();
   const allContacts = await db.collection('contacts').get();
@@ -1054,6 +1171,11 @@ export async function phase4bTrustedInvites(db, ctx) {
     const invitedEmails = invited
       .filter((x) => typeof x === 'string' && x.includes('@'))
       .map((x) => x.toLowerCase().trim());
+    // SKY-003 round 12 (Fix 2): the contact ids in this same list
+    // are the request-specific tie for uidProven()'s proof 1.
+    const invitedContactIds = new Set(
+      invited.filter((x) => typeof x === 'string' && contactsById.has(x.trim())).map((x) => x.trim()),
+    );
     for (const entry of invited) {
       if (typeof entry !== 'string' || entry.trim() === '') continue;
       const e = entry.trim();
@@ -1062,16 +1184,19 @@ export async function phase4bTrustedInvites(db, ctx) {
       try {
         const u = await db.collection('users').doc(e).get();
         if (!u.exists) continue;
-        let proven = await uidProven(ctx.auth, contactsByUid, e, null, ctx);
+        let proven = await uidProven(ctx.auth, contactsByUid, e, null, ctx, invitedContactIds);
         if (!proven) {
           for (const hint of invitedEmails) {
-            if (await uidProven(ctx.auth, contactsByUid, e, hint, ctx)) { proven = true; break; }
+            if (await uidProven(ctx.auth, contactsByUid, e, hint, ctx, invitedContactIds)) { proven = true; break; }
           }
         }
         if (proven) trusted.add(e);
         else quarantined.add(e);
       } catch { /* unresolvable invitee — contributes nothing */ }
     }
+    // SKY-003 round 12 (Fix 2): disjoint by construction — a uid
+    // proven by either branch is trusted and never quarantined.
+    for (const uid of trusted) quarantined.delete(uid);
     const computed = [...trusted].sort();
     const computedQuarantined = [...quarantined].sort();
     const stored = Array.isArray(data.trustedInvitedSubIds) ? [...data.trustedInvitedSubIds].sort() : [];

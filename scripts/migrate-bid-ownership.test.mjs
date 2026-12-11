@@ -573,6 +573,161 @@ describe('migration script: round 11 — Fix 2 trusted invitation set', () => {
   });
 });
 
+describe('migration script: round 12 — Fix 1 evidence tiers + Fix 2 request-specific invitation proof', () => {
+  // Fix 1: the exact disputed record the new manual route produces
+  // (POST /api/bids/record-manual): subUserId and subId copied from
+  // the same vendor-row UID, submitted by the GC, contact link
+  // unproven. The migration must NOT clear its disputed marker on
+  // the agreement of the two copied UID fields.
+  test('a manual-route disputed record stays disputed — subId agreement alone never clears it (SKY-003 round 12, Fix 1)', async () => {
+    const db = new FakeFirestore({
+      'users/u3': { role: 'sub', email: 'sub3@test.local' },
+      'users/gc1': { role: 'gc', email: 'gc@test.local' },
+      // c3: unproven link (u3 unverified, no invite) — the contact
+      // the manual route copied the uid from.
+      'contacts/c3': { linkedUserId: 'u3', email: 'sub3@test.local' },
+      'bids/b-manual-disputed': {
+        subUserId: 'u3', subId: 'u3', subContactId: 'c3', submittedByUid: 'gc1',
+        status: 'pending_review', submissionMethod: 'manual', ownerDisputed: true,
+        totalAmount: 100, trade: 'Roofing', projectId: 'p1', bidRequestId: 'r7',
+      },
+      'projects/p1/bidRequests/r7': { trade: 'Roofing', vendors: [{ linkedUserId: 'u3', contactId: 'c3', email: 'sub3@test.local' }], invitedSubIds: ['u3', 'c3', 'sub3@test.local'] },
+    });
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await phase1LinkAudit(db, auth, ctx);
+    await phase2BidOwnership(db, ctx);
+    await ctx.writer.flush();
+    // Still disputed, and the flag names the missing independent
+    // proof — the old code cleared this (subId agreed with
+    // subUserId) and the record would have become sub-visible.
+    assert.equal(db.store.get('bids/b-manual-disputed').ownerDisputed, true);
+    assert.equal(ctx.verifiedSubUserIds.has('bids/b-manual-disputed'), false);
+    const flag = ctx.flagged.find((f) => f.kind === 'bid-owner' && f.id === 'b-manual-disputed');
+    assert.ok(flag, 'manual disputed record must be flagged');
+    assert.match(flag.detail, /no independent proof/);
+    assert.equal(ctx.changes.some((c) => c.docPath === 'bids/b-manual-disputed'), false);
+  });
+
+  test('a manual-route record WITH a proven contact clears the dispute (SKY-003 round 12, Fix 1 — control)', async () => {
+    const db = new FakeFirestore({
+      'users/u1': { role: 'sub', email: 'sub1@test.local' },
+      'users/gc1': { role: 'gc', email: 'gc@test.local' },
+      // c1: verified-email proof (u1 verified, email matches).
+      'contacts/c1': { linkedUserId: 'u1', email: 'sub1@test.local' },
+      'bids/b-manual-proven': {
+        subUserId: 'u1', subId: 'u1', subContactId: 'c1', submittedByUid: 'gc1',
+        status: 'pending_review', submissionMethod: 'manual', ownerDisputed: true,
+        totalAmount: 100, trade: 'Roofing', projectId: 'p1', bidRequestId: 'r1',
+      },
+    });
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await phase1LinkAudit(db, auth, ctx);
+    await phase2BidOwnership(db, ctx);
+    await ctx.writer.flush();
+    assert.equal(db.store.get('bids/b-manual-proven').ownerDisputed, false);
+    assert.equal(ctx.verifiedSubUserIds.has('bids/b-manual-proven'), true);
+    assert.equal(ctx.flagged.some((f) => f.kind === 'bid-owner' && f.id === 'b-manual-proven'), false);
+  });
+
+  test('an unpopulated bid with ONLY a subId naming a user is not backfilled (SKY-003 round 12, Fix 1)', async () => {
+    const db = new FakeFirestore({
+      'users/u1': { role: 'sub', email: 'sub1@test.local' },
+      'users/gc1': { role: 'gc', email: 'gc@test.local' },
+      // No subContactId, submitter is the GC (not a sub) — the only
+      // identifier is the copied subId. The old code backfilled
+      // subUserId u1 on it, laundering the recording path's own uid
+      // into a "verified" owner.
+      'bids/b-subid-only': {
+        subId: 'u1', submittedByUid: 'gc1',
+        status: 'received', totalAmount: 100, trade: 'Roofing', projectId: 'p1', bidRequestId: 'r1',
+      },
+    });
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await phase2BidOwnership(db, ctx);
+    await ctx.writer.flush();
+    assert.equal(db.store.get('bids/b-subid-only').subUserId, undefined);
+    assert.equal(ctx.verifiedSubUserIds.has('bids/b-subid-only'), false);
+    const flag = ctx.flagged.find((f) => f.kind === 'bid-owner' && f.id === 'b-subid-only');
+    assert.ok(flag, 'subId-only bid must be flagged');
+    assert.match(flag.detail, /no independent proof/);
+  });
+
+  // Fix 2: br-stale extended — the incorrectly inherited uid ALSO
+  // owns a separate legitimate trusted contact (on a different
+  // email, from a different invitation). It must still be excluded
+  // unless there is separate proof it was genuinely invited to
+  // THIS request.
+  test('br-stale uid with a separate legitimate trusted contact is still excluded (SKY-003 round 12, Fix 2)', async () => {
+    const seed = seedStore();
+    // c5: a SEPARATE legitimate trusted contact for u3 — verified
+    // email proof on a different email, from a different
+    // invitation. The old uidProven admitted u3 on this contact
+    // alone; the contact is not tied to r7's invitation.
+    seed['contacts/c5'] = { linkedUserId: 'u3', linkedVia: 'verified_email', email: 'other3@test.local' };
+    const db = new FakeFirestore(seed);
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    const r7 = db.store.get('projects/p1/bidRequests/r7');
+    assert.deepEqual(r7.trustedInvitedSubIds, []);
+    assert.deepEqual(r7.quarantinedInvitedUids, ['u3']);
+    // The sets are disjoint — no uid is simultaneously trusted and
+    // quarantined.
+    assert.equal(r7.trustedInvitedSubIds.some((u) => r7.quarantinedInvitedUids.includes(u)), false);
+  });
+
+  test('a uid whose verified Auth email matches an invited email IS admitted even when its row contact is unproven (SKY-003 round 12, Fix 2 — control)', async () => {
+    const db = new FakeFirestore({
+      'users/u2': { role: 'sub', email: 'sub2@test.local' },
+      // c2x: links u2 but is UNPROVEN (no linkedVia, contact email
+      // does not match u2's verified Auth email, no invite).
+      'contacts/c2x': { linkedUserId: 'u2', email: 'other@test.local' },
+      'projects/p1/bidRequests/r8': {
+        trade: 'Plumbing',
+        vendors: [{ linkedUserId: 'u2', contactId: 'c2x', email: 'sub2@test.local' }],
+        invitedSubIds: ['u2', 'c2x', 'sub2@test.local'],
+      },
+    });
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    const r8 = db.store.get('projects/p1/bidRequests/r8');
+    // Branch (a) quarantines u2 (row contact unproven) but branch
+    // (b) proves it — u2's verified Auth email IS an invited email
+    // on this request, so u2 was genuinely invited. The proof
+    // stands; the sets stay disjoint (quarantine never overrides a
+    // genuine request-specific proof).
+    assert.deepEqual(r8.trustedInvitedSubIds, ['u2']);
+    assert.deepEqual(r8.quarantinedInvitedUids, []);
+  });
+
+  test('a uid proven by its row contact stays trusted when its raw invited entry has no email tie (SKY-003 round 12, Fix 2 — disjoint sets)', async () => {
+    const db = new FakeFirestore({
+      'users/u1': { role: 'sub', email: 'sub1@test.local' },
+      // c1: verified-email proof (u1 verified, email matches).
+      'contacts/c1': { linkedUserId: 'u1', email: 'sub1@test.local' },
+      'projects/p1/bidRequests/r9': {
+        trade: 'Electrical',
+        vendors: [{ linkedUserId: 'u1', contactId: 'c1', email: 'sub1@test.local' }],
+        // c1 is deliberately NOT an invited entry, and the invited
+        // email belongs to someone else — so branch (b) cannot prove
+        // u1 and would quarantine it. Branch (a) proves it via the
+        // row's own contact. The uid is trusted, never quarantined.
+        invitedSubIds: ['u1', 'other@test.local'],
+      },
+    });
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    const r9 = db.store.get('projects/p1/bidRequests/r9');
+    assert.deepEqual(r9.trustedInvitedSubIds, ['u1']);
+    assert.deepEqual(r9.quarantinedInvitedUids, []);
+  });
+});
+
 describe('migration script: round 8 — F5 repair (ChatGPT seventh review)', () => {
   // The seventh review found three bypasses in the round-7 F5 fix:
   // (a) a raw UID entry in invitedSubIds was copied into vendors[]
