@@ -899,13 +899,24 @@ export async function phase4VendorsBackfill(db, ctx) {
       contactsByUid.get(linked).push({ id: d.id, data: c });
     }
   }
+  // SKY-003 round 13 (Fix 2, ChatGPT twelfth review): bids are grouped
+  // by the COMPOSITE (projectId, bidRequestId) — never by
+  // bidRequestId alone. A request document id is unique only within
+  // its project: grouping by request id alone let a bid from project
+  // A rebuild the vendors[] of a same-id request in project B, and
+  // phase 4b then trusted the laundered row as invitation evidence
+  // for B's request. A bid with no projectId cannot be attributed to
+  // a project and is skipped here — phase 3 already flags it (its
+  // noProject inventory + flag), so this phase does not double-flag.
   const bidsByRequest = new Map();
   for (const d of bids.docs) {
     const b = d.data() || {};
     const reqId = str(b.bidRequestId);
-    if (!reqId) continue;
-    if (!bidsByRequest.has(reqId)) bidsByRequest.set(reqId, []);
-    bidsByRequest.get(reqId).push({ id: d.id, data: b });
+    const projId = str(b.projectId);
+    if (!reqId || !projId) continue;
+    const key = `${projId}/${reqId}`;
+    if (!bidsByRequest.has(key)) bidsByRequest.set(key, []);
+    bidsByRequest.get(key).push({ id: d.id, data: b });
   }
   for (const r of requests.docs) {
     const data = r.data() || {};
@@ -992,8 +1003,24 @@ export async function phase4VendorsBackfill(db, ctx) {
         (typeof row.email === 'string' ? row.email.toLowerCase().trim() : '');
       vendors.set(key, { ...row, bidStatus: 'pending' });
     };
-    // (a) Bids submitted against this request.
-    for (const { id: bidId, data: b } of bidsByRequest.get(r.id) || []) {
+    // (a) Bids submitted against this request. The request's project
+    // comes from its path — the composite key (round 13, Fix 2).
+    const reqProjectId = (r.ref.path.split('/')[1] || '');
+    for (const { id: bidId, data: b } of bidsByRequest.get(`${reqProjectId}/${r.id}`) || []) {
+      // SKY-003 round 13 (Fix 2): a bid-derived row may carry a
+      // linkedUserId — the authorization-bearing field phase 4b
+      // trusts as invitation evidence — ONLY when phase 2 verified
+      // this bid's owner. A disputed/unverified historical bid
+      // association (stale subId, conflicting owners, no independent
+      // proof) must not generate an authorization-bearing row: the
+      // bid's association with THIS request is exactly what is
+      // unproven. The row still carries contactId/email (display
+      // data, no authorization); the uid comes back only through
+      // independent invitation evidence (step (b)) or documented
+      // staff reconciliation (a trusted contact link phase 1/2
+      // proved, which also verifies the bid — so a legitimate bid
+      // is never gated out here).
+      const bidVerified = ctx.verifiedSubUserIds?.has(`bids/${bidId}`) === true;
       const row = {};
       if (str(b.subContactId)) {
         try {
@@ -1004,7 +1031,11 @@ export async function phase4VendorsBackfill(db, ctx) {
             // trusted (trusted linkedVia, or the linked user's verified
             // Auth email matches the contact email). An unproven legacy
             // link contributes contactId/email only.
-            if (await isContactTrusted(ctx.auth, c.data(), b.subContactId, ctx)) {
+            // SKY-003 round 13 (Fix 2): AND only when phase 2
+            // verified THIS bid — a trusted contact link proves the
+            // contact↔uid link, not that this (possibly disputed)
+            // bid associates the contact with this request.
+            if (bidVerified && await isContactTrusted(ctx.auth, c.data(), b.subContactId, ctx)) {
               row.linkedUserId = c.data().linkedUserId;
               row._linkProven = true;
             }
@@ -1019,9 +1050,15 @@ export async function phase4VendorsBackfill(db, ctx) {
             // carries the email only, and the bid is flagged.
             const u = await db.collection('users').doc(b.subContactId).get();
             if (u.exists) {
-              if (await uidProven(ctx.auth, contactsByUid, b.subContactId, str(b.subEmail), ctx)) {
+              // SKY-003 round 13 (Fix 2): the uidProven proof here
+              // runs on the bid's own subEmail hint — self-asserted
+              // data on a possibly disputed bid. It counts only
+              // when phase 2 verified this bid.
+              if (bidVerified && await uidProven(ctx.auth, contactsByUid, b.subContactId, str(b.subEmail), ctx)) {
                 row.linkedUserId = b.subContactId;
                 row._linkProven = true;
+              } else if (!bidVerified) {
+                flag(ctx, 'vendors', r.ref.path, `bid ${bidId} names subContactId ${b.subContactId} as a uid, but the bid's owner was not verified by phase 2 — row built without linkedUserId; staff reconciliation required`);
               } else {
                 flag(ctx, 'vendors', r.ref.path, `bid ${bidId} names subContactId ${b.subContactId} as a uid, but the uid has no proven invitation or trusted link — row built without linkedUserId; staff reconciliation required`);
               }

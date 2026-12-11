@@ -827,6 +827,73 @@ describe('migration script: round 13 — Fix 1 submittedByUid corroborating-only
     assert.equal(ctx.verifiedSubUserIds.has('bids/b-submitter-control'), true);
     assert.equal(ctx.flagged.some((f) => f.kind === 'bid-owner' && f.id === 'b-submitter-control'), false);
   });
+
+  // Fix 2: two projects share the same request document id. A bid
+  // submitted against p1's request must rebuild ONLY p1's vendors[]
+  // — the old bidRequestId-only grouping rebuilt p2's request too,
+  // and phase 4b then trusted the laundered row as invitation
+  // evidence for p2's request.
+  test('a bid rebuilds only its own project request — same request id in another project gains no access (SKY-003 round 13, Fix 2)', async () => {
+    const db = new FakeFirestore({
+      'users/u1': { role: 'sub', email: 'sub1@test.local' },
+      // c1: verified-email proof (u1 verified, email matches).
+      'contacts/c1': { linkedUserId: 'u1', email: 'sub1@test.local' },
+      'bids/b-cross': {
+        subUserId: 'u1', subContactId: 'c1', submittedByUid: 'u1',
+        status: 'received', totalAmount: 100, trade: 'Electrical',
+        projectId: 'p1', bidRequestId: 'r-shared',
+      },
+      // p1's request: the bid's real request — u1 is invited here.
+      'projects/p1/bidRequests/r-shared': { trade: 'Electrical', invitedSubIds: ['u1', 'c1', 'sub1@test.local'] },
+      // p2's request: SAME document id, different project — u1 was
+      // never independently invited here.
+      'projects/p2/bidRequests/r-shared': { trade: 'Electrical', invitedSubIds: [] },
+    });
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    // p1's request rebuilds from the bid: one row, uid kept.
+    const p1vendors = db.store.get('projects/p1/bidRequests/r-shared').vendors;
+    assert.equal(p1vendors.length, 1);
+    assert.equal(p1vendors[0].linkedUserId, 'u1');
+    assert.deepEqual(db.store.get('projects/p1/bidRequests/r-shared').trustedInvitedSubIds, ['u1']);
+    // p2's request gains NOTHING: no vendors[], no trusted set, and
+    // a flag records that it could not be rebuilt.
+    assert.equal(db.store.get('projects/p2/bidRequests/r-shared').vendors, undefined);
+    assert.equal(db.store.get('projects/p2/bidRequests/r-shared').trustedInvitedSubIds, undefined);
+    assert.ok(ctx.flagged.find((f) => f.kind === 'vendors' && f.id === 'projects/p2/bidRequests/r-shared' && /cannot be rebuilt/.test(f.detail)));
+  });
+
+  // Fix 2: a disputed bid must not generate an authorization-bearing
+  // row even on its OWN request. The bid below has a TRUSTED contact
+  // link (c1 proves u1) but a stale subId poisons the bid — phase 2
+  // flags it and never verifies it. The row may carry contact/email
+  // (display data) but no linkedUserId, and phase 4b must not trust u1.
+  test('a disputed bid builds a contact-only row — no uid, no trusted set (SKY-003 round 13, Fix 2)', async () => {
+    const db = new FakeFirestore({
+      'users/u1': { role: 'sub', email: 'sub1@test.local' },
+      'users/gc1': { role: 'gc', email: 'gc@test.local' },
+      // c1: verified-email proof (u1 verified, email matches).
+      'contacts/c1': { linkedUserId: 'u1', email: 'sub1@test.local' },
+      'bids/b-disputed': {
+        subId: 'ghost', subContactId: 'c1', submittedByUid: 'u1',
+        status: 'received', totalAmount: 100, trade: 'Electrical',
+        projectId: 'p1', bidRequestId: 'r10',
+      },
+      'projects/p1/bidRequests/r10': { trade: 'Electrical', invitedSubIds: [] },
+    });
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    assert.ok(ctx.flagged.find((f) => f.kind === 'bid-owner' && f.id === 'b-disputed'), 'disputed bid flagged by phase 2');
+    assert.equal(ctx.verifiedSubUserIds.has('bids/b-disputed'), false);
+    const vendors = db.store.get('projects/p1/bidRequests/r10').vendors;
+    assert.equal(vendors.length, 1);
+    assert.equal(vendors[0].contactId, 'c1');
+    assert.equal(vendors[0].email, 'sub1@test.local');
+    assert.equal(vendors[0].linkedUserId, undefined);
+    assert.equal(db.store.get('projects/p1/bidRequests/r10').trustedInvitedSubIds, undefined);
+  });
 });
 
 describe('migration script: round 8 — F5 repair (ChatGPT seventh review)', () => {
@@ -903,12 +970,21 @@ describe('migration script: round 8 — F5 repair (ChatGPT seventh review)', () 
     assert.ok(ownerFlag, 'b-stale flagged by phase 2');
     assert.match(ownerFlag.detail, /disagrees with proven owner u1/);
     assert.equal(db.store.get('bids/b-stale').subUserId, 'u2');
-    // Phase 4 rebuilds r-stale from the trusted contact (u1) — the
-    // stale u2 appears nowhere in the rebuilt array.
+    // SKY-003 round 13 (Fix 2): phase 4 rebuilds r-stale from the
+    // bid's contact — but the bid itself is DISPUTED (its populated
+    // subUserId disagrees with the proven owner), so the row carries
+    // contactId/email only and NO linkedUserId. The trusted contact
+    // proves the contact↔uid link, not that this disputed bid
+    // associates the contact with this request — the uid comes back
+    // only through independent invitation evidence or staff
+    // reconciliation (fix the bid's subUserId, and the next run
+    // verifies it). The stale u2 appears nowhere in the rebuilt
+    // array, as before.
     const vendors = db.store.get('projects/p1/bidRequests/r-stale').vendors;
     assert.equal(vendors.length, 1);
-    assert.equal(vendors[0].linkedUserId, 'u1');
+    assert.equal(vendors[0].linkedUserId, undefined);
     assert.equal(vendors[0].contactId, 'c1');
+    assert.equal(vendors[0].email, 'sub1@test.local');
     assert.equal(vendors.some((v) => v.linkedUserId === 'u2'), false);
   });
 
