@@ -12,6 +12,12 @@
  *    of { collectionGroup, fieldPath, indexes: [...] }. Null / non-object
  *    entries anywhere in indexes[], fields[], or fieldOverrides[] are
  *    reported as validation failures, never crashes (SKY-003 round 4, P1).
+ *    Plus a REQUIRED-INDEX check (SKY-003 round-10 follow-up, F1): the
+ *    composite indexes live client queries need must be present with the
+ *    right scope and fields — deleting one fails CI here instead of the
+ *    query failing with failed-precondition in production. Presence
+ *    only: it does NOT prove the index exists/enabled in production
+ *    (the deploy creates it; the Firebase console confirms it).
  *  - firebase.json: valid JSON, and every file it references for rules and
  *    indexes (firestore.rules, storage.rules, firestore.indexes.json)
  *    exists on disk.
@@ -144,6 +150,65 @@ if (indexes !== READ_JSON_FAILED) {
           fail(`firestore.indexes.json: fieldOverrides[${i}] must have collectionGroup, fieldPath, indexes[]`);
         }
       });
+    }
+  }
+
+  // --- required query indexes (SKY-003 round-10 follow-up, F1) ---
+  // A live client query that needs a composite index must have that
+  // index present in firestore.indexes.json with the matching scope
+  // and fields. Without it the query fails with failed-precondition
+  // in production — and the tab's error handler would silently show
+  // zero rows. The Firestore emulator does NOT enforce composite
+  // indexes, so no test catches a missing entry; this presence check
+  // is the pin. It does NOT prove the index exists/enabled in
+  // production: the deploy creates it, and the Firebase console
+  // confirms it after deploy.
+  //
+  // Each entry: { collectionGroup, queryScope, fields: [{fieldPath,
+  // order? | arrayConfig?}...] in query order, where }.
+  const REQUIRED_INDEXES = [
+    {
+      // SubBidRequestsTab.tsx per-project query (round 10, Blocker 5):
+      //   collection(db, 'projects', pid, 'bidRequests'),
+      //   where('invitedSubIds', 'array-contains-any', [uid, email]),
+      //   orderBy('createdAt', 'desc')
+      // Array-contains-any needs the same CONTAINS index field as
+      // array-contains. Scope must be COLLECTION: the existing
+      // COLLECTION_GROUP entry with identical fields serves only
+      // collection-group queries and does NOT serve this one.
+      // The two-equality My Bids queries (subUserId == + ownerDisputed
+      // ==) need NO composite index — Firestore merges single-field
+      // indexes for equality-only queries — so they are not listed.
+      collectionGroup: 'bidRequests',
+      queryScope: 'COLLECTION',
+      fields: [
+        { fieldPath: 'invitedSubIds', arrayConfig: 'CONTAINS' },
+        { fieldPath: 'createdAt', order: 'DESCENDING' },
+      ],
+      where: 'SubBidRequestsTab.tsx per-project bidRequests query (invitedSubIds array-contains-any + createdAt desc)',
+    },
+  ];
+  if (Array.isArray(indexes.indexes)) {
+    const fieldMatches = (a, b) => {
+      if (!a || !b || a.fieldPath !== b.fieldPath) return false;
+      if (a.order !== undefined || b.order !== undefined) return a.order === b.order;
+      return a.arrayConfig === b.arrayConfig;
+    };
+    for (const req of REQUIRED_INDEXES) {
+      const found = indexes.indexes.some((entry) => {
+        if (!entry || typeof entry !== 'object') return false;
+        if (entry.collectionGroup !== req.collectionGroup) return false;
+        if (entry.queryScope !== req.queryScope) return false;
+        if (!Array.isArray(entry.fields) || entry.fields.length !== req.fields.length) return false;
+        return req.fields.every((f, i) => fieldMatches(entry.fields[i], f));
+      });
+      if (!found) {
+        fail(
+          `firestore.indexes.json: missing required index for ${req.where} — ` +
+          `need ${req.collectionGroup} ${req.queryScope} ` +
+          req.fields.map((f) => `${f.fieldPath}(${f.order ?? f.arrayConfig})`).join(' + '),
+        );
+      }
     }
   }
 }
