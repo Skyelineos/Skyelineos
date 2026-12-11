@@ -530,7 +530,16 @@ async function executeAward(
   // disputed after a PM queued it is rejected at approval time, and
   // the request stays pending. Staff must reconcile the owner first;
   // a later migration run clears the marker once the owner verifies.
-  if (bid.ownerDisputed === true) {
+  // SKY-003 round 11 (Fix 3 — award-eligibility decision): the gate
+  // is ownerDisputed === false, not merely !== true. An UNSTAMPED
+  // bid (marker missing/null/malformed) is also ineligible: the award
+  // path verifies ownership independently, but the marker is the
+  // record that the stored owner was verified — and the D1 award
+  // check permits contact-less UID rows under the migration-audit
+  // policy, so awarding an unstamped bid would rely on an audit that
+  // never ran on it. The migration stamps false explicitly on every
+  // verified bid; an unstamped bid is staff-only until it runs.
+  if (bid.ownerDisputed !== false) {
     return {
       ok: false,
       status: 400,
@@ -781,7 +790,9 @@ export function registerAwardBidRoute(
         // for approval — executeAward would reject it at approval time,
         // so queuing it only creates a dead request. Fail here, before
         // any pendingSubAssignments doc is created.
-        if (bid.ownerDisputed === true) {
+        // SKY-003 round 11 (Fix 3): same explicit-false gate as
+        // executeAward — an unstamped bid cannot be queued either.
+        if (bid.ownerDisputed !== false) {
           return res.status(400).json({ error: 'Bid ownership is disputed — the subcontractor owner could not be verified. Ask staff to reconcile the bid before awarding.' });
         }
 

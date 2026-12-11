@@ -564,7 +564,15 @@ service cloud.firestore {
       allow read: if isGCOnly()
         || (isProjectManager() && pmAssignedTo(resource.data.get('projectId', '')))
         || (isSub() && resource.data.get('subUserId', '') == request.auth.uid
-            && resource.data.get('ownerDisputed', false) != true);
+            // SKY-003 round 11 (Fix 3): the dispute marker must be
+            // EXPLICITLY false — a missing, null, or malformed marker
+            // fails closed. The old default (get(..., false) != true)
+            // let a historical bid with no marker stay readable even
+            // though the portal never lists it (rules are not result
+            // filters). The migration stamps false explicitly on every
+            // verified bid; an unstamped bid is staff-only until the
+            // migration verifies its owner.
+            && resource.data.get('ownerDisputed', null) == false);
       // Must be signed in; cannot self-award at creation time. (Was `if true`,
       // which allowed unauthenticated writes to the bids collection.)
       // SKY-003 (Dec 8, 2026): a direct write could also set
@@ -848,7 +856,10 @@ service cloud.firestore {
         // (GC publish/PM notes) can still edit a disputed bid while
         // it is being reconciled.
         || (isSub() && resource.data.get('subUserId', '') == request.auth.uid
-            && resource.data.get('ownerDisputed', false) != true
+            // SKY-003 round 11 (Fix 3): same explicit-false model as
+            // the read rule above — a missing, null, or malformed
+            // marker fails closed for updates too.
+            && resource.data.get('ownerDisputed', null) == false
             && request.resource.data.status != 'awarded'
             && request.resource.data.get('visibleToClient', false) != true
             && 'totalAmount' in request.resource.data

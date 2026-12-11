@@ -195,6 +195,10 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
   // bidPayload() exactly: status 'received', owned by the test sub,
   // totalAmount 1000, not client-visible.
   async function seedSubReceivedBid(id: string) {
+    // SKY-003 round 11 (Fix 3): the seed carries the EXPLICIT
+    // ownerDisputed: false marker — the sub read/update rules now
+    // fail closed on a missing marker, so every legitimate bid the
+    // sub reads back after an update attempt must carry it.
     await emulatorCreateDoc(FIRESTORE_REST, 'bids', id, {
       status: { stringValue: 'received' },
       subUserId: { stringValue: subUid },
@@ -203,6 +207,7 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
       bidRequestId: { stringValue: 'br-1' },
       trade: { stringValue: 'Electrical' },
       totalAmount: { integerValue: '1000' },
+      ownerDisputed: { booleanValue: false },
     });
   }
 
@@ -872,6 +877,9 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
       subContactId: { stringValue: subUid },
       trade: { stringValue: 'Electrical' },
       totalAmount: { integerValue: '1000' },
+      // SKY-003 round 11 (Fix 3): explicit-false marker — without it
+      // the read below is denied (missing marker fails closed).
+      ownerDisputed: { booleanValue: false },
     });
     await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'other-bid-1', {
       status: { stringValue: 'received' },
@@ -889,12 +897,77 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     });
   });
 
-  test('sub My Bids query by subUserId returns only their bids (SKY-003 round 5, Finding 7)', async () => {
+  test('sub cannot directly read a bid with a missing, null, or malformed ownerDisputed marker (SKY-003 round 11, Fix 3)', async () => {
+    // The old read rule used get('ownerDisputed', false) != true, so
+    // a historical bid with NO marker was readable by direct get even
+    // though the portal never lists it (missing → allowed by rule,
+    // excluded by query; null and non-boolean values likewise not
+    // explicitly denied). The rule now requires the marker to be
+    // EXPLICITLY false — missing, null, and malformed values all fail
+    // closed. The same model gates the sub update branch, so an
+    // update on the unstamped bid is denied too. A GC can still read
+    // (and reconcile) these bids — the marker gates only the sub
+    // branches.
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'own-unstamped-1', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+      // No ownerDisputed field at all.
+    });
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'own-null-marker-1', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+      ownerDisputed: { nullValue: null },
+    });
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'own-malformed-marker-1', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '1000' },
+      ownerDisputed: { stringValue: 'false' },
+    });
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(getDoc(doc(db, 'bids', 'own-unstamped-1'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+    await expect(getDoc(doc(db, 'bids', 'own-null-marker-1'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+    await expect(getDoc(doc(db, 'bids', 'own-malformed-marker-1'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+    // The update branch fails closed the same way.
+    await expect(
+      updateDoc(doc(db, 'bids', 'own-unstamped-1'), { notes: 'x' }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    // The GC can still read and reconcile the unstamped bid.
+    await signIn(GC_EMAIL);
+    const snap = await getDoc(doc(db, 'bids', 'own-unstamped-1'));
+    expect(snap.exists()).toBe(true);
+  });
+
+  test('sub My Bids query by subUserId returns only their bids (SKY-003 round 5, Finding 7; round 11, Fix 3)', async () => {
     // The portal's exact query shape (SubcontractorPortal.tsx):
-    // collection('bids') where('subUserId','==', effectiveUid). The old
-    // query used the legacy `subId` field, but the read rule authorizes
-    // by subUserId — so the listener was denied and My Bids came back
-    // empty, silently. This test executes the real query as the sub.
+    // collection('bids') where('subUserId','==', effectiveUid) AND
+    // where('ownerDisputed','==', false). The old query used the
+    // legacy `subId` field, but the read rule authorizes by subUserId
+    // — so the listener was denied and My Bids came back empty,
+    // silently. This test executes the real query as the sub.
+    // CORRECTION (round 11, Fix 3): the round-5 version of this test
+    // ran the query WITHOUT the ownerDisputed filter and expected
+    // success — while the round-10 C2 test correctly expects that
+    // same unfiltered query to be denied (rules are not result
+    // filters; a query that could return a disputed bid is denied as
+    // a whole). The two tests contradicted each other. This test now
+    // runs the portal's real filtered query, and the legitimate seed
+    // carries the explicit false marker the rule requires.
     // (Other tests in this file also created bids owned by this sub, so
     // the assertion is contains/not-contains, not an exact set.)
     await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'own-bid-q', {
@@ -903,6 +976,7 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
       subContactId: { stringValue: subUid },
       trade: { stringValue: 'Electrical' },
       totalAmount: { integerValue: '1000' },
+      ownerDisputed: { booleanValue: false },
     });
     await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'other-bid-q', {
       status: { stringValue: 'received' },
@@ -910,6 +984,16 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
       subContactId: { stringValue: sub2Uid },
       trade: { stringValue: 'Electrical' },
       totalAmount: { integerValue: '2000' },
+    });
+    // A disputed bid owned by this sub must NOT appear in My Bids,
+    // even though the subUserId filter matches it.
+    await emulatorCreateDoc(FIRESTORE_REST, 'bids', 'own-disputed-q', {
+      status: { stringValue: 'received' },
+      subUserId: { stringValue: subUid },
+      subContactId: { stringValue: subUid },
+      trade: { stringValue: 'Electrical' },
+      totalAmount: { integerValue: '4000' },
+      ownerDisputed: { booleanValue: true },
     });
     // A bid with NO subUserId (historical, pre-P0-3) is invisible to the
     // sub through this query — the SKY-006 backfill stamps it.
@@ -923,11 +1007,12 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();
     const snap = await getDocs(
-      query(collection(db, 'bids'), where('subUserId', '==', subUid)),
+      query(collection(db, 'bids'), where('subUserId', '==', subUid), where('ownerDisputed', '==', false)),
     );
     const ids = snap.docs.map(d => d.id);
     expect(ids).toContain('own-bid-q');
     expect(ids).not.toContain('other-bid-q');
+    expect(ids).not.toContain('own-disputed-q');
     expect(ids).not.toContain('legacy-bid-q');
   });
 
@@ -1030,6 +1115,10 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
       bidRequestId: { stringValue: 'br-1' },
       trade: { stringValue: 'Electrical' },
       totalAmount: { integerValue: '1000' },
+      // SKY-003 round 11 (Fix 3): the sub reads the bid back after
+      // the denied update, so the seed needs the explicit-false
+      // marker or that read is denied too.
+      ownerDisputed: { booleanValue: false },
     });
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();
@@ -1110,6 +1199,9 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
       bidRequestId: { stringValue: 'br-1' },
       trade: { stringValue: 'Electrical' },
       totalAmount: { integerValue: '1000' },
+      // SKY-003 round 11 (Fix 3): same as awarded-sub-bid-1 — the
+      // sub's final read-back needs the explicit-false marker.
+      ownerDisputed: { booleanValue: false },
     });
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();

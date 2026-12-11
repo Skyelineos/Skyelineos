@@ -295,6 +295,7 @@ const defaultSeedDocs: Record<string, any> = {
     trade: 'Electrical',
     projectName: 'Test Project',
     subName: 'Sub One',
+    ownerDisputed: false,
   },
   // GC-recorded paper bid (manual modal shape: no subId), vendor is
   // NON-compliant while the GC recorder IS compliant.
@@ -309,6 +310,7 @@ const defaultSeedDocs: Record<string, any> = {
     trade: 'Plumbing',
     projectName: 'Test Project',
     subName: 'Sub Two',
+    ownerDisputed: false,
   },
   // GC-recorded paper bid, vendor IS compliant.
   'bids/bid-paper-good': {
@@ -322,6 +324,7 @@ const defaultSeedDocs: Record<string, any> = {
     trade: 'Electrical',
     projectName: 'Test Project',
     subName: 'Sub One',
+    ownerDisputed: false,
   },
   // Non-compliant vendor's bid with a compliance stamp already on it.
   'bids/bid-fabricated': {
@@ -337,6 +340,7 @@ const defaultSeedDocs: Record<string, any> = {
     trade: 'Electrical',
     projectName: 'Test Project',
     subName: 'Sub Two',
+    ownerDisputed: false,
   },
   'bids/bid-awarded': {
     bidRequestId: 'br-1',
@@ -350,6 +354,7 @@ const defaultSeedDocs: Record<string, any> = {
     trade: 'Electrical',
     projectName: 'Test Project',
     subName: 'Sub One',
+    ownerDisputed: false,
   },
   // Crafted under the old direct-write hole: the bid's owner is a client.
   // (SKY-003 round 5: the ownership is CONSISTENT — subId agrees with
@@ -368,6 +373,7 @@ const defaultSeedDocs: Record<string, any> = {
     trade: 'Electrical',
     projectName: 'Test Project',
     subName: 'Not A Sub',
+    ownerDisputed: false,
   },
   // No subUserId on the bid at all — resolution must fall through to the
   // contact link (sub-uid-2, non-compliant).
@@ -382,6 +388,7 @@ const defaultSeedDocs: Record<string, any> = {
     trade: 'Plumbing',
     projectName: 'Test Project',
     subName: 'Sub Two',
+    ownerDisputed: false,
   },
   // (SKY-003 round 5, Finding 8) Compliant A in subUserId, non-compliant
   // B in subId AND the contact link. The old resolver fell back to
@@ -400,6 +407,7 @@ const defaultSeedDocs: Record<string, any> = {
     trade: 'Electrical',
     projectName: 'Test Project',
     subName: 'Sub One',
+    ownerDisputed: false,
   },
   // (SKY-003 round 5, Finding 8) subUserId names a user doc that does
   // not exist; the other fields name the compliant sub-uid-1. The old
@@ -417,6 +425,7 @@ const defaultSeedDocs: Record<string, any> = {
     trade: 'Electrical',
     projectName: 'Test Project',
     subName: 'Sub One',
+    ownerDisputed: false,
   },
   'projects/proj-1/bidRequests/br-1': {
     status: 'pending',
@@ -446,6 +455,7 @@ const defaultSeedDocs: Record<string, any> = {
     trade: 'Electrical',
     projectName: 'Test Project',
     subName: 'Sub One',
+    ownerDisputed: false,
   },
   // Legacy bid (no subUserId): stale subId (no user doc) + a compliant
   // contact link. The old resolver silently dropped the stale subId and
@@ -462,6 +472,7 @@ const defaultSeedDocs: Record<string, any> = {
     trade: 'Electrical',
     projectName: 'Test Project',
     subName: 'Sub One',
+    ownerDisputed: false,
   },
   // Bid whose contact read throws (the test passes throwPaths).
   'bids/bid-contact-read-fails': {
@@ -476,6 +487,7 @@ const defaultSeedDocs: Record<string, any> = {
     trade: 'Electrical',
     projectName: 'Test Project',
     subName: 'Sub One',
+    ownerDisputed: false,
   },
   // Bid for the invitation contactId-without-proof test: the vendor row
   // names ONLY contact-untrusted (no linkedUserId/email). The old
@@ -493,6 +505,7 @@ const defaultSeedDocs: Record<string, any> = {
     trade: 'Electrical',
     projectName: 'Test Project',
     subName: 'Sub One',
+    ownerDisputed: false,
   },
   // Bid for the invitation email-arm tests: no contact id at all, so
   // only the email arm can prove the invitation.
@@ -508,6 +521,7 @@ const defaultSeedDocs: Record<string, any> = {
     trade: 'Electrical',
     projectName: 'Test Project',
     subName: 'Sub One',
+    ownerDisputed: false,
   },
   // Bid with NO bidRequestId anywhere (legacy bid predating requests).
   'bids/bid-no-request': {
@@ -521,6 +535,7 @@ const defaultSeedDocs: Record<string, any> = {
     trade: 'Electrical',
     projectName: 'Test Project',
     subName: 'Sub One',
+    ownerDisputed: false,
   },
   // SKY-003 round 8 (Issue 2): bids on other projects for the PM
   // scoping tests. Same compliant vendor as bid-1; the PM is not
@@ -537,6 +552,7 @@ const defaultSeedDocs: Record<string, any> = {
     trade: 'Electrical',
     projectName: 'Other Project',
     subName: 'Sub One',
+    ownerDisputed: false,
   },
   'bids/bid-proj-3': {
     bidRequestId: 'br-3',
@@ -550,6 +566,7 @@ const defaultSeedDocs: Record<string, any> = {
     trade: 'Electrical',
     projectName: 'Missing Project',
     subName: 'Sub One',
+    ownerDisputed: false,
   },
   // SKY-003 round 8 (Issue 7.3): vendor-row provenance for the award
   // invitation check. Both contacts link to the compliant sub-uid-1
@@ -584,6 +601,7 @@ const defaultSeedDocs: Record<string, any> = {
     trade: 'Electrical',
     projectName: 'Test Project',
     subName: 'Sub One',
+    ownerDisputed: false,
   },
   'bids/bid-award-email-proven': {
     bidRequestId: 'br-email-proven',
@@ -597,6 +615,7 @@ const defaultSeedDocs: Record<string, any> = {
     trade: 'Electrical',
     projectName: 'Test Project',
     subName: 'Sub One',
+    ownerDisputed: false,
   },
   // SKY-003 round 10 (D2): a bid whose owner is disputed — the
   // migration stamped ownerDisputed: true when the populated
@@ -616,6 +635,23 @@ const defaultSeedDocs: Record<string, any> = {
     projectName: 'Test Project',
     subName: 'Sub One',
     ownerDisputed: true,
+  },
+  // SKY-003 round 11 (Fix 3): a bid with NO ownerDisputed marker at
+  // all — a historical bid the migration never verified. The award
+  // gate is ownerDisputed === false, so this bid is ineligible even
+  // though its owner is compliant and the invitation is fine.
+  'bids/bid-unstamped': {
+    bidRequestId: 'br-1',
+    projectId: 'proj-1',
+    subUserId: 'sub-uid-1',
+    subId: 'sub-uid-1',
+    subContactId: 'contact-1',
+    submittedByUid: 'sub-uid-1',
+    status: 'received',
+    totalAmount: 5000,
+    trade: 'Electrical',
+    projectName: 'Test Project',
+    subName: 'Sub One',
   },
 };
 
@@ -765,6 +801,49 @@ getVerifyMock().mockImplementation(async (_token: string) => ({ uid, email, auth
     expect(db.store.get('bids/bid-disputed').status).toBe('received');
     const queuedForBid = [...db.store.entries()].filter(
       ([key, doc]: [string, any]) => key.startsWith('pendingSubAssignments/') && doc?.bidId === 'bid-disputed',
+    );
+    expect(queuedForBid).toHaveLength(0);
+  });
+
+  test('GC cannot award a bid with NO ownerDisputed marker — award requires explicit false (SKY-003 round 11, Fix 3)', async () => {
+    // Award-eligibility decision (round 11, Fix 3): the gate is
+    // ownerDisputed === false, not merely !== true. An unstamped bid
+    // means the migration never verified its owner — and the D1 award
+    // check permits contact-less UID rows under the migration-audit
+    // policy — so awarding it would rely on an audit that never ran
+    // on it. The named sub is compliant and the invitation is fine on
+    // purpose: the ONLY thing blocking the award is the missing
+    // marker. Staff must run the migration (which stamps false on
+    // verified bids) before awarding.
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(awardBody('bid-unstamped'), 'Bearer <redacted>');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.error).toMatch(/disputed/i);
+    expect(out.payload.missingItems).toEqual(
+      expect.arrayContaining(['Bid ownership (disputed — reconcile before awarding)']),
+    );
+    expect(db.store.get('bids/bid-unstamped').status).toBe('received');
+  });
+
+  test('PM cannot queue an award for a bid with NO ownerDisputed marker (SKY-003 round 11, Fix 3)', async () => {
+    // Same explicit-false gate on the queue path: an unstamped bid
+    // cannot be queued, or it would only die at approval time.
+getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
+      uid: 'pm-uid-1',
+      email: 'pm@test.local',
+    }));
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes(awardBody('bid-unstamped'), 'Bearer <redacted>');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.error).toMatch(/disputed/i);
+    expect(db.store.get('bids/bid-unstamped').status).toBe('received');
+    const queuedForBid = [...db.store.entries()].filter(
+      ([key, doc]: [string, any]) => key.startsWith('pendingSubAssignments/') && doc?.bidId === 'bid-unstamped',
     );
     expect(queuedForBid).toHaveLength(0);
   });
