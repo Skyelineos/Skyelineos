@@ -42,6 +42,7 @@ import {
   phase4bTrustedInvites,
   phase5Verification,
   writeAuditRecords,
+  assertWritesSuspended,
   ChunkedWriter,
 } from './migrate-bid-ownership.mjs';
 
@@ -1401,5 +1402,40 @@ describe('migration script: phase 4 does not bake unproven links into vendors[] 
     assert.equal(r9vendors.length, 1);
     assert.equal(r9vendors[0].contactId, 'c6');
     assert.equal(r9vendors[0].linkedUserId, 'u1');
+  });
+});
+
+describe('migration script: round 13 — Fix 4 write-suspension guard (--apply)', () => {
+  test('assertWritesSuspended resolves when the flag is on', async () => {
+    const db = new FakeFirestore({ 'system/maintenance': { bidsWriteSuspended: true } });
+    await assertWritesSuspended(db);
+  });
+
+  test('assertWritesSuspended refuses when the doc is missing (fail closed)', async () => {
+    const db = new FakeFirestore({});
+    await assert.rejects(() => assertWritesSuspended(db), /NOT suspended/);
+  });
+
+  test('assertWritesSuspended refuses when the flag is false', async () => {
+    const db = new FakeFirestore({ 'system/maintenance': { bidsWriteSuspended: false } });
+    await assert.rejects(() => assertWritesSuspended(db), /NOT suspended/);
+  });
+
+  test('assertWritesSuspended refuses when the flag is a non-boolean (fail closed)', async () => {
+    const db = new FakeFirestore({ 'system/maintenance': { bidsWriteSuspended: 'yes' } });
+    await assert.rejects(() => assertWritesSuspended(db), /NOT suspended/);
+  });
+
+  test('assertWritesSuspended refuses when the flag cannot be read (fail closed)', async () => {
+    const throwingDb = {
+      collection: () => ({
+        doc: () => ({
+          get: async () => {
+            throw new Error('Firestore unavailable');
+          },
+        }),
+      }),
+    };
+    await assert.rejects(() => assertWritesSuspended(throwingDb), /could not read/);
   });
 });

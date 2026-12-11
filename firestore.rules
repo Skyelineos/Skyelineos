@@ -105,6 +105,24 @@ service cloud.firestore {
       return isSignedIn() && getUserRole() == 'sub';
     }
 
+    // SKY-003 round 13 (Fix 4): production write suspension.
+    //
+    // True when the system/maintenance doc says bid writes are
+    // suspended (bidsWriteSuspended == true). A MISSING doc means
+    // NOT suspended — normal operation must never depend on the doc
+    // existing. Every client-SDK write to `bids` and to
+    // `projects/{projectId}/bidRequests` is gated on !maintenanceOn()
+    // below; the Cloud Functions routes enforce the same flag
+    // server-side (the Admin SDK bypasses rules, so rules alone
+    // cannot stop API writers — see functions/src/lib/maintenance.ts).
+    // Only admins may write system/maintenance (see its match
+    // block); the flag is flipped in the Firebase console or with
+    // scripts/set-maintenance-flag.mjs during the migration window.
+    function maintenanceOn() {
+      return exists(/databases/$(database)/documents/system/maintenance)
+        && get(/databases/$(database)/documents/system/maintenance).data.get('bidsWriteSuspended', false) == true;
+    }
+
     // SKY-003 round 5 (Findings 1 + 2): verified-email contact linkage.
     //
     // Anyone can register a Firebase account with someone else's
@@ -747,7 +765,10 @@ service cloud.firestore {
             || (exists(/databases/$(database)/documents/contacts/$(request.resource.data.subContactId))
                 && get(/databases/$(database)/documents/contacts/$(request.resource.data.subContactId)).data.get('linkedUserId', '') == request.resource.data.subUserId
                 && get(/databases/$(database)/documents/contacts/$(request.resource.data.subContactId)).data.get('linkedVia', '') in ['verified_email', 'invite', 'staff', 'staff_approved']))
-        && (isGCOnly() || (isProjectManager() && pmAssignedTo(request.resource.data.projectId)));
+        && (isGCOnly() || (isProjectManager() && pmAssignedTo(request.resource.data.projectId)))
+        // SKY-003 round 13 (Fix 4): no direct bid creates while bid
+        // writes are suspended for the production migration.
+        && !maintenanceOn();
       // SKY-003 round 3 — NO DIRECT TRANSITION INTO 'AWARDED'. A direct
       // browser write may NEVER flip a bid to status 'awarded', even with
       // a compliance stamp attached: a GC could fabricate status +
@@ -765,7 +786,12 @@ service cloud.firestore {
       // etc.) as long as they don't flip status to 'awarded' — same as
       // before; their awards go through /api/bids/award →
       // pendingSubAssignments.
-      allow update: if (isGCOnly()
+      // SKY-003 round 13 (Fix 4): the whole update disjunction is
+      // gated on !maintenanceOn() — no direct bid update of any kind
+      // while bid writes are suspended for the production migration.
+      // The extra paren pair wraps the GC/PM/sub disjuncts below.
+      allow update: if !maintenanceOn()
+        && ((isGCOnly()
             && (request.resource.data.status != 'awarded'
                 || (resource.data.status == 'awarded'
                     && request.resource.data.complianceVerifiedAt != null))
@@ -866,13 +892,15 @@ service cloud.firestore {
             && request.resource.data.totalAmount is number
             && request.resource.data.totalAmount > 0
             && request.resource.data.totalAmount < 100000000
-            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'visibleToClient', 'subUserId', 'subContactId', 'subId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId', 'ownerDisputed'])); // sub can revise content only — status and visibility are staff-controlled, the amount must stay a positive finite number under $100M, and the dispute marker is staff-only (round 10, C2)
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'visibleToClient', 'subUserId', 'subContactId', 'subId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId', 'ownerDisputed']))); // sub can revise content only — status and visibility are staff-controlled, the amount must stay a positive finite number under $100M, and the dispute marker is staff-only (round 10, C2)
       // SKY-003 round 8 (ChatGPT seventh review, Issue 2): the delete
       // rule was `allow delete: if isGC();` and isGC() includes
       // project managers — a PM could delete an AWARDED bid. Deletion
       // is now GC/admin only (isGCOnly()). A PM who needs a bid
       // removed asks the GC/admin; the award flow itself never deletes.
-      allow delete: if isGCOnly();
+      // SKY-003 round 13 (Fix 4): no direct bid deletes while bid
+      // writes are suspended for the production migration.
+      allow delete: if isGCOnly() && !maintenanceOn();
     }
 
     // Pending sub assignments — a Project Manager's bid-award request awaiting
@@ -1458,11 +1486,16 @@ service cloud.firestore {
       // touch it, or a staff client could self-authorize a uid onto a
       // request. The create/update rule is split so each half can
       // carry its own lock.
+      // SKY-003 round 13 (Fix 4): no bid-request creates, updates, or
+      // deletes while bid writes are suspended for the production
+      // migration (same flag as the bids rules above).
       allow create: if (isGCOnly() || (isProjectManager() && pmAssignedTo(projectId)))
-        && !('trustedInvitedSubIds' in request.resource.data);
+        && !('trustedInvitedSubIds' in request.resource.data)
+        && !maintenanceOn();
       allow update: if (isGCOnly() || (isProjectManager() && pmAssignedTo(projectId)))
-        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['trustedInvitedSubIds']);
-      allow delete: if isAdmin() || isGCOnly();
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['trustedInvitedSubIds'])
+        && !maintenanceOn();
+      allow delete: if (isAdmin() || isGCOnly()) && !maintenanceOn();
     }
 
     // Bid Packages — wrap multiple bidRequests (one per trade) under one
@@ -1817,6 +1850,21 @@ service cloud.firestore {
     // QA run is in flight; deploy-on-push.yml reads it (publicly, via Firestore
     // REST) and aborts deploys while locked. Not sensitive (just a boolean +
     // reason), so world-readable; only the Cloud Function (Admin SDK) writes it.
+    // SKY-003 round 13 (Fix 4): production write suspension flag.
+    // system/maintenance carries bidsWriteSuspended (boolean). While
+    // true, no client-SDK write to `bids` or to
+    // `projects/{projectId}/bidRequests` is allowed (see
+    // maintenanceOn() above) and the Functions routes 503 (see
+    // functions/src/lib/maintenance.ts). Reads stay open. Only an
+    // admin may flip the flag — in the Firebase console or with
+    // scripts/set-maintenance-flag.mjs. The migration script itself
+    // uses the Admin SDK (bypasses rules) and is the protected
+    // writer; its --apply path refuses to run unless the flag is on.
+    match /system/maintenance {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+
     match /system/deployLock {
       allow read: if true;
       allow write: if false; // Cloud Function only

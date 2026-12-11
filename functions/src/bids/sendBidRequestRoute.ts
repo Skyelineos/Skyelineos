@@ -23,6 +23,7 @@ import twilio from 'twilio';
 import crypto from 'crypto';
 import { toE164, isSmsOptedOut } from '../notifications/sms';
 import { loadFlowFor, renderTemplate } from '../notifications/fireTrigger';
+import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
 
 // SKY-003 round 11 (Fix 2): the trusted linkedVia values — the same set
 // submitBidRoute / awardBidRoute / the migration use. A contact's
@@ -508,6 +509,14 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
         return res.status(401).json({ error: 'Session expired — please sign in again' });
       }
       const uid = decoded.uid;
+
+      // SKY-003 round 13 (Fix 4): production write suspension — see
+      // submitBidRoute.ts. 503 before any write while the flag is on.
+      // (This route has no role gate of its own; the check sits
+      // directly after auth so no write path can bypass it.)
+      if (await isBidsWriteSuspended(db)) {
+        return res.status(503).json({ error: BIDS_SUSPENDED_MESSAGE });
+      }
 
       const data = req.body as RequestPayload;
       const type: BidRequestType = data.type === 'general' ? 'general' : 'item';

@@ -30,6 +30,7 @@ import { isPmAssignedToProject } from './pmAssignment';
 import { vendorRowIdentifiesSub } from './vendorIdentity';
 import type { VendorIdentity } from './vendorIdentity';
 import { reResolveVendorRow } from './vendorTx';
+import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
 
 interface SubmitBidPayload {
   bidRequestId: string;
@@ -198,6 +199,16 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
       const subCaller = SUB_ROLES.has(callerRole);
       if (!staffCaller && !subCaller) {
         return res.status(403).json({ error: 'Only subcontractors can submit bids' });
+      }
+
+      // SKY-003 round 13 (Fix 4): production write suspension.
+      // While system/maintenance says bid writes are suspended (the
+      // production migration window), reject with 503 before any
+      // write. The Admin SDK bypasses Firestore rules, so the rules
+      // layer cannot stop API writers — each route enforces the flag
+      // itself. See functions/src/lib/maintenance.ts.
+      if (await isBidsWriteSuspended(db)) {
+        return res.status(503).json({ error: BIDS_SUSPENDED_MESSAGE });
       }
 
       const body = (req.body || {}) as SubmitBidPayload;

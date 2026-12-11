@@ -225,6 +225,25 @@ describe('GET /api/bid-requests/by-token/:token', () => {
     expect(res._get().statusCode).toBe(400);
   });
 
+  test('while bid writes are suspended the invitation still serves but the viewed flip is skipped (SKY-003 round 13, Fix 4)', async () => {
+    // The viewed flip is a WRITE to the bid request's vendors[] — during
+    // the migration window it could be lost when the migration rebuilds
+    // vendors[]. The GET itself is a read, so it still serves the
+    // invitation (200, tokenExpired false); only the flip is skipped.
+    // A skipped flip is harmless — the next unsuspended view flips it.
+    const { db, handler } = setup({
+      ...defaultSeedDocs,
+      'system/maintenance': { bidsWriteSuspended: true },
+    });
+    const { req, res } = makeReqRes({ token: 'token-future-1234567890' });
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.tokenExpired).toBe(false);
+    const br = db.store.get('projects/proj-1/bidRequests/br-1');
+    expect(br.vendors[0].bidStatus).toBe('pending');
+  });
+
   test('the 404 and 410 warnings never log the full bearer token (SKY-003 round 11, small item)', async () => {
     // The token IS the auth for this view — printing it would write a
     // bearer capability into Cloud Function logs. Both warns must log

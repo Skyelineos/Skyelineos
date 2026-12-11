@@ -28,6 +28,7 @@ import twilio from 'twilio';
 import { randomBytes } from 'crypto';
 import { toE164, isSmsOptedOut } from '../notifications/sms';
 import { loadFlowFor, renderTemplate } from '../notifications/fireTrigger';
+import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
 
 interface DispatchPayload {
   projectId: string;
@@ -320,6 +321,12 @@ export function registerBidPackageDispatchRoute(
       const role = userSnap.exists ? (userSnap.data() as any).role : null;
       if (!role || !STAFF_ROLES.has(String(role))) {
         return res.status(403).json({ error: 'Only staff can dispatch bid packages' });
+      }
+
+      // SKY-003 round 13 (Fix 4): production write suspension — see
+      // submitBidRoute.ts. 503 before any write while the flag is on.
+      if (await isBidsWriteSuspended(db)) {
+        return res.status(503).json({ error: BIDS_SUSPENDED_MESSAGE });
       }
 
       const data = (req.body || {}) as DispatchPayload;

@@ -25,6 +25,7 @@ import { generatePo } from './generatePoRoute';
 import { isPmAssignedToProject } from './pmAssignment';
 import { vendorRowIdentifiesSub } from './vendorIdentity';
 import type { VendorIdentity } from './vendorIdentity';
+import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
 
 interface AwardPayload {
   bidId: string;
@@ -581,6 +582,16 @@ async function executeAward(
   data: AwardPayload,
   reviewerUid: string,
 ): Promise<AwardResult> {
+  // SKY-003 round 13 (Fix 4): production write suspension. This
+  // check sits inside executeAward (not only in the /api/bids/award
+  // handler) because the approve handler calls executeAward directly
+  // — a queued approval must not execute an award while writes are
+  // suspended. The direct-award handler also checks before queuing,
+  // so a PM gets a clean 503 instead of a dead queued request.
+  if (await isBidsWriteSuspended(db)) {
+    return { ok: false, status: 503, error: BIDS_SUSPENDED_MESSAGE };
+  }
+
   const bidRef = db.collection('bids').doc(data.bidId);
   const bidSnap = await bidRef.get();
   if (!bidSnap.exists) return { ok: false, status: 404, error: 'Bid not found' };
@@ -953,6 +964,16 @@ export function registerAwardBidRoute(
       const reviewerRole = reviewerData?.role;
       if (!reviewerRole || !STAFF_ROLES.has(String(reviewerRole))) {
         return res.status(403).json({ error: 'Only Skyeline staff can award bids' });
+      }
+
+      // SKY-003 round 13 (Fix 4): production write suspension — see
+      // submitBidRoute.ts. 503 before the direct award AND before a
+      // PM queues an approval request (a queued request could not be
+      // approved while suspended, so queuing it only creates a dead
+      // request). The approve path is covered separately inside
+      // executeAward(), which the approve handler calls directly.
+      if (await isBidsWriteSuspended(db)) {
+        return res.status(503).json({ error: BIDS_SUSPENDED_MESSAGE });
       }
 
       const data = (req.body || {}) as AwardPayload;

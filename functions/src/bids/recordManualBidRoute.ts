@@ -47,6 +47,7 @@ import * as admin from 'firebase-admin';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { isPmAssignedToProject } from './pmAssignment';
 import { reResolveVendorRow } from './vendorTx';
+import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
 
 const STAFF_ROLES = new Set(['admin', 'gc', 'projectManager']);
 // Same trusted set as submitBidRoute / awardBidRoute / the migration.
@@ -175,6 +176,12 @@ export function registerRecordManualBidRoute(app: Express, db: admin.firestore.F
       const callerRole = await getCallerRole(db, callerUid);
       if (!STAFF_ROLES.has(callerRole)) {
         return res.status(403).json({ error: 'Only staff can record a manual bid' });
+      }
+
+      // SKY-003 round 13 (Fix 4): production write suspension — see
+      // submitBidRoute.ts. 503 before any write while the flag is on.
+      if (await isBidsWriteSuspended(db)) {
+        return res.status(503).json({ error: BIDS_SUSPENDED_MESSAGE });
       }
 
       const body = (req.body || {}) as RecordManualBidBody;

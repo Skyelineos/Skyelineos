@@ -1353,6 +1353,40 @@ export async function writeAuditRecords(db, ctx, countsBefore, countsAfter) {
   }
 }
 
+// ── Write-suspension guard (round 13, Fix 4) ─────────────────────────────
+// --apply refuses to run unless bid writes are suspended
+// (system/maintenance bidsWriteSuspended == true). The migration
+// rewrites ownership/invitation fields in batched chunks, not in a
+// single database-wide transaction, so a bid/bid-request write
+// landing mid-run can be overwritten by a later chunk or overwrite a
+// migrated record. The suspension flag blocks every other writer
+// (rules deny client-SDK writes; Functions routes 503 — see
+// functions/src/lib/maintenance.ts), and THIS guard is the other
+// half: it stops an operator from applying a migration against a
+// live-writing project by mistake. Fail CLOSED: a missing doc, a
+// false/missing field, or a read error all refuse. Dry runs need no
+// guard (they write nothing).
+export async function assertWritesSuspended(db) {
+  let snap;
+  try {
+    snap = await db.collection('system').doc('maintenance').get();
+  } catch (e) {
+    throw new Error(
+      'Refusing --apply: could not read system/maintenance to confirm bid writes are suspended (' +
+        (e?.message || e) +
+        '). Suspend writes first, then re-run.',
+    );
+  }
+  const suspended = snap.exists && snap.data()?.bidsWriteSuspended === true;
+  if (!suspended) {
+    throw new Error(
+      'Refusing --apply: bid writes are NOT suspended (system/maintenance bidsWriteSuspended is not true). ' +
+        'Suspend writes first — `node scripts/set-maintenance-flag.mjs --on --project <id>` — then re-run --apply. ' +
+        'Dry runs need no suspension.',
+    );
+  }
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────
 
 export async function main(argv) {
@@ -1370,6 +1404,14 @@ export async function main(argv) {
   initializeApp({ credential: applicationDefault(), projectId: args.project });
   const db = getFirestore();
   const auth = getAuth();
+  // SKY-003 round 13 (Fix 4): --apply refuses unless bid writes are
+  // suspended — see assertWritesSuspended above. The guard runs
+  // before ANY phase reads, so a refused run writes nothing and
+  // changes nothing.
+  if (args.apply) {
+    await assertWritesSuspended(db);
+    console.log('Write suspension confirmed (system/maintenance bidsWriteSuspended == true).');
+  }
   const ctx = makeCtx({ db, auth, apply: args.apply, runId });
   ctx.project = args.project;
   ctx.startedAt = new Date().toISOString();

@@ -16,6 +16,7 @@
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
 import { parseExpiryMs } from '../lib/expiry';
+import { isBidsWriteSuspended } from '../lib/maintenance';
 
 interface PublicBidPlan {
   name: string;
@@ -187,7 +188,16 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
       // element — Firestore rejects the whole update if you try. Since we're
       // already inside a Cloud Function (Google's clock), Timestamp.now() is
       // the correct workaround and has the same semantic for our audit needs.
-      if (vendor.bidStatus === 'pending' && !tokenExpired) {
+      //
+      // SKY-003 round 13 (Fix 4): production write suspension. The
+      // viewed flip is a WRITE to the bid request's vendors[] — during
+      // the migration window it could be lost when the migration
+      // rebuilds vendors[], so it is skipped while the flag is on.
+      // The GET itself still serves the invitation (a read); only the
+      // flip is suspended. A skipped flip is harmless — the vendor
+      // still sees 'pending' and the next unsuspended view flips it.
+      const suspended = await isBidsWriteSuspended(db);
+      if (vendor.bidStatus === 'pending' && !tokenExpired && !suspended) {
         const vendorsArr = [...(br.vendors as any[])];
         vendorsArr[vendorIndex] = {
           ...vendor,
