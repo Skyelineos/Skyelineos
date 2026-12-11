@@ -561,9 +561,15 @@ describe('migration script: round 11 — Fix 2 trusted invitation set', () => {
       ],
     );
     // r7's plan names the quarantine — the unproven uid is visible in
-    // the dry-run output before anything is written.
+    // the dry-run output before anything is written. It must ALSO show
+    // an EMPTY trusted set: branch (b) quarantines u3 independently
+    // (its raw uid is on invitedSubIds too), so the quarantine match
+    // alone would still pass if branch (a) wrongly trusted the row —
+    // a mutation check caught that the trusted-set assertion was the
+    // only thing pinning branch (a) for r7 (SKY-003 round 11).
     const r7 = planned.find((p) => p.docPath.endsWith('/r7'));
     assert.match(r7.change, /quarantined \[u3\]/);
+    assert.match(r7.change, /trustedInvitedSubIds \[\]/);
   });
 });
 
