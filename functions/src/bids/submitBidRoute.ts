@@ -116,6 +116,10 @@ function pickVendorIndex(
 // themselves to 'sub' or staff.
 const STAFF_ROLES = new Set(['admin', 'gc', 'projectManager']);
 const SUB_ROLES = new Set(['sub', 'subcontractor']);
+// SKY-003 round 11 (Fix 1): the trusted linkedVia values — the same set
+// awardBidRoute.ts and the migration use. A contact's linkedUserId stamp
+// is proof of vendor identity ONLY with one of these provenances.
+const TRUSTED_LINKED_VIA = new Set(['verified_email', 'invite', 'staff', 'staff_approved']);
 
 async function getCallerRole(db: admin.firestore.Firestore, uid: string): Promise<string> {
   try {
@@ -146,7 +150,7 @@ async function callerContactIds(
       .filter((d) => {
         const c = d.data() as any;
         const via = String(c.linkedVia || '');
-        if (['verified_email', 'staff', 'staff_approved', 'invite'].includes(via)) return true;
+        if (TRUSTED_LINKED_VIA.has(via)) return true;
         if (verifiedEmail && typeof c.email === 'string'
           && c.email.toLowerCase().trim() === verifiedEmail) return true;
         return false;
@@ -395,7 +399,39 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
       // round-10 explicit-false model, Blocker 4). The stamp is
       // computed here, after the spread, so a client-supplied
       // ownerDisputed can never survive.
-      bidPayload.ownerDisputed = idx < 0;
+      // SKY-003 round 11 (Fix 1, ChatGPT tenth review): for a STAFF
+      // submission a resolved row is NOT enough — the row's
+      // linkedUserId may be an unproven legacy stamp (a contact of
+      // sub A incorrectly linked to sub B with linkedVia missing or
+      // untrusted). Stamping that bid undisputed would expose A's
+      // pricing to B through the sub read rule. The backing contact
+      // doc must prove the pair (linkedUserId == the row uid AND
+      // linkedVia trusted) before the stamp is false; an unproven
+      // owner stays disputed (staff-only until reconciled). A row
+      // naming no owner (linkedUserId empty) has nobody to expose,
+      // so it stamps false as before. Non-staff callers keep the
+      // round-10 rule: a resolved row implies trusted provenance
+      // (the uid arm requires a trusted contact; the email arm
+      // requires a verified email), so idx >= 0 stamps false.
+      let ownerDisputed = idx < 0;
+      if (staffCaller && idx >= 0) {
+        const rowLinkedUid = typeof vendors[idx].linkedUserId === 'string' ? vendors[idx].linkedUserId : '';
+        if (rowLinkedUid !== '') {
+          const rowContactId = typeof vendors[idx].contactId === 'string' ? vendors[idx].contactId : '';
+          let proven = false;
+          if (rowContactId !== '') {
+            const contactSnap = await db.collection('contacts').doc(rowContactId).get();
+            const contactData = contactSnap.exists ? (contactSnap.data() as any) : null;
+            proven = !!contactData
+              && contactData.linkedUserId === rowLinkedUid
+              && TRUSTED_LINKED_VIA.has(typeof contactData.linkedVia === 'string' ? contactData.linkedVia : '');
+          }
+          ownerDisputed = !proven;
+        } else {
+          ownerDisputed = false;
+        }
+      }
+      bidPayload.ownerDisputed = ownerDisputed;
 
       // Authoritative pricing recompute. For line-item bids we NEVER trust the
       // client's totalAmount — we recompute it from the persisted line items

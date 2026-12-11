@@ -591,9 +591,10 @@ service cloud.firestore {
       // "missing reads as null" was wrong, and ChatGPT caught it. Every
       // guard below reads the flag with .get('visibleToClient', false):
       // writes that omit the flag read as false and pass. RecordManualBidModal
-      // writes visibleToClient: false and keeps working; the portal
-      // (SubBidSubmissionForm) no longer writes bids directly at all
-      // (SKY-003 round 8: API-only submission).
+      // no longer writes bids directly at all (SKY-003 round 11: it records
+      // through /api/bids/record-manual); the portal (SubBidSubmissionForm)
+      // no longer writes bids directly at all (SKY-003 round 8: API-only
+      // submission).
       // SKY-003 round 8 — API-ONLY SUBMISSION (ChatGPT seventh review,
       // Issue 1: legacy invitation UID inheritance). The direct create
       // path is now STAFF-ONLY. The narrowed sub branch from rounds 2–6
@@ -611,11 +612,13 @@ service cloud.firestore {
       // API validated identity correctly while the legacy Firestore
       // path still allowed the weaker authorization — ChatGPT would
       // not accept that architecture, and neither do we.
-      // What remains as a direct writer: RecordManualBidModal ONLY,
-      // running as the GC user and stamping the VENDOR's contact id +
-      // linked uid. It must still satisfy the shape + invitation
-      // checks below (the modal's vendor comes from the request's own
-      // vendors[], so its identifiers are on invitedSubIds).
+      // SKY-003 round 11 (Fix 1): NO client direct writer remains —
+      // RecordManualBidModal now records through POST
+      // /api/bids/record-manual, which validates ownership provenance
+      // server-side. The create rule below stays as the backstop for
+      // any other staff direct write: it must still satisfy the shape
+      // + invitation checks below, and a populated subUserId now
+      // needs trusted provenance (see the pair clause).
       // SubBidSubmissionForm no longer falls back to a direct write:
       // when /api/bids/submit is unreachable or rejects, the form
       // shows an error and stays open for retry. A sub who cannot
@@ -714,19 +717,28 @@ service cloud.firestore {
         // invitation check above is OR-based, so a staff write could
         // stamp subContactId for sub A and subUserId for sub B — and
         // the sub read rule trusts subUserId, so B would see A's bid.
-        // When subUserId is populated, the pair must be consistent:
-        // either both fields name the same uid (the legacy fallback
-        // shape, where the "contact" IS the uid), or the contact doc
-        // named by subContactId exists and links to that same uid.
-        // subUserId == '' passes: no sub can read the bid (the read
-        // rule requires subUserId == uid), so it is staff-only until
-        // reconciled — the manual modal stamps '' for an unlinked
-        // vendor, and the API route stamps ownerDisputed: true for
-        // the same shape.
+        // SKY-003 round 11 (Fix 1, ChatGPT tenth review): pair
+        // consistency is NOT proof of ownership — a contact of sub A
+        // incorrectly linked to sub B (linkedVia missing/untrusted)
+        // passes the pair check, and the sub read rule trusts
+        // subUserId, so B would see A's pricing. A populated
+        // subUserId now needs TRUSTED provenance: either the write
+        // stamps ownerDisputed: true (staff-only until reconciled —
+        // the API route stamps it for unproven owners), or the
+        // contact doc named by subContactId exists AND links to that
+        // same uid AND carries a trusted linkedVia. The legacy
+        // subContactId == subUserId arm (the "contact" IS the uid,
+        // with no contact doc to prove it) is REMOVED: that shape
+        // must stamp ownerDisputed: true. subUserId == '' passes: no
+        // sub can read the bid (the read rule requires subUserId ==
+        // uid), so it is staff-only until reconciled — the manual
+        // modal stamps '' for an unlinked vendor, and the API route
+        // stamps ownerDisputed: true for the same shape.
         && (request.resource.data.subUserId == ''
-            || request.resource.data.subContactId == request.resource.data.subUserId
+            || request.resource.data.get('ownerDisputed', false) == true
             || (exists(/databases/$(database)/documents/contacts/$(request.resource.data.subContactId))
-                && get(/databases/$(database)/documents/contacts/$(request.resource.data.subContactId)).data.get('linkedUserId', '') == request.resource.data.subUserId))
+                && get(/databases/$(database)/documents/contacts/$(request.resource.data.subContactId)).data.get('linkedUserId', '') == request.resource.data.subUserId
+                && get(/databases/$(database)/documents/contacts/$(request.resource.data.subContactId)).data.get('linkedVia', '') in ['verified_email', 'invite', 'staff', 'staff_approved']))
         && (isGCOnly() || (isProjectManager() && pmAssignedTo(request.resource.data.projectId)));
       // SKY-003 round 3 — NO DIRECT TRANSITION INTO 'AWARDED'. A direct
       // browser write may NEVER flip a bid to status 'awarded', even with

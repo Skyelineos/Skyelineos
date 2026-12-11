@@ -2250,6 +2250,14 @@ registerPoRoutes(app, admin.firestore());
 import { registerSubmitBidRoute } from './bids/submitBidRoute';
 registerSubmitBidRoute(app, admin.firestore());
 
+// Manual bid recording — the GC records an emailed PDF quote through the
+// server (SKY-003 round 11, Fix 1) so ownership provenance is validated
+// once, server-side, instead of the modal stamping ownerDisputed: false
+// on a direct write.
+// Route: POST /api/bids/record-manual
+import { registerRecordManualBidRoute } from './bids/recordManualBidRoute';
+registerRecordManualBidRoute(app, admin.firestore());
+
 // Bid summary — per-project at-a-glance of every bid package + vendor
 // status (INVITED → VIEWED → SUBMITTED → ANALYZED → AWARDED).
 // Route: GET /api/projects/:id/bids/summary

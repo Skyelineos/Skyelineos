@@ -298,6 +298,13 @@ const defaultSeedDocs: Record<string, any> = {
   // cannot resolve the row at all. contact-1 is sub-uid-1's contact,
   // proven by verified email.
   'contacts/contact-1': { linkedUserId: 'sub-uid-1', linkedVia: 'verified_email', email: 'sub@test.local' },
+  // SKY-003 round 11 (Fix 1): the backing contact doc for the
+  // default row 1 (sub-uid-2 / contact-2). The round-10 positive
+  // control asserts a staff submission against row 1 stamps
+  // ownerDisputed: false — which now requires the row's contact to
+  // prove the uid with trusted provenance. Without this seed the
+  // row's contact does not exist and the stamp would be true.
+  'contacts/contact-2': { linkedUserId: 'sub-uid-2', linkedVia: 'verified_email', email: 'other@test.local' },
   // SKY-003 round 5 (Finding 3): the CLAIMED contact. Sub A (sub-uid-3)
   // stamped linkedUserId on sub B's contact — no linkedVia (no trusted
   // provenance) and the contact's email (other@test.local) is not A's
@@ -790,6 +797,70 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     const stored = db.written.get('bids/new-bid-id');
     expect(stored.ownerDisputed).toBe(false);
     expect(stored.subUserId).toBe('sub-uid-2');
+  });
+
+  test('staff submission with a resolved row whose contact link is UNPROVEN is stored ownerDisputed (SKY-003 round 11, Fix 1)', async () => {
+    // The tenth review's C1 staff weakness: a resolved staff vendor
+    // row supplies linkedUserId directly, and idx >= 0 stamped the
+    // bid undisputed — even when the row's linkedUserId is an unproven
+    // legacy stamp (contact-claimed: sub A's uid on sub B's contact,
+    // no linkedVia). Stamping it undisputed would expose B's pricing
+    // to A through the sub read rule. The bid is still recorded (the
+    // row flips), but ownerDisputed: true keeps it staff-only until
+    // reconciled. A client-supplied ownerDisputed: false cannot
+    // override the server-computed stamp.
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
+      uid: 'gc-uid-1',
+      email: 'gc@skyelinehomes.com',
+    }));
+    const unprovenRowRequest = {
+      vendors: [
+        {
+          linkedUserId: 'sub-uid-3',
+          email: 'other@test.local',
+          contactId: 'contact-claimed',
+          bidStatus: 'pending',
+        },
+      ],
+      invitedByUserId: 'gc-uid-1',
+      trade: 'Electrical',
+      projectName: 'Test Project',
+    };
+    const { db, handler } = setup(unprovenRowRequest);
+    const { req, res } = makeReqRes(
+      submitBody({ ...baseBid, ownerDisputed: false }, { vendorIndex: 0 }),
+      'Bearer x',
+    );
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    const stored = db.written.get('bids/new-bid-id');
+    expect(stored.subUserId).toBe('sub-uid-3');
+    expect(stored.subContactId).toBe('contact-claimed');
+    expect(stored.ownerDisputed).toBe(true);
+    const brUpdate = db.updated.get('projects/proj-1/bidRequests/br-1');
+    expect(brUpdate.vendors[0].bidStatus).toBe('submitted');
+  });
+
+  test('staff submission with a resolved row naming no owner is stored undisputed (SKY-003 round 11, Fix 1)', async () => {
+    // A contact-only row (no linkedUserId) names nobody — there is no
+    // sub the bid could be exposed to, so it stamps false as before
+    // (the dispute marker is about owner identity, not about the row
+    // being unlinked). The bid canonicalizes to the contact with an
+    // empty subUserId, staff-only by construction.
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
+      uid: 'gc-uid-1',
+      email: 'gc@skyelinehomes.com',
+    }));
+    const { db, handler } = setup(seedBidRequestContactOnly);
+    const { req, res } = makeReqRes(submitBody({ ...baseBid }, { vendorIndex: 0 }), 'Bearer x');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    const stored = db.written.get('bids/new-bid-id');
+    expect(stored.subUserId).toBe('');
+    expect(stored.subContactId).toBe('contact-9');
+    expect(stored.ownerDisputed).toBe(false);
   });
 
   test('claimed contact is NOT vendor identity: sub A cannot submit against sub B invitation (SKY-003 round 5, Finding 3)', async () => {

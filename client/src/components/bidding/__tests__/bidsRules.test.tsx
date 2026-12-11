@@ -519,6 +519,30 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     expect(ref.id).toBeTruthy();
   });
 
+  // SKY-003 round 11 (Fix 1, ChatGPT tenth review): pair consistency
+  // is NOT proof of ownership. contact-sub-3 links to the test sub
+  // but carries NO linkedVia (an unproven manual-claim stamp) — a GC
+  // create naming that pair with ownerDisputed: false must be denied,
+  // because the sub read rule trusts subUserId and would expose the
+  // bid to the wrong sub. The same pair stamped ownerDisputed: true
+  // is allowed: it is staff-only until reconciled.
+  test('GC manual create with a matching pair but UNPROVEN linkedVia is denied unless stamped disputed (SKY-003 round 11, Fix 1)', async () => {
+    await signIn(GC_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      addDoc(
+        collection(db, 'bids'),
+        bidPayload({ status: 'pending_review', subContactId: 'contact-sub-3', subUserId: subUid, ownerDisputed: false }),
+      ),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    // Same pair, stamped disputed: staff-only, allowed.
+    const ref = await addDoc(
+      collection(db, 'bids'),
+      bidPayload({ status: 'pending_review', subContactId: 'contact-sub-3', subUserId: subUid, ownerDisputed: true }),
+    );
+    expect(ref.id).toBeTruthy();
+  });
+
   test('PM cannot create a bid directly on an unassigned project (SKY-003 round 9, Issue 1)', async () => {
     // The manual modal runs as staff; isGC() includes PMs, so the old
     // create rule admitted a PM recording a bid on ANY project. The
