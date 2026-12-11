@@ -224,4 +224,31 @@ describe('GET /api/bid-requests/by-token/:token', () => {
     await handler(req, res);
     expect(res._get().statusCode).toBe(400);
   });
+
+  test('the 404 and 410 warnings never log the full bearer token (SKY-003 round 11, small item)', async () => {
+    // The token IS the auth for this view — printing it would write a
+    // bearer capability into Cloud Function logs. Both warns must log
+    // only the redacted fingerprint (first/last 4 chars + length).
+    const warns: string[] = [];
+    const spy = jest.spyOn(console, 'warn').mockImplementation((...args: any[]) => {
+      warns.push(args.map(String).join(' '));
+    });
+    try {
+      const { handler } = setup();
+      const unknownToken = 'token-unknown-123456789';
+      const r1 = makeReqRes({ token: unknownToken });
+      await handler(r1.req, r1.res);
+      expect(r1.res._get().statusCode).toBe(404);
+      const noExpiryToken = 'token-no-expiry-12345678';
+      const r2 = makeReqRes({ token: noExpiryToken });
+      await handler(r2.req, r2.res);
+      expect(r2.res._get().statusCode).toBe(410);
+      expect(warns.some(w => w.includes(unknownToken))).toBe(false);
+      expect(warns.some(w => w.includes(noExpiryToken))).toBe(false);
+      // The fingerprint IS logged (diagnosability preserved).
+      expect(warns.some(w => w.includes('toke') && w.includes('…'))).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

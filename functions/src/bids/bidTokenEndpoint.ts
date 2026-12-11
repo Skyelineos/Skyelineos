@@ -26,6 +26,15 @@ interface PublicBidPlan {
   size?: number;
 }
 
+// Redact a bearer token for logging: first/last 4 chars + length. The
+// middle — the entropy that makes the token a capability — is never
+// written to logs. (SKY-003 round 11, small item.)
+function redactToken(token: string): string {
+  if (typeof token !== 'string' || token.length === 0) return '(empty)';
+  if (token.length <= 8) return '…' + token.length + ' chars';
+  return token.slice(0, 4) + '…' + token.slice(-4) + ' (len=' + token.length + ')';
+}
+
 // Mint a short-lived (1 hour) signed read URL for a plan so a leaked link
 // stops working within the hour instead of granting permanent file access.
 // Best-effort: if signing fails (missing file / IAM), we fall back to the
@@ -103,12 +112,14 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
         return res.status(400).json({ error: 'Invalid token format' });
       }
 
-      // O(1) token lookup. Log enough to diagnose if a real link 404s — print
-      // the full token to Cloud Function logs (only visible to project staff)
-      // so we can cross-reference against bidInviteTokens directly.
+      // O(1) token lookup. Log only a REDACTED fingerprint — never the
+      // full token: the token IS the auth for this view, so printing it
+      // would write a bearer capability into Cloud Function logs. The
+      // first/last 4 chars + length are enough to cross-reference a
+      // 404/410 against bidInviteTokens with staff help.
       const tokenSnap = await db.collection('bidInviteTokens').doc(token).get();
       if (!tokenSnap.exists) {
-        console.warn('[bidToken] No bidInviteTokens entry for token=' + token);
+        console.warn('[bidToken] No bidInviteTokens entry for token=' + redactToken(token));
         return res.status(404).json({
           error: 'This bid invitation is no longer valid. It may have been withdrawn by Skyeline Homes, sent before our portal was live, or the link is from a different project. Contact Skyeline if you believe this is wrong.',
         });
@@ -129,7 +140,10 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
       // card).
       const expiryMs = parseExpiryMs(expiresAt);
       if (expiryMs === null) {
-        console.warn('[bidToken] Token has no valid expiry — refusing to redeem: token=' + token);
+        // SKY-003 round 11 (small item, ChatGPT tenth review): the old
+        // warn printed the full token — a bearer capability — into the
+        // logs. Log the redacted fingerprint only.
+        console.warn('[bidToken] Token has no valid expiry — refusing to redeem: token=' + redactToken(token));
         return res.status(410).json({
           error: 'This bid invitation has no valid expiry and can no longer be used. Contact Skyeline Homes to have the invitation reissued.',
         });
