@@ -79,6 +79,15 @@ jobs:
         # the root node_modules. No emulator, no network, no live
         # Firebase — in-memory fake Firestore + fake Auth.
         run: node --test scripts/migrate-bid-ownership.test.mjs
+      - name: Maintenance-flag script tests
+        # SKY-003 round 13 (Fix 5): scripts/set-maintenance-flag.mjs is
+        # the toggle for the production write suspension — the flag the
+        # migration --apply guard and the rules/Functions layers all
+        # depend on. It lives in scripts/, so a scripts-only PR triggers
+        # this workflow, but its test driver ran NOWHERE until this step
+        # was added. Same no-emulator, no-network, fake-Firestore shape
+        # as the migration driver tests above.
+        run: node --test scripts/set-maintenance-flag.test.mjs
       - name: Realtime transport usage audit
         run: |
           echo "=== Event socket consumers ==="

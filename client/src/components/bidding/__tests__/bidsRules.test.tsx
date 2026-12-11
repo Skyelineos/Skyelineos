@@ -86,6 +86,15 @@
  *     query without it is denied as a whole once a disputed bid exists
  *     for the sub). ownerDisputed is locked for PM/sub updates — only
  *     GC/admin clear it while reconciling a disputed bid.
+ * 15. (SKY-003 round 13, Fix 4) Production write suspension: while
+ *     system/maintenance says bidsWriteSuspended == true, a GC direct
+ *     bid create AND a GC bid-request update are both denied; clearing
+ *     the flag lets the same create succeed. Only an admin may write
+ *     the flag doc — a GC write to it is denied. The flag is flipped
+ *     through the client SDK as the admin user (the runbook path),
+ *     and try/finally clears it so no later test sees a suspended
+ *     emulator. This suite cannot run locally (no Java) — CI is the
+ *     gate, like every emulator test in this file.
  *
  * RUN: `npm run test:bids-rules`
  * (firebase emulators:exec --project demo-skyelineos-test --only
@@ -113,6 +122,7 @@ const EMULATOR_PROJECT = 'demo-skyelineos-test';
 const SUB_EMAIL = 'sub-rules-test@skyelineos.test';
 const SUB2_EMAIL = 'sub2-rules-test@skyelineos.test';
 const GC_EMAIL = 'gc-rules-test@skyelineos.test';
+const ADMIN_EMAIL = 'admin-rules-test@skyelineos.test';
 const PM_EMAIL = 'pm-rules-test@skyelineos.test';
 const CLIENT_EMAIL = 'client-rules-test@skyelineos.test';
 const DESIGNER_EMAIL = 'designer-rules-test@skyelineos.test';
@@ -217,6 +227,9 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     subUid = await seedUser(SUB_EMAIL, 'sub');
     sub2Uid = await seedUser(SUB2_EMAIL, 'sub');
     await seedUser(GC_EMAIL, 'gc');
+    // SKY-003 round 13 (Fix 4): the admin user flips the write-
+    // suspension flag (only admins may write system/maintenance).
+    await seedUser(ADMIN_EMAIL, 'admin');
     pmUid = await seedUser(PM_EMAIL, 'projectManager');
     clientUid = await seedUser(CLIENT_EMAIL, 'client');
     designerUid = await seedUser(DESIGNER_EMAIL, 'designer');
@@ -2487,5 +2500,69 @@ describe('SKY-003 round 7 (P4): /clients reads are scoped to the linked homeowne
     await expect(getDoc(doc(db, 'clients', 'client-a'))).rejects.toMatchObject({
       code: 'permission-denied',
     });
+  });
+
+  test('while bid writes are suspended, a GC direct bid create and bid-request update are denied — and allowed again once cleared (SKY-003 round 13, Fix 4)', async () => {
+    // The flag is flipped through the client SDK as the ADMIN user —
+    // the same path the runbook uses (Firebase console / toggle
+    // script). try/finally clears the flag even if an assertion
+    // above fails: a leftover suspended flag would deny every later
+    // bid/bid-request write in this suite. This test runs LAST in the
+    // file, so nothing after it can see the flag either way.
+    const { db } = getTestFirebase();
+    // Only an admin may write the flag doc — a GC write is denied.
+    await signIn(GC_EMAIL);
+    await expect(
+      setDoc(doc(db, 'system', 'maintenance'), { bidsWriteSuspended: true }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    // Admin flips it on.
+    await signIn(ADMIN_EMAIL);
+    await setDoc(doc(db, 'system', 'maintenance'), {
+      bidsWriteSuspended: true,
+      setBy: 'rules-test',
+      reason: 'round-13 flag test',
+    });
+    try {
+      // The GC direct create shape that succeeds when the flag is off
+      // (see 'GC can create with status pending_review' — inlined
+      // here because bidPayload is scoped to that describe block):
+      // the vendor's contact id + linked uid, status
+      // 'pending_review'. It is denied while suspended.
+      await signIn(GC_EMAIL);
+      const gcBid = {
+        bidRequestId: 'br-1',
+        projectId: 'proj-1',
+        subContactId: 'contact-1',
+        subUserId: 'vendor-uid-1',
+        trade: 'Electrical',
+        totalAmount: 1000,
+        status: 'pending_review',
+      };
+      await expect(
+        addDoc(collection(db, 'bids'), gcBid),
+      ).rejects.toMatchObject({ code: 'permission-denied' });
+      // Same for a bid-request update: a GC edit to br-1 is denied
+      // while suspended. (Expected to be denied, so it never lands —
+      // br-1 is unchanged for any test after this one.)
+      await expect(
+        updateDoc(doc(db, 'projects', 'proj-1', 'bidRequests', 'br-1'), { scope: 'Wire the house (suspension test)' }),
+      ).rejects.toMatchObject({ code: 'permission-denied' });
+    } finally {
+      await signIn(ADMIN_EMAIL);
+      await setDoc(doc(db, 'system', 'maintenance'), { bidsWriteSuspended: false });
+    }
+    // And the same create succeeds once the flag is off.
+    await signIn(GC_EMAIL);
+    const ref = await addDoc(collection(db, 'bids'), {
+      bidRequestId: 'br-1',
+      projectId: 'proj-1',
+      subContactId: 'contact-1',
+      subUserId: 'vendor-uid-1',
+      trade: 'Electrical',
+      totalAmount: 1000,
+      status: 'pending_review',
+    });
+    const snap = await getDoc(ref);
+    expect(snap.exists).toBe(true);
   });
 });
