@@ -41,6 +41,12 @@ interface ComplianceCheckResult {
   ok: boolean;
   missingItems: string[];      // user-facing labels
   resolvedUid?: string;        // the sub's Firebase Auth UID if found
+  // SKY-003 round 12 (Fix 3): the resolved sub's verified Auth email,
+  // fetched once by checkSubCompliance. executeAward passes it back
+  // into the in-transaction re-validation so the transaction never
+  // calls Auth itself (see the cross-service note on
+  // checkSubCompliance).
+  verifiedAuthEmail?: string;
 }
 
 const STAFF_ROLES = new Set(['gc', 'admin', 'projectManager']);
@@ -129,9 +135,33 @@ interface AwardVendorResolution {
   contactClaim?: 'trusted' | 'untrusted' | 'none';
 }
 
+/**
+ * SKY-003 round 12 (Fix 3): transaction-aware Firestore reads.
+ *
+ * resolveAwardVendor() and checkSubCompliance() used to read only
+ * through `db` — direct, non-transactional reads. The award
+ * transaction must re-validate the SAME conditions against the
+ * documents as they are at commit time, so both functions now read
+ * through a DocReader: the direct reader for pre-validation, the
+ * transaction reader inside executeAward()'s runTransaction. The
+ * reader covers Firestore document reads only. DocumentReferences
+ * are still built from `db` (tx.get accepts a ref from the same
+ * Firestore instance); only the GET goes through the reader.
+ */
+type DocReader = {
+  get: (ref: admin.firestore.DocumentReference) => Promise<admin.firestore.DocumentSnapshot>;
+};
+const directReader = (db: admin.firestore.Firestore): DocReader => ({
+  get: (ref) => ref.get(),
+});
+const txReader = (tx: admin.firestore.Transaction): DocReader => ({
+  get: (ref) => tx.get(ref),
+});
+
 async function resolveAwardVendor(
   db: admin.firestore.Firestore,
   bid: any,
+  reader: DocReader = directReader(db),
 ): Promise<AwardVendorResolution> {
   const str = (v: unknown): string | null =>
     typeof v === 'string' && v.trim() !== '' ? v.trim() : null;
@@ -152,7 +182,7 @@ async function resolveAwardVendor(
   const contactId = str(bid.subContactId);
   if (contactId) {
     try {
-      const c = await db.collection('contacts').doc(contactId).get();
+      const c = await reader.get(db.collection('contacts').doc(contactId));
       if (c.exists) {
         const linked = str((c.data() as any)?.linkedUserId);
         const via = str((c.data() as any)?.linkedVia);
@@ -167,7 +197,7 @@ async function resolveAwardVendor(
       } else {
         // Not a contact doc — the portal-fallback uid quirk?
         try {
-          const u = await db.collection('users').doc(contactId).get();
+          const u = await reader.get(db.collection('users').doc(contactId));
           if (u.exists) {
             contactUid = contactId;
             contactClaim = 'trusted';
@@ -206,7 +236,7 @@ async function resolveAwardVendor(
   const submittedBy = str(bid.submittedByUid);
   if (submittedBy) {
     try {
-      const s = await db.collection('users').doc(submittedBy).get();
+      const s = await reader.get(db.collection('users').doc(submittedBy));
       if (s.exists) {
         const role = (s.data() as any)?.role;
         if (role === 'sub' || role === 'subcontractor') submitterUid = submittedBy;
@@ -226,7 +256,7 @@ async function resolveAwardVendor(
   // Authoritative owner present: it must resolve, and every other
   // populated identifier must agree with it.
   if (authoritativeUid) {
-    const s = await db.collection('users').doc(authoritativeUid).get();
+    const s = await reader.get(db.collection('users').doc(authoritativeUid));
     if (!s.exists) {
       return {
         ok: false,
@@ -264,7 +294,7 @@ async function resolveAwardVendor(
   // contact's sub). Same for a dangling subContactId.
   let subIdSnap: admin.firestore.DocumentSnapshot | null = null;
   if (subIdUid) {
-    subIdSnap = await db.collection('users').doc(subIdUid).get();
+    subIdSnap = await reader.get(db.collection('users').doc(subIdUid));
     if (!subIdSnap.exists) {
       return reconcile('the bid names a subcontractor (subId) whose portal account no longer exists');
     }
@@ -276,7 +306,7 @@ async function resolveAwardVendor(
   if (subIdUid && subIdSnap && subIdSnap.exists) resolved.set(subIdUid, subIdSnap);
   for (const uid of [contactUid, submitterUid]) {
     if (!uid || resolved.has(uid)) continue;
-    const s = await db.collection('users').doc(uid).get();
+    const s = await reader.get(db.collection('users').doc(uid));
     if (s.exists) resolved.set(uid, s);
   }
   // SKY-003 round 6 (P3e): a legacy bid no identifier resolves to is
@@ -300,17 +330,45 @@ async function resolveAwardVendor(
   return { ok: true, userSnap: [...resolved.values()][0], contactClaim };
 }
 
+/**
+ * SKY-003 round 12 (Fix 3): checkSubCompliance is transaction-aware.
+ *
+ * It is called twice for every award: once OUTSIDE the transaction
+ * (pre-validation, for the user-facing missing-items message) and
+ * once INSIDE executeAward()'s runTransaction (the atomic
+ * re-validation). The `reader` option selects which: the direct
+ * reader by default, the transaction reader inside the award.
+ *
+ * AUTH / FIRESTORE CROSS-SERVICE LIMITATION: the invitation email
+ * arm needs the resolved sub's VERIFIED Auth email, and a Firestore
+ * transaction cannot call Auth — Auth reads are not part of the
+ * transaction and cannot be rolled back with it. So the verified
+ * email is fetched ONCE outside the transaction (pre-validation)
+ * and passed back in via `opts.verifiedAuthEmail`; the in-transaction
+ * call reuses that value and performs NO Auth call. This means the
+ * award is atomic over Firestore documents, NOT jointly atomic
+ * with Auth: if the sub's Auth email or verification state changed
+ * between the pre-validation fetch and the commit, the transaction
+ * would not see it. That window is one Auth lookup wide (the
+ * pre-validation call and the transaction run back-to-back), and
+ * every Firestore-backed condition — ownership, invitation vendor
+ * association, W-9, insurance, license, agreement, sub role — IS
+ * re-validated inside the transaction. Do not claim joint Auth +
+ * Firestore atomicity for this award.
+ */
 async function checkSubCompliance(
   db: admin.firestore.Firestore,
   bid: any,
   projectId: string,
   bidRequestId?: string | null,
+  opts?: { reader?: DocReader; verifiedAuthEmail?: string },
 ): Promise<ComplianceCheckResult> {
+  const reader: DocReader = opts?.reader ?? directReader(db);
   // Resolve the vendor. (SKY-003 round 5, Finding 8: the resolver is
   // fail-closed — a missing authoritative owner or disagreeing ownership
   // fields block the award with a reconcile message, never a silent
   // fallback to whichever profile happens to be compliant.)
-  const resolution = await resolveAwardVendor(db, bid);
+  const resolution = await resolveAwardVendor(db, bid, reader);
   if (!resolution.ok || !resolution.userSnap) {
     return {
       ok: false,
@@ -365,9 +423,9 @@ async function checkSubCompliance(
   }
   let reqSnap: admin.firestore.DocumentSnapshot;
   try {
-    reqSnap = await db
-      .collection('projects').doc(projectId)
-      .collection('bidRequests').doc(bidRequestId).get();
+    reqSnap = await reader.get(
+      db.collection('projects').doc(projectId).collection('bidRequests').doc(bidRequestId),
+    );
   } catch {
     return {
       ok: false,
@@ -397,15 +455,21 @@ async function checkSubCompliance(
   // of the invitation check admits only this value. A failed lookup
   // (no Auth record / no verified email) leaves it empty, so the email
   // arm cannot match — the other arms can still prove the invitation.
-  let verifiedAuthEmail = '';
-  try {
-    const authUser = await admin.auth().getUser(userSnap.id);
-    // UserRecord uses camelCase emailVerified (unlike the decoded ID
-    // token's snake_case email_verified).
-    if (authUser.emailVerified === true && typeof authUser.email === 'string') {
-      verifiedAuthEmail = authUser.email.toLowerCase().trim();
-    }
-  } catch { /* no Auth record / no verified email — email arm cannot match */ }
+  // SKY-003 round 12 (Fix 3): when the caller supplies
+  // opts.verifiedAuthEmail (the in-transaction re-validation), use
+  // that value and make NO Auth call — Auth cannot be read inside a
+  // Firestore transaction. See the cross-service note above.
+  let verifiedAuthEmail = opts?.verifiedAuthEmail ?? '';
+  if (opts?.verifiedAuthEmail === undefined) {
+    try {
+      const authUser = await admin.auth().getUser(userSnap.id);
+      // UserRecord uses camelCase emailVerified (unlike the decoded ID
+      // token's snake_case email_verified).
+      if (authUser.emailVerified === true && typeof authUser.email === 'string') {
+        verifiedAuthEmail = authUser.email.toLowerCase().trim();
+      }
+    } catch { /* no Auth record / no verified email — email arm cannot match */ }
+  }
   // SKY-003 round 10 (D1): the invitation check uses the ONE shared
   // vendor identity resolver (vendorIdentity.ts) — the same precedence
   // the submit route enforces. A populated linkedUserId is
@@ -447,7 +511,7 @@ async function checkSubCompliance(
       if (rowContactId !== '') {
         contactProvesUid = false;
         try {
-          const cSnap = await db.collection('contacts').doc(rowContactId).get();
+          const cSnap = await reader.get(db.collection('contacts').doc(rowContactId));
           if (cSnap.exists) {
             const c = cSnap.data() as any;
             const trustedVia = TRUSTED_LINKED_VIA.has(String(c?.linkedVia || ''));
@@ -503,6 +567,7 @@ async function checkSubCompliance(
     ok: missing.length === 0,
     missingItems: missing,
     resolvedUid: userSnap.id,
+    verifiedAuthEmail,
   };
 }
 
@@ -640,20 +705,35 @@ async function executeAward(
   // aborts the award. The request's own status is also checked
   // inside the transaction, so two competing award attempts against
   // the same request cannot both win — the second sees the request
-  // already awarded. checkSubCompliance stays OUTSIDE the transaction
-  // (it performs many Firestore reads plus an Auth getUser call, and
-  // a transaction must not do non-transactional reads or network
-  // calls between its reads and writes). The in-transaction bid
-  // snapshot is the authoritative source for everything downstream —
-  // the pre-validation snapshot is never used for sync again.
+  // already awarded.
+  // SKY-003 round 12 (Fix 3 — complete atomic award authorization,
+  // ChatGPT eleventh review): the transaction ALSO re-validates
+  // everything checkSubCompliance checks — vendor eligibility
+  // (invitation association against the FRESH vendors[] array) and
+  // Firestore-backed compliance (W-9, insurance, license,
+  // agreement, sub role) — by calling checkSubCompliance with the
+  // transaction reader, so a revocation between validation and
+  // commit aborts the award. It establishes the CANONICAL TRADE
+  // from the authorized bid request (the request's trade is the
+  // authority; the bid's trade must agree when both name one) and
+  // returns it for the downstream sync — the old code took the
+  // trade from the bid while the sub-update rule does not lock the
+  // trade field, so an electrical bid's award could update the
+  // plumbing budget. checkSubCompliance's Auth call stays OUTSIDE
+  // the transaction: the verified email is passed in from the
+  // pre-validation result (see the cross-service note on
+  // checkSubCompliance). The in-transaction bid snapshot is the
+  // authoritative source for everything downstream — the
+  // pre-validation snapshot is never used for sync again.
   const bidRequestRef = db
     .collection('projects')
     .doc(effectiveProjectId)
     .collection('bidRequests')
     .doc(effectiveBidRequestId);
   let committedBid: any;
+  let canonicalTrade = '';
   try {
-    committedBid = await db.runTransaction(async (tx) => {
+    const committed = await db.runTransaction(async (tx) => {
       const txBidSnap = await tx.get(bidRef);
       if (!txBidSnap.exists) throw Object.assign(new Error('Bid not found'), { status: 404 });
       const txBid = txBidSnap.data() as any;
@@ -666,6 +746,38 @@ async function executeAward(
       const txReqSnap = await tx.get(bidRequestRef);
       if (!txReqSnap.exists) throw Object.assign(new Error('Bid request not found'), { status: 404 });
       if ((txReqSnap.data() as any).status === 'awarded') throw Object.assign(new Error('Bid request already awarded — another award won this request.'), { status: 409 });
+      // Canonical trade (round 12, Fix 3): the bid request's trade
+      // is the authority. The bid's trade must agree when both name
+      // one — a bid whose trade was changed to another trade
+      // mid-award aborts here, and downstream sync uses the
+      // request's trade, never the bid's.
+      const txReq = txReqSnap.data() as any;
+      const reqTrade = typeof txReq.trade === 'string' ? txReq.trade.trim() : '';
+      const bidTrade = typeof txBid.trade === 'string' ? txBid.trade.trim() : '';
+      if (reqTrade && bidTrade && reqTrade.toLowerCase() !== bidTrade.toLowerCase()) {
+        throw Object.assign(new Error('Bid trade changed during award — the bid trade no longer matches the bid request trade. Reconcile before awarding.'), { status: 409 });
+      }
+      const txCanonicalTrade = reqTrade || bidTrade;
+      // Atomic re-validation (round 12, Fix 3): the vendor's
+      // eligibility and compliance are re-checked against the
+      // FRESH documents inside this transaction — a W-9, insurance,
+      // agreement, or license revoked, a role revoked, a vendor
+      // removed from the invitation, or a contact linkage changed
+      // between validation and commit aborts the award. The
+      // resolved uid must still be the validated one.
+      const txCheck = await checkSubCompliance(db, txBid, effectiveProjectId, effectiveBidRequestId, {
+        reader: txReader(tx),
+        verifiedAuthEmail: check.verifiedAuthEmail ?? '',
+      });
+      if (!txCheck.ok) {
+        throw Object.assign(
+          new Error(`Award blocked at commit — the subcontractor is no longer eligible: ${(txCheck.missingItems || []).join(', ') || 'eligibility changed'}.`),
+          { status: 400, missingItems: txCheck.missingItems },
+        );
+      }
+      if (txCheck.resolvedUid !== check.resolvedUid) {
+        throw Object.assign(new Error('Bid owner changed during award — reconcile before awarding.'), { status: 409 });
+      }
       tx.update(bidRef, {
         status: 'awarded',
         awardedAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -677,8 +789,10 @@ async function executeAward(
         awardedBidId: data.bidId,
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
-      return txBid;
+      return { bid: txBid, trade: txCanonicalTrade };
     });
+    committedBid = committed.bid;
+    canonicalTrade = committed.trade;
   } catch (txErr: any) {
     // A re-validation abort carries its own status; a real Firestore
     // transaction failure (contention after retries) surfaces as 409
@@ -688,6 +802,7 @@ async function executeAward(
       ok: false,
       status,
       error: txErr?.message || 'Award could not be completed — please try again.',
+      ...(Array.isArray(txErr?.missingItems) ? { missingItems: txErr.missingItems } : {}),
     };
   }
 
@@ -705,7 +820,7 @@ async function executeAward(
         projectId: effectiveProjectId,
         variables: {
           projectName: committedBid.projectName || 'this project',
-          trade: committedBid.trade || 'your trade',
+          trade: canonicalTrade || 'your trade',
           link: '/subcontractor-portal/bids',
           bidId: data.bidId,
         },
@@ -718,9 +833,13 @@ async function executeAward(
   // --- FIX 1: Reconcile estimate line item costs after award ---
   // The amount comes from the COMMITTED bid snapshot (round 11, Fix
   // 4), never the pre-validation snapshot — a mid-award revision
-  // cannot make the sync use a stale price.
+  // cannot make the sync use a stale price. The trade is the
+  // CANONICAL trade from the bid request (round 12, Fix 3), never
+  // the bid's own trade field — the sub-update rule does not lock
+  // the trade field, so the bid's trade cannot be trusted for
+  // financial sync.
   const awardedAmount = committedBid.totalAmount ?? committedBid.amount ?? 0;
-  const trade: string = committedBid.trade || '';
+  const trade: string = canonicalTrade;
   try {
     const estSnap = await db.collection('estimates')
       .where('projectId', '==', effectiveProjectId)
@@ -775,11 +894,13 @@ async function executeAward(
   }
 
   // --- FIX 2: Generate Purchase Order ---
+  // SKY-003 round 12 (Fix 3): the PO carries the CANONICAL trade
+  // from the bid request, not the bid's own trade field.
   try {
     await generatePo(db, {
       projectId: effectiveProjectId,
       bidId: data.bidId,
-      bid: committedBid,
+      bid: { ...committedBid, trade: canonicalTrade },
       awardedSubUid: check.resolvedUid || null,
     });
   } catch (poErr) {

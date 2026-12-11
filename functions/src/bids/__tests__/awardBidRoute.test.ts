@@ -919,6 +919,190 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     expect((db.store.get('projects/proj-1/bidRequests/br-1') as any).status).toBe('pending');
   });
 
+  // SKY-003 round 12 (Fix 3 — complete atomic award authorization):
+  // the eleventh review's required regression tests. Each mutates one
+  // Firestore-backed eligibility/compliance condition in the
+  // mid-award window (between pre-validation and the transaction
+  // commit, simulated by wrapping the fake's runTransaction exactly
+  // like the round-11 mid-award tests). The transaction re-validates
+  // the condition, so the award aborts with 400 and nothing is
+  // awarded — and the downstream estimate/budget/PO sync never runs.
+  test('award aborts when the W-9 approval is removed between validation and commit (SKY-003 round 12, Fix 3)', async () => {
+    const { db, handler } = setup();
+    const origRunTx = (db as any).runTransaction;
+    (db as any).runTransaction = async (fn: any) => {
+      const u = db.store.get('users/sub-uid-1');
+      db.store.set('users/sub-uid-1', { ...u, w9Filed: false });
+      return origRunTx(fn);
+    };
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer <redacted>');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.error).toMatch(/no longer eligible/i);
+    expect(out.payload.missingItems).toContain('W-9 tax form');
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+    expect((db.store.get('projects/proj-1/bidRequests/br-1') as any).status).toBe('pending');
+    // Downstream never ran on the aborted award: no budget item.
+    expect(db.store.get('projects/proj-1/budgetItems/Electrical')).toBeUndefined();
+  });
+
+  test('award aborts when the insurance is revoked between validation and commit (SKY-003 round 12, Fix 3)', async () => {
+    const { db, handler } = setup();
+    const origRunTx = (db as any).runTransaction;
+    (db as any).runTransaction = async (fn: any) => {
+      const u = db.store.get('users/sub-uid-1');
+      db.store.set('users/sub-uid-1', { ...u, insuranceCurrent: false });
+      return origRunTx(fn);
+    };
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer <redacted>');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.error).toMatch(/no longer eligible/i);
+    expect(out.payload.missingItems).toContain('Certificate of Insurance');
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+    expect((db.store.get('projects/proj-1/bidRequests/br-1') as any).status).toBe('pending');
+  });
+
+  test('award aborts when the subcontractor agreement is unsigned between validation and commit (SKY-003 round 12, Fix 3)', async () => {
+    const { db, handler } = setup();
+    const origRunTx = (db as any).runTransaction;
+    (db as any).runTransaction = async (fn: any) => {
+      const u = db.store.get('users/sub-uid-1');
+      db.store.set('users/sub-uid-1', { ...u, agreementSigned: false });
+      return origRunTx(fn);
+    };
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer <redacted>');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.error).toMatch(/no longer eligible/i);
+    expect(out.payload.missingItems).toContain('Signed Subcontractor Agreement');
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+    expect((db.store.get('projects/proj-1/bidRequests/br-1') as any).status).toBe('pending');
+  });
+
+  test('award aborts when the subcontractor role is revoked between validation and commit (SKY-003 round 12, Fix 3)', async () => {
+    const { db, handler } = setup();
+    const origRunTx = (db as any).runTransaction;
+    (db as any).runTransaction = async (fn: any) => {
+      const u = db.store.get('users/sub-uid-1');
+      db.store.set('users/sub-uid-1', { ...u, role: 'client' });
+      return origRunTx(fn);
+    };
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer <redacted>');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.error).toMatch(/no longer eligible/i);
+    expect(out.payload.missingItems).toContain('Sub portal account (the awarded vendor is not registered as a subcontractor)');
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+    expect((db.store.get('projects/proj-1/bidRequests/br-1') as any).status).toBe('pending');
+  });
+
+  test('award aborts when the vendor is removed from the invitation between validation and commit (SKY-003 round 12, Fix 3)', async () => {
+    const { db, handler } = setup();
+    const origRunTx = (db as any).runTransaction;
+    (db as any).runTransaction = async (fn: any) => {
+      const br = db.store.get('projects/proj-1/bidRequests/br-1');
+      db.store.set('projects/proj-1/bidRequests/br-1', { ...br, vendors: [br.vendors[1]] });
+      return origRunTx(fn);
+    };
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer <redacted>');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.error).toMatch(/no longer eligible/i);
+    expect(out.payload.missingItems).toContain('Bid invitation (the awarded vendor is not on this bid invitation — check the invitation before awarding)');
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+    expect((db.store.get('projects/proj-1/bidRequests/br-1') as any).status).toBe('pending');
+  });
+
+  test('award aborts when the contact linkage changes between validation and commit (SKY-003 round 12, Fix 3)', async () => {
+    // The bid's contact is re-linked to a DIFFERENT sub mid-award.
+    // Pre-validation saw contact-1 proving sub-uid-1; the transaction
+    // re-resolves and finds the contact now names sub-uid-2, which
+    // conflicts with the authoritative subUserId — so the award
+    // aborts instead of paying the vendor the contact now names.
+    const { db, handler } = setup();
+    const origRunTx = (db as any).runTransaction;
+    (db as any).runTransaction = async (fn: any) => {
+      const c = db.store.get('contacts/contact-1');
+      db.store.set('contacts/contact-1', { ...c, linkedUserId: 'sub-uid-2' });
+      return origRunTx(fn);
+    };
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer <redacted>');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.error).toMatch(/no longer eligible/i);
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+    expect((db.store.get('projects/proj-1/bidRequests/br-1') as any).status).toBe('pending');
+  });
+
+  test('award aborts when the bid trade changes to another trade between validation and commit (SKY-003 round 12, Fix 3)', async () => {
+    // The bid is re-traded Electrical -> Plumbing mid-award. The
+    // request still names Electrical, so the canonical-trade check
+    // aborts — the award must not update the plumbing budget with
+    // an electrical bid.
+    const { db, handler } = setup();
+    const origRunTx = (db as any).runTransaction;
+    (db as any).runTransaction = async (fn: any) => {
+      const bid = db.store.get('bids/bid-1');
+      db.store.set('bids/bid-1', { ...bid, trade: 'Plumbing' });
+      return origRunTx(fn);
+    };
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer <redacted>');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(409);
+    expect(out.payload.error).toMatch(/trade/i);
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+    expect((db.store.get('projects/proj-1/bidRequests/br-1') as any).status).toBe('pending');
+    expect(db.store.get('projects/proj-1/budgetItems/Plumbing')).toBeUndefined();
+  });
+
+  test('award aborts when the bid request trade changes between validation and commit (SKY-003 round 12, Fix 3)', async () => {
+    const { db, handler } = setup();
+    const origRunTx = (db as any).runTransaction;
+    (db as any).runTransaction = async (fn: any) => {
+      const br = db.store.get('projects/proj-1/bidRequests/br-1');
+      db.store.set('projects/proj-1/bidRequests/br-1', { ...br, trade: 'Plumbing' });
+      return origRunTx(fn);
+    };
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer <redacted>');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(409);
+    expect(out.payload.error).toMatch(/trade/i);
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+    expect((db.store.get('projects/proj-1/bidRequests/br-1') as any).status).toBe('pending');
+  });
+
+  test('downstream sync uses the bid REQUEST trade, not the bid trade (SKY-003 round 12, Fix 3 — canonical trade)', async () => {
+    // The bid's trade is 'electrical' (lowercase) while the request
+    // names 'Electrical'. The award succeeds (trades agree
+    // case-insensitively) and the budget item is keyed by the
+    // request's trade — the bid's casing must not create a second
+    // 'electrical' budget item.
+    const seed = {
+      ...defaultSeedDocs,
+      'bids/bid-1': { ...defaultSeedDocs['bids/bid-1'], trade: 'electrical' },
+    };
+    const { db, handler } = setup(seed);
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer <redacted>');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(db.store.get('bids/bid-1').status).toBe('awarded');
+    const item = db.store.get('projects/proj-1/budgetItems/Electrical') as any;
+    expect(item).toBeDefined();
+    expect(item.trade).toBe('Electrical');
+    expect(item.budgetedCost).toBe(5000);
+    expect(db.store.get('projects/proj-1/budgetItems/electrical')).toBeUndefined();
+  });
+
   test('two competing awards against the same request: exactly one wins (SKY-003 round 11, Fix 4)', async () => {
     // Both bids are valid on the same request br-1 (bid-1 $5,000 and
     // bid-paper-good $7,000, both the compliant sub-uid-1). Fired
