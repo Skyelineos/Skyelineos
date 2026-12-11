@@ -29,6 +29,11 @@ on:
       - 'functions/tsconfig.jest.json'
       - 'functions/jest.config.cjs'
       - 'shared/**'
+      # SKY-003 round 12 (Fix 5 / item 7): the migration script and its
+      # test driver live in scripts/ — a scripts-only PR previously
+      # triggered NEITHER workflow, so the production migration (the
+      # rollout runbook depends on it) had no CI gate at all.
+      - 'scripts/**'
       - 'tsconfig.json'
       - 'tsconfig.jest.json'
       - 'vite.config.ts'
@@ -65,6 +70,15 @@ jobs:
         # here — not in the listener workflow — because it needs the
         # functions dependencies installed above, not the emulators.
         run: npm run test:bids-security
+      - name: Migration driver tests
+        # SKY-003 round 12 (item 7): the bid-ownership migration script
+        # is a production-critical artifact (the rollout runbook's
+        # staging + production migration steps run it), but its test
+        # driver never ran in CI — only locally. Runs here, after the
+        # root install, because the driver imports firebase-admin from
+        # the root node_modules. No emulator, no network, no live
+        # Firebase — in-memory fake Firestore + fake Auth.
+        run: node --test scripts/migrate-bid-ownership.test.mjs
       - name: Realtime transport usage audit
         run: |
           echo "=== Event socket consumers ==="
