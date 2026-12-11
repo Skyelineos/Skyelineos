@@ -469,9 +469,13 @@ describe('POST /api/bids/record-manual — trusted manual-bid ownership', () => 
   test('vendor reassignment between read and commit aborts (SKY-003 round 12, Fix 5)', async () => {
     // The GC read the request when vendors[0] was Sub One; before
     // the transaction commits, the row is reassigned to a different
-    // vendor. The re-picked row is a different invitation, so the
-    // transaction aborts with 409 and nothing is written — the GC
-    // re-records against the right vendor.
+    // vendor — same email and name (so the matcher still finds the
+    // row), but a different linked uid and contact. The re-picked row
+    // is a different invitation, so the transaction aborts with 409
+    // and nothing is written — the GC re-records against the right
+    // vendor. (The row deliberately keeps the email/name match so
+    // the test exercises the sameVendorIdentity check itself, not
+    // just the matcher failing to find the row.)
     const { db, handler } = setup();
     const origRunTx = (db as any).runTransaction;
     (db as any).runTransaction = async (fn: any) => {
@@ -479,7 +483,7 @@ describe('POST /api/bids/record-manual — trusted manual-bid ownership', () => 
       const reassigned = {
         ...br,
         vendors: [
-          { linkedUserId: 'ghost-uid-9', email: 'ghost@test.local', contactId: 'contact-ghost', vendorName: 'Ghost Sub', bidStatus: 'pending' },
+          { linkedUserId: 'ghost-uid-9', email: 'sub@test.local', contactId: 'contact-ghost', vendorName: 'Sub One', bidStatus: 'pending' },
           br.vendors[1],
         ],
       };
