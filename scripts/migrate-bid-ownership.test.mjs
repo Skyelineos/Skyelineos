@@ -762,6 +762,70 @@ describe('migration script: round 8 — F5 repair (ChatGPT seventh review)', () 
     assert.equal(JSON.stringify(inv.bidTokensNoExpiry).includes('tok-'), false);
   });
 
+  test('phase 0 inventory lists EVERY invalid expiry form for portal invites, not just missing (SKY-003 round 11, small item)', async () => {
+    // The shared parser rejects unparseable strings, NaN/Infinity
+    // numbers, invalid Dates, throwing/non-numeric toMillis/toDate,
+    // and wrong types — and both redemption paths fail closed on all
+    // of them. The old inventory listed only missing/null/empty, so
+    // the staff reissue queue missed invitations that were already
+    // dead. Valid forms (number epoch, Date, toMillis, toDate) are
+    // NOT listed; a used invite with a bad expiry is not listed
+    // either (it can no longer be redeemed).
+    const db = new FakeFirestore({
+      'portalInvites/missing': { token: 't1', status: 'pending' },
+      'portalInvites/malformed-string': { token: 't2', status: 'pending', expiresAt: 'not-a-date' },
+      'portalInvites/nan-number': { token: 't3', status: 'pending', expiresAt: NaN },
+      'portalInvites/inf-number': { token: 't4', status: 'pending', expiresAt: Infinity },
+      'portalInvites/bool': { token: 't5', status: 'pending', expiresAt: true },
+      'portalInvites/plain-object': { token: 't6', status: 'pending', expiresAt: { foo: 1 } },
+      'portalInvites/throwing-millis': { token: 't7', status: 'pending', expiresAt: { toMillis: () => { throw new Error('boom'); } } },
+      'portalInvites/nan-millis': { token: 't8', status: 'pending', expiresAt: { toMillis: () => NaN } },
+      'portalInvites/invalid-date': { token: 't9', status: 'pending', expiresAt: new Date(NaN) },
+      'portalInvites/valid-number': { token: 't10', status: 'pending', expiresAt: Date.parse('2027-01-01T00:00:00Z') },
+      'portalInvites/valid-date': { token: 't11', status: 'pending', expiresAt: new Date('2027-01-01T00:00:00Z') },
+      'portalInvites/valid-millis': { token: 't12', status: 'pending', expiresAt: { toMillis: () => Date.parse('2027-01-01T00:00:00Z') } },
+      'portalInvites/valid-todate': { token: 't13', status: 'pending', expiresAt: { toDate: () => new Date('2027-01-01T00:00:00Z') } },
+      'portalInvites/used-malformed': { token: 't14', status: 'used', expiresAt: 'not-a-date' },
+    });
+    const inv = await phase0Inventory(db);
+    assert.deepEqual(inv.invitesNoExpiry.sort(), [
+      'portalInvites/missing',
+      'portalInvites/malformed-string',
+      'portalInvites/nan-number',
+      'portalInvites/inf-number',
+      'portalInvites/bool',
+      'portalInvites/plain-object',
+      'portalInvites/throwing-millis',
+      'portalInvites/nan-millis',
+      'portalInvites/invalid-date',
+    ].sort());
+  });
+
+  test('phase 0 inventory lists magic-link tokens with ANY invalid expiry form (SKY-003 round 11, small item)', async () => {
+    // Same widening on the token side: a malformed expiry is a dead
+    // link (bidTokenEndpoint returns 410), so the token belongs in
+    // the reissue queue even though an expiry field IS present. Valid
+    // forms are not listed; a submitted vendor's token is not listed
+    // (spent either way).
+    const db = new FakeFirestore({
+      'projects/p1/bidRequests/r1': {
+        vendors: [
+          { vendorName: 'Sub One', email: 'one@test.local', bidStatus: 'pending' },
+          { vendorName: 'Sub Two', email: 'two@test.local', bidStatus: 'pending' },
+          { vendorName: 'Sub Three', email: 'three@test.local', bidStatus: 'pending' },
+        ],
+      },
+      'bidInviteTokens/tok-malformed': { projectId: 'p1', bidRequestId: 'r1', vendorIndex: 0, expiresAt: 'not-a-date' },
+      'bidInviteTokens/tok-nan': { projectId: 'p1', bidRequestId: 'r1', vendorIndex: 1, expiresAt: NaN },
+      'bidInviteTokens/tok-valid-number': { projectId: 'p1', bidRequestId: 'r1', vendorIndex: 2, expiresAt: Date.parse('2027-01-01T00:00:00Z') },
+    });
+    const inv = await phase0Inventory(db);
+    assert.deepEqual(inv.bidTokensNoExpiry, [
+      { projectId: 'p1', bidRequestId: 'r1', vendorIndex: 0, vendorEmail: 'one@test.local', vendorName: 'Sub One' },
+      { projectId: 'p1', bidRequestId: 'r1', vendorIndex: 1, vendorEmail: 'two@test.local', vendorName: 'Sub Two' },
+    ]);
+  });
+
   test('verified subUserId IS used by the fallback; stale subUserId is not', async () => {
     const db = new FakeFirestore(r8Seed());
     const auth = makeAuth(AUTH_MAP);

@@ -158,6 +158,49 @@ function recordApplied(ctx, kind, docPath, field, oldValue, newValue, proof) {
 
 const str = (v) => (typeof v === 'string' && v.trim() !== '' ? v.trim() : null);
 
+// ── Expiry parsing (mirrors functions/src/lib/expiry.ts parseExpiryMs) ──
+// SKY-003 round 11 (small item, ChatGPT tenth review): the phase-0
+// inventory listed only missing/null/empty expiries, but the shared
+// parser rejects EVERY invalid form (unparseable string, NaN/Infinity
+// number, invalid Date, throwing/non-numeric toMillis/toDate, wrong
+// type) — and both redemption paths fail closed on all of them. The
+// inventory must identify ALL of them, or the staff reissue queue
+// misses invitations that are already dead. This JS copy must stay in
+// sync with expiry.ts; the driver tests pin the same forms both sides
+// accept/reject. Returns epoch millis, or null when the value is not a
+// valid expiry in any form the parser accepts.
+export function parseExpiryMsJs(value) {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (value instanceof Date) {
+    const t = value.getTime();
+    return Number.isFinite(t) ? t : null;
+  }
+  if (typeof value?.toMillis === 'function') {
+    try {
+      const t = value.toMillis();
+      return typeof t === 'number' && Number.isFinite(t) ? t : null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof value?.toDate === 'function') {
+    try {
+      const d = value.toDate();
+      return d instanceof Date && Number.isFinite(d.getTime()) ? d.getTime() : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 // ── Phase 0 — Inventory (read-only, always) ──────────────────────────────
 
 export async function phase0Inventory(db) {
@@ -165,33 +208,40 @@ export async function phase0Inventory(db) {
     bids: 0, noOwner: [], noRequest: [], noProject: [], conflict: [],
     contacts: 0, unprovenLinks: [],
     requests: 0, requestsNoVendors: [],
-    // SKY-003 round 8 (invitation TTL), REVERSED round 10 (F1):
-    // portal invites with NO expiresAt that are still pending — old
-    // invites created before the 30-day default existed. They NO
-    // LONGER redeem: postSignupLinkRoute fails closed on a missing
+    // SKY-003 round 8 (invitation TTL), REVERSED round 10 (F1),
+    // WIDENED round 11 (small item): portal invites whose expiry is
+    // INVALID in ANY form the shared parser rejects — not just
+    // missing/null/empty, but unparseable strings, NaN/Infinity
+    // numbers, invalid Dates, throwing toMillis/toDate, and wrong
+    // types (see parseExpiryMsJs above, mirroring expiry.ts). They NO
+    // LONGER redeem: postSignupLinkRoute fails closed on any invalid
     // expiry (treated as expired). This list is the staff reissue
     // queue — reissue each one (which stamps a fresh 30-day expiry)
     // or revoke it. Used/revoked invites are not listed (they can no
     // longer be redeemed). New invites are NOT listed:
     // createPortalInvite always stamps expiresAt = now + 30 days.
+    // The field name is kept (established reissue-queue name) even
+    // though the list now covers every invalid form, not just missing.
     invitesNoExpiry: [],
-    // SKY-003 round 9 (f), redemption CLOSED round 10 (F1): the
-    // magic-link token docs in bidInviteTokens are a SECOND
-    // non-expiring invitation surface the portal-invite scan misses.
-    // bidTokenEndpoint now returns 410 Gone for a token doc without
-    // a valid expiry, so a legacy token doc with no expiry can no
-    // longer be redeemed — but the list is still the staff
-    // reissue/revoke queue, since the vendor's link is dead until
-    // reissued. Listed ONLY while its vendor still has not
-    // responded — the token doc's projectId/bidRequestId/vendorIndex
-    // join to the bid request's vendors[] row, and rows with
-    // bidStatus 'submitted' or 'declined' are skipped (the link is
-    // spent either way). Token docs whose request or vendor row
-    // cannot be found are listed too — staff should revoke what they
-    // cannot explain, not silently drop it. The token VALUE is never
-    // printed here (the doc id IS the bearer token); staff find the
-    // token by project + request + vendor index. Nothing is
-    // auto-revoked or reissued by this migration.
+    // SKY-003 round 9 (f), redemption CLOSED round 10 (F1), WIDENED
+    // round 11 (small item): the magic-link token docs in
+    // bidInviteTokens are a SECOND non-expiring invitation surface
+    // the portal-invite scan misses. bidTokenEndpoint now returns 410
+    // Gone for a token doc with ANY invalid expiry (same parser), so
+    // a legacy token doc with a malformed expiry can no longer be
+    // redeemed either — but the list is still the staff reissue/revoke
+    // queue, since the vendor's link is dead until reissued. Listed
+    // ONLY while its vendor still has not responded — the token doc's
+    // projectId/bidRequestId/vendorIndex join to the bid request's
+    // vendors[] row, and rows with bidStatus 'submitted' or 'declined'
+    // are skipped (the link is spent either way). Token docs whose
+    // request or vendor row cannot be found are listed too — staff
+    // should revoke what they cannot explain, not silently drop it.
+    // The token VALUE is never printed here (the doc id IS the bearer
+    // token); staff find the token by project + request + vendor
+    // index. Nothing is auto-revoked or reissued by this migration.
+    // The field name is kept (established reissue-queue name) even
+    // though the list now covers every invalid form, not just missing.
     bidTokensNoExpiry: [],
   };
   const bids = await db.collection('bids').get();
@@ -219,14 +269,14 @@ export async function phase0Inventory(db) {
   const invites = await db.collection('portalInvites').get();
   for (const d of invites.docs) {
     const v = d.data() || {};
-    if ((v.status === 'pending' || !v.status) && (v.expiresAt === undefined || v.expiresAt === null || v.expiresAt === '')) {
+    if ((v.status === 'pending' || !v.status) && parseExpiryMsJs(v.expiresAt) === null) {
       inv.invitesNoExpiry.push(d.ref.path);
     }
   }
   const tokens = await db.collection('bidInviteTokens').get();
   for (const d of tokens.docs) {
     const t = d.data() || {};
-    if (t.expiresAt !== undefined && t.expiresAt !== null && t.expiresAt !== '') continue;
+    if (parseExpiryMsJs(t.expiresAt) !== null) continue;
     const detail = {
       projectId: str(t.projectId),
       bidRequestId: str(t.bidRequestId),
@@ -1101,18 +1151,20 @@ export async function main(argv) {
 
   const countsBefore = await phase0Inventory(db);
   console.log('Phase 0 inventory (before):', JSON.stringify(countsBefore, null, 2));
-  // SKY-003 round 9 (f): surface the non-expiring invitation lists
-  // where staff will see them — a dedicated section, not buried in
-  // the Phase 0 JSON blob above. Nothing is auto-revoked or reissued
-  // by this run; staff reissue each one (stamps a fresh 30-day
-  // expiry) or revoke it.
+  // SKY-003 round 9 (f): surface the invalid-expiry invitation
+  // lists where staff will see them — a dedicated section, not
+  // buried in the Phase 0 JSON blob above. Nothing is auto-revoked
+  // or reissued by this run; staff reissue each one (stamps a fresh
+  // 30-day expiry) or revoke it. (Round 11: the lists cover EVERY
+  // invalid expiry form, not just missing — the label changed from
+  // NO-EXPIRY to INVALID-EXPIRY to match.)
   const noExpiryTotal = countsBefore.invitesNoExpiry.length + countsBefore.bidTokensNoExpiry.length;
   if (noExpiryTotal > 0) {
-    console.log(`Non-expiring invitations needing staff review (${noExpiryTotal}): reissue each (stamps a fresh 30-day expiry) or revoke it — this run changes nothing.`);
-    for (const p of countsBefore.invitesNoExpiry) console.log('NO-EXPIRY portal invite:', p);
-    for (const t of countsBefore.bidTokensNoExpiry) console.log('NO-EXPIRY magic-link token:', JSON.stringify(t));
+    console.log(`Invalid-expiry invitations needing staff review (${noExpiryTotal}): reissue each (stamps a fresh 30-day expiry) or revoke it — this run changes nothing.`);
+    for (const p of countsBefore.invitesNoExpiry) console.log('INVALID-EXPIRY portal invite:', p);
+    for (const t of countsBefore.bidTokensNoExpiry) console.log('INVALID-EXPIRY magic-link token:', JSON.stringify(t));
   } else {
-    console.log('Non-expiring invitations needing staff review (0): none.');
+    console.log('Invalid-expiry invitations needing staff review (0): none.');
   }
   await phase1LinkAudit(db, auth, ctx);
   await phase2BidOwnership(db, ctx);
