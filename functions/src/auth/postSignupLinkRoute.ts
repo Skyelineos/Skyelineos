@@ -305,8 +305,17 @@ export function registerPostSignupLinkRoute(
                   const invNow = invSnap.exists ? (invSnap.data() as any) : null;
                   if (!invNow) throw new Error(INVITE_TX_ABORT);
                   const emailNow = String(invNow.email || '').toLowerCase().trim();
+                  // SKY-003 round 12 (Fix 4): the token itself is
+                  // re-validated too — invNow.token must equal the
+                  // token the caller presented. The lookup searched
+                  // FOR the presented token, so a token rotated
+                  // between lookup and transaction (staff reissued
+                  // the invite, or the old token was revoked) would
+                  // otherwise still redeem: the transaction re-read
+                  // the document but never compared its token.
                   if (
                     invNow.status !== 'pending'
+                    || invNow.token !== inviteToken
                     || isInviteExpired(invNow.expiresAt)
                     || emailNow === '' || emailNow !== email
                   ) throw new Error(INVITE_TX_ABORT);

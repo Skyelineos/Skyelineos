@@ -661,6 +661,42 @@ describe('POST /api/sub/post-signup-link', () => {
     expect(db.store.get('portalInvites/invite-3').status).toBe('pending');
   });
 
+  test('invite token rotated between lookup and transaction does NOT link the old token (SKY-003 round 12, Fix 4)', async () => {
+    // The token is presented at lookup time, but the transaction
+    // re-read the invite document without comparing its token — so
+    // if staff reissued the invite (rotating the token) after the
+    // lookup, the OLD token still redeemed. The rotation is simulated
+    // by wrapping the fake's runTransaction, exactly like the
+    // round-11 mid-flight tests: the handler has already resolved
+    // invite-1 by the time it calls runTransaction.
+    getVerifyMock().mockImplementation(async (_token: string) => ({
+      auth_time: 1796582401,
+      uid: 'sub-uid-9',
+      email: 'nine@test.local',
+      email_verified: false,
+    }));
+    const { db, handler } = setup();
+    const origRunTx = (db as any).runTransaction;
+    (db as any).runTransaction = async (fn: any) => {
+      const invite = db.store.get('portalInvites/invite-1');
+      db.store.set('portalInvites/invite-1', { ...invite, token: 'invite-token-rotated' });
+      return origRunTx(fn);
+    };
+    const { req, res } = makeReqRes(
+      { vendorName: 'Sub Nine', inviteToken: 'invite-token-1' },
+      'Bearer <redacted>',
+    );
+    await handler(req, res);
+    const out = res._get();
+    expect(out.payload.outcome).toBe('queued_for_review');
+    expect(db.store.get('contacts/contact-9').linkedUserId).toBeUndefined();
+    expect(db.store.get('users/sub-uid-9').linkedContactId).toBeUndefined();
+    // The rotated invite is untouched — it still names the new token
+    // and stays pending for the holder of that token.
+    expect(db.store.get('portalInvites/invite-1').status).toBe('pending');
+    expect(db.store.get('portalInvites/invite-1').token).toBe('invite-token-rotated');
+  });
+
   test('two different invitations targeting conflicting associations for the same UID: exactly one links (SKY-003 round 11, Fix 5)', async () => {
     // The same uid presents TWO different valid invite tokens at once
     // — invite-1 names contact-9, invite-2 names contact-1, both for
