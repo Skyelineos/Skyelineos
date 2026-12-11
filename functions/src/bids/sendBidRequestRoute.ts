@@ -24,6 +24,7 @@ import crypto from 'crypto';
 import { toE164, isSmsOptedOut } from '../notifications/sms';
 import { loadFlowFor, renderTemplate } from '../notifications/fireTrigger';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
+import { redactToken } from './bidTokenEndpoint';
 
 // SKY-003 round 11 (Fix 2): the trusted linkedVia values — the same set
 // submitBidRoute / awardBidRoute / the migration use. A contact's
@@ -822,11 +823,16 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
       );
       try {
         await Promise.all(tokenWrites);
-        // Diagnostic: log tokens written so any future 404 can be cross-referenced
-        // against this log line. Tokens are the invitation key (not a user secret);
-        // function logs are project-staff-only.
+        // Diagnostic: log REDACTED fingerprints of the tokens written so
+        // any future 404 can be cross-referenced against this log line.
+        // Never log a full token: it is the auth for the public
+        // magic-link endpoint, and anyone with Firebase project log
+        // access could redeem it until it expires (90 days). The
+        // round-11 standard (redactToken, bidTokenEndpoint.ts) is to
+        // never write a full bearer token to logs — round-13 follow-up
+        // (F1): this line used to print every minted token in full.
         console.log(
-          `[sendBidRequest] bidRequestId=${docRef.id} wrote ${augmentedVendors.length} bidInviteTokens: ${augmentedVendors.map(v => v.inviteToken).join(', ')}`,
+          `[sendBidRequest] bidRequestId=${docRef.id} wrote ${augmentedVendors.length} bidInviteTokens: ${augmentedVendors.map(v => redactToken(v.inviteToken)).join(', ')}`,
         );
       } catch (tokenErr: any) {
         // If the token writes fail, the bidRequest exists but every link will

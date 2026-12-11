@@ -29,8 +29,10 @@ interface PublicBidPlan {
 
 // Redact a bearer token for logging: first/last 4 chars + length. The
 // middle — the entropy that makes the token a capability — is never
-// written to logs. (SKY-003 round 11, small item.)
-function redactToken(token: string): string {
+// written to logs. (SKY-003 round 11, small item.) Exported so other
+// routes that mint invite tokens (sendBidRequestRoute) redact the same
+// way instead of growing a second copy — round-13 follow-up (F1).
+export function redactToken(token: string): string {
   if (typeof token !== 'string' || token.length === 0) return '(empty)';
   if (token.length <= 8) return '…' + token.length + ' chars';
   return token.slice(0, 4) + '…' + token.slice(-4) + ' (len=' + token.length + ')';

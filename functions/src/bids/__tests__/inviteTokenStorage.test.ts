@@ -268,6 +268,73 @@ describe('invite tokens are never stored on bidRequest documents (SKY-003 round 
     }
   });
 
+  test('send never logs a full invite token — only redacted fingerprints (SKY-003 round-13 follow-up, F1)', async () => {
+    // Claude's round-13 verification found the send route still logged
+    // every minted invite token IN FULL on every send (the old
+    // diagnostic line). A token is the auth for the public magic-link
+    // endpoint, so a full token in the Cloud Functions log is a live
+    // bearer capability for anyone with project log access until it
+    // expires (90 days). The fix logs redacted fingerprints only
+    // (first 4 + last 4 + length, via the round-11 redactToken
+    // helper). This test fails if the full-token log line returns:
+    // it captures every console.log/warn/error emitted during the
+    // send and asserts no minted token appears in full anywhere.
+    const db = makeDb({
+      'users/gc-uid-1': { role: 'gc', email: 'gc@skyelinehomes.com' },
+    });
+    const app = makeApp();
+    registerBidRequestRoute(app as any, db as any);
+    const handler = app.routes.get('/api/bid-requests/send') as Handler;
+    const logged: string[] = [];
+    const spies = (['log', 'warn', 'error'] as const).map(m =>
+      jest.spyOn(console, m).mockImplementation((...args: any[]) => {
+        logged.push(args.map(a => String(a)).join(' '));
+      }),
+    );
+    try {
+      const { req, res } = makeReqRes(
+        {
+          projectId: 'proj-1',
+          projectName: 'Test Project',
+          type: 'general',
+          trade: 'Electrical',
+          stage: 'rough',
+          vendors: [
+            { contactId: 'c1', vendorName: 'Sub One', email: 'one@test.local' },
+            { contactId: 'c2', vendorName: 'Sub Two', email: 'two@test.local' },
+          ],
+          skipDispatch: true,
+          requesterName: 'GC',
+          dueDays: 7,
+        },
+        'Bearer <redacted>',
+      );
+      await handler(req, res);
+      const out = res._get();
+      expect(out.statusCode).toBe(200);
+      const tokens = (out.payload.vendorLinks as any[]).map(l => l.inviteToken as string);
+      expect(tokens).toHaveLength(2);
+      for (const token of tokens) {
+        expect(token.length).toBeGreaterThanOrEqual(16);
+        for (const line of logged) {
+          expect(line).not.toContain(token);
+        }
+      }
+      // The diagnostic line still fires — count + bidRequestId + the
+      // redacted fingerprints — so a future 404 can still be
+      // cross-referenced without the capability ever hitting logs.
+      const diag = logged.find(l => l.includes('wrote 2 bidInviteTokens'));
+      expect(diag).toBeDefined();
+      expect(diag).toContain(`bidRequestId=${out.payload.bidRequestId}`);
+      for (const token of tokens) {
+        expect(diag).toContain(token.slice(0, 4));
+        expect(diag).toContain(token.slice(-4));
+      }
+    } finally {
+      for (const s of spies) s.mockRestore();
+    }
+  });
+
   test('dispatch mints tokens in memory only — stored vendors[] stay token-free', async () => {
     const db = makeDb({
       'users/gc-uid-1': { role: 'gc', email: 'gc@skyelinehomes.com' },
