@@ -168,12 +168,13 @@ if (indexes !== READ_JSON_FAILED) {
   // order? | arrayConfig?}...] in query order, where }.
   const REQUIRED_INDEXES = [
     {
-      // SubBidRequestsTab.tsx per-project query (round 10, Blocker 5):
+      // SubBidRequestsTab.tsx per-project query (round 11, Fix 2 —
+      // the EMAIL half of the two-query shape):
       //   collection(db, 'projects', pid, 'bidRequests'),
-      //   where('invitedSubIds', 'array-contains-any', [uid, email]),
+      //   where('invitedSubIds', 'array-contains', selfEmail),
       //   orderBy('createdAt', 'desc')
-      // Array-contains-any needs the same CONTAINS index field as
-      // array-contains. Scope must be COLLECTION: the existing
+      // Array-contains needs the same CONTAINS index field as
+      // array-contains-any. Scope must be COLLECTION: the existing
       // COLLECTION_GROUP entry with identical fields serves only
       // collection-group queries and does NOT serve this one.
       // The two-equality My Bids queries (subUserId == + ownerDisputed
@@ -185,7 +186,25 @@ if (indexes !== READ_JSON_FAILED) {
         { fieldPath: 'invitedSubIds', arrayConfig: 'CONTAINS' },
         { fieldPath: 'createdAt', order: 'DESCENDING' },
       ],
-      where: 'SubBidRequestsTab.tsx per-project bidRequests query (invitedSubIds array-contains-any + createdAt desc)',
+      where: 'SubBidRequestsTab.tsx per-project bidRequests query (invitedSubIds array-contains + createdAt desc)',
+    },
+    {
+      // SubBidRequestsTab.tsx per-project query (round 11, Fix 2 —
+      // the UID half of the two-query shape):
+      //   collection(db, 'projects', pid, 'bidRequests'),
+      //   where('trustedInvitedSubIds', 'array-contains', selfUid),
+      //   orderBy('createdAt', 'desc')
+      // The read rule's UID arm trusts ONLY the server-maintained
+      // trustedInvitedSubIds set, so the tab queries it — and that
+      // shape needs its own COLLECTION-scope composite index. The
+      // COLLECTION_GROUP entry does NOT serve it (scope must match).
+      collectionGroup: 'bidRequests',
+      queryScope: 'COLLECTION',
+      fields: [
+        { fieldPath: 'trustedInvitedSubIds', arrayConfig: 'CONTAINS' },
+        { fieldPath: 'createdAt', order: 'DESCENDING' },
+      ],
+      where: 'SubBidRequestsTab.tsx per-project bidRequests query (trustedInvitedSubIds array-contains + createdAt desc)',
     },
   ];
   if (Array.isArray(indexes.indexes)) {

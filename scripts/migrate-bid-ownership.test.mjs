@@ -39,6 +39,7 @@ import {
   phase2BidOwnership,
   phase3BidRequestBackfill,
   phase4VendorsBackfill,
+  phase4bTrustedInvites,
   phase5Verification,
   writeAuditRecords,
   ChunkedWriter,
@@ -231,6 +232,12 @@ function seedStore() {
     'projects/p1/bidRequests/r5': { trade: 'Plumbing', invitedSubIds: ['u2', 'c2'] },
     // r6: no vendors, no bids, no invitees — flagged, cannot rebuild.
     'projects/p1/bidRequests/r6': { trade: 'Roofing' },
+    // r7 (SKY-003 round 11, Fix 2): the br-stale analog — a vendors[]
+    // row whose linkedUserId is UNPROVEN (u3 via c3: no trusted
+    // linkedVia, u3 unverified). Phase 4 flags the row; phase 4b must
+    // NOT trust u3 (trusted set empty) and must quarantine it, so the
+    // read rule's UID arm can never admit u3 to this request again.
+    'projects/p1/bidRequests/r7': { trade: 'Roofing', vendors: [{ linkedUserId: 'u3', contactId: 'c3', email: 'sub3@test.local' }], invitedSubIds: ['u3', 'c3', 'sub3@test.local'] },
   };
 }
 
@@ -260,6 +267,12 @@ async function runAllPhases(db, auth, ctx) {
   await phase2BidOwnership(db, ctx);
   await phase3BidRequestBackfill(db, ctx);
   await phase4VendorsBackfill(db, ctx);
+  await ctx.writer.flush();
+  // SKY-003 round 11 (Fix 2): the trusted invitation set reads the
+  // post-phase-4 vendors[] — flush first so a rebuilt array is
+  // visible, then flush again so the written sets are in the store
+  // for phase 5 / the assertions below.
+  await phase4bTrustedInvites(db, ctx);
   await ctx.writer.flush();
   const after = await phase5Verification(db);
   return { before, after };
@@ -320,7 +333,7 @@ describe('migration script: dry run writes nothing', () => {
     assert.deepEqual(inv.conflict, []);
     assert.equal(inv.contacts, 4);
     assert.deepEqual(inv.unprovenLinks, ['c1', 'c2', 'c3']);
-    assert.equal(inv.requests, 5);
+    assert.equal(inv.requests, 6);
     assert.deepEqual(inv.requestsNoVendors, ['projects/p1/bidRequests/r5', 'projects/p1/bidRequests/r6']);
   });
 
@@ -340,15 +353,17 @@ describe('migration script: dry run writes nothing', () => {
     // SKY-003 round 10 (C2): 10 planned, not 5 — the five
     // explicit-false stamps are planned too (b1's backfill + b3/b4/b5/b6
     // verified). Dry run still writes nothing.
-    assert.equal(ctx.planned.length, 10);
+    // SKY-003 round 11 (Fix 2): 14 planned — phase 4b adds four
+    // trusted-invitation sets (r1, r2, r5, r7).
+    assert.equal(ctx.planned.length, 14);
     assert.deepEqual(
       ctx.planned.map((p) => p.kind).sort(),
-      ['bid-owner', 'bid-owner', 'bid-owner', 'bid-owner', 'bid-owner', 'bid-owner', 'bid-request', 'link', 'link', 'vendors'],
+      ['bid-owner', 'bid-owner', 'bid-owner', 'bid-owner', 'bid-owner', 'bid-owner', 'bid-request', 'link', 'link', 'trustedInvites', 'trustedInvites', 'trustedInvites', 'trustedInvites', 'vendors'],
     );
-    assert.equal(ctx.flagged.length, 5);
+    assert.equal(ctx.flagged.length, 6);
     assert.deepEqual(
       ctx.flagged.map((f) => `${f.kind}:${f.id}`).sort(),
-      ['bid-owner:b2', 'bid-request:b4', 'bid-request:b5', 'link:c3', 'vendors:projects/p1/bidRequests/r6'],
+      ['bid-owner:b2', 'bid-request:b4', 'bid-request:b5', 'link:c3', 'vendors:projects/p1/bidRequests/r6', 'vendors:projects/p1/bidRequests/r7'],
     );
     // And the post-run inventory is unchanged (nothing was written).
     assert.deepEqual(after.noOwner, ['b1', 'b2']);
@@ -392,6 +407,20 @@ describe('migration script: apply mode', () => {
     assert.equal(r5vendors[0].linkedUserId, 'u2');
     assert.equal(r5vendors[0].bidStatus, 'pending');
     assert.equal(db.store.get('projects/p1/bidRequests/r6').vendors, undefined);
+    // Phase 4b — trusted invitation sets (SKY-003 round 11, Fix 2):
+    // only proven uids enter the read rule's UID arm; the unproven
+    // u3 on r7 is quarantined, and invitedSubIds is left intact (it
+    // is a display/invite record now, not an authorization list).
+    assert.deepEqual(db.store.get('projects/p1/bidRequests/r1').trustedInvitedSubIds, ['u1']);
+    assert.deepEqual(db.store.get('projects/p1/bidRequests/r2').trustedInvitedSubIds, ['u2']);
+    assert.deepEqual(db.store.get('projects/p1/bidRequests/r5').trustedInvitedSubIds, ['u2']);
+    assert.deepEqual(db.store.get('projects/p1/bidRequests/r7').trustedInvitedSubIds, []);
+    assert.deepEqual(db.store.get('projects/p1/bidRequests/r7').quarantinedInvitedUids, ['u3']);
+    assert.deepEqual(db.store.get('projects/p1/bidRequests/r7').invitedSubIds, ['u3', 'c3', 'sub3@test.local']);
+    // Requests with no uids at all get no trusted set written (r4,
+    // r6) — an absent set reads as [] under the rule.
+    assert.equal(db.store.get('projects/p1/bidRequests/r4').trustedInvitedSubIds, undefined);
+    assert.equal(db.store.get('projects/p1/bidRequests/r6').trustedInvitedSubIds, undefined);
     // Batch freshness: batches were created and committed, and no
     // committed batch was ever reused (the fake throws on reuse — the
     // run completing proves fresh batches per chunk).
@@ -403,11 +432,13 @@ describe('migration script: apply mode', () => {
     assert.deepEqual(after.noProject, ['b5']);
     assert.deepEqual(after.unprovenLinks, ['c3']);
     assert.deepEqual(after.requestsNoVendors, ['projects/p1/bidRequests/r6']);
-    // Flags: 5 (c3, b2, b4, b5, r6).
-    assert.equal(ctx.flagged.length, 5);
+    // Flags: 6 (c3, b2, b4, b5, r6, r7 — r7's unproven vendor row).
+    assert.equal(ctx.flagged.length, 6);
     // SKY-003 round 10 (C2): 10 changes, not 5 — the five
     // explicit-false stamps (b1's backfill + b3/b4/b5/b6 verified).
-    assert.equal(ctx.changes.length, 10);
+    // SKY-003 round 11 (Fix 2): 14 changes — phase 4b adds four
+    // trusted-invitation sets (r1, r2, r5, r7).
+    assert.equal(ctx.changes.length, 14);
   });
 
   test('writeAuditRecords writes the run doc + one flagged doc per flagged item (SKY-003 round-7 follow-up, F4)', async () => {
@@ -428,11 +459,13 @@ describe('migration script: apply mode', () => {
     assert.equal(runDoc.startedAt, '2026-12-09T00:00:00.000Z');
     // SKY-003 round 10 (C2): 10 changes, not 5 — the five
     // explicit-false stamps (b1's backfill + b3/b4/b5/b6 verified).
-    assert.equal(runDoc.plannedChanges, 10);
-    assert.equal(runDoc.appliedChanges, 10);
-    assert.equal(runDoc.flagged, 5);
-    assert.equal(runDoc.changes.length, 10);
-    assert.equal(runDoc.flaggedItems.length, 5);
+    // SKY-003 round 11 (Fix 2): 14 — phase 4b adds four
+    // trusted-invitation sets.
+    assert.equal(runDoc.plannedChanges, 14);
+    assert.equal(runDoc.appliedChanges, 14);
+    assert.equal(runDoc.flagged, 6);
+    assert.equal(runDoc.changes.length, 14);
+    assert.equal(runDoc.flaggedItems.length, 6);
     assert.equal(runDoc.queueEntries.length, 1);
     // A change carries old/new values + proof basis.
     const linkChange = runDoc.changes.find((c) => c.docPath === 'contacts/c1');
@@ -448,6 +481,7 @@ describe('migration script: apply mode', () => {
       'bid-request__b4',
       'bid-request__b5',
       'vendors__projects_p1_bidRequests_r6',
+      'vendors__projects_p1_bidRequests_r7',
     ];
     for (const safeId of flaggedIds) {
       const doc = db.store.get(`migrationRuns/run-test/flagged/${safeId}`);
@@ -473,14 +507,17 @@ describe('migration script: apply mode', () => {
     // stamps are new (b1's backfill + b3/b4/b5/b6 verified). The stamp
     // is idempotent: a second run finds ownerDisputed already false
     // and writes nothing.
-    assert.equal(ctx1.changes.length, 10);
+    // SKY-003 round 11 (Fix 2): 14 — phase 4b adds four
+    // trusted-invitation sets; the second run recomputes the same
+    // sets and writes nothing.
+    assert.equal(ctx1.changes.length, 14);
     const afterFirst = snapshot(db.store);
     // Second run: same flags re-derived, but ZERO new changes.
     const ctx2 = makeCtx(db, auth, true);
     await runAllPhases(db, auth, ctx2);
     assert.equal(ctx2.changes.length, 0);
     assert.equal(ctx2.planned.length, 0);
-    assert.equal(ctx2.flagged.length, 5);
+    assert.equal(ctx2.flagged.length, 6);
     assert.equal(snapshot(db.store), afterFirst);
   });
 
@@ -501,6 +538,32 @@ describe('migration script: apply mode', () => {
     assert.equal(db.batchTracker.commits, 2);
     assert.equal(db.store.get('contacts/c1').linkedVia, 'verified_email');
     assert.equal(db.store.get('contacts/c1').migrationRunId, 'run-test');
+  });
+});
+
+describe('migration script: round 11 — Fix 2 trusted invitation set', () => {
+  test('phase 4b plans the trusted sets in dry run and writes nothing', async () => {
+    const db = new FakeFirestore(seedStore());
+    const auth = makeAuth(AUTH_MAP);
+    const before = snapshot(db.store);
+    const ctx = makeCtx(db, auth, false);
+    await runAllPhases(db, auth, ctx);
+    assert.equal(snapshot(db.store), before);
+    const planned = ctx.planned.filter((p) => p.kind === 'trustedInvites');
+    assert.equal(planned.length, 4);
+    assert.deepEqual(
+      planned.map((p) => p.docPath).sort(),
+      [
+        'projects/p1/bidRequests/r1',
+        'projects/p1/bidRequests/r2',
+        'projects/p1/bidRequests/r5',
+        'projects/p1/bidRequests/r7',
+      ],
+    );
+    // r7's plan names the quarantine — the unproven uid is visible in
+    // the dry-run output before anything is written.
+    const r7 = planned.find((p) => p.docPath.endsWith('/r7'));
+    assert.match(r7.change, /quarantined \[u3\]/);
   });
 });
 

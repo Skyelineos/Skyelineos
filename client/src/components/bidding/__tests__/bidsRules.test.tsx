@@ -266,6 +266,15 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
           ],
         },
       },
+      // SKY-003 round 11 (Fix 2): the server-maintained trusted UID
+      // set — the read rule's UID arm trusts ONLY this list. The test
+      // sub is proven (contact-sub-1 links them with verified_email),
+      // so the send route would have put their uid here.
+      trustedInvitedSubIds: {
+        arrayValue: {
+          values: [{ stringValue: subUid }],
+        },
+      },
       trade: { stringValue: 'Electrical' },
       projectName: { stringValue: 'Rules Test Project' },
     });
@@ -1444,13 +1453,59 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
   });
 
   test('an invited sub CAN still read a bid request via invitedSubIds (SKY-003 round 10, e)', async () => {
-    // Positive control: the test sub's uid is on br-1's invitedSubIds
-    // and their role is exactly 'sub', so the restricted invitation
-    // branch still admits them.
+    // Positive control: the test sub's uid is on br-1's
+    // trustedInvitedSubIds (round 11, Fix 2: the UID arm trusts ONLY
+    // the server-maintained set) and their role is exactly 'sub', so
+    // the restricted invitation branch still admits them.
     await signIn(SUB_EMAIL);
     const { db } = getTestFirebase();
     const snap = await getDoc(doc(db, 'projects', 'proj-1', 'bidRequests', 'br-1'));
     expect(snap.exists()).toBe(true);
+  });
+
+  // SKY-003 round 11 (Fix 2, ChatGPT tenth review): the UID arm of
+  // the invitation branch trusted membership in invitedSubIds — but
+  // that flat list can carry a uid inherited from a historical
+  // untrusted contact link. br-stale's invitedSubIds carries sub2's
+  // uid although sub2 was never invited to this request (no vendor
+  // row, no contact); the trusted set does NOT carry it, so sub2
+  // cannot read the request — by uid OR by email (sub2's email is
+  // nowhere on the list). A sub whose uid IS in the trusted set
+  // (br-1, above) still reads.
+  test('a sub whose uid is on invitedSubIds only through legacy inheritance cannot read the request (SKY-003 round 11, Fix 2)', async () => {
+    await signIn(SUB2_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(getDoc(doc(db, 'projects', 'proj-1', 'bidRequests', 'br-stale'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  // SKY-003 round 11 (Fix 2): trustedInvitedSubIds is server-
+  // maintained (send route + migration, Admin SDK). A client create
+  // must not stamp it, and a client update must not touch it — or a
+  // staff client could self-authorize a uid onto a request.
+  test('a GC cannot stamp trustedInvitedSubIds on a direct bid-request create (SKY-003 round 11, Fix 2)', async () => {
+    await signIn(GC_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      addDoc(collection(db, 'projects', 'proj-1', 'bidRequests'), {
+        trade: 'Electrical',
+        invitedSubIds: [subUid],
+        trustedInvitedSubIds: [subUid],
+      }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('a PM cannot touch trustedInvitedSubIds on a direct bid-request update (SKY-003 round 11, Fix 2)', async () => {
+    // The PM IS assigned to proj-1, so the staff branch admits them —
+    // the denial must come ONLY from the trusted-set lock.
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      updateDoc(doc(db, 'projects', 'proj-1', 'bidRequests', 'br-1'), {
+        trustedInvitedSubIds: [subUid],
+      }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
   });
 
   // SKY-003 round-8 follow-up (Fix 1, Claude verification): round 8

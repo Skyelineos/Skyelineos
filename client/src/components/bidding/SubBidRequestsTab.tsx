@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import {
   collection, query, where, onSnapshot, orderBy, doc, getDoc, getDocs, updateDoc, serverTimestamp,
+  type Query,
 } from 'firebase/firestore';
 import { db, auth } from '@/lib/firebase';
 import { useAuth } from '@/hooks/use-auth';
@@ -253,33 +254,60 @@ export function SubBidRequestsTab() {
     // Firestore reject the whole query with permission-denied. The GC's
     // send path writes linkedUserId + lowercased email into
     // invitedSubIds, so a linked sub still resolves.
-    const search = Array.from(new Set([selfUid, selfEmail].filter(Boolean)));
-    if (search.length === 0) return;
-    const byProject = new Map<string, BidRequest[]>();
+    // SKY-003 round 11 (Fix 2): TWO queries per project (UID + email),
+    // merged and deduped by request id. The UID arm of the read rule
+    // now trusts only the server-maintained trustedInvitedSubIds set
+    // — invitedSubIds can carry a uid inherited from an untrusted
+    // contact link, so a uid query against it would be denied. The
+    // verified-email arm still reads invitedSubIds (the address the
+    // invitation was sent to). Each query needs its own composite
+    // index (trustedInvitedSubIds CONTAINS + createdAt DESC;
+    // invitedSubIds CONTAINS + createdAt DESC) — both are pinned in
+    // scripts/validate-firebase-config.mjs.
+    if (!selfUid && !selfEmail) return;
+    const byQuery = new Map<string, BidRequest[]>();
     const merge = () => {
       const all = new Map<string, BidRequest>();
-      for (const list of byProject.values()) for (const r of list) all.set(r.id, r);
+      for (const list of byQuery.values()) for (const r of list) all.set(r.id, r);
       const sorted = [...all.values()].sort((a, b) => createdMs(b.createdAt) - createdMs(a.createdAt));
       setRequests(sorted);
     };
-    const unsubs = projectIds.map(pid => {
-      const q = query(
-        collection(db, 'projects', pid, 'bidRequests'),
-        where('invitedSubIds', 'array-contains-any', search),
-        orderBy('createdAt', 'desc'),
+    const unsubs = projectIds.flatMap(pid => {
+      const queries: Array<{ key: string; q: Query }> = [];
+      if (selfUid) {
+        queries.push({
+          key: `${pid}|trusted`,
+          q: query(
+            collection(db, 'projects', pid, 'bidRequests'),
+            where('trustedInvitedSubIds', 'array-contains', selfUid),
+            orderBy('createdAt', 'desc'),
+          ),
+        });
+      }
+      if (selfEmail) {
+        queries.push({
+          key: `${pid}|email`,
+          q: query(
+            collection(db, 'projects', pid, 'bidRequests'),
+            where('invitedSubIds', 'array-contains', selfEmail),
+            orderBy('createdAt', 'desc'),
+          ),
+        });
+      }
+      return queries.map(({ key, q }) =>
+        onSnapshot(q, snap => {
+          byQuery.set(key, snap.docs.map(d => ({ id: d.id, ...d.data() } as BidRequest)));
+          merge();
+        }, (err: any) => {
+          // Distinguish the two failure modes so this isn't a debugging goose chase:
+          // permission-denied = rules/query-key mismatch; failed-precondition = a
+          // genuinely missing composite index (its message carries a create link).
+          const code = err?.code || '(unknown)';
+          console.warn(`[bidRequests] query failed [${code}] for project ${pid}:`, err?.message || err);
+          byQuery.set(key, []);
+          merge();
+        }),
       );
-      return onSnapshot(q, snap => {
-        byProject.set(pid, snap.docs.map(d => ({ id: d.id, ...d.data() } as BidRequest)));
-        merge();
-      }, (err: any) => {
-        // Distinguish the two failure modes so this isn't a debugging goose chase:
-        // permission-denied = rules/query-key mismatch; failed-precondition = a
-        // genuinely missing composite index (its message carries a create link).
-        const code = err?.code || '(unknown)';
-        console.warn(`[bidRequests] query failed [${code}] for project ${pid}:`, err?.message || err);
-        byProject.set(pid, []);
-        merge();
-      });
     });
     return () => { unsubs.forEach(u => u()); };
   }, [selfUid, selfEmail, assignedProjectIds, bidProjectIds, impersonatingSub]);

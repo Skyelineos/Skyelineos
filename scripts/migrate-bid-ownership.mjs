@@ -938,6 +938,104 @@ export async function phase4VendorsBackfill(db, ctx) {
   }
 }
 
+// ── Phase 4b — Trusted invitation set (SKY-003 round 11, Fix 2) ──────────
+// Computes the server-maintained `trustedInvitedSubIds` array on every
+// bid request: the ONLY uid list the bid-request read rule trusts (the
+// flat `invitedSubIds` list can carry a uid inherited from a historical
+// untrusted contact link — the br-stale condition — and must never
+// authorize a read by itself again). Runs AFTER phase 4, with a writer
+// flush in between (main + the test driver flush after phase 4), so it
+// reads the post-phase-4 vendors[] — a rebuilt array can carry uids
+// the stale invitedSubIds alone would not prove.
+// Proof is the same as phase 4's audit, through the same helpers:
+// a vendors[] row's uid counts when its contact proves it
+// (isContactTrusted) or, for a contact-less row, when uidProven
+// (trusted contact link, or verified Auth email matching the row's
+// email); a raw uid entry in invitedSubIds counts only when
+// uidProven (trusted contact link, or verified Auth email matching an
+// email this request was sent to). Unproven uids are QUARANTINED
+// into `quarantinedInvitedUids` on the request (the staff record of
+// what was removed from authorization) — `invitedSubIds` itself is
+// left intact: it is now a display/invite record, not an
+// authorization list. Idempotent: the computed sets are compared
+// (sorted) with the stored ones before writing, so a second run is a
+// no-op. No new flags are raised here: every unproven uid was already
+// flagged by phase 4's audit/rebuild (same proof, same run) — the
+// quarantine field + the planned/applied change record is the action.
+export async function phase4bTrustedInvites(db, ctx) {
+  const requests = await db.collectionGroup('bidRequests').get();
+  const allContacts = await db.collection('contacts').get();
+  const contactsById = new Map();
+  const contactsByUid = new Map();
+  for (const d of allContacts.docs) {
+    const c = d.data() || {};
+    contactsById.set(d.id, c);
+    const linked = str(c.linkedUserId);
+    if (linked) {
+      if (!contactsByUid.has(linked)) contactsByUid.set(linked, []);
+      contactsByUid.get(linked).push({ id: d.id, data: c });
+    }
+  }
+  for (const r of requests.docs) {
+    const data = r.data() || {};
+    const trusted = new Set();
+    const quarantined = new Set();
+    // (a) vendors[] rows.
+    const vendors = Array.isArray(data.vendors) ? data.vendors : [];
+    for (const row of vendors) {
+      if (!row || typeof row !== 'object') continue;
+      const uid = str(row.linkedUserId);
+      if (!uid) continue;
+      const contactId = str(row.contactId);
+      let proven = false;
+      if (contactId) {
+        const contact = contactsById.get(contactId);
+        proven = !!contact
+          && str(contact.linkedUserId) === uid
+          && (await isContactTrusted(ctx.auth, contact, contactId, ctx));
+      } else {
+        proven = await uidProven(ctx.auth, contactsByUid, uid, str(row.email), ctx);
+      }
+      if (proven) trusted.add(uid);
+      else quarantined.add(uid);
+    }
+    // (b) raw uid entries in invitedSubIds.
+    const invited = Array.isArray(data.invitedSubIds) ? data.invitedSubIds : [];
+    const invitedEmails = invited
+      .filter((x) => typeof x === 'string' && x.includes('@'))
+      .map((x) => x.toLowerCase().trim());
+    for (const entry of invited) {
+      if (typeof entry !== 'string' || entry.trim() === '') continue;
+      const e = entry.trim();
+      if (e.includes('@')) continue;
+      if (contactsById.has(e)) continue; // a contact id, not a uid
+      try {
+        const u = await db.collection('users').doc(e).get();
+        if (!u.exists) continue;
+        let proven = await uidProven(ctx.auth, contactsByUid, e, null, ctx);
+        if (!proven) {
+          for (const hint of invitedEmails) {
+            if (await uidProven(ctx.auth, contactsByUid, e, hint, ctx)) { proven = true; break; }
+          }
+        }
+        if (proven) trusted.add(e);
+        else quarantined.add(e);
+      } catch { /* unresolvable invitee — contributes nothing */ }
+    }
+    const computed = [...trusted].sort();
+    const computedQuarantined = [...quarantined].sort();
+    const stored = Array.isArray(data.trustedInvitedSubIds) ? [...data.trustedInvitedSubIds].sort() : [];
+    const storedQuarantined = Array.isArray(data.quarantinedInvitedUids) ? [...data.quarantinedInvitedUids].sort() : [];
+    if (JSON.stringify(stored) !== JSON.stringify(computed) || JSON.stringify(storedQuarantined) !== JSON.stringify(computedQuarantined)) {
+      logChange(ctx, 'trustedInvites', r.ref.path, `trustedInvitedSubIds [${computed.join(', ')}]${computedQuarantined.length ? `; quarantined [${computedQuarantined.join(', ')}]` : ''}`, 'proven invitation uids only (contact with trusted linkedVia, or verified Auth email matching an invited email)');
+      if (ctx.apply) {
+        await ctx.writer.update(r.ref, { trustedInvitedSubIds: computed, quarantinedInvitedUids: computedQuarantined, migrationRunId: ctx.runId });
+        recordApplied(ctx, 'trustedInvites', r.ref.path, 'trustedInvitedSubIds', stored.length ? stored.join(',') : null, computed.join(',') || '(empty)', 'proven invitation uids only');
+      }
+    }
+  }
+}
+
 // ── Phase 5 — Verification (re-inventory) ─────────────────────────────────
 
 export async function phase5Verification(db) {
@@ -1020,6 +1118,11 @@ export async function main(argv) {
   await phase2BidOwnership(db, ctx);
   await phase3BidRequestBackfill(db, ctx);
   await phase4VendorsBackfill(db, ctx);
+  await ctx.writer.flush();
+  // SKY-003 round 11 (Fix 2): the trusted invitation set reads the
+  // post-phase-4 vendors[] — flush first so a rebuilt array is
+  // visible, then flush again so phase 5 verifies the written sets.
+  await phase4bTrustedInvites(db, ctx);
   await ctx.writer.flush();
 
   const countsAfter = await phase5Verification(db);

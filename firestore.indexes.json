@@ -570,6 +570,20 @@
     },
     {
       "collectionGroup": "bidRequests",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "trustedInvitedSubIds",
+          "arrayConfig": "CONTAINS"
+        },
+        {
+          "fieldPath": "createdAt",
+          "order": "DESCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "bidRequests",
       "queryScope": "COLLECTION_GROUP",
       "fields": [
         {

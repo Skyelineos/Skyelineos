@@ -24,6 +24,11 @@ import crypto from 'crypto';
 import { toE164, isSmsOptedOut } from '../notifications/sms';
 import { loadFlowFor, renderTemplate } from '../notifications/fireTrigger';
 
+// SKY-003 round 11 (Fix 2): the trusted linkedVia values — the same set
+// submitBidRoute / awardBidRoute / the migration use. A contact's
+// linkedUserId stamp is proof of vendor identity ONLY with one of these.
+const TRUSTED_LINKED_VIA = new Set(['verified_email', 'invite', 'staff', 'staff_approved']);
+
 // ───────────────────────────────────────────────────────────────────────────
 // Types
 // ───────────────────────────────────────────────────────────────────────────
@@ -687,6 +692,39 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
         if (v.email) invitedSubIds.push(v.email.toLowerCase().trim());
       }
 
+      // SKY-003 round 11 (Fix 2, ChatGPT tenth review): the
+      // server-maintained trusted invitation set for the bid-request
+      // read rule's UID arm. invitedSubIds is a flat display/invite
+      // record — it can carry a uid inherited from a historical
+      // untrusted contact link (a legacy contact's linkedUserId
+      // copied onto the vendor at invite time). A uid enters the
+      // trusted set ONLY when the backing contact doc proves it
+      // (linkedUserId == the row uid AND linkedVia trusted). Rows
+      // with no contact, or an unproven link, contribute nothing —
+      // the sub still reads via the verified-email arm. The
+      // migration (phase 4b) computes the same set for historical
+      // requests, using the same proof.
+      const trustedInvitedSubIds: string[] = [];
+      for (const v of augmentedVendors) {
+        const linkedUid = typeof v.linkedUserId === 'string' ? v.linkedUserId : '';
+        const contactId = typeof v.contactId === 'string' ? v.contactId : '';
+        if (linkedUid === '' || contactId === '') continue;
+        try {
+          const contactSnap = await db.collection('contacts').doc(contactId).get();
+          const contactData = contactSnap.exists ? (contactSnap.data() as any) : null;
+          if (
+            contactData
+            && contactData.linkedUserId === linkedUid
+            && TRUSTED_LINKED_VIA.has(typeof contactData.linkedVia === 'string' ? contactData.linkedVia : '')
+            && !trustedInvitedSubIds.includes(linkedUid)
+          ) {
+            trustedInvitedSubIds.push(linkedUid);
+          }
+        } catch {
+          // Fail closed: an unreadable contact proves nothing.
+        }
+      }
+
       // Persist the bid request with augmented vendor entries (tokens included)
       const docRef = await db
         .collection('projects')
@@ -723,6 +761,10 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
           dueDate: data.dueDate || replyByDate.toISOString().slice(0, 10),
           invitedSubIds,
           invitedSubContactIds,
+          // SKY-003 round 11 (Fix 2): server-maintained trusted UID
+          // set — the ONLY uid list the bid-request read rule trusts.
+          // invitedSubIds stays as the display/invite record.
+          trustedInvitedSubIds,
           invitedByUserId: uid,
           invitedByName: data.requesterName || null,
           status: 'open',

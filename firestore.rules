@@ -1414,7 +1414,18 @@ service cloud.firestore {
         // bid request. isSubOnly(), not isSub(): isSub() also admits
         // staff (admin/GC/PM), so it would not exclude an unassigned PM.
         || (isSubOnly() && (
-              request.auth.uid in resource.data.invitedSubIds
+              // SKY-003 round 11 (Fix 2, ChatGPT tenth review): the UID
+              // arm reads the SERVER-MAINTAINED trustedInvitedSubIds
+              // set, not invitedSubIds — the flat list can carry a uid
+              // inherited from a historical untrusted contact link
+              // (the br-stale fixture: sub2's uid is on invitedSubIds
+              // although sub2 was never invited). Only uids the send
+              // route or the migration proved (backing contact with
+              // trusted linkedVia) enter the trusted set. The
+              // verified-email arm stays on invitedSubIds: an email
+              // entry is the address the invitation was actually sent
+              // to, and the email must be verified.
+              request.auth.uid in resource.data.get('trustedInvitedSubIds', [])
               || (emailVerified()
                   && request.auth.token.email != null
                   && request.auth.token.email.lower() in resource.data.invitedSubIds)
@@ -1430,7 +1441,16 @@ service cloud.firestore {
       // too — a create cannot claim a different project). Delete is
       // GC/admin only — a PM who needs a request removed asks the
       // GC/admin (same precedent as the bids delete rule).
-      allow create, update: if isGCOnly() || (isProjectManager() && pmAssignedTo(projectId));
+      // SKY-003 round 11 (Fix 2): trustedInvitedSubIds is
+      // server-maintained (send route + migration, Admin SDK) — a
+      // client create must not stamp it, and a client update must not
+      // touch it, or a staff client could self-authorize a uid onto a
+      // request. The create/update rule is split so each half can
+      // carry its own lock.
+      allow create: if (isGCOnly() || (isProjectManager() && pmAssignedTo(projectId)))
+        && !('trustedInvitedSubIds' in request.resource.data);
+      allow update: if (isGCOnly() || (isProjectManager() && pmAssignedTo(projectId)))
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['trustedInvitedSubIds']);
       allow delete: if isAdmin() || isGCOnly();
     }
 
