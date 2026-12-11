@@ -415,6 +415,21 @@ export async function phase1LinkAudit(db, auth, ctx) {
 // is not independent evidence. Only a proven claim (a trusted contact
 // association, or a trustworthy original subcontractor submission)
 // verifies an owner.
+// SKY-003 round 13 (Fix 1): submittedByUid joined the corroborating
+// tier — a historical value naming a current sub-role user proves
+// current role only, not original submission (the old rules never
+// bound it to the authenticated writer). The reason below names the
+// actual defect for the staff reconciliation queue.
+function corroborationReason(sources) {
+  const reasons = [];
+  if (sources.includes('submittedByUid')) {
+    reasons.push('a historical submittedByUid was never bound to the authenticated writer by the old rules');
+  }
+  if (sources.includes('subId') || sources.includes('subContactId-as-uid')) {
+    reasons.push('copied UID fields come from the same vendor-row UID');
+  }
+  return reasons.length ? ` — ${reasons.join('; ')}` : '';
+}
 
 export async function phase2BidOwnership(db, ctx) {
   // SKY-003 round 8 (F5): the old code SKIPPED every bid with a
@@ -440,7 +455,16 @@ export async function phase2BidOwnership(db, ctx) {
     // the portal-fallback subContactId-as-uid are CORROBORATING
     // only: both server-side recording paths copy subId and
     // subUserId from the same vendor-row UID, so their agreement
-    // proves nothing on its own. A disputed marker is never cleared
+    // proves nothing on its own. SKY-003 round 13 (Fix 1, ChatGPT
+    // twelfth review): submittedByUid is CORROBORATING only too — a
+    // historical value naming a current sub-role user proves the
+    // named user holds a sub role today, not that they originally
+    // submitted this bid: the old Firestore rule did not bind
+    // submittedByUid to the authenticated writer, this branch has
+    // never been deployed, and the bid carries no marker
+    // distinguishing a genuine server-stamped submittedByUid (the
+    // branch's submit route stamps it from the verified ID token)
+    // from a forged direct write. A disputed marker is never cleared
     // on UID agreement alone; a bid with no proven claim stays
     // disputed until staff reconciles it. Staff reconciliation
     // expresses itself as a trusted contact link (phase 1 stamps
@@ -495,14 +519,23 @@ export async function phase2BidOwnership(db, ctx) {
     }
     // Submitter — only when the submitter is themselves a sub. A read
     // failure fails closed (round 7 P1 D2), it is never treated as
-    // absent. A sub's own submission is PROVEN evidence: the server
-    // stamped submittedByUid from the verified ID token, not from a
-    // caller-supplied field.
+    // absent. SKY-003 round 13 (Fix 1, ChatGPT twelfth review): a
+    // historical submittedByUid naming a current sub-role user is
+    // CORROBORATING only — it proves the named user holds a sub role
+    // today, not that they originally submitted this bid. The old
+    // Firestore rule did not bind submittedByUid to the
+    // authenticated writer, so a direct write could stamp any uid;
+    // the branch has never been deployed, so no historical bid
+    // carries a server-authenticated provenance marker. A bid whose
+    // only claim is submittedByUid stays disputed until staff
+    // reconciles it with independent evidence (a trusted contact
+    // link). This is a code-derived counterexample, not evidence
+    // such a forged record exists in production.
     if (!stale && str(b.submittedByUid)) {
       try {
         const s = await db.collection('users').doc(b.submittedByUid).get();
         if (s.exists && (s.data()?.role === 'sub' || s.data()?.role === 'subcontractor')) {
-          claim(b.submittedByUid, 'submittedByUid', true);
+          claim(b.submittedByUid, 'submittedByUid');
         }
       } catch {
         stale = `submittedByUid ${b.submittedByUid} could not be read`;
@@ -538,7 +571,10 @@ export async function phase2BidOwnership(db, ctx) {
           // agreement proves nothing — never clear a disputed
           // marker on it. The bid stays disputed until staff
           // reconciles it with independent evidence.
-          flag(ctx, 'bid-owner', d.id, `populated subUserId ${populatedSubUserId} has no independent proof (only ${sources} agrees with it — both recording paths copy subId and subUserId from the same vendor-row UID) — staff reconciliation required`);
+          // SKY-003 round 13 (Fix 1): the same holds for a
+          // submittedByUid-only claim — a historical value proves
+          // current role, not original submission.
+          flag(ctx, 'bid-owner', d.id, `populated subUserId ${populatedSubUserId} has no independent proof (only ${sources} agrees with it${corroborationReason(sources)}) — staff reconciliation required`);
         } else if (uid === populatedSubUserId) {
           // Verified: the populated value agrees with the one proven
           // owner. Record it so phases 3 and 4 may rely on it. No
@@ -588,7 +624,10 @@ export async function phase2BidOwnership(db, ctx) {
         // backfill on subId alone would launder the recording
         // path's own UID into a "verified" owner, and phase 4 would
         // then copy it into vendors[] as if proven.
-        flag(ctx, 'bid-owner', d.id, `owner ${uid} has no independent proof (only ${sources} names it — both recording paths copy subId and subUserId from the same vendor-row UID) — staff reconciliation required`);
+        // SKY-003 round 13 (Fix 1): the same holds for a
+        // submittedByUid-only claim — a historical value proves
+        // current role, not original submission.
+        flag(ctx, 'bid-owner', d.id, `owner ${uid} has no independent proof (only ${sources} names it${corroborationReason(sources)}) — staff reconciliation required`);
       } else {
         // Proven by exactly-one agreement: the backfilled uid may be
         // relied on downstream in this run, so record it as verified.

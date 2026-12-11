@@ -355,15 +355,22 @@ describe('migration script: dry run writes nothing', () => {
     // verified). Dry run still writes nothing.
     // SKY-003 round 11 (Fix 2): 14 planned — phase 4b adds four
     // trusted-invitation sets (r1, r2, r5, r7).
+    // SKY-003 round 13 (Fix 1): still 14 planned — b4's planned
+    // stamp flips direction (ownerDisputed -> true instead of
+    // -> false: its only claim is now-corroborating submittedByUid),
+    // so the count is unchanged and the kinds list below is too.
     assert.equal(ctx.planned.length, 14);
     assert.deepEqual(
       ctx.planned.map((p) => p.kind).sort(),
       ['bid-owner', 'bid-owner', 'bid-owner', 'bid-owner', 'bid-owner', 'bid-owner', 'bid-request', 'link', 'link', 'trustedInvites', 'trustedInvites', 'trustedInvites', 'trustedInvites', 'vendors'],
     );
-    assert.equal(ctx.flagged.length, 6);
+    // SKY-003 round 13 (Fix 1): 7 flags, not 6 — b4 gains a
+    // bid-owner flag (its populated subUserId has no independent
+    // proof once submittedByUid is corroborating-only).
+    assert.equal(ctx.flagged.length, 7);
     assert.deepEqual(
       ctx.flagged.map((f) => `${f.kind}:${f.id}`).sort(),
-      ['bid-owner:b2', 'bid-request:b4', 'bid-request:b5', 'link:c3', 'vendors:projects/p1/bidRequests/r6', 'vendors:projects/p1/bidRequests/r7'],
+      ['bid-owner:b2', 'bid-owner:b4', 'bid-request:b4', 'bid-request:b5', 'link:c3', 'vendors:projects/p1/bidRequests/r6', 'vendors:projects/p1/bidRequests/r7'],
     );
     // And the post-run inventory is unchanged (nothing was written).
     assert.deepEqual(after.noOwner, ['b1', 'b2']);
@@ -432,12 +439,19 @@ describe('migration script: apply mode', () => {
     assert.deepEqual(after.noProject, ['b5']);
     assert.deepEqual(after.unprovenLinks, ['c3']);
     assert.deepEqual(after.requestsNoVendors, ['projects/p1/bidRequests/r6']);
-    // Flags: 6 (c3, b2, b4, b5, r6, r7 — r7's unproven vendor row).
-    assert.equal(ctx.flagged.length, 6);
+    // Flags: 7 (c3, b2, b4 x2, b5, r6, r7 — r7's unproven vendor row).
+    // SKY-003 round 13 (Fix 1): b4 is flagged TWICE — its phase-3
+    // bid-request flag (matches r1 AND r4) plus a new phase-2
+    // bid-owner flag (its populated subUserId has no independent
+    // proof once submittedByUid is corroborating-only).
+    assert.equal(ctx.flagged.length, 7);
     // SKY-003 round 10 (C2): 10 changes, not 5 — the five
     // explicit-false stamps (b1's backfill + b3/b4/b5/b6 verified).
     // SKY-003 round 11 (Fix 2): 14 changes — phase 4b adds four
     // trusted-invitation sets (r1, r2, r5, r7).
+    // SKY-003 round 13 (Fix 1): still 14 changes — b4's stamp flips
+    // direction (ownerDisputed -> true: its only claim is
+    // now-corroborating submittedByUid), so the count is unchanged.
     assert.equal(ctx.changes.length, 14);
   });
 
@@ -463,9 +477,12 @@ describe('migration script: apply mode', () => {
     // trusted-invitation sets.
     assert.equal(runDoc.plannedChanges, 14);
     assert.equal(runDoc.appliedChanges, 14);
-    assert.equal(runDoc.flagged, 6);
+    // SKY-003 round 13 (Fix 1): 7 flags, not 6 — b4 gains a
+    // bid-owner flag (its populated subUserId has no independent
+    // proof once submittedByUid is corroborating-only).
+    assert.equal(runDoc.flagged, 7);
     assert.equal(runDoc.changes.length, 14);
-    assert.equal(runDoc.flaggedItems.length, 6);
+    assert.equal(runDoc.flaggedItems.length, 7);
     assert.equal(runDoc.queueEntries.length, 1);
     // A change carries old/new values + proof basis.
     const linkChange = runDoc.changes.find((c) => c.docPath === 'contacts/c1');
@@ -478,6 +495,7 @@ describe('migration script: apply mode', () => {
     const flaggedIds = [
       'link__c3',
       'bid-owner__b2',
+      'bid-owner__b4',
       'bid-request__b4',
       'bid-request__b5',
       'vendors__projects_p1_bidRequests_r6',
@@ -517,7 +535,9 @@ describe('migration script: apply mode', () => {
     await runAllPhases(db, auth, ctx2);
     assert.equal(ctx2.changes.length, 0);
     assert.equal(ctx2.planned.length, 0);
-    assert.equal(ctx2.flagged.length, 6);
+    // SKY-003 round 13 (Fix 1): 7 flags — b4's bid-owner flag is
+    // re-derived on the second run too.
+    assert.equal(ctx2.flagged.length, 7);
     assert.equal(snapshot(db.store), afterFirst);
   });
 
@@ -725,6 +745,87 @@ describe('migration script: round 12 — Fix 1 evidence tiers + Fix 2 request-sp
     const r9 = db.store.get('projects/p1/bidRequests/r9');
     assert.deepEqual(r9.trustedInvitedSubIds, ['u1']);
     assert.deepEqual(r9.quarantinedInvitedUids, []);
+  });
+});
+
+describe('migration script: round 13 — Fix 1 submittedByUid corroborating-only + Fix 2 composite grouping', () => {
+  // Fix 1: the twelfth review's counterexample — a historical bid
+  // whose submittedByUid names a current sub-role user, with no
+  // trusted contact link and no other independent evidence. The old
+  // code treated that as PROVEN (it only proves current role, not
+  // that the named user originally submitted the bid — the old
+  // Firestore rule never bound submittedByUid to the authenticated
+  // writer). It must stay disputed and gain no authorization.
+  test('a historically forged submittedByUid stays disputed — a sub-role submitter alone never proves ownership (SKY-003 round 13, Fix 1)', async () => {
+    const db = new FakeFirestore({
+      'users/u2': { role: 'sub', email: 'sub2@test.local' },
+      // No contact for u2 at all: the ONLY identifiers are the bid's
+      // own copied fields. A direct write under the old rules could
+      // have stamped any uid here.
+      'bids/b-forged': {
+        subUserId: 'u2', subId: 'u2', submittedByUid: 'u2',
+        status: 'received', totalAmount: 100, trade: 'Electrical',
+        projectId: 'p1', bidRequestId: 'r-forged', ownerDisputed: true,
+      },
+      'projects/p1/bidRequests/r-forged': { trade: 'Electrical', invitedSubIds: [] },
+    });
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    // Still disputed, never verified — and the flag names the actual
+    // defect (this is a code-derived counterexample, not evidence
+    // such a forged record exists in production).
+    assert.equal(db.store.get('bids/b-forged').ownerDisputed, true);
+    assert.equal(ctx.verifiedSubUserIds.has('bids/b-forged'), false);
+    const flag = ctx.flagged.find((f) => f.kind === 'bid-owner' && f.id === 'b-forged');
+    assert.ok(flag, 'forged-submitter bid must be flagged');
+    assert.match(flag.detail, /no independent proof/);
+    assert.match(flag.detail, /never bound to the authenticated writer/);
+    // And phase 4 builds no authorization-bearing row from it: the
+    // request gains no vendors[] and no trusted set.
+    assert.equal(db.store.get('projects/p1/bidRequests/r-forged').vendors, undefined);
+    assert.equal(db.store.get('projects/p1/bidRequests/r-forged').trustedInvitedSubIds, undefined);
+  });
+
+  test('an unpopulated bid with ONLY a submittedByUid naming a sub is not backfilled (SKY-003 round 13, Fix 1)', async () => {
+    const db = new FakeFirestore({
+      'users/u2': { role: 'sub', email: 'sub2@test.local' },
+      'bids/b-forged-unpop': {
+        subId: 'u2', submittedByUid: 'u2',
+        status: 'received', totalAmount: 100, trade: 'Electrical', projectId: 'p1', bidRequestId: 'r1',
+      },
+    });
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await phase2BidOwnership(db, ctx);
+    await ctx.writer.flush();
+    assert.equal(db.store.get('bids/b-forged-unpop').subUserId, undefined);
+    assert.equal(ctx.verifiedSubUserIds.has('bids/b-forged-unpop'), false);
+    const flag = ctx.flagged.find((f) => f.kind === 'bid-owner' && f.id === 'b-forged-unpop');
+    assert.ok(flag, 'submitter-only bid must be flagged');
+    assert.match(flag.detail, /no independent proof/);
+    assert.match(flag.detail, /never bound to the authenticated writer/);
+  });
+
+  test('a submitter WITH a proven contact still verifies — corroboration does not break the legitimate path (SKY-003 round 13, Fix 1 — control)', async () => {
+    const db = new FakeFirestore({
+      'users/u1': { role: 'sub', email: 'sub1@test.local' },
+      // c1: verified-email proof (u1 verified, email matches).
+      'contacts/c1': { linkedUserId: 'u1', email: 'sub1@test.local' },
+      'bids/b-submitter-control': {
+        subUserId: 'u1', subId: 'u1', subContactId: 'c1', submittedByUid: 'u1',
+        status: 'received', totalAmount: 100, trade: 'Electrical',
+        projectId: 'p1', bidRequestId: 'r1', ownerDisputed: true,
+      },
+    });
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await phase1LinkAudit(db, auth, ctx);
+    await phase2BidOwnership(db, ctx);
+    await ctx.writer.flush();
+    assert.equal(db.store.get('bids/b-submitter-control').ownerDisputed, false);
+    assert.equal(ctx.verifiedSubUserIds.has('bids/b-submitter-control'), true);
+    assert.equal(ctx.flagged.some((f) => f.kind === 'bid-owner' && f.id === 'b-submitter-control'), false);
   });
 });
 
@@ -987,18 +1088,29 @@ describe('migration script: round 8 — F5 repair (ChatGPT seventh review)', () 
     ]);
   });
 
-  test('verified subUserId IS used by the fallback; stale subUserId is not', async () => {
+  test('the subUserId fallback requires phase-2 verification; copied-UID agreement alone is not verification (SKY-003 round 13, Fix 1)', async () => {
     const db = new FakeFirestore(r8Seed());
     const auth = makeAuth(AUTH_MAP);
     const ctx = makeCtx(db, auth, true);
     await runAllPhases(db, auth, ctx);
-    // b-fallback's contact cannot supply a uid, so the row's
-    // linkedUserId can only come from the verified fallback.
+    // SKY-003 round 13 (Fix 1): b-fallback's ONLY evidence is
+    // subId + submittedByUid agreeing on u1, with a contact (c7)
+    // that cannot supply a link at all. Both agreeing fields are
+    // corroborating-only now — subId because both recording paths
+    // copy it from the same vendor-row UID, submittedByUid because
+    // a historical value was never bound to the authenticated
+    // writer — so the bid has no independent proof, is flagged for
+    // staff reconciliation, and the fallback does NOT copy u1 into
+    // the row. (Before round 13 this test asserted the opposite:
+    // subId + submitter agreement counted as verification. That
+    // was the exact defect Fix 1 removes.)
     const okVendors = db.store.get('projects/p1/bidRequests/r-fallback').vendors;
     assert.equal(okVendors.length, 1);
     assert.equal(okVendors[0].contactId, 'c7');
-    assert.equal(okVendors[0].linkedUserId, 'u1');
-    assert.equal(ctx.flagged.some((f) => f.kind === 'bid-owner' && f.id === 'b-fallback'), false);
+    assert.equal(okVendors[0].linkedUserId, undefined);
+    const fbFlag = ctx.flagged.find((f) => f.kind === 'bid-owner' && f.id === 'b-fallback');
+    assert.ok(fbFlag, 'b-fallback flagged by phase 2');
+    assert.match(fbFlag.detail, /no independent proof/);
     // b-fallback-stale: the same shape with a STALE subUserId — the
     // fallback is gated, so the row carries no uid at all.
     const staleVendors = db.store.get('projects/p1/bidRequests/r-fallback-stale').vendors;
