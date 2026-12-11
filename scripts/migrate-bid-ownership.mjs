@@ -953,6 +953,30 @@ export async function phase4VendorsBackfill(db, ctx) {
           flag(ctx, 'vendors', r.ref.path, `existing vendors[] row is untrusted: ${problem} — staff reconciliation required; the array was left untouched`);
         }
       }
+      // SKY-003 round 13 (Fix 6): strip legacy bearer tokens from
+      // existing rows. Rows written before the fix carry inviteToken
+      // on the sub-readable document — any invited sub could read
+      // another vendor's token. The token lookup docs
+      // (bidInviteTokens) are the source of truth for redemption, so
+      // removing the token from the readable array breaks no link
+      // already sent. This is NOT an ownership repair (the audit
+      // above still flags unproven rows and never changes
+      // linkedUserId/contactId/email) — it only removes the
+      // credential from a sub-readable document.
+      const stripped = data.vendors.map((row) => {
+        if (!row || typeof row !== 'object') return row;
+        if (!('inviteToken' in row) && !('inviteTokenExpiresAt' in row)) return row;
+        const { inviteToken: _t, inviteTokenExpiresAt: _e, ...rest } = row;
+        return rest;
+      });
+      const strippedCount = stripped.filter((row, i) => row !== data.vendors[i]).length;
+      if (strippedCount > 0) {
+        logChange(ctx, 'vendors', r.ref.path, `vendors[] stripped of legacy inviteToken fields (${strippedCount} row${strippedCount === 1 ? '' : 's'})`, 'strip legacy invite tokens');
+        if (ctx.apply) {
+          await ctx.writer.update(r.ref, { vendors: stripped, migrationRunId: ctx.runId });
+          recordApplied(ctx, 'vendors', r.ref.path, 'vendors', null, `${strippedCount} rows stripped of inviteToken`, 'strip legacy invite tokens');
+        }
+      }
       continue;
     }
     const vendors = new Map(); // key -> vendor row

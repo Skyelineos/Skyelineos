@@ -40,7 +40,12 @@ interface VendorEntry {
   vendorName: string;
   email?: string;
   phone?: string;
-  inviteToken: string;
+  // SKY-003 round 13 (Fix 6): stored vendors[] rows no longer carry
+  // an inviteToken (bearer capability — see sendBidRequestRoute).
+  // The field stays optional for rows written before the fix and for
+  // the in-memory minted token the dispatch route attaches while
+  // building the email link; it is never persisted back.
+  inviteToken?: string;
   bidStatus?: string;
 }
 
@@ -343,9 +348,16 @@ export function registerBidPackageDispatchRoute(
       }
 
       // Group vendors across trades. Dedup by contactId (preferred) or email.
-      // The package's bidRequests are written client-side and don't always
-      // carry an inviteToken — without one the magic link is dead. Mint and
-      // persist a token (+ its public lookup doc) whenever it's missing.
+      // SKY-003 round 13 (Fix 6): invite tokens are bearer capabilities
+      // for the public magic-link endpoint and must NOT be stored on
+      // the bidRequest document — any invited sub reading the request
+      // would read every other vendor's token. Stored vendors[] rows
+      // no longer carry one, so a token is minted in memory whenever
+      // the row lacks one, its public lookup doc is written, and the
+      // token is used for the email link. It is NEVER written back
+      // onto the vendors[] array. A resend therefore mints a fresh
+      // token each time; earlier tokens stay valid via their lookup
+      // docs until expiry (90 days).
       const tokenExpiresAt = admin.firestore.Timestamp.fromDate(new Date(Date.now() + 90 * 86_400_000));
       const tokenWrites: Promise<any>[] = [];
       const bundles = new Map<string, VendorBundle>();
@@ -354,14 +366,11 @@ export function registerBidPackageDispatchRoute(
         const trade = String(br.trade || '').trim();
         if (!trade) continue;
         const vendors = (br.vendors as VendorEntry[]) || [];
-        let vendorsMutated = false;
         for (let i = 0; i < vendors.length; i++) {
           const v = vendors[i];
           let token = String(v.inviteToken || '').trim();
           if (!token) {
             token = generateInviteToken();
-            v.inviteToken = token;
-            vendorsMutated = true;
             tokenWrites.push(
               db.collection('bidInviteTokens').doc(token).set({
                 token,
@@ -424,8 +433,9 @@ export function registerBidPackageDispatchRoute(
           }
           if (!bundle.bidRequestIds.includes(doc.id)) bundle.bidRequestIds.push(doc.id);
         }
-        // Persist newly-minted tokens back onto the bidRequest's vendors array.
-        if (vendorsMutated) tokenWrites.push(doc.ref.update({ vendors }));
+        // SKY-003 round 13 (Fix 6): newly-minted tokens are written
+        // to the bidInviteTokens lookup docs ONLY — never back onto
+        // the bidRequest's vendors[] array (see the comment above).
       }
       // Tokens must be resolvable before we email their links.
       if (tokenWrites.length) {

@@ -63,10 +63,17 @@ export function registerDeleteBidRequestRoute(
       }
       const reqData = reqSnap.data() as any;
 
-      // Collect every invite token associated with this request so we can
-      // clean up the root-level lookup collection.
-      const vendors = (reqData.vendors as Array<{ inviteToken?: string }>) || [];
-      const tokensToDelete = vendors.map(v => v.inviteToken).filter((t): t is string => !!t);
+      // SKY-003 round 13 (Fix 6): invite tokens are no longer stored
+      // on the bidRequest's vendors[] rows, so the cleanup cannot read
+      // them from the doc. Query the root-level lookup collection by
+      // bidRequestId instead — this also catches tokens minted by the
+      // dispatch route, which the old vendors[]-based cleanup missed
+      // whenever the row had lost its token (e.g. after the migration
+      // rebuilds vendors[] without tokens).
+      const tokenSnap = await db.collection('bidInviteTokens')
+        .where('bidRequestId', '==', data.bidRequestId)
+        .get();
+      const tokensToDelete = tokenSnap.docs.map((d) => d.id);
 
       // Batch the deletes (single atomic write).
       const batch = db.batch();

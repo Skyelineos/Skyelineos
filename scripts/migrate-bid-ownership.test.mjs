@@ -894,6 +894,36 @@ describe('migration script: round 13 — Fix 1 submittedByUid corroborating-only
     assert.equal(vendors[0].linkedUserId, undefined);
     assert.equal(db.store.get('projects/p1/bidRequests/r10').trustedInvitedSubIds, undefined);
   });
+  // Fix 6: an existing vendors[] row carrying a legacy inviteToken
+  // gets the token stripped by the phase-4 audit (the row's ownership
+  // data is untouched; only the credential leaves the readable doc).
+  // The token lookup docs are the source of truth for redemption, so
+  // links already sent keep working.
+  test('phase 4 strips legacy inviteToken fields from existing vendors[] rows (SKY-003 round 13, Fix 6)', async () => {
+    const db = new FakeFirestore({
+      'users/u1': { role: 'sub', email: 'sub1@test.local' },
+      // c1: verified-email proof (u1 verified, email matches).
+      'contacts/c1': { linkedUserId: 'u1', email: 'sub1@test.local' },
+      'projects/p1/bidRequests/r-legacy': {
+        trade: 'Electrical',
+        vendors: [{ linkedUserId: 'u1', contactId: 'c1', email: 'sub1@test.local', inviteToken: 'tok-legacy-1234567890', inviteTokenExpiresAt: '2027-01-01T00:00:00Z' }],
+        invitedSubIds: ['u1', 'c1', 'sub1@test.local'],
+      },
+    });
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    const vendors = db.store.get('projects/p1/bidRequests/r-legacy').vendors;
+    assert.equal(vendors.length, 1);
+    assert.equal(vendors[0].linkedUserId, 'u1');
+    assert.equal(vendors[0].contactId, 'c1');
+    assert.equal(vendors[0].email, 'sub1@test.local');
+    assert.equal(vendors[0].inviteToken, undefined);
+    assert.equal(vendors[0].inviteTokenExpiresAt, undefined);
+    // The trusted row draws no untrusted flag — the strip is not an
+    // ownership repair.
+    assert.equal(ctx.flagged.some((f) => f.id === 'projects/p1/bidRequests/r-legacy'), false);
+  });
 });
 
 describe('migration script: round 8 — F5 repair (ChatGPT seventh review)', () => {

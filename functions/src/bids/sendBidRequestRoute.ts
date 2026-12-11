@@ -725,7 +725,22 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
         }
       }
 
-      // Persist the bid request with augmented vendor entries (tokens included)
+      // SKY-003 round 13 (Fix 6, ChatGPT twelfth review — potential
+      // P1, CONFIRMED): invite tokens are bearer capabilities for the
+      // public magic-link endpoint (GET /api/bid-requests/by-token/:token
+      // needs no auth — the token IS the auth). They must NOT be stored
+      // on the bidRequest document: Firestore rules are document-level,
+      // so any invited sub who can read the request would read every
+      // other vendor's token, resolve their invitation, and flip their
+      // bidStatus to 'viewed'. Tokens live only in the root-level
+      // bidInviteTokens lookup docs (Admin-SDK-only) and in memory for
+      // the response links below. The stored vendors[] keeps
+      // everything else — the sub portal reads it for its own row.
+      const persistedVendors = augmentedVendors.map(
+        ({ inviteToken: _inviteToken, inviteTokenExpiresAt: _inviteTokenExpiresAt, ...rest }) => rest,
+      );
+
+      // Persist the bid request with token-free vendor entries
       const docRef = await db
         .collection('projects')
         .doc(data.projectId)
@@ -748,7 +763,7 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
           selectedOptionId: data.selectedOptionId || null,
           tierGuidance: type === 'general' ? (data.tierGuidance || DEFAULT_TIER_GUIDANCE) : null,
           stage,
-          vendors: augmentedVendors,
+          vendors: persistedVendors,
           customMessage: data.customMessage || null,
           dueByDate: admin.firestore.Timestamp.fromDate(replyByDate),
           requestedBy: uid,
