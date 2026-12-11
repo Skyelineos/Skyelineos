@@ -94,6 +94,35 @@ function makeDb(seedBidRequest: any | null, seedDocs: Record<string, any> = {}) 
     written,
     updated,
     collection: (name: string) => collectionRef(name),
+    // SKY-003 round 12 (Fix 5): the route now writes inside
+    // db.runTransaction (the batch used a vendors array read earlier,
+    // outside the batch). Mirror the submit fake: a promise-chain
+    // mutex serializes concurrent transactions, and tx.set/tx.update
+    // BOTH record into the capture maps (so the existing assertions
+    // on `written`/`updated` keep working) AND apply to the store
+    // (so a concurrent transaction's re-read sees the first commit).
+    runTransaction: (() => {
+      let mutex: Promise<void> = Promise.resolve();
+      return async (fn: (tx: any) => Promise<any>) => {
+        const run = async () => {
+          const tx = {
+            get: async (ref: any) => ref.get(),
+            set: async (ref: any, data: any, _opts?: any) => {
+              written.set(ref.path, data);
+              store.set(ref.path, { ...(store.get(ref.path) || {}), ...data });
+            },
+            update: async (ref: any, data: any) => {
+              updated.set(ref.path, { ...(updated.get(ref.path) ?? {}), ...data });
+              store.set(ref.path, { ...(store.get(ref.path) || {}), ...data });
+            },
+          };
+          return fn(tx);
+        };
+        const p = mutex.then(run, run);
+        mutex = p.then(() => undefined, () => undefined);
+        return p;
+      };
+    })(),
     batch: () => ({
       set: (ref: any, data: any) => {
         written.set(ref.path, data);
@@ -406,5 +435,97 @@ describe('POST /api/bids/record-manual — trusted manual-bid ownership', () => 
     expect(badTotal.res._get().statusCode).toBe(400);
     expect(db.written.size).toBe(0);
     expect(db.updated.size).toBe(0);
+  });
+
+  // SKY-003 round 12 (Fix 5 — serialize manual and portal vendor
+  // updates): the old batch used a vendors array read EARLIER, outside
+  // the batch, so a manual recording could race a portal submission
+  // and the last writer overwrote the other's flip. The write now
+  // runs inside db.runTransaction (shared vendorTx helper), so
+  // concurrent recordings serialize and both flips land.
+  test('two manual submissions cannot overwrite each other\'s vendor-status updates (SKY-003 round 12, Fix 5)', async () => {
+    // NOTE (fake limitation): both bids get the fixed fake id
+    // 'new-bid-id' — in production .doc() mints a unique id per
+    // recording. This test proves the VENDOR flips, not bid-doc
+    // uniqueness.
+    const { db, handler } = setup();
+    const recordOne = async (vendor: any) => {
+      const { req, res } = makeReqRes(recordBody(vendor), 'Bearer tok');
+      await handler(req, res);
+      return res._get();
+    };
+    const [r1, r2] = await Promise.all([
+      recordOne({ subContactId: 'contact-1', linkedUserId: 'sub-uid-1', vendorName: 'Sub One', email: 'sub@test.local' }),
+      recordOne({ subContactId: 'contact-2', linkedUserId: 'sub-uid-2', vendorName: 'Sub Two', email: 'other@test.local' }),
+    ]);
+    expect(r1.statusCode).toBe(200);
+    expect(r2.statusCode).toBe(200);
+    const br = db.store.get('projects/proj-1/bidRequests/br-1') as any;
+    expect(br.vendors[0].bidStatus).toBe('submitted');
+    expect(br.vendors[1].bidStatus).toBe('submitted');
+    expect(br.allResponsesIn).toBe(true);
+  });
+
+  test('vendor reassignment between read and commit aborts (SKY-003 round 12, Fix 5)', async () => {
+    // The GC read the request when vendors[0] was Sub One; before
+    // the transaction commits, the row is reassigned to a different
+    // vendor. The re-picked row is a different invitation, so the
+    // transaction aborts with 409 and nothing is written — the GC
+    // re-records against the right vendor.
+    const { db, handler } = setup();
+    const origRunTx = (db as any).runTransaction;
+    (db as any).runTransaction = async (fn: any) => {
+      const br = db.store.get('projects/proj-1/bidRequests/br-1');
+      const reassigned = {
+        ...br,
+        vendors: [
+          { linkedUserId: 'ghost-uid-9', email: 'ghost@test.local', contactId: 'contact-ghost', vendorName: 'Ghost Sub', bidStatus: 'pending' },
+          br.vendors[1],
+        ],
+      };
+      db.store.set('projects/proj-1/bidRequests/br-1', reassigned);
+      return origRunTx(fn);
+    };
+    const { req, res } = makeReqRes(
+      recordBody({ subContactId: 'contact-1', linkedUserId: 'sub-uid-1', vendorName: 'Sub One', email: 'sub@test.local' }),
+      'Bearer tok',
+    );
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(409);
+    expect(out.payload.error).toMatch(/invitation changed/i);
+    expect(db.written.size).toBe(0);
+    expect(db.updated.size).toBe(0);
+    const br = db.store.get('projects/proj-1/bidRequests/br-1') as any;
+    expect(br.vendors[0].bidStatus).toBe('pending');
+  });
+
+  test('contact-provenance revocation between read and commit stamps the bid disputed, not undisputed (SKY-003 round 12, Fix 5)', async () => {
+    // The GC read the request when contact-1 proved Sub One; before
+    // the transaction commits, the contact is re-linked to a
+    // different sub. The paper bid is still recorded (staff
+    // paper-trail) and the row still flips — but the stamp is
+    // recomputed from the FRESH contact doc, so the bid is disputed
+    // (staff-only until reconciled) instead of undisputed.
+    const { db, handler } = setup();
+    const origRunTx = (db as any).runTransaction;
+    (db as any).runTransaction = async (fn: any) => {
+      const c = db.store.get('contacts/contact-1');
+      db.store.set('contacts/contact-1', { ...c, linkedUserId: 'sub-uid-2' });
+      return origRunTx(fn);
+    };
+    const { req, res } = makeReqRes(
+      recordBody({ subContactId: 'contact-1', linkedUserId: 'sub-uid-1', vendorName: 'Sub One', email: 'sub@test.local' }),
+      'Bearer tok',
+    );
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.ownerDisputed).toBe(true);
+    const stored = db.written.get('bids/new-bid-id');
+    expect(stored.ownerDisputed).toBe(true);
+    expect(stored.subUserId).toBe('sub-uid-1');
+    const brUpdate = db.updated.get('projects/proj-1/bidRequests/br-1');
+    expect(brUpdate.vendors[0].bidStatus).toBe('submitted');
   });
 });

@@ -21,11 +21,14 @@
  * the vendor row (by vendorIndex, else contactId, then email, then
  * name — the modal's matching order) → verify the row's provenance →
  * create the bid (status 'pending_review', submissionMethod 'manual')
- * and flip the vendor row in ONE batch → return { bidId,
- * ownerDisputed } so the modal can tell the GC when a bid was held as
- * disputed. The modal keeps the attachment upload client-side
- * (Storage) and finalizes via direct updateDoc (status 'received' +
- * attachment) — the GC update branch allows it.
+ * and flip the vendor row in ONE TRANSACTION (round 12, Fix 5 — the
+ * old batch used a vendors array read earlier, outside the batch, so
+ * a manual recording could race a portal submission and lose the
+ * other's flip) → return { bidId, ownerDisputed } so the modal can
+ * tell the GC when a bid was held as disputed. The modal keeps the
+ * attachment upload client-side (Storage) and finalizes via direct
+ * updateDoc (status 'received' + attachment) — the GC update branch
+ * allows it.
  *
  * The stamp: no resolved row → ownerDisputed true (labels only,
  * staff-only until reconciled, mirroring the submit route's staff
@@ -43,6 +46,7 @@ import type { Express } from 'express';
 import * as admin from 'firebase-admin';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { isPmAssignedToProject } from './pmAssignment';
+import { reResolveVendorRow } from './vendorTx';
 
 const STAFF_ROLES = new Set(['admin', 'gc', 'projectManager']);
 // Same trusted set as submitBidRoute / awardBidRoute / the migration.
@@ -77,6 +81,76 @@ interface RecordManualBidBody {
   notes?: string;
   inclusions?: string;
   exclusions?: string;
+}
+
+export interface ManualRowInput {
+  vendorIndex?: number;
+  contactId?: string;
+  email?: string;
+  vendorName?: string;
+}
+
+/**
+ * Find the vendor row — the modal's matching order (vendorIndex, then
+ * contactId, then email, then name). Pure function of the vendors
+ * array, so the pre-transaction resolution and the in-transaction
+ * re-resolution use the SAME matching (SKY-003 round 12, Fix 5).
+ * No match is not an error: -1 means the bid is recorded with the
+ * supplied identifiers as labels and stamped disputed (the staff
+ * paper-trail shape), exactly like the submit route.
+ */
+export function resolveManualRow(vendors: any[], input: ManualRowInput): number {
+  if (typeof input.vendorIndex === 'number' && Number.isInteger(input.vendorIndex)
+    && input.vendorIndex >= 0 && input.vendorIndex < vendors.length) {
+    return input.vendorIndex;
+  }
+  const targetContactId = typeof input.contactId === 'string' ? input.contactId : '';
+  const targetEmail = typeof input.email === 'string' ? input.email.toLowerCase().trim() : '';
+  const targetName = typeof input.vendorName === 'string' ? input.vendorName.toLowerCase().trim() : '';
+  let idx = -1;
+  if (targetContactId) {
+    idx = vendors.findIndex((v) => v && v.contactId === targetContactId);
+  }
+  if (idx < 0 && targetEmail) {
+    idx = vendors.findIndex((v) => typeof v?.email === 'string' && v.email.toLowerCase().trim() === targetEmail);
+  }
+  if (idx < 0 && targetName) {
+    idx = vendors.findIndex((v) => typeof v?.vendorName === 'string' && v.vendorName.toLowerCase().trim() === targetName);
+  }
+  return idx;
+}
+
+/**
+ * Ownership provenance for a resolved row (round 11, Fix 1): the same
+ * proof the submit route applies to staff submissions. A resolved row
+ * naming an owner stamps undisputed ONLY when the backing contact doc
+ * proves the pair (linkedUserId == the row uid AND linkedVia trusted);
+ * otherwise disputed. A resolved row naming no owner (linkedUserId
+ * empty) stamps false (nobody to expose). A contact that cannot be
+ * read is treated as unproven, never as proof.
+ *
+ * SKY-003 round 12 (Fix 5): the contact is read through `getContact`
+ * so the caller can pass the transaction reader — the provenance is
+ * recomputed INSIDE the transaction from the FRESH contact doc, so a
+ * link revoked between the pre-transaction read and the commit cannot
+ * leave an unproven owner stamped undisputed.
+ */
+async function rowProven(
+  getContact: (contactId: string) => Promise<{ exists: boolean; data: () => any }>,
+  rowContactId: string,
+  rowLinkedUid: string,
+): Promise<boolean> {
+  if (rowLinkedUid === '') return true;
+  if (rowContactId === '') return false;
+  try {
+    const contactSnap = await getContact(rowContactId);
+    const contactData = contactSnap.exists ? (contactSnap.data() as any) : null;
+    return !!contactData
+      && contactData.linkedUserId === rowLinkedUid
+      && TRUSTED_LINKED_VIA.has(typeof contactData.linkedVia === 'string' ? contactData.linkedVia : '');
+  } catch {
+    return false;
+  }
 }
 
 export function registerRecordManualBidRoute(app: Express, db: admin.firestore.Firestore): void {
@@ -144,65 +218,18 @@ export function registerRecordManualBidRoute(app: Express, db: admin.firestore.F
 
       const vendors: any[] = Array.isArray(br.vendors) ? [...br.vendors] : [];
 
-      // Find the vendor row — the modal's matching order (contactId,
-      // then email, then name), plus an explicit vendorIndex when the
-      // caller knows it. No match is not an error: the bid is recorded
-      // with the supplied identifiers as labels and stamped disputed
-      // (the staff paper-trail shape), exactly like the submit route.
-      let idx = -1;
-      if (typeof body.vendorIndex === 'number' && Number.isInteger(body.vendorIndex)
-        && body.vendorIndex >= 0 && body.vendorIndex < vendors.length) {
-        idx = body.vendorIndex;
-      } else {
-        const targetContactId = typeof vendor.subContactId === 'string' ? vendor.subContactId : '';
-        const targetEmail = typeof vendor.email === 'string' ? vendor.email.toLowerCase().trim() : '';
-        const targetName = typeof vendor.vendorName === 'string' ? vendor.vendorName.toLowerCase().trim() : '';
-        if (targetContactId) {
-          idx = vendors.findIndex((v) => v && v.contactId === targetContactId);
-        }
-        if (idx < 0 && targetEmail) {
-          idx = vendors.findIndex((v) => typeof v?.email === 'string' && v.email.toLowerCase().trim() === targetEmail);
-        }
-        if (idx < 0 && targetName) {
-          idx = vendors.findIndex((v) => typeof v?.vendorName === 'string' && v.vendorName.toLowerCase().trim() === targetName);
-        }
-      }
-
-      // Ownership provenance (round 11, Fix 1): the same proof the
-      // submit route applies to staff submissions. A resolved row
-      // naming an owner stamps undisputed ONLY when the backing
-      // contact doc proves the pair; an unproven owner stays disputed.
-      let ownerDisputed = idx < 0;
-      let rowContactId = '';
-      let rowLinkedUid = '';
-      if (idx >= 0) {
-        const row = vendors[idx];
-        rowContactId = typeof row.contactId === 'string' ? row.contactId : '';
-        rowLinkedUid = typeof row.linkedUserId === 'string' ? row.linkedUserId : '';
-        if (rowLinkedUid !== '') {
-          let proven = false;
-          if (rowContactId !== '') {
-            const contactSnap = await db.collection('contacts').doc(rowContactId).get();
-            const contactData = contactSnap.exists ? (contactSnap.data() as any) : null;
-            proven = !!contactData
-              && contactData.linkedUserId === rowLinkedUid
-              && TRUSTED_LINKED_VIA.has(typeof contactData.linkedVia === 'string' ? contactData.linkedVia : '');
-          }
-          ownerDisputed = !proven;
-        } else {
-          ownerDisputed = false;
-        }
-      }
-
-      // Canonicalize ownership from the resolved row (round 4, P0-2):
-      // the row is the invitation; the payload's identifiers are
-      // resolution hints only. With no row, the supplied identifiers
-      // stand as labels (staff paper-trail) and the dispute marker
-      // keeps the bid staff-only.
-      const subUserId = idx >= 0 ? rowLinkedUid : (typeof vendor.linkedUserId === 'string' ? vendor.linkedUserId : '');
-      const subContactId = idx >= 0
-        ? rowContactId
-        : (typeof vendor.subContactId === 'string' ? vendor.subContactId : '');
+      // Find the vendor row — the modal's matching order (vendorIndex,
+      // then contactId, email, name). No match is not an error: the bid
+      // is recorded with the supplied identifiers as labels and stamped
+      // disputed (the staff paper-trail shape), exactly like the submit
+      // route.
+      const rowInput: ManualRowInput = {
+        vendorIndex: body.vendorIndex,
+        contactId: typeof vendor.subContactId === 'string' ? vendor.subContactId : '',
+        email: typeof vendor.email === 'string' ? vendor.email : '',
+        vendorName: typeof vendor.vendorName === 'string' ? vendor.vendorName : '',
+      };
+      const idx = resolveManualRow(vendors, rowInput);
 
       // The caller's display name for the submittedBy stamp
       // (best-effort; the uid is the authoritative stamp).
@@ -215,68 +242,132 @@ export function registerRecordManualBidRoute(app: Express, db: admin.firestore.F
       }
 
       const bidRef = db.collection('bids').doc();
-      const bidPayload: Record<string, any> = {
-        bidRequestId: body.bidRequestId,
-        projectId: body.projectId,
-        projectName: typeof body.projectName === 'string' ? body.projectName : '',
-        trade: typeof body.trade === 'string' ? body.trade : (br.trade || ''),
-        subContactId,
-        subUserId,
-        subId: subUserId,
-        ownerDisputed,
-        subName: typeof vendor.vendorName === 'string' && vendor.vendorName !== '' ? vendor.vendorName : 'Unknown',
-        subCompany: '',
-        subEmail: typeof vendor.email === 'string' ? vendor.email : '',
-        subPhone: typeof vendor.phone === 'string' ? vendor.phone : '',
-        bidMode: 'pdfQuote',
-        lineItems: [],
-        subtotal: total,
-        totalAmount: total,
-        notes: typeof body.notes === 'string' ? body.notes : '',
-        inclusions: typeof body.inclusions === 'string' ? body.inclusions : '',
-        exclusions: typeof body.exclusions === 'string' ? body.exclusions : '',
-        insurance: {},
-        contractorLicense: {},
-        agreementAcknowledged: false,
-        visibleToClient: false,
-        submittedViaPortal: true,
-        submissionMethod: 'manual',
-        submittedByUid: callerUid,
-        submittedByName: callerName,
-        recordedAt: admin.firestore.FieldValue.serverTimestamp(),
-        submittedAt: admin.firestore.FieldValue.serverTimestamp(),
-        status: 'pending_review',
-      };
 
-      const batch = db.batch();
-      batch.set(bidRef, bidPayload);
+      // SKY-003 round 12 (Fix 5 — serialization): the old code read
+      // the vendors array, flipped vendors[idx], and wrote the bid +
+      // the whole array back in a batch — using an array read EARLIER,
+      // outside the batch. A manual recording could race a legitimate
+      // portal submission (quotes routinely arrive both by email and
+      // through the portal) and the last writer overwrote the other's
+      // flip. The final read-modify-write now runs inside
+      // db.runTransaction, the same pattern as the submit route: the
+      // request is re-read, the row re-resolved from the FRESH array
+      // with the same matching, the re-picked row must still be the
+      // same invitation, and the ownership provenance is recomputed
+      // from the FRESH contact doc — so a link revoked mid-flight
+      // stamps the bid disputed instead of undisputed. The bid doc
+      // and the vendor flip commit atomically, so they can never
+      // diverge. A reassignment mid-flight aborts with 409 and
+      // nothing is written.
+      let txResult: { ownerDisputed: boolean };
+      try {
+        txResult = await db.runTransaction(async (tx) => {
+          const { request: txBr, vendors: freshVendors, idx: txIdx } = await reResolveVendorRow(
+            tx,
+            bidRequestRef,
+            idx >= 0 ? vendors[idx] : null,
+            (vs) => resolveManualRow(vs, rowInput),
+          );
+          // Ownership provenance (round 11, Fix 1), recomputed
+          // inside the transaction from the FRESH contact doc.
+          let ownerDisputed = txIdx < 0;
+          let rowContactId = '';
+          let rowLinkedUid = '';
+          if (txIdx >= 0) {
+            const row = freshVendors[txIdx];
+            rowContactId = typeof row.contactId === 'string' ? row.contactId : '';
+            rowLinkedUid = typeof row.linkedUserId === 'string' ? row.linkedUserId : '';
+            if (rowLinkedUid !== '') {
+              const proven = await rowProven(
+                (contactId) => tx.get(db.collection('contacts').doc(contactId)),
+                rowContactId,
+                rowLinkedUid,
+              );
+              ownerDisputed = !proven;
+            } else {
+              ownerDisputed = false;
+            }
+          }
 
-      let allResponsesIn = false;
-      if (idx >= 0) {
-        vendors[idx] = {
-          ...vendors[idx],
-          bidStatus: 'submitted',
-          bidResponseId: bidRef.id,
-          respondedAt: admin.firestore.Timestamp.now(),
-        };
-        allResponsesIn = vendors.length > 0 && vendors.every((v) =>
-          v && (v.bidStatus === 'submitted' || v.bidStatus === 'declined'),
-        );
+          // Canonicalize ownership from the resolved row (round 4,
+          // P0-2): the row is the invitation; the payload's
+          // identifiers are resolution hints only. With no row, the
+          // supplied identifiers stand as labels (staff paper-trail)
+          // and the dispute marker keeps the bid staff-only.
+          const subUserId = txIdx >= 0 ? rowLinkedUid : (typeof vendor.linkedUserId === 'string' ? vendor.linkedUserId : '');
+          const subContactId = txIdx >= 0
+            ? rowContactId
+            : (typeof vendor.subContactId === 'string' ? vendor.subContactId : '');
+
+          const bidPayload: Record<string, any> = {
+            bidRequestId: body.bidRequestId,
+            projectId: body.projectId,
+            projectName: typeof body.projectName === 'string' ? body.projectName : '',
+            trade: typeof body.trade === 'string' ? body.trade : (txBr.trade || ''),
+            subContactId,
+            subUserId,
+            subId: subUserId,
+            ownerDisputed,
+            subName: typeof vendor.vendorName === 'string' && vendor.vendorName !== '' ? vendor.vendorName : 'Unknown',
+            subCompany: '',
+            subEmail: typeof vendor.email === 'string' ? vendor.email : '',
+            subPhone: typeof vendor.phone === 'string' ? vendor.phone : '',
+            bidMode: 'pdfQuote',
+            lineItems: [],
+            subtotal: total,
+            totalAmount: total,
+            notes: typeof body.notes === 'string' ? body.notes : '',
+            inclusions: typeof body.inclusions === 'string' ? body.inclusions : '',
+            exclusions: typeof body.exclusions === 'string' ? body.exclusions : '',
+            insurance: {},
+            contractorLicense: {},
+            agreementAcknowledged: false,
+            visibleToClient: false,
+            submittedViaPortal: true,
+            submissionMethod: 'manual',
+            submittedByUid: callerUid,
+            submittedByName: callerName,
+            recordedAt: admin.firestore.FieldValue.serverTimestamp(),
+            submittedAt: admin.firestore.FieldValue.serverTimestamp(),
+            status: 'pending_review',
+          };
+
+          tx.set(bidRef, bidPayload);
+
+          let allResponsesIn = false;
+          if (txIdx >= 0) {
+            freshVendors[txIdx] = {
+              ...freshVendors[txIdx],
+              bidStatus: 'submitted',
+              bidResponseId: bidRef.id,
+              respondedAt: admin.firestore.Timestamp.now(),
+            };
+            allResponsesIn = freshVendors.length > 0 && freshVendors.every((v) =>
+              v && (v.bidStatus === 'submitted' || v.bidStatus === 'declined'),
+            );
+          }
+
+          const brUpdate: Record<string, any> = {
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          };
+          if (txIdx >= 0) brUpdate.vendors = freshVendors;
+          if (allResponsesIn) brUpdate.allResponsesIn = true;
+          tx.update(bidRequestRef, brUpdate);
+
+          return { ownerDisputed };
+        });
+      } catch (txErr: any) {
+        // A re-validation abort carries its own status; a real
+        // Firestore transaction failure (contention after retries)
+        // surfaces as 409 so the caller can retry.
+        const status = typeof txErr?.status === 'number' ? txErr.status : 409;
+        return res.status(status).json({ error: txErr?.message || 'Manual bid could not be recorded — please try again.' });
       }
-
-      const brUpdate: Record<string, any> = {
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      };
-      if (idx >= 0) brUpdate.vendors = vendors;
-      if (allResponsesIn) brUpdate.allResponsesIn = true;
-      batch.update(bidRequestRef, brUpdate);
-
-      await batch.commit();
 
       return res.json({
         ok: true,
         bidId: bidRef.id,
-        ownerDisputed,
+        ownerDisputed: txResult.ownerDisputed,
       });
     } catch (e: any) {
       console.error('[recordManualBidRoute] error:', e);

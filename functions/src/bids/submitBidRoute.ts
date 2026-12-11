@@ -29,6 +29,7 @@ import { computeBidPricing } from './bidPricing';
 import { isPmAssignedToProject } from './pmAssignment';
 import { vendorRowIdentifiesSub } from './vendorIdentity';
 import type { VendorIdentity } from './vendorIdentity';
+import { reResolveVendorRow } from './vendorTx';
 
 interface SubmitBidPayload {
   bidRequestId: string;
@@ -413,24 +414,15 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
       // round-10 rule: a resolved row implies trusted provenance
       // (the uid arm requires a trusted contact; the email arm
       // requires a verified email), so idx >= 0 stamps false.
+      // SKY-003 round 12 (Fix 5): for a STAFF submission the stamp
+      // is NOT computed here from the pre-transaction contact read
+      // — it is recomputed INSIDE the transaction from the FRESH
+      // contact doc (see the tx body below). A link revoked between
+      // this read and the commit must not leave an unproven owner
+      // stamped undisputed. The value set here is provisional; the
+      // transaction overwrites it for staff submissions with a
+      // resolved row before writing the bid.
       let ownerDisputed = idx < 0;
-      if (staffCaller && idx >= 0) {
-        const rowLinkedUid = typeof vendors[idx].linkedUserId === 'string' ? vendors[idx].linkedUserId : '';
-        if (rowLinkedUid !== '') {
-          const rowContactId = typeof vendors[idx].contactId === 'string' ? vendors[idx].contactId : '';
-          let proven = false;
-          if (rowContactId !== '') {
-            const contactSnap = await db.collection('contacts').doc(rowContactId).get();
-            const contactData = contactSnap.exists ? (contactSnap.data() as any) : null;
-            proven = !!contactData
-              && contactData.linkedUserId === rowLinkedUid
-              && TRUSTED_LINKED_VIA.has(typeof contactData.linkedVia === 'string' ? contactData.linkedVia : '');
-          }
-          ownerDisputed = !proven;
-        } else {
-          ownerDisputed = false;
-        }
-      }
       bidPayload.ownerDisputed = ownerDisputed;
 
       // Authoritative pricing recompute. For line-item bids we NEVER trust the
@@ -491,36 +483,84 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
       // the transaction: it needs contact reads that a transaction
       // must not do. The transaction re-proves the row identity, so
       // a row that stopped identifying the caller cannot be flipped.)
+      // SKY-003 round 12 (Fix 5): the re-resolution is the shared
+      // vendorTx helper (same rule in the manual route), and the
+      // transaction ALSO re-checks the contact proof the
+      // authorization depended on — see the tx body.
       let txResult: { vendorIndex: number; allResponsesIn: boolean };
       try {
         txResult = await db.runTransaction(async (tx) => {
-          const txReqSnap = await tx.get(bidRequestRef);
-          if (!txReqSnap.exists) throw Object.assign(new Error('Bid request changed during submission — please resubmit.'), { status: 409 });
-          const txBr = txReqSnap.data() as any;
-          const freshVendors: any[] = Array.isArray(txBr.vendors) ? [...txBr.vendors] : [];
-          let txIdx = idx;
-          if (idx >= 0) {
-            txIdx = pickVendorIndex(freshVendors, {
+          const { vendors: freshVendors, idx: txIdx } = await reResolveVendorRow(
+            tx,
+            bidRequestRef,
+            idx >= 0 ? vendors[idx] : null,
+            (vs) => pickVendorIndex(vs, {
               vendorIndex: body.vendorIndex,
               uid: submitterUid,
               email: submitterVerifiedEmail,
               contactIds: callerContactIdList,
-            });
-            if (txIdx < 0) throw Object.assign(new Error('Your vendor invitation changed during submission — please resubmit.'), { status: 409 });
-            // The re-picked row must be the SAME invitation the
-            // submission was authorized against (same linked uid,
-            // contact, and email) — a row edited to name someone else
-            // mid-flight aborts instead of being flipped.
-            const staleRow = vendors[idx] || {};
+            }),
+          );
+          if (txIdx >= 0) {
             const freshRow = freshVendors[txIdx] || {};
-            const sameRow =
-              (typeof freshRow.linkedUserId === 'string' ? freshRow.linkedUserId : '') ===
-                (typeof staleRow.linkedUserId === 'string' ? staleRow.linkedUserId : '')
-              && (typeof freshRow.contactId === 'string' ? freshRow.contactId : '') ===
-                (typeof staleRow.contactId === 'string' ? staleRow.contactId : '')
-              && (typeof freshRow.email === 'string' ? freshRow.email : '') ===
-                (typeof staleRow.email === 'string' ? staleRow.email : '');
-            if (!sameRow) throw Object.assign(new Error('Your vendor invitation changed during submission — please resubmit.'), { status: 409 });
+            const rowLinkedUid = typeof freshRow.linkedUserId === 'string' ? freshRow.linkedUserId : '';
+            const rowContactId = typeof freshRow.contactId === 'string' ? freshRow.contactId : '';
+            if (!staffCaller) {
+              // SKY-003 round 12 (Fix 5): recheck the CONTACT PROOF
+              // inside the transaction, not merely the unchanged row
+              // identifiers. The authorization depended on the
+              // contact proof only when the row's contact was one of
+              // the caller's trusted associations (the uid arm or the
+              // contact arm); when it was, that contact must STILL
+              // prove the submitter — a trusted link revoked
+              // mid-flight (unlinked, re-linked to someone else, or
+              // its email changed) aborts with 409 and the caller
+              // resubmits. When the row was authorized by email alone
+              // (its contact was never a trusted association), the
+              // row-identity check above is the whole proof and there
+              // is nothing to recheck.
+              if (rowContactId !== '' && callerContactIdList.includes(rowContactId)) {
+                let stillProven = false;
+                try {
+                  const cSnap = await tx.get(db.collection('contacts').doc(rowContactId));
+                  if (cSnap.exists) {
+                    const c = cSnap.data() as any;
+                    const linkedOk = c?.linkedUserId === submitterUid;
+                    const trustedVia = TRUSTED_LINKED_VIA.has(typeof c?.linkedVia === 'string' ? c.linkedVia : '');
+                    const emailOk =
+                      submitterVerifiedEmail !== '' &&
+                      typeof c?.email === 'string' &&
+                      c.email.toLowerCase().trim() === submitterVerifiedEmail;
+                    stillProven = linkedOk && (trustedVia || emailOk);
+                  }
+                } catch { stillProven = false; }
+                if (!stillProven) {
+                  throw Object.assign(new Error('Your vendor invitation changed during submission — please resubmit.'), { status: 409 });
+                }
+              }
+            } else {
+              // SKY-003 round 12 (Fix 5): recompute the ownership
+              // stamp from the FRESH contact doc — a link revoked
+              // mid-flight must not leave an unproven owner stamped
+              // undisputed. A contact that cannot be read is treated
+              // as unproven (disputed, staff-only until reconciled),
+              // never as proof.
+              if (rowLinkedUid !== '') {
+                let proven = false;
+                if (rowContactId !== '') {
+                  try {
+                    const contactSnap = await tx.get(db.collection('contacts').doc(rowContactId));
+                    const contactData = contactSnap.exists ? (contactSnap.data() as any) : null;
+                    proven = !!contactData
+                      && contactData.linkedUserId === rowLinkedUid
+                      && TRUSTED_LINKED_VIA.has(typeof contactData.linkedVia === 'string' ? contactData.linkedVia : '');
+                  } catch { proven = false; }
+                }
+                bidPayload.ownerDisputed = !proven;
+              } else {
+                bidPayload.ownerDisputed = false;
+              }
+            }
           }
           tx.set(bidRef, bidPayload);
           const brUpdate: Record<string, any> = {

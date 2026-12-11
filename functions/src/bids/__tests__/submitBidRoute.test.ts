@@ -78,6 +78,7 @@
  */
 import { describe, test, expect, jest, beforeEach } from '@jest/globals';
 import { registerSubmitBidRoute } from '../submitBidRoute';
+import { registerRecordManualBidRoute } from '../recordManualBidRoute';
 
 // --- firebase-admin mock ---
 // The factory defines everything inline (jest.mock factories are hoisted,
@@ -1288,6 +1289,80 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     expect(br.vendors[0].bidStatus).toBe('submitted');
     expect(br.vendors[1].bidStatus).toBe('submitted');
     expect(br.allResponsesIn).toBe(true);
+  });
+
+  test('contact-provenance revocation between authorization and commit aborts (SKY-003 round 12, Fix 5)', async () => {
+    // The sub was authorized against row 0 through contact-1 (a
+    // trusted link). Before the transaction commits, the contact is
+    // re-linked to a different sub — the trusted proof is gone. The
+    // transaction re-checks the contact proof (not merely the
+    // unchanged row identifiers), so the submission aborts with 409
+    // and nothing is written. The sub resubmits; on the re-run the
+    // contact is no longer a trusted association, so the row is
+    // authorized (or rejected) on its remaining arms instead.
+    const { db, handler } = setup();
+    const origRunTx = (db as any).runTransaction;
+    (db as any).runTransaction = async (fn: any) => {
+      const c = db.store.get('contacts/contact-1');
+      db.store.set('contacts/contact-1', { ...c, linkedUserId: 'sub-uid-2' });
+      return origRunTx(fn);
+    };
+    const { req, res } = makeReqRes(submitBody({ ...baseBid }), 'Bearer token-sub-1');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(409);
+    expect(out.payload.error).toMatch(/invitation changed/i);
+    expect(db.written.size).toBe(0);
+    expect(db.updated.size).toBe(0);
+    const br = db.store.get('projects/proj-1/bidRequests/br-1') as any;
+    expect(br.vendors[0].bidStatus).toBe('pending');
+  });
+
+  test('manual vs portal competition: a quote arriving by email and through the portal both land (SKY-003 round 12, Fix 5)', async () => {
+    // The same vendor's quote arrives twice — the sub submits through
+    // the portal while the GC records the emailed PDF manually. Both
+    // writes run inside transactions on the same request, so the
+    // second re-reads after the first commits and both bids land with
+    // the row flipped (no lost update, no spurious 409 for a
+    // legitimate duplicate). NOTE (fake limitation): both bids get
+    // the fixed fake id 'new-bid-id' — in production .doc() mints a
+    // unique id per recording. This test proves the VENDOR flip and
+    // that both calls succeed, not bid-doc uniqueness.
+    getVerifyMock().mockImplementation(async (token: string) => {
+      if (token === 'token-gc') {
+        return { auth_time: 1796582401, uid: 'gc-uid-1', email: 'gc@skyelinehomes.com', email_verified: true };
+      }
+      return { auth_time: 1796582401, uid: 'sub-uid-1', email: 'sub@test.local', email_verified: true };
+    });
+    const app = makeApp();
+    const db = makeDb(seedBidRequest, defaultSeedDocs);
+    registerSubmitBidRoute(app as any, db as any);
+    registerRecordManualBidRoute(app as any, db as any);
+    const portalHandler = app.routes.get('/api/bids/submit') as Handler;
+    const manualHandler = app.routes.get('/api/bids/record-manual') as Handler;
+    const portalCall = makeReqRes(submitBody({ ...baseBid }), 'Bearer token-sub-1');
+    const manualCall = makeReqRes(
+      {
+        bidRequestId: 'br-1',
+        projectId: 'proj-1',
+        projectName: 'Test Project',
+        trade: 'Electrical',
+        vendor: { subContactId: 'contact-1', linkedUserId: 'sub-uid-1', vendorName: 'Sub One', email: 'sub@test.local' },
+        totalAmount: 12500,
+        notes: 'Paper quote',
+        inclusions: '',
+        exclusions: '',
+      },
+      'Bearer token-gc',
+    );
+    const [portalOut, manualOut] = await Promise.all([
+      (async () => { await portalHandler(portalCall.req, portalCall.res); return portalCall.res._get(); })(),
+      (async () => { await manualHandler(manualCall.req, manualCall.res); return manualCall.res._get(); })(),
+    ]);
+    expect(portalOut.statusCode).toBe(200);
+    expect(manualOut.statusCode).toBe(200);
+    const br = db.store.get('projects/proj-1/bidRequests/br-1') as any;
+    expect(br.vendors[0].bidStatus).toBe('submitted');
   });
 
   test('pre-cutoff session is rejected (401, nothing written)', async () => {
