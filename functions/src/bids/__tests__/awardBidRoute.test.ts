@@ -216,11 +216,35 @@ function makeDb(seedDocs: Record<string, any> = {}, throwPaths: string[] = []) {
     },
   });
 
+  // SKY-003 round 11 (Fix 4): runTransaction with a promise-chain
+  // mutex, mirroring the postSignupLink fake — concurrent award
+  // attempts serialize, so the second transaction re-reads AFTER the
+  // first has committed and aborts on the already-awarded request.
+  // The fake has no snapshot isolation (tx.get reads the live store),
+  // but serializing the whole transaction body through the mutex
+  // gives the same observable result: exactly one award wins. Real
+  // Firestore provides true serializability on top of this.
+  let mutex: Promise<void> = Promise.resolve();
+  const runTransaction = async (fn: (tx: any) => Promise<any>) => {
+    const run = async () => {
+      const tx = {
+        get: async (ref: any) => ref.get(),
+        set: async (ref: any, data: any, opts?: any) => ref.set(data, opts),
+        update: async (ref: any, data: any) => ref.update(data),
+      };
+      return fn(tx);
+    };
+    const p = mutex.then(run, run);
+    mutex = p.then(() => undefined, () => undefined);
+    return p;
+  };
+
   return {
     store,
     sets,
     updates,
     collection: (name: string) => collectionRef(name),
+    runTransaction,
     batch: () => {
       const staged: { ref: any; data: any }[] = [];
       return {
@@ -846,6 +870,77 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
       ([key, doc]: [string, any]) => key.startsWith('pendingSubAssignments/') && doc?.bidId === 'bid-unstamped',
     );
     expect(queuedForBid).toHaveLength(0);
+  });
+
+  test('award aborts when the bid amount changes between validation and commit (SKY-003 round 11, Fix 4)', async () => {
+    // The tenth review's D2 race: a sub revises a $10,000 bid to
+    // $20,000 after validation but before the award commits. The
+    // transaction re-reads the bid and re-validates the price, so
+    // the award aborts with 409 and nothing is awarded — and the
+    // downstream estimate/budget/PO sync never runs on the stale
+    // price. The revision is simulated by wrapping the fake's
+    // runTransaction: the handler has already validated by the time
+    // it calls runTransaction, so mutating the store there is exactly
+    // the mid-award window.
+    const { db, handler } = setup();
+    const origRunTx = (db as any).runTransaction;
+    (db as any).runTransaction = async (fn: any) => {
+      const bid = db.store.get('bids/bid-1');
+      db.store.set('bids/bid-1', { ...bid, totalAmount: 20000 });
+      return origRunTx(fn);
+    };
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer <redacted>');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(409);
+    expect(out.payload.error).toMatch(/amount changed/i);
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+    expect((db.store.get('projects/proj-1/bidRequests/br-1') as any).status).toBe('pending');
+  });
+
+  test('award aborts when the dispute marker flips between validation and commit (SKY-003 round 11, Fix 4)', async () => {
+    // Same race, different field: the bid becomes disputed after
+    // validation (a migration run stamps it) but before the commit.
+    // The transaction re-validates ownerDisputed === false, so the
+    // award aborts with 400 and nothing is awarded.
+    const { db, handler } = setup();
+    const origRunTx = (db as any).runTransaction;
+    (db as any).runTransaction = async (fn: any) => {
+      const bid = db.store.get('bids/bid-1');
+      db.store.set('bids/bid-1', { ...bid, ownerDisputed: true });
+      return origRunTx(fn);
+    };
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer <redacted>');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(400);
+    expect(out.payload.error).toMatch(/disputed/i);
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+    expect((db.store.get('projects/proj-1/bidRequests/br-1') as any).status).toBe('pending');
+  });
+
+  test('two competing awards against the same request: exactly one wins (SKY-003 round 11, Fix 4)', async () => {
+    // Both bids are valid on the same request br-1 (bid-1 $5,000 and
+    // bid-paper-good $7,000, both the compliant sub-uid-1). Fired
+    // concurrently, both pass pre-validation; the mutex-serialized
+    // transactions mean the second re-reads the request AFTER the
+    // first committed it to 'awarded' and aborts. Exactly one bid
+    // ends awarded, and the request names exactly that winner.
+    const { db, handler } = setup();
+    const runOne = async (bidId: string) => {
+      const { req, res } = makeReqRes(awardBody(bidId), 'Bearer <redacted>');
+      await handler(req, res);
+      return res._get();
+    };
+    const [r1, r2] = await Promise.all([runOne('bid-1'), runOne('bid-paper-good')]);
+    expect([r1.statusCode, r2.statusCode].sort()).toEqual([200, 409]);
+    const awarded = ['bids/bid-1', 'bids/bid-paper-good'].filter(
+      (p) => (db.store.get(p) as any)?.status === 'awarded',
+    );
+    expect(awarded).toHaveLength(1);
+    const reqDoc = db.store.get('projects/proj-1/bidRequests/br-1') as any;
+    expect(reqDoc.status).toBe('awarded');
+    expect(reqDoc.awardedBidId).toBe(awarded[0].split('/').pop());
   });
 
   // SKY-003 round 9 (Issue 2): the award handler verifies its own token

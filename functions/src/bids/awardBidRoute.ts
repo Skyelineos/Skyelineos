@@ -627,26 +627,69 @@ async function executeAward(
     };
   }
 
-  const batch = db.batch();
-  batch.update(bidRef, {
-    status: 'awarded',
-    awardedAt: admin.firestore.FieldValue.serverTimestamp(),
-    awardedByUserId: reviewerUid,
-    complianceVerifiedAt: admin.firestore.FieldValue.serverTimestamp(),
-  });
-  if (effectiveBidRequestId) {
-    const bidRequestRef = db
-      .collection('projects')
-      .doc(effectiveProjectId)
-      .collection('bidRequests')
-      .doc(effectiveBidRequestId);
-    batch.update(bidRequestRef, {
-      status: 'awarded',
-      awardedBidId: data.bidId,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+  // SKY-003 round 11 (Fix 4 — atomic award authorization, ChatGPT
+  // tenth review D2): the validation above and the award commit were
+  // two separate steps with no transaction or document-version
+  // precondition — a sub could revise a $10,000 bid to $20,000 (or
+  // flip the dispute marker) after validation but before the batch
+  // committed, and the downstream estimate/budget/PO sync would use
+  // the validated $10,000. The core transition (bid + bid-request
+  // updates) now runs inside db.runTransaction, which re-reads both
+  // docs and re-validates owner, dispute state, price, status, and
+  // request association before committing. A change to any of them
+  // aborts the award. The request's own status is also checked
+  // inside the transaction, so two competing award attempts against
+  // the same request cannot both win — the second sees the request
+  // already awarded. checkSubCompliance stays OUTSIDE the transaction
+  // (it performs many Firestore reads plus an Auth getUser call, and
+  // a transaction must not do non-transactional reads or network
+  // calls between its reads and writes). The in-transaction bid
+  // snapshot is the authoritative source for everything downstream —
+  // the pre-validation snapshot is never used for sync again.
+  const bidRequestRef = db
+    .collection('projects')
+    .doc(effectiveProjectId)
+    .collection('bidRequests')
+    .doc(effectiveBidRequestId);
+  let committedBid: any;
+  try {
+    committedBid = await db.runTransaction(async (tx) => {
+      const txBidSnap = await tx.get(bidRef);
+      if (!txBidSnap.exists) throw Object.assign(new Error('Bid not found'), { status: 404 });
+      const txBid = txBidSnap.data() as any;
+      if (txBid.status === 'awarded') throw Object.assign(new Error('Bid is already awarded'), { status: 409 });
+      if (txBid.ownerDisputed !== false) throw Object.assign(new Error('Bid ownership is disputed — the subcontractor owner could not be verified. Ask staff to reconcile the bid before awarding.'), { status: 400 });
+      const txAmount = txBid.totalAmount ?? txBid.amount;
+      if (txAmount !== awardAmount) throw Object.assign(new Error('Bid amount changed during award — the bid was revised after validation. Re-check the amount and award again.'), { status: 409 });
+      if (txBid.subUserId !== check.resolvedUid) throw Object.assign(new Error('Bid owner changed during award — reconcile before awarding.'), { status: 409 });
+      if (txBid.bidRequestId !== effectiveBidRequestId || txBid.projectId !== effectiveProjectId) throw Object.assign(new Error('Bid request association changed during award — reconcile before awarding.'), { status: 409 });
+      const txReqSnap = await tx.get(bidRequestRef);
+      if (!txReqSnap.exists) throw Object.assign(new Error('Bid request not found'), { status: 404 });
+      if ((txReqSnap.data() as any).status === 'awarded') throw Object.assign(new Error('Bid request already awarded — another award won this request.'), { status: 409 });
+      tx.update(bidRef, {
+        status: 'awarded',
+        awardedAt: admin.firestore.FieldValue.serverTimestamp(),
+        awardedByUserId: reviewerUid,
+        complianceVerifiedAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+      tx.update(bidRequestRef, {
+        status: 'awarded',
+        awardedBidId: data.bidId,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+      return txBid;
     });
+  } catch (txErr: any) {
+    // A re-validation abort carries its own status; a real Firestore
+    // transaction failure (contention after retries) surfaces as 409
+    // so the caller can retry.
+    const status = typeof txErr?.status === 'number' ? txErr.status : 409;
+    return {
+      ok: false,
+      status,
+      error: txErr?.message || 'Award could not be completed — please try again.',
+    };
   }
-  await batch.commit();
 
   // Best-effort: notify the winning sub through the configurable engine.
   // Channels/templates for 'bid_awarded' (audience: sub) are admin-editable in
@@ -661,8 +704,8 @@ async function executeAward(
         audience: 'sub',
         projectId: effectiveProjectId,
         variables: {
-          projectName: bid.projectName || 'this project',
-          trade: bid.trade || 'your trade',
+          projectName: committedBid.projectName || 'this project',
+          trade: committedBid.trade || 'your trade',
           link: '/subcontractor-portal/bids',
           bidId: data.bidId,
         },
@@ -673,8 +716,11 @@ async function executeAward(
   }
 
   // --- FIX 1: Reconcile estimate line item costs after award ---
-  const awardedAmount = bid.totalAmount ?? bid.amount ?? 0;
-  const trade: string = bid.trade || '';
+  // The amount comes from the COMMITTED bid snapshot (round 11, Fix
+  // 4), never the pre-validation snapshot — a mid-award revision
+  // cannot make the sync use a stale price.
+  const awardedAmount = committedBid.totalAmount ?? committedBid.amount ?? 0;
+  const trade: string = committedBid.trade || '';
   try {
     const estSnap = await db.collection('estimates')
       .where('projectId', '==', effectiveProjectId)
@@ -733,7 +779,7 @@ async function executeAward(
     await generatePo(db, {
       projectId: effectiveProjectId,
       bidId: data.bidId,
-      bid,
+      bid: committedBid,
       awardedSubUid: check.resolvedUid || null,
     });
   } catch (poErr) {

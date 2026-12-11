@@ -156,11 +156,45 @@ function makeDb(seedBidRequest: any | null, seedDocs: Record<string, any> = {}) 
       },
     }),
   });
+  // SKY-003 round 11 (Fix 4): runTransaction with a promise-chain
+  // mutex, mirroring the postSignupLink/award fakes — concurrent
+  // submissions serialize, so the second transaction re-reads the
+  // request AFTER the first has committed its vendor flip. The fake
+  // has no snapshot isolation (tx.get reads the live store), but
+  // serializing the whole transaction body through the mutex gives
+  // the same observable result: both flips land. Real Firestore
+  // provides true serializability on top of this.
+  // NOTE: tx.set/tx.update BOTH record into the capture maps (so the
+  // existing assertions on `written`/`updated` keep working) AND
+  // apply to the store (so a concurrent transaction's re-read sees
+  // the first commit). The old batch was capture-only; the store
+  // application is what makes the concurrency test meaningful.
+  let mutex: Promise<void> = Promise.resolve();
+  const runTransaction = async (fn: (tx: any) => Promise<any>) => {
+    const run = async () => {
+      const tx = {
+        get: async (ref: any) => ref.get(),
+        set: async (ref: any, data: any, _opts?: any) => {
+          written.set(ref.path, data);
+          store.set(ref.path, { ...(store.get(ref.path) || {}), ...data });
+        },
+        update: async (ref: any, data: any) => {
+          updated.set(ref.path, { ...(updated.get(ref.path) ?? {}), ...data });
+          store.set(ref.path, { ...(store.get(ref.path) || {}), ...data });
+        },
+      };
+      return fn(tx);
+    };
+    const p = mutex.then(run, run);
+    mutex = p.then(() => undefined, () => undefined);
+    return p;
+  };
   return {
     store,
     written,
     updated,
     collection: (name: string) => collectionRef(name),
+    runTransaction,
     batch: () => ({
       set: (ref: any, data: any) => {
         written.set(ref.path, data);
@@ -1212,6 +1246,50 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
   // before the cutoff is rejected with 401 before any bid or vendor-row
   // write, even though the token is otherwise valid. A post-cutoff
   // session is accepted (every other test in this file).
+  test('two legitimate concurrent submissions cannot overwrite each other\'s vendor-status updates (SKY-003 round 11, Fix 4)', async () => {
+    // The tenth review's P2: the old handler read the vendors array
+    // and wrote the whole array back in a batch, so two concurrent
+    // submissions lost one flip (last writer wins — the first sub's
+    // row stayed 'pending' even though their bid was stored). The
+    // transaction re-reads the request and re-resolves the row, so
+    // both flips land and allResponsesIn becomes true.
+    // NOTE (fake limitation): both bids get the fixed fake id
+    // 'new-bid-id' — in production .doc() mints a unique id per
+    // submission. This test proves the VENDOR flips, not bid-doc
+    // uniqueness.
+    getVerifyMock().mockImplementation(async (token: string) => {
+      if (token === 'token-sub-2') {
+        return { auth_time: 1796582401, uid: 'sub-uid-2', email: 'other@test.local', email_verified: true };
+      }
+      return { auth_time: 1796582401, uid: 'sub-uid-1', email: 'sub@test.local', email_verified: true };
+    });
+    const { db, handler } = setup();
+    const bid2 = {
+      ...baseBid,
+      subContactId: 'sub-uid-2',
+      subId: 'sub-uid-2',
+      subUserId: 'sub-uid-2',
+      subName: 'Test Sub Two',
+      subEmail: 'other@test.local',
+      totalAmount: 9800,
+    };
+    const submitOne = async (bid: any, token: string) => {
+      const { req, res } = makeReqRes(submitBody(bid), `Bearer ${token}`);
+      await handler(req, res);
+      return res._get();
+    };
+    const [r1, r2] = await Promise.all([
+      submitOne({ ...baseBid }, 'token-sub-1'),
+      submitOne(bid2, 'token-sub-2'),
+    ]);
+    expect(r1.statusCode).toBe(200);
+    expect(r2.statusCode).toBe(200);
+    const br = db.store.get('projects/proj-1/bidRequests/br-1') as any;
+    expect(br.vendors[0].bidStatus).toBe('submitted');
+    expect(br.vendors[1].bidStatus).toBe('submitted');
+    expect(br.allResponsesIn).toBe(true);
+  });
+
   test('pre-cutoff session is rejected (401, nothing written)', async () => {
     getVerifyMock().mockImplementation(async (_token: string) => ({
       auth_time: 1700000000,

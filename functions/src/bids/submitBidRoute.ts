@@ -470,34 +470,91 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
         }
       }
 
-      const batch = db.batch();
-      batch.set(bidRef, bidPayload);
-
-      let allResponsesIn = false;
-      if (idx >= 0) {
-        vendors[idx] = {
-          ...vendors[idx],
-          bidStatus: 'submitted',
-          bidResponseId: bidRef.id,
-          respondedAt: admin.firestore.Timestamp.now(),
-        };
-
-        // Check if every vendor has now responded (submitted or declined).
-        // We treat 'expired' as still open (Tyler can re-invite) and
-        // 'pending'/'viewed' as still open.
-        allResponsesIn = vendors.length > 0 && vendors.every(v =>
-          v && (v.bidStatus === 'submitted' || v.bidStatus === 'declined'),
-        );
+      // SKY-003 round 11 (Fix 4 — submission serialization, ChatGPT
+      // tenth review P2): the handler read the vendors array, flipped
+      // vendors[idx], and wrote the WHOLE array back in a batch. Two
+      // legitimate concurrent submissions read the same array and the
+      // last writer overwrote the first's flip — a lost update (the
+      // first sub's row stayed 'pending' even though their bid was
+      // stored). The final read-modify-write now runs inside
+      // db.runTransaction: the request is re-read, the vendor row is
+      // re-resolved from the FRESH array with the same identity
+      // inputs, and the flip lands on the row that identifies the
+      // caller NOW. The re-picked row must still carry the same
+      // identity fields as the row the submission was authorized
+      // against — if the invitation changed mid-flight, the
+      // transaction aborts with 409 and nothing is written (the
+      // caller resubmits). Staff paper-trail submissions with no
+      // resolved row keep the no-flip path. The bid doc and the
+      // request update commit atomically, so the bid and its vendor
+      // flip can never diverge. (Authorization itself stays outside
+      // the transaction: it needs contact reads that a transaction
+      // must not do. The transaction re-proves the row identity, so
+      // a row that stopped identifying the caller cannot be flipped.)
+      let txResult: { vendorIndex: number; allResponsesIn: boolean };
+      try {
+        txResult = await db.runTransaction(async (tx) => {
+          const txReqSnap = await tx.get(bidRequestRef);
+          if (!txReqSnap.exists) throw Object.assign(new Error('Bid request changed during submission — please resubmit.'), { status: 409 });
+          const txBr = txReqSnap.data() as any;
+          const freshVendors: any[] = Array.isArray(txBr.vendors) ? [...txBr.vendors] : [];
+          let txIdx = idx;
+          if (idx >= 0) {
+            txIdx = pickVendorIndex(freshVendors, {
+              vendorIndex: body.vendorIndex,
+              uid: submitterUid,
+              email: submitterVerifiedEmail,
+              contactIds: callerContactIdList,
+            });
+            if (txIdx < 0) throw Object.assign(new Error('Your vendor invitation changed during submission — please resubmit.'), { status: 409 });
+            // The re-picked row must be the SAME invitation the
+            // submission was authorized against (same linked uid,
+            // contact, and email) — a row edited to name someone else
+            // mid-flight aborts instead of being flipped.
+            const staleRow = vendors[idx] || {};
+            const freshRow = freshVendors[txIdx] || {};
+            const sameRow =
+              (typeof freshRow.linkedUserId === 'string' ? freshRow.linkedUserId : '') ===
+                (typeof staleRow.linkedUserId === 'string' ? staleRow.linkedUserId : '')
+              && (typeof freshRow.contactId === 'string' ? freshRow.contactId : '') ===
+                (typeof staleRow.contactId === 'string' ? staleRow.contactId : '')
+              && (typeof freshRow.email === 'string' ? freshRow.email : '') ===
+                (typeof staleRow.email === 'string' ? staleRow.email : '');
+            if (!sameRow) throw Object.assign(new Error('Your vendor invitation changed during submission — please resubmit.'), { status: 409 });
+          }
+          tx.set(bidRef, bidPayload);
+          const brUpdate: Record<string, any> = {
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          };
+          let allResponsesIn = false;
+          if (txIdx >= 0) {
+            freshVendors[txIdx] = {
+              ...freshVendors[txIdx],
+              bidStatus: 'submitted',
+              bidResponseId: bidRef.id,
+              respondedAt: admin.firestore.Timestamp.now(),
+            };
+            // Check if every vendor has now responded (submitted or declined).
+            // We treat 'expired' as still open (Tyler can re-invite) and
+            // 'pending'/'viewed' as still open.
+            allResponsesIn = freshVendors.length > 0 && freshVendors.every(v =>
+              v && (v.bidStatus === 'submitted' || v.bidStatus === 'declined'),
+            );
+            brUpdate.vendors = freshVendors;
+            if (allResponsesIn) brUpdate.allResponsesIn = true;
+          }
+          tx.update(bidRequestRef, brUpdate);
+          return { vendorIndex: txIdx, allResponsesIn };
+        });
+      } catch (txErr: any) {
+        // A re-validation abort carries its own status; a real
+        // Firestore transaction failure (contention after retries)
+        // surfaces as 409 so the caller can resubmit.
+        const status = typeof txErr?.status === 'number' ? txErr.status : 409;
+        return res.status(status).json({ error: txErr?.message || 'Submission could not be completed — please try again.' });
       }
-
-      const brUpdate: Record<string, any> = {
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      };
-      if (idx >= 0) brUpdate.vendors = vendors;
-      if (allResponsesIn) brUpdate.allResponsesIn = true;
-      batch.update(bidRequestRef, brUpdate);
-
-      await batch.commit();
+      const allResponsesIn = txResult.allResponsesIn;
+      const finalVendorIndex = txResult.vendorIndex;
 
       // Notify the GC who requested the bid (best-effort).
       try {
@@ -526,7 +583,7 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
       return res.json({
         ok: true,
         bidId: bidRef.id,
-        vendorIndex: idx,
+        vendorIndex: finalVendorIndex,
         allResponsesIn,
       });
     } catch (e: any) {
