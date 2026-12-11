@@ -733,7 +733,15 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
         .add({
           // New magic-link flow fields
           type,
-          trade: data.trade || null,
+          // SKY-003 round 13 (Fix 3): normalize the trade before
+          // persisting — a whitespace-only string is no trade at
+          // all, and the award gate reads the trimmed value. The
+          // 400 validation above already requires a trade for
+          // type='general' and for package-scope 'item' requests;
+          // selection-only 'item' requests (RequestBidUpdate) carry
+          // no trade by design and remain readable but unawardable
+          // until reconciled (the award 409 enforces that).
+          trade: typeof data.trade === 'string' ? data.trade.trim() || null : null,
           selectionId: data.selectionId || null,
           selectionTitle: data.selectionTitle || null,
           selectionSpecs: data.selectionSpecs || null,

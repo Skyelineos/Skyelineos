@@ -89,9 +89,11 @@ jest.mock('../../notifications/fireTrigger', () => ({
   fireTrigger: jest.fn(async () => undefined),
 }));
 
-jest.mock('../generatePoRoute', () => ({
-  generatePo: jest.fn(async () => ({ ok: true })),
-}));
+jest.mock('../generatePoRoute', () => {
+  const generatePo = jest.fn(async () => ({ ok: true }));
+  (globalThis as any).__mockGeneratePo = generatePo;
+  return { generatePo };
+});
 
 function getVerifyMock(): jest.Mock {
   return (globalThis as any).__mockAdmin.verifyIdToken;
@@ -1101,6 +1103,74 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     expect(item.trade).toBe('Electrical');
     expect(item.budgetedCost).toBe(5000);
     expect(db.store.get('projects/proj-1/budgetItems/electrical')).toBeUndefined();
+  });
+
+  test('a bid request with NO verified trade cannot be awarded — blank trade yields no award, no PO, no estimate/budget mutation (SKY-003 round 13, Fix 3 — MERGE BLOCKER)', async () => {
+    // The twelfth review's counterexample: a request with empty trade
+    // plus a subcontractor-controlled bid trade of "Plumbing"
+    // ($75,000 bid) would sync finances to the wrong trade under the
+    // old reqTrade || bidTrade fallback. The award must 409 with
+    // "no verified trade" and change nothing downstream. The seeded
+    // approved estimate carries a Plumbing line item, so an award
+    // that took the bid's trade would visibly mutate it.
+    const seed = {
+      ...defaultSeedDocs,
+      'projects/proj-1/bidRequests/br-1': {
+        ...defaultSeedDocs['projects/proj-1/bidRequests/br-1'],
+        trade: '',
+      },
+      'bids/bid-1': { ...defaultSeedDocs['bids/bid-1'], trade: 'Plumbing', totalAmount: 75000 },
+      'estimates/est-1': {
+        projectId: 'proj-1',
+        status: 'approved',
+        lineItems: [{ trade: 'Plumbing', subCost: 0 }],
+        totalSubCost: 0,
+      },
+    };
+    const { db, handler } = setup(seed);
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer <redacted>');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(409);
+    expect(out.payload.error).toMatch(/no verified trade/i);
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+    expect((db.store.get('projects/proj-1/bidRequests/br-1') as any).status).toBe('pending');
+    // No estimate mutation: the Plumbing line item keeps subCost 0
+    // and gains no awardedBidId.
+    const est = db.store.get('estimates/est-1') as any;
+    expect(est.lineItems[0].subCost).toBe(0);
+    expect(est.lineItems[0].awardedBidId).toBeUndefined();
+    // No budget mutation: no budgetItems doc of any trade, and the
+    // project doc gains no budget map.
+    const budgetItemKeys = [...db.store.keys()].filter((k) => k.startsWith('projects/proj-1/budgetItems/'));
+    expect(budgetItemKeys).toEqual([]);
+    expect((db.store.get('projects/proj-1') as any).budget).toBeUndefined();
+    // No PO: the mocked generatePo is never called (beforeEach clears
+    // the mock, so an empty call history pins this run only).
+    expect((globalThis as any).__mockGeneratePo).not.toHaveBeenCalled();
+  });
+
+  test('award aborts when the bid request trade is wiped between validation and commit (SKY-003 round 13, Fix 3)', async () => {
+    // Pre-validation sees a valid 'Electrical' request; the trade is
+    // removed before the transaction reads it. The in-transaction
+    // check must abort — the award gate cannot rest on the
+    // pre-validation snapshot alone.
+    const { db, handler } = setup();
+    const origRunTx = (db as any).runTransaction;
+    (db as any).runTransaction = async (fn: any) => {
+      const br = db.store.get('projects/proj-1/bidRequests/br-1');
+      db.store.set('projects/proj-1/bidRequests/br-1', { ...br, trade: '' });
+      return origRunTx(fn);
+    };
+    const { req, res } = makeReqRes(awardBody('bid-1'), 'Bearer <redacted>');
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(409);
+    expect(out.payload.error).toMatch(/no verified trade/i);
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+    expect((db.store.get('projects/proj-1/bidRequests/br-1') as any).status).toBe('pending');
+    expect(db.store.get('projects/proj-1/budgetItems/Electrical')).toBeUndefined();
+    expect((globalThis as any).__mockGeneratePo).not.toHaveBeenCalled();
   });
 
   test('two competing awards against the same request: exactly one wins (SKY-003 round 11, Fix 4)', async () => {

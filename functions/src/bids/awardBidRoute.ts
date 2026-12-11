@@ -714,14 +714,18 @@ async function executeAward(
   // agreement, sub role) — by calling checkSubCompliance with the
   // transaction reader, so a revocation between validation and
   // commit aborts the award. It establishes the CANONICAL TRADE
-  // from the authorized bid request (the request's trade is the
-  // authority; the bid's trade must agree when both name one) and
-  // returns it for the downstream sync — the old code took the
-  // trade from the bid while the sub-update rule does not lock the
-  // trade field, so an electrical bid's award could update the
-  // plumbing budget. checkSubCompliance's Auth call stays OUTSIDE
-  // the transaction: the verified email is passed in from the
-  // pre-validation result (see the cross-service note on
+  // from the authorized bid request and returns it for the
+  // downstream sync — the old code took the trade from the bid
+  // while the sub-update rule does not lock the trade field, so
+  // an electrical bid's award could update the plumbing budget.
+  // SKY-003 round 13 (Fix 3, ChatGPT twelfth review — MERGE
+  // BLOCKER): the request MUST name a trade. The round-12 fallback
+  // (reqTrade || bidTrade) let a subcontractor-controlled bid trade
+  // steer the downstream financial sync whenever the request named
+  // none. A request with no verified trade is not awardable — it
+  // must be reconciled first. checkSubCompliance's Auth call stays
+  // OUTSIDE the transaction: the verified email is passed in from
+  // the pre-validation result (see the cross-service note on
   // checkSubCompliance). The in-transaction bid snapshot is the
   // authoritative source for everything downstream — the
   // pre-validation snapshot is never used for sync again.
@@ -746,18 +750,28 @@ async function executeAward(
       const txReqSnap = await tx.get(bidRequestRef);
       if (!txReqSnap.exists) throw Object.assign(new Error('Bid request not found'), { status: 404 });
       if ((txReqSnap.data() as any).status === 'awarded') throw Object.assign(new Error('Bid request already awarded — another award won this request.'), { status: 409 });
-      // Canonical trade (round 12, Fix 3): the bid request's trade
-      // is the authority. The bid's trade must agree when both name
-      // one — a bid whose trade was changed to another trade
-      // mid-award aborts here, and downstream sync uses the
-      // request's trade, never the bid's.
+      // Canonical trade (round 12, Fix 3; tightened round 13,
+      // Fix 3 — MERGE BLOCKER): the bid request's trade is the
+      // authority, and the request MUST name one. A request with no
+      // verified trade cannot be awarded — the old fallback
+      // (reqTrade || bidTrade) let the subcontractor-controlled bid
+      // trade steer the downstream financial sync. Legacy requests
+      // without a trade may remain readable, but they must be
+      // reconciled before award. When the bid names a trade it must
+      // agree with the request's (case-insensitive); a bid whose
+      // trade was changed to another trade mid-award aborts here,
+      // and downstream sync uses the request's trade, never the
+      // bid's.
       const txReq = txReqSnap.data() as any;
       const reqTrade = typeof txReq.trade === 'string' ? txReq.trade.trim() : '';
       const bidTrade = typeof txBid.trade === 'string' ? txBid.trade.trim() : '';
-      if (reqTrade && bidTrade && reqTrade.toLowerCase() !== bidTrade.toLowerCase()) {
+      if (!reqTrade) {
+        throw Object.assign(new Error('Bid request has no verified trade. Reconcile the request before awarding.'), { status: 409 });
+      }
+      if (bidTrade && reqTrade.toLowerCase() !== bidTrade.toLowerCase()) {
         throw Object.assign(new Error('Bid trade changed during award — the bid trade no longer matches the bid request trade. Reconcile before awarding.'), { status: 409 });
       }
-      const txCanonicalTrade = reqTrade || bidTrade;
+      const txCanonicalTrade = reqTrade;
       // Atomic re-validation (round 12, Fix 3): the vendor's
       // eligibility and compliance are re-checked against the
       // FRESH documents inside this transaction — a W-9, insurance,
