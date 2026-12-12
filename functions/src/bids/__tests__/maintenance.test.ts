@@ -8,9 +8,10 @@
  * not block normal traffic while off:
  *
  *   1. Helper: missing doc → not suspended; field false → not
- *      suspended; field true → suspended; read error → not
- *      suspended (fail open, with a warning — the migration
- *      --apply guard is the fail-closed side).
+ *      suspended; field true → suspended; read error → SUSPENDED
+ *      (fail closed, with a warning — round 14, Fix 2: a flag-read
+ *      error during the migration window must not silently re-open
+ *      every API writer).
  *   2. Every POST writer route returns 503 while suspended:
  *      submit, record-manual, send, award, dispatch, delete.
  *   3. The queued-approval path is covered too: approving a
@@ -228,7 +229,7 @@ describe('isBidsWriteSuspended helper', () => {
     expect(await isBidsWriteSuspended(db as any)).toBe(false);
   });
 
-  test('a read error fails OPEN with a warning (routes must not 503 on a transient read failure)', async () => {
+  test('a read error fails CLOSED with a warning (SKY-003 round 14, Fix 2)', async () => {
     const warns: string[] = [];
     const spy = jest.spyOn(console, 'warn').mockImplementation((...args: any[]) => {
       warns.push(args.map(String).join(' '));
@@ -243,7 +244,7 @@ describe('isBidsWriteSuspended helper', () => {
           }),
         }),
       };
-      expect(await isBidsWriteSuspended(throwingDb as any)).toBe(false);
+      expect(await isBidsWriteSuspended(throwingDb as any)).toBe(true);
       expect(warns.some((w) => w.includes('[maintenance]'))).toBe(true);
     } finally {
       spy.mockRestore();

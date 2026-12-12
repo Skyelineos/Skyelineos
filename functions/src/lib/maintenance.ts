@@ -53,11 +53,16 @@
  *     after it is set, it cannot recall in-flight ones. The
  *     runbook's post-migration no-writes check and the second
  *     convergence run absorb any straggler.
- *   - On a flag READ error the routes fail OPEN (log a warning and
- *     proceed): a transient Firestore read failure must not 503
- *     every bid submission in normal operation. The migration
- *     --apply guard fails CLOSED instead (it refuses to run if it
- *     cannot confirm suspension).
+ *   - On a flag READ error the routes fail CLOSED (log a warning
+ *     and return 503) — SKY-003 round 14 (Fix 2, ChatGPT
+ *     thirteenth review P1). Round 13 failed open so a transient
+ *     read failure would not 503 normal traffic, but that made the
+ *     suspension unenforceable exactly when it matters: during the
+ *     migration window, a flag-read error would silently re-open
+ *     every API writer. The tradeoff is accepted the other way: if
+ *     Firestore cannot be read, bid writes (which need Firestore
+ *     anyway) pause with a clear 503 instead of proceeding
+ *     unsuspended. The migration --apply guard fails closed too.
  */
 import * as admin from 'firebase-admin';
 
@@ -71,9 +76,8 @@ export const BIDS_SUSPENDED_MESSAGE =
 /**
  * True when the system/maintenance doc says bid writes are
  * suspended. Missing doc (or missing/false field) means NOT
- * suspended. A read error logs a warning and fails OPEN — see the
- * header comment; the migration --apply guard is the fail-closed
- * side of this mechanism.
+ * suspended. A read error logs a warning and fails CLOSED
+ * (returns true) — see the header comment (round 14, Fix 2).
  */
 export async function isBidsWriteSuspended(
   db: admin.firestore.Firestore,
@@ -85,9 +89,9 @@ export async function isBidsWriteSuspended(
     return data?.[BIDS_SUSPENDED_FIELD] === true;
   } catch (e: any) {
     console.warn(
-      '[maintenance] Could not read suspension flag — treating as NOT suspended:',
+      '[maintenance] Could not read suspension flag — failing CLOSED (treating as suspended):',
       e?.message || e,
     );
-    return false;
+    return true;
   }
 }
