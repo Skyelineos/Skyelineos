@@ -752,21 +752,28 @@ function createdAtString(v) {
 }
 
 // ── Phase 4 — vendors[] backfill ──────────────────────────────────────────
-// For each bid request without a vendors array, rebuild it from the bids
-// submitted against it plus the request's invitedSubIds — the same flat
-// list sendBidRequestRoute writes (contact ids + linked uids +
-// lowercased emails). Entries carry linkedUserId / contactId / email
-// as resolvable, plus bidStatus 'pending'. Invite tokens are NOT
-// minted here (they are minted when the request is (re)sent); the
-// invitation check only reads linkedUserId / contactId / email, so the
-// backfilled array is sufficient for awardability. A request with no
-// bids and no resolvable invitees cannot be rebuilt — flagged.
+// For each bid request without a vendors array, rebuild it from the
+// request's invitedSubIds ONLY — the same flat list sendBidRequestRoute
+// writes (contact ids + linked uids + lowercased emails) when the
+// invitation is actually sent. SKY-003 round 14 (Fix 1, ChatGPT
+// thirteenth review P1): historical bids NEVER create an operational
+// vendors[] row. Verified bid ownership is not proof of invitation to
+// that particular request, and a bid-derived row authorized Firestore
+// reads (phase 4b), API submissions (vendorRowIdentifiesSub's
+// contact/email arms), and outbound dispatch invitations. Bids are
+// matched against the invitation evidence; a bid with no matching
+// evidence is unresolved — kept out of vendors[], recorded in
+// `unresolvedBidAssociations` on the request, and flagged for staff
+// reconciliation. Entries carry linkedUserId / contactId / email as
+// resolvable, plus bidStatus 'pending'. Invite tokens are NOT minted
+// here (they are minted when the request is (re)sent). A request with
+// no resolvable invitees and no bids cannot be rebuilt — flagged.
 // SKY-003 round 8 (F5): requests that ALREADY have a nonempty
-// vendors[] are now AUDITED, not skipped — every row carrying a
+// vendors[] are AUDITED, not skipped — every row carrying a
 // linkedUserId must prove it, and unproven rows are flagged (the
-// array is left untouched). Raw uid entries in invitedSubIds and the
-// bid subUserId fallback are gated the same way: no uid enters
-// vendors[] without a proven invitation or trusted link.
+// array is left untouched). Raw uid entries in invitedSubIds are
+// gated the same way: no uid enters vendors[] without a proven
+// invitation or trusted link.
 
 // SKY-003 round-7 follow-up (F5, Claude verification): a contact's
 // linkedUserId stamp is proof of vendor identity ONLY when its
@@ -980,20 +987,15 @@ export async function phase4VendorsBackfill(db, ctx) {
       continue;
     }
     const vendors = new Map(); // key -> vendor row
-    // Dedupe by person, not by identifier string: a bid-derived row
-    // ({contactId, linkedUserId, email}) and an invitedSubIds row for
-    // the same vendor ({linkedUserId, email}) must merge into ONE
-    // vendor entry. Merge fills in fields the existing row lacks; it
-    // never overwrites a field already present.
-    // SKY-003 round-7 follow-up (F5): the merge matches on ANY shared
-    // identifier (uid, contact id, or email), not just the single map
-    // key. After the F5 gate below, a contact-derived row for an
-    // unproven link keys by contactId while the bid-derived row for the
-    // same vendor keys by linkedUserId (from the bid's subUserId) — a
-    // single-key map would split one vendor into two rows. (Email is
-    // already an identity in this domain — the submit route matches
-    // vendor rows by email — so sharing an email means the same
-    // vendor for dedupe purposes.)
+    // Dedupe by person, not by identifier string: two invitedSubIds
+    // entries for the same vendor (a contact row and an email row)
+    // must merge into ONE vendor entry. Merge fills in fields the
+    // existing row lacks; it never overwrites a field already present.
+    // The merge matches on ANY shared identifier (uid, contact id, or
+    // email), not just the single map key. (Email is already an
+    // identity in this domain — the submit route matches vendor rows
+    // by email — so sharing an email means the same vendor for dedupe
+    // purposes.)
     const addVendor = (row) => {
       const idsOf = (r) => new Set([
         str(r.linkedUserId),
@@ -1027,86 +1029,28 @@ export async function phase4VendorsBackfill(db, ctx) {
         (typeof row.email === 'string' ? row.email.toLowerCase().trim() : '');
       vendors.set(key, { ...row, bidStatus: 'pending' });
     };
-    // (a) Bids submitted against this request. The request's project
-    // comes from its path — the composite key (round 13, Fix 2).
-    const reqProjectId = (r.ref.path.split('/')[1] || '');
-    for (const { id: bidId, data: b } of bidsByRequest.get(`${reqProjectId}/${r.id}`) || []) {
-      // SKY-003 round 13 (Fix 2): a bid-derived row may carry a
-      // linkedUserId — the authorization-bearing field phase 4b
-      // trusts as invitation evidence — ONLY when phase 2 verified
-      // this bid's owner. A disputed/unverified historical bid
-      // association (stale subId, conflicting owners, no independent
-      // proof) must not generate an authorization-bearing row: the
-      // bid's association with THIS request is exactly what is
-      // unproven. The row still carries contactId/email (display
-      // data, no authorization); the uid comes back only through
-      // independent invitation evidence (step (b)) or documented
-      // staff reconciliation (a trusted contact link phase 1/2
-      // proved, which also verifies the bid — so a legitimate bid
-      // is never gated out here).
-      const bidVerified = ctx.verifiedSubUserIds?.has(`bids/${bidId}`) === true;
-      const row = {};
-      if (str(b.subContactId)) {
-        try {
-          const c = await db.collection('contacts').doc(b.subContactId).get();
-          if (c.exists) {
-            row.contactId = b.subContactId;
-            // F5: copy the contact's linkedUserId ONLY when the link is
-            // trusted (trusted linkedVia, or the linked user's verified
-            // Auth email matches the contact email). An unproven legacy
-            // link contributes contactId/email only.
-            // SKY-003 round 13 (Fix 2): AND only when phase 2
-            // verified THIS bid — a trusted contact link proves the
-            // contact↔uid link, not that this (possibly disputed)
-            // bid associates the contact with this request.
-            if (bidVerified && await isContactTrusted(ctx.auth, c.data(), b.subContactId, ctx)) {
-              row.linkedUserId = c.data().linkedUserId;
-              row._linkProven = true;
-            }
-            if (typeof c.data()?.email === 'string') row.email = c.data().email;
-          } else {
-            // subContactId may be a user uid (portal fallback shape).
-            // SKY-003 round 8 (F5): a uid standing alone proves
-            // nothing — it may have been inherited from a legacy
-            // contact's unproven stamp. Copy it ONLY when uidProven
-            // (a trusted contact link names it, or its verified Auth
-            // email equals the bid's own subEmail). Otherwise the row
-            // carries the email only, and the bid is flagged.
-            const u = await db.collection('users').doc(b.subContactId).get();
-            if (u.exists) {
-              // SKY-003 round 13 (Fix 2): the uidProven proof here
-              // runs on the bid's own subEmail hint — self-asserted
-              // data on a possibly disputed bid. It counts only
-              // when phase 2 verified this bid.
-              if (bidVerified && await uidProven(ctx.auth, contactsByUid, b.subContactId, str(b.subEmail), ctx)) {
-                row.linkedUserId = b.subContactId;
-                row._linkProven = true;
-              } else if (!bidVerified) {
-                flag(ctx, 'vendors', r.ref.path, `bid ${bidId} names subContactId ${b.subContactId} as a uid, but the bid's owner was not verified by phase 2 — row built without linkedUserId; staff reconciliation required`);
-              } else {
-                flag(ctx, 'vendors', r.ref.path, `bid ${bidId} names subContactId ${b.subContactId} as a uid, but the uid has no proven invitation or trusted link — row built without linkedUserId; staff reconciliation required`);
-              }
-              if (typeof u.data()?.email === 'string') row.email = u.data().email;
-            } else {
-              row.contactId = b.subContactId;
-            }
-          }
-        } catch {
-          row.contactId = b.subContactId;
-        }
-      }
-      // SKY-003 round 8 (F5): the bid's populated subUserId is copied
-      // ONLY when phase 2 verified it for this bid. Phase 2 used to
-      // skip populated subUserId entirely, so this fallback copied
-      // stale values straight into vendors[].
-      if (str(b.subUserId) && !row.linkedUserId && ctx.verifiedSubUserIds?.has(`bids/${bidId}`)) {
-        row.linkedUserId = b.subUserId;
-        row._linkProven = true;
-      }
-      if (!row.email && typeof b.subEmail === 'string') row.email = b.subEmail;
-      addVendor(row);
-    }
-    // (b) The request's invitedSubIds — the flat invite list.
+    // SKY-003 round 14 (Fix 1, ChatGPT thirteenth review P1):
+    // invitation evidence is established FIRST, from the request's
+    // own invitedSubIds ONLY — the flat invite list the send route
+    // wrote when the invitation was actually sent (contact ids +
+    // linked uids + lowercased emails). Historical bids are matched
+    // against that evidence afterwards (step (b) below) and NEVER
+    // create an operational vendors[] row by themselves. The old
+    // order rebuilt rows from bids first: even a phase-2-VERIFIED
+    // bid proved only who owns the bid, not that the vendor was
+    // invited to THIS request — yet the bid-derived row then
+    // authorized Firestore reads (via phase 4b's trusted set),
+    // API submissions (vendorRowIdentifiesSub's contact/email arms),
+    // and outbound dispatch invitations (dispatch iterates
+    // vendors[]). A disputed/forged historical bid association must
+    // produce none of those. A bid with no matching invitation
+    // evidence is UNRESOLVED: it stays out of vendors[] and is
+    // recorded in `unresolvedBidAssociations` on the request (the
+    // staff reconciliation record) plus a flag. Staff resolve it by
+    // documenting the invitation (a fresh send, or a trusted contact
+    // link + re-invitation) — never by the migration guessing.
+    //
+    // (a) The request's invitedSubIds — the invitation evidence.
     const invited = Array.isArray(data.invitedSubIds) ? data.invitedSubIds : [];
     // Email entries in this same list are the hints uidProven() uses:
     // a raw uid whose verified Auth email equals one of them was
@@ -1134,8 +1078,8 @@ export async function phase4VendorsBackfill(db, ctx) {
         const c = await db.collection('contacts').doc(e).get();
         if (c.exists) {
           const row = { contactId: e };
-          // F5: same gate as step (a) — an unproven legacy link
-          // contributes contactId/email only, never linkedUserId.
+          // F5: an unproven legacy link contributes contactId/email
+          // only, never linkedUserId.
           if (await isContactTrusted(ctx.auth, c.data(), e, ctx)) {
             row.linkedUserId = c.data().linkedUserId;
             row._linkProven = true;
@@ -1176,16 +1120,73 @@ export async function phase4VendorsBackfill(db, ctx) {
         }
       } catch { /* unresolvable invitee — skipped, noted in the flag below if nothing rebuilds */ }
     }
+    // (b) Historical bids submitted against this request — matched
+    // against the invitation evidence above, never a source of it.
+    // The request's project comes from its path — the composite key
+    // (round 13, Fix 2).
+    const reqProjectId = (r.ref.path.split('/')[1] || '');
+    const unresolved = [];
+    for (const { id: bidId, data: b } of bidsByRequest.get(`${reqProjectId}/${r.id}`) || []) {
+      // The bid's claimed association identifiers. None of these is
+      // invitation evidence: contactId/email are copied fields a
+      // historical direct write could stamp freely, and even a
+      // phase-2-verified owner proves bid ownership, not invitation
+      // to this request.
+      const claimContactId = str(b.subContactId);
+      const claimEmails = new Set();
+      if (typeof b.subEmail === 'string' && b.subEmail.trim() !== '') {
+        claimEmails.add(b.subEmail.toLowerCase().trim());
+      }
+      if (claimContactId && contactsById.has(claimContactId)) {
+        const contactEmail = contactsById.get(claimContactId)?.email;
+        if (typeof contactEmail === 'string' && contactEmail.trim() !== '') {
+          claimEmails.add(contactEmail.toLowerCase().trim());
+        }
+      }
+      const bidVerified = ctx.verifiedSubUserIds?.has(`bids/${bidId}`) === true;
+      const claimUid = bidVerified ? str(b.subUserId) : null;
+      // Resolved only when an invitation-evidence row names the same
+      // contact, the same email, or (for a verified bid) the same
+      // proven uid. Matching merges NOTHING from the bid into the
+      // evidence row: a forged bid naming a victim's invited email
+      // plus an attacker-controlled contact must not attach that
+      // contact (or any uid) to the victim's row, or the contact arm
+      // of vendorRowIdentifiesSub would authorize the attacker.
+      const resolved = [...vendors.values()].some((row) =>
+        (claimContactId && str(row.contactId) === claimContactId)
+        || (typeof row.email === 'string' && claimEmails.has(row.email.toLowerCase().trim()))
+        || (claimUid && row._linkProven === true && str(row.linkedUserId) === claimUid));
+      if (!resolved) {
+        unresolved.push({
+          bidId,
+          subContactId: claimContactId,
+          subUserId: str(b.subUserId),
+          subEmail: typeof b.subEmail === 'string' ? b.subEmail : null,
+          ownerVerified: bidVerified,
+          reason: 'no request-specific invitation evidence independent of the historical bid',
+        });
+        flag(ctx, 'vendors', r.ref.path, `bid ${bidId} has no request-specific invitation evidence independent of the historical bid${bidVerified ? ' (bid ownership is verified, but ownership is not invitation proof)' : ' (bid ownership is also unverified)'} — kept out of vendors[] and recorded in unresolvedBidAssociations; staff reconciliation required before this vendor can read, submit, or be dispatched an invitation for this request`);
+      }
+    }
     // Strip the internal _linkProven marker before writing — it is
     // migration bookkeeping, not vendor data.
     const rebuilt = [...vendors.values()].map(({ _linkProven, ...rest }) => rest);
-    if (rebuilt.length === 0) {
-      flag(ctx, 'vendors', r.ref.path, 'no bids and no resolvable invitees — vendors array cannot be rebuilt from nothing; staff reconciliation required');
+    if (rebuilt.length === 0 && unresolved.length === 0) {
+      flag(ctx, 'vendors', r.ref.path, 'no resolvable invitees — vendors array cannot be rebuilt from nothing; staff reconciliation required');
     } else {
-      logChange(ctx, 'vendors', r.ref.path, `vendors[] rebuilt with ${rebuilt.length} entr${rebuilt.length === 1 ? 'y' : 'ies'} (from bids + invitedSubIds)`, 'rebuilt from submitted bids + invitedSubIds');
-      if (ctx.apply) {
-        await ctx.writer.update(r.ref, { vendors: rebuilt, migrationRunId: ctx.runId });
-        recordApplied(ctx, 'vendors', r.ref.path, 'vendors', null, `${rebuilt.length} entries`, 'rebuilt from submitted bids + invitedSubIds');
+      // Idempotent: compare with what is already stored so a second
+      // run over converged data plans/writes nothing.
+      const storedVendors = Array.isArray(data.vendors) ? data.vendors : null;
+      const storedUnresolved = Array.isArray(data.unresolvedBidAssociations) ? data.unresolvedBidAssociations : null;
+      const unchanged = storedVendors !== null
+        && JSON.stringify(storedVendors) === JSON.stringify(rebuilt)
+        && JSON.stringify(storedUnresolved ?? []) === JSON.stringify(unresolved);
+      if (!unchanged) {
+        logChange(ctx, 'vendors', r.ref.path, `vendors[] rebuilt with ${rebuilt.length} entr${rebuilt.length === 1 ? 'y' : 'ies'} from invitedSubIds invitation evidence${unresolved.length ? `; ${unresolved.length} unresolved bid association${unresolved.length === 1 ? '' : 's'} quarantined` : ''}`, 'rebuilt from invitedSubIds only; historical bids matched, never a source of invitation evidence');
+        if (ctx.apply) {
+          await ctx.writer.update(r.ref, { vendors: rebuilt, unresolvedBidAssociations: unresolved, migrationRunId: ctx.runId });
+          recordApplied(ctx, 'vendors', r.ref.path, 'vendors', null, `${rebuilt.length} entries, ${unresolved.length} unresolved`, 'rebuilt from invitedSubIds only');
+        }
       }
     }
   }

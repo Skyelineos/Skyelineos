@@ -783,9 +783,17 @@ describe('migration script: round 13 — Fix 1 submittedByUid corroborating-only
     assert.match(flag.detail, /no independent proof/);
     assert.match(flag.detail, /never bound to the authenticated writer/);
     // And phase 4 builds no authorization-bearing row from it: the
-    // request gains no vendors[] and no trusted set.
-    assert.equal(db.store.get('projects/p1/bidRequests/r-forged').vendors, undefined);
+    // operational vendors[] is EMPTY (round 14, Fix 1 — the forged
+    // association is quarantined in unresolvedBidAssociations, the
+    // staff reconciliation record) and there is no trusted set, so
+    // the forged bid produces no Firestore read access, no API
+    // submission row, and no dispatch candidate.
+    assert.deepEqual(db.store.get('projects/p1/bidRequests/r-forged').vendors, []);
     assert.equal(db.store.get('projects/p1/bidRequests/r-forged').trustedInvitedSubIds, undefined);
+    const unresolved = db.store.get('projects/p1/bidRequests/r-forged').unresolvedBidAssociations;
+    assert.equal(unresolved.length, 1);
+    assert.equal(unresolved[0].bidId, 'b-forged');
+    assert.equal(unresolved[0].ownerVerified, false);
   });
 
   test('an unpopulated bid with ONLY a submittedByUid naming a sub is not backfilled (SKY-003 round 13, Fix 1)', async () => {
@@ -868,9 +876,13 @@ describe('migration script: round 13 — Fix 1 submittedByUid corroborating-only
   // Fix 2: a disputed bid must not generate an authorization-bearing
   // row even on its OWN request. The bid below has a TRUSTED contact
   // link (c1 proves u1) but a stale subId poisons the bid — phase 2
-  // flags it and never verifies it. The row may carry contact/email
-  // (display data) but no linkedUserId, and phase 4b must not trust u1.
-  test('a disputed bid builds a contact-only row — no uid, no trusted set (SKY-003 round 13, Fix 2)', async () => {
+  // flags it and never verifies it. Round 13 built a contact-only
+  // row; round 14 (Fix 1) builds NO row at all — a contact-only row
+  // still authorized API submissions via vendorRowIdentifiesSub's
+  // contact/email arms and generated dispatch invitations. The
+  // association is quarantined in unresolvedBidAssociations instead,
+  // and phase 4b must not trust u1.
+  test('a disputed bid builds NO operational row — quarantined unresolved, no trusted set (SKY-003 round 13 Fix 2, round 14 Fix 1)', async () => {
     const db = new FakeFirestore({
       'users/u1': { role: 'sub', email: 'sub1@test.local' },
       'users/gc1': { role: 'gc', email: 'gc@test.local' },
@@ -888,11 +900,11 @@ describe('migration script: round 13 — Fix 1 submittedByUid corroborating-only
     await runAllPhases(db, auth, ctx);
     assert.ok(ctx.flagged.find((f) => f.kind === 'bid-owner' && f.id === 'b-disputed'), 'disputed bid flagged by phase 2');
     assert.equal(ctx.verifiedSubUserIds.has('bids/b-disputed'), false);
-    const vendors = db.store.get('projects/p1/bidRequests/r10').vendors;
-    assert.equal(vendors.length, 1);
-    assert.equal(vendors[0].contactId, 'c1');
-    assert.equal(vendors[0].email, 'sub1@test.local');
-    assert.equal(vendors[0].linkedUserId, undefined);
+    assert.deepEqual(db.store.get('projects/p1/bidRequests/r10').vendors, []);
+    const unresolved = db.store.get('projects/p1/bidRequests/r10').unresolvedBidAssociations;
+    assert.equal(unresolved.length, 1);
+    assert.equal(unresolved[0].bidId, 'b-disputed');
+    assert.equal(unresolved[0].subContactId, 'c1');
     assert.equal(db.store.get('projects/p1/bidRequests/r10').trustedInvitedSubIds, undefined);
   });
   // Fix 6: an existing vendors[] row carrying a legacy inviteToken
@@ -1001,22 +1013,18 @@ describe('migration script: round 8 — F5 repair (ChatGPT seventh review)', () 
     assert.ok(ownerFlag, 'b-stale flagged by phase 2');
     assert.match(ownerFlag.detail, /disagrees with proven owner u1/);
     assert.equal(db.store.get('bids/b-stale').subUserId, 'u2');
-    // SKY-003 round 13 (Fix 2): phase 4 rebuilds r-stale from the
-    // bid's contact — but the bid itself is DISPUTED (its populated
-    // subUserId disagrees with the proven owner), so the row carries
-    // contactId/email only and NO linkedUserId. The trusted contact
-    // proves the contact↔uid link, not that this disputed bid
-    // associates the contact with this request — the uid comes back
-    // only through independent invitation evidence or staff
-    // reconciliation (fix the bid's subUserId, and the next run
-    // verifies it). The stale u2 appears nowhere in the rebuilt
-    // array, as before.
-    const vendors = db.store.get('projects/p1/bidRequests/r-stale').vendors;
-    assert.equal(vendors.length, 1);
-    assert.equal(vendors[0].linkedUserId, undefined);
-    assert.equal(vendors[0].contactId, 'c1');
-    assert.equal(vendors[0].email, 'sub1@test.local');
-    assert.equal(vendors.some((v) => v.linkedUserId === 'u2'), false);
+    // SKY-003 round 14 (Fix 1): r-stale has NO invitation evidence
+    // (invitedSubIds is empty), so the disputed bid builds NO
+    // operational row at all — round 13's contact-only row still
+    // authorized submissions via the contact/email arms and
+    // generated dispatch invitations. The association is
+    // quarantined in unresolvedBidAssociations for staff
+    // reconciliation. The stale u2 appears nowhere, as before.
+    assert.deepEqual(db.store.get('projects/p1/bidRequests/r-stale').vendors, []);
+    const unresolved = db.store.get('projects/p1/bidRequests/r-stale').unresolvedBidAssociations;
+    assert.equal(unresolved.length, 1);
+    assert.equal(unresolved[0].bidId, 'b-stale');
+    assert.equal(JSON.stringify(unresolved).includes('"linkedUserId"'), false);
   });
 
   test('raw UID entry in invitedSubIds is not copied without proof; proven UID is', async () => {
@@ -1402,6 +1410,127 @@ describe('migration script: phase 4 does not bake unproven links into vendors[] 
     assert.equal(r9vendors.length, 1);
     assert.equal(r9vendors[0].contactId, 'c6');
     assert.equal(r9vendors[0].linkedUserId, 'u1');
+  });
+});
+
+describe('migration script: round 14 — Fix 1 invitation provenance (ChatGPT thirteenth review P1)', () => {
+  // The thirteenth review's two residual paths: (A) verified bid
+  // ownership is not proof of invitation to that particular request;
+  // (B) a contact-only bid-derived row (no linked UID) still
+  // authorized API submissions via vendorRowIdentifiesSub's
+  // verified-email / trusted-contact arms, and dispatch generated
+  // outbound invitations from it. Phase 4 now builds vendors[] from
+  // invitedSubIds invitation evidence ONLY; historical bids are
+  // matched against it and unresolved associations are quarantined
+  // in unresolvedBidAssociations (staff reconciliation record).
+  test('a VERIFIED-owner bid with no invitation evidence stays unresolved — ownership is not invitation proof', async () => {
+    const db = new FakeFirestore({
+      'users/u1': { role: 'sub', email: 'sub1@test.local' },
+      // c1: verified-email proof — phase 2 verifies b-verified's owner.
+      'contacts/c1': { linkedUserId: 'u1', email: 'sub1@test.local' },
+      'bids/b-verified': {
+        subUserId: 'u1', subId: 'u1', subContactId: 'c1', submittedByUid: 'u1',
+        status: 'received', totalAmount: 100, trade: 'Electrical',
+        projectId: 'p1', bidRequestId: 'r-noinvite',
+      },
+      // The request carries NO invitation evidence for u1/c1.
+      'projects/p1/bidRequests/r-noinvite': { trade: 'Electrical', invitedSubIds: [] },
+    });
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    // Ownership verified (ownerDisputed false) — and STILL no row:
+    // no Firestore invitation access (no trusted set), no API
+    // submission row, no dispatch candidate.
+    assert.equal(db.store.get('bids/b-verified').ownerDisputed, false);
+    assert.equal(ctx.verifiedSubUserIds.has('bids/b-verified'), true);
+    assert.deepEqual(db.store.get('projects/p1/bidRequests/r-noinvite').vendors, []);
+    assert.equal(db.store.get('projects/p1/bidRequests/r-noinvite').trustedInvitedSubIds, undefined);
+    const unresolved = db.store.get('projects/p1/bidRequests/r-noinvite').unresolvedBidAssociations;
+    assert.equal(unresolved.length, 1);
+    assert.equal(unresolved[0].ownerVerified, true);
+    const flag = ctx.flagged.find((f) => f.kind === 'vendors' && f.id === 'projects/p1/bidRequests/r-noinvite');
+    assert.ok(flag, 'unresolved association flagged for staff');
+    assert.match(flag.detail, /ownership is not invitation proof/);
+  });
+
+  test('a forged bid cannot merge an attacker contact into a victim invited-email row', async () => {
+    const db = new FakeFirestore({
+      'users/u2': { role: 'sub', email: 'sub2@test.local' },
+      // c-attacker: TRUSTED contact for u2 (invite-proven) — if the
+      // migration merged it into the victim's email row, the contact
+      // arm of vendorRowIdentifiesSub would authorize u2 to submit
+      // against the victim's invitation.
+      'contacts/c-attacker': { linkedUserId: 'u2', linkedVia: 'invite', email: 'attacker@test.local' },
+      // Forged historical bid: names the victim's invited email AND
+      // the attacker's contact.
+      'bids/b-forge-merge': {
+        subUserId: 'u2', subId: 'u2', subContactId: 'c-attacker', subEmail: 'victim@test.local',
+        submittedByUid: 'u2', status: 'received', totalAmount: 100, trade: 'Electrical',
+        projectId: 'p1', bidRequestId: 'r-victim',
+      },
+      'projects/p1/bidRequests/r-victim': { trade: 'Electrical', invitedSubIds: ['victim@test.local'] },
+    });
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    const vendors = db.store.get('projects/p1/bidRequests/r-victim').vendors;
+    assert.equal(vendors.length, 1);
+    assert.equal(vendors[0].email, 'victim@test.local');
+    // Nothing from the bid merged in: no attacker contact, no uid.
+    assert.equal(vendors[0].contactId, undefined);
+    assert.equal(vendors[0].linkedUserId, undefined);
+    assert.equal(db.store.get('projects/p1/bidRequests/r-victim').trustedInvitedSubIds, undefined);
+  });
+
+  test('a bid matching independent invited-contact evidence resolves against that row — no duplicate, no uid laundering', async () => {
+    const db = new FakeFirestore({
+      'users/u3': { role: 'sub', email: 'sub3@test.local' },
+      // c3: invited contact with an UNPROVEN link (u3 unverified) —
+      // the evidence row is contact/email only by design.
+      'contacts/c3': { linkedUserId: 'u3', email: 'sub3@test.local' },
+      'bids/b-match': {
+        subUserId: 'u3', subId: 'u3', subContactId: 'c3', submittedByUid: 'u3',
+        status: 'received', totalAmount: 100, trade: 'Roofing',
+        projectId: 'p1', bidRequestId: 'r-match',
+      },
+      'projects/p1/bidRequests/r-match': { trade: 'Roofing', invitedSubIds: ['c3'] },
+    });
+    const auth = makeAuth(AUTH_MAP);
+    const ctx = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx);
+    const vendors = db.store.get('projects/p1/bidRequests/r-match').vendors;
+    assert.equal(vendors.length, 1);
+    assert.equal(vendors[0].contactId, 'c3');
+    // The bid's claimed uid did NOT enter the row — the contact link
+    // is unproven, so no trusted set either.
+    assert.equal(vendors[0].linkedUserId, undefined);
+    assert.equal(db.store.get('projects/p1/bidRequests/r-match').trustedInvitedSubIds, undefined);
+    // Resolved: no unresolved record, no vendors flag for r-match.
+    assert.deepEqual(db.store.get('projects/p1/bidRequests/r-match').unresolvedBidAssociations, []);
+    assert.equal(ctx.flagged.some((f) => f.kind === 'vendors' && f.id === 'projects/p1/bidRequests/r-match'), false);
+  });
+
+  test('second apply over quarantined associations is a no-op (convergence)', async () => {
+    const db = new FakeFirestore({
+      'users/u1': { role: 'sub', email: 'sub1@test.local' },
+      'contacts/c1': { linkedUserId: 'u1', email: 'sub1@test.local' },
+      'bids/b-verified': {
+        subUserId: 'u1', subId: 'u1', subContactId: 'c1', submittedByUid: 'u1',
+        status: 'received', totalAmount: 100, trade: 'Electrical',
+        projectId: 'p1', bidRequestId: 'r-noinvite',
+      },
+      'projects/p1/bidRequests/r-noinvite': { trade: 'Electrical', invitedSubIds: [] },
+    });
+    const auth = makeAuth(AUTH_MAP);
+    const ctx1 = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx1);
+    const afterFirst = snapshot(db.store);
+    const ctx2 = makeCtx(db, auth, true);
+    await runAllPhases(db, auth, ctx2);
+    assert.equal(ctx2.changes.length, 0);
+    assert.equal(ctx2.planned.length, 0);
+    assert.equal(snapshot(db.store), afterFirst);
   });
 });
 

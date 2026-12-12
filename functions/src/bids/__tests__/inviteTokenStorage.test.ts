@@ -378,6 +378,41 @@ describe('invite tokens are never stored on bidRequest documents (SKY-003 round 
     }
   });
 
+  test('dispatch generates NO invitation from unresolved bid associations (SKY-003 round 14, Fix 1)', async () => {
+    // The migration quarantines historical bids with no independent
+    // invitation evidence in unresolvedBidAssociations and leaves
+    // the operational vendors[] empty. Dispatch iterates vendors[]
+    // only, so an unresolved candidate can never mint a token or
+    // receive an outbound invitation — this pins that contract: if
+    // dispatch ever learned to read unresolvedBidAssociations (or
+    // the migration put the row back in vendors[]), a token doc
+    // would appear here.
+    const db = makeDb({
+      'users/gc-uid-1': { role: 'gc', email: 'gc@skyelinehomes.com' },
+      'projects/proj-1/bidPackages/pkg-1': { projectName: 'Test Project', name: 'Package 1' },
+      'projects/proj-1/bidRequests/br-1': {
+        trade: 'Electrical',
+        bidPackageId: 'pkg-1',
+        vendors: [],
+        unresolvedBidAssociations: [
+          { bidId: 'b-forged', subContactId: 'c-attacker', subUserId: 'u-attacker', subEmail: 'attacker@test.local', ownerVerified: false },
+        ],
+      },
+    });
+    const app = makeApp();
+    registerBidPackageDispatchRoute(app as any, db as any);
+    const handler = app.routes.get('/api/bid-packages/dispatch') as Handler;
+    const { req, res } = makeReqRes(
+      { projectId: 'proj-1', bidPackageId: 'pkg-1', requesterName: 'GC' },
+      'Bearer <redacted>',
+    );
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    const tokenDocs = [...db.store.entries()].filter(([k]) => k.startsWith('bidInviteTokens/'));
+    expect(tokenDocs).toHaveLength(0);
+  });
+
   test('delete cleans up token docs by query even when stored rows carry no tokens', async () => {
     const db = makeDb({
       'users/gc-uid-1': { role: 'gc', email: 'gc@skyelinehomes.com' },
