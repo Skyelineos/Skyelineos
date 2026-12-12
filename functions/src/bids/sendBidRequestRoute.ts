@@ -25,6 +25,7 @@ import { toE164, isSmsOptedOut } from '../notifications/sms';
 import { loadFlowFor, renderTemplate } from '../notifications/fireTrigger';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
 import { redactToken } from './bidTokenEndpoint';
+import { isPmAssignedToProject } from './pmAssignment';
 
 // SKY-003 round 11 (Fix 2): the trusted linkedVia values — the same set
 // submitBidRoute / awardBidRoute / the migration use. A contact's
@@ -513,8 +514,6 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
 
       // SKY-003 round 13 (Fix 4): production write suspension — see
       // submitBidRoute.ts. 503 before any write while the flag is on.
-      // (This route has no role gate of its own; the check sits
-      // directly after auth so no write path can bypass it.)
       if (await isBidsWriteSuspended(db)) {
         return res.status(503).json({ error: BIDS_SUSPENDED_MESSAGE });
       }
@@ -537,6 +536,32 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
       }
       if (type === 'general' && !data.trade) {
         return res.status(400).json({ error: 'General bid request requires trade' });
+      }
+
+      // SKY-003 round 14 (Fix 5, ChatGPT thirteenth review gate:
+      // send authorization). This route previously had NO role gate
+      // of its own, and the global /api middleware only authenticates
+      // (token + session cutoff) — so ANY signed-in user, including
+      // a client or subcontractor, could send bid invitations, mint
+      // bearer tokens, and email/SMS arbitrary vendors on any
+      // project. The gate mirrors the Firestore bidRequests create
+      // rule plus the designer flow that legitimately uses this
+      // route (RequestBidUpdate.tsx): admin/gc anywhere;
+      // projectManager and designer only on projects they are
+      // assigned to (assignedUserIds — the same record the rules'
+      // pmAssignedTo/isOnProjectFs read); every other role (client,
+      // sub, pending_gc, missing profile) is refused. Checked after
+      // basic payload validation (the projectId is needed for the
+      // assignment check) and before any token is minted, any
+      // email/SMS is sent, or any document is written.
+      const senderSnap = await db.collection('users').doc(uid).get();
+      const senderRole = senderSnap.exists ? String((senderSnap.data() as any).role || '') : '';
+      const senderAllowed =
+        senderRole === 'admin' || senderRole === 'gc'
+        || ((senderRole === 'projectManager' || senderRole === 'designer')
+          && await isPmAssignedToProject(db, data.projectId, uid));
+      if (!senderAllowed) {
+        return res.status(403).json({ error: 'Only staff assigned to this project can send bid invitations' });
       }
 
       // Default stage if not specified
