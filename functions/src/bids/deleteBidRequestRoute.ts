@@ -7,19 +7,22 @@
 //   3. If the parent bidPackages/{id} doc has no other child bidRequests
 //      after this deletion, removes it too (so stale packages don't linger)
 //
-// Authorized: gc / projectManager / admin only.
+// Authorized: admin/gc on any project; projectManager only on
+// projects they are assigned to (assignedUserIds). Everyone else
+// (client, sub, designer, missing profile) is refused — see
+// staffProjectAccess in ./pmAssignment (SKY-003 round 14 follow-up;
+// previously any projectManager could delete on any project).
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
+import { staffProjectAccess } from './pmAssignment';
 
 interface DeletePayload {
   projectId: string;
   bidRequestId: string;
 }
-
-const STAFF_ROLES = new Set(['gc', 'admin', 'projectManager']);
 
 export function registerDeleteBidRequestRoute(
   app: Express,
@@ -42,12 +45,6 @@ export function registerDeleteBidRequestRoute(
       }
       const uid = decoded.uid;
 
-      const userSnap = await db.collection('users').doc(uid).get();
-      const role = userSnap.exists ? (userSnap.data() as any).role : null;
-      if (!role || !STAFF_ROLES.has(String(role))) {
-        return res.status(403).json({ error: 'Only staff can delete bid requests' });
-      }
-
       // SKY-003 round 13 (Fix 4): production write suspension — see
       // submitBidRoute.ts. 503 before any write while the flag is on.
       if (await isBidsWriteSuspended(db)) {
@@ -57,6 +54,23 @@ export function registerDeleteBidRequestRoute(
       const data = (req.body || {}) as DeletePayload;
       if (!data.projectId || !data.bidRequestId) {
         return res.status(400).json({ error: 'Missing projectId or bidRequestId' });
+      }
+
+      // SKY-003 round 14 follow-up (Claude round-14 verification):
+      // assignment-scope the staff gate, mirroring the send route
+      // (round 14 Fix 5). Previously any projectManager could
+      // delete bid requests (and their invite tokens) on ANY
+      // project, assigned or not, while submit / record-manual /
+      // award / send all scope PMs to assigned projects. admin/gc
+      // anywhere; projectManager only when assignedUserIds contains
+      // their uid; everyone else (client, sub, designer — no
+      // designer flow calls delete — missing profile) is refused.
+      // Checked after payload validation (the projectId is needed)
+      // and before the request is loaded or anything is deleted, so
+      // an unassigned PM cannot even probe request existence.
+      const deleterAccess = await staffProjectAccess(db, uid, data.projectId);
+      if (!deleterAccess.allowed) {
+        return res.status(403).json({ error: 'Only staff assigned to this project can delete bid requests' });
       }
 
       const reqRef = db

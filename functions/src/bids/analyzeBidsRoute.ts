@@ -34,8 +34,26 @@ const SUPPORTED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/we
 const MAX_PLAN_FILES = 6;
 
 export function registerBidCompareRoutes(app: any, authMiddleware: any): void {
+  // SKY-003 round 14 follow-up sweep: these routes previously sat
+  // behind authentication only — ANY signed-in user (client, sub)
+  // could have the server download an arbitrary storagePath with
+  // the Admin SDK and return its extracted bid pricing, and burn
+  // Anthropic API spend doing it. Bid leveling is a staff tool
+  // (Tools section), so require a staff role. The request carries
+  // no projectId (extract takes a storagePath; analyze takes
+  // already-extracted bids inline), so PM assignment scoping does
+  // not apply cleanly here — staff-role is the gate, the same trust
+  // level as the other staff bid views.
+  const requireBidsStaff = (req: any, res: any, next: any) => {
+    const role = String(req.userProfile?.role || '');
+    if (role !== 'admin' && role !== 'gc' && role !== 'projectManager') {
+      return res.status(403).json({ error: 'Only staff can use bid comparison' });
+    }
+    return next();
+  };
+
   // ── 1. Extract one subcontractor bid PDF into structured scope + pricing ──
-  app.post('/api/bid-compare/extract-bid', authMiddleware, async (req: any, res: any) => {
+  app.post('/api/bid-compare/extract-bid', authMiddleware, requireBidsStaff, async (req: any, res: any) => {
     try {
       const { storagePath, mimeType } = req.body || {};
       if (!storagePath) return res.status(400).json({ error: 'storagePath required' });
@@ -88,7 +106,7 @@ export function registerBidCompareRoutes(app: any, authMiddleware: any): void {
   });
 
   // ── 2. Level all bids against (optional) plan scope + recommend a winner ──
-  app.post('/api/bid-compare/analyze', authMiddleware, async (req: any, res: any) => {
+  app.post('/api/bid-compare/analyze', authMiddleware, requireBidsStaff, async (req: any, res: any) => {
     try {
       const { trade, bids, planStoragePaths, planMimeTypes } = req.body || {};
       if (!Array.isArray(bids) || bids.length === 0) {

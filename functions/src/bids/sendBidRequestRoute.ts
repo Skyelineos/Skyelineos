@@ -25,7 +25,7 @@ import { toE164, isSmsOptedOut } from '../notifications/sms';
 import { loadFlowFor, renderTemplate } from '../notifications/fireTrigger';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
 import { redactToken } from './bidTokenEndpoint';
-import { isPmAssignedToProject } from './pmAssignment';
+import { staffProjectAccess } from './pmAssignment';
 
 // SKY-003 round 11 (Fix 2): the trusted linkedVia values — the same set
 // submitBidRoute / awardBidRoute / the migration use. A contact's
@@ -554,13 +554,11 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
       // basic payload validation (the projectId is needed for the
       // assignment check) and before any token is minted, any
       // email/SMS is sent, or any document is written.
-      const senderSnap = await db.collection('users').doc(uid).get();
-      const senderRole = senderSnap.exists ? String((senderSnap.data() as any).role || '') : '';
-      const senderAllowed =
-        senderRole === 'admin' || senderRole === 'gc'
-        || ((senderRole === 'projectManager' || senderRole === 'designer')
-          && await isPmAssignedToProject(db, data.projectId, uid));
-      if (!senderAllowed) {
+      // Round 14 follow-up: the check itself now lives in the
+      // shared staffProjectAccess helper (pmAssignment.ts) so every
+      // bid staff route enforces the identical rule.
+      const senderAccess = await staffProjectAccess(db, uid, data.projectId, { allowDesigner: true });
+      if (!senderAccess.allowed) {
         return res.status(403).json({ error: 'Only staff assigned to this project can send bid invitations' });
       }
 

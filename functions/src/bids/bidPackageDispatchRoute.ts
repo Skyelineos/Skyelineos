@@ -18,7 +18,11 @@
 // surfaces all bids the vendor is invited to, not just the one matching the
 // token.
 //
-// Authorized: gc / projectManager / admin.
+// Authorized: admin/gc on any project; projectManager only on
+// projects they are assigned to (assignedUserIds). Everyone else
+// (client, sub, designer, missing profile) is refused — see
+// staffProjectAccess in ./pmAssignment (SKY-003 round 14 follow-up;
+// previously any projectManager could dispatch on any project).
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
@@ -29,6 +33,7 @@ import { randomBytes } from 'crypto';
 import { toE164, isSmsOptedOut } from '../notifications/sms';
 import { loadFlowFor, renderTemplate } from '../notifications/fireTrigger';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
+import { staffProjectAccess } from './pmAssignment';
 
 interface DispatchPayload {
   projectId: string;
@@ -89,8 +94,6 @@ interface VendorBundle {
   primaryToken: string;            // any one of the vendor's tokens
   bidRequestIds: string[];
 }
-
-const STAFF_ROLES = new Set(['gc', 'admin', 'projectManager']);
 
 // base64url token (no +, /, =), matching sendBidRequestRoute.
 function generateInviteToken(): string {
@@ -317,12 +320,6 @@ export function registerBidPackageDispatchRoute(
       }
       const senderUid = decoded.uid;
 
-      const userSnap = await db.collection('users').doc(senderUid).get();
-      const role = userSnap.exists ? (userSnap.data() as any).role : null;
-      if (!role || !STAFF_ROLES.has(String(role))) {
-        return res.status(403).json({ error: 'Only staff can dispatch bid packages' });
-      }
-
       // SKY-003 round 13 (Fix 4): production write suspension — see
       // submitBidRoute.ts. 503 before any write while the flag is on.
       if (await isBidsWriteSuspended(db)) {
@@ -332,6 +329,23 @@ export function registerBidPackageDispatchRoute(
       const data = (req.body || {}) as DispatchPayload;
       if (!data.projectId || !data.bidPackageId) {
         return res.status(400).json({ error: 'Missing projectId or bidPackageId' });
+      }
+
+      // SKY-003 round 14 follow-up (Claude round-14 verification):
+      // assignment-scope the staff gate, mirroring the send route
+      // (round 14 Fix 5). Previously any projectManager could
+      // dispatch invitations — mint bearer tokens and email/SMS
+      // vendors — on ANY project, assigned or not, while submit /
+      // record-manual / award / send all scope PMs to assigned
+      // projects. admin/gc anywhere; projectManager only when
+      // assignedUserIds contains their uid; everyone else (client,
+      // sub, designer — no designer flow calls dispatch — missing
+      // profile) is refused. Checked after payload validation
+      // (the projectId is needed) and before the package is loaded,
+      // any token minted, or any email/SMS sent.
+      const senderAccess = await staffProjectAccess(db, senderUid, data.projectId);
+      if (!senderAccess.allowed) {
+        return res.status(403).json({ error: 'Only staff assigned to this project can dispatch bid packages' });
       }
 
       // Load the bidPackage parent

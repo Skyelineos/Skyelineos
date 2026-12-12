@@ -24,13 +24,16 @@
 //   totals: { invited, viewed, submitted, declined, awarded }
 // }
 //
-// Auth: any Skyeline staff role (gc/admin/projectManager).
+// Auth: admin/gc on any project; projectManager only on projects
+// they are assigned to (assignedUserIds) — see staffProjectAccess
+// in ./pmAssignment (SKY-003 round 14 follow-up sweep; previously
+// any projectManager could read any project's bid summary,
+// including received bid amounts).
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
-
-const STAFF_ROLES = new Set(['gc', 'admin', 'projectManager']);
+import { staffProjectAccess } from './pmAssignment';
 
 function statusCounts(vendors: any[]): Record<string, number> {
   const out: Record<string, number> = {
@@ -69,14 +72,13 @@ export function registerBidsSummaryRoute(app: Express, db: admin.firestore.Fires
       if (!isSessionAfterCutoff(decoded)) {
         return res.status(401).json({ error: 'Session expired — please sign in again' });
       }
-      const userSnap = await db.collection('users').doc(decoded.uid).get();
-      const role = userSnap.exists ? (userSnap.data() as any)?.role : null;
-      if (!role || !STAFF_ROLES.has(String(role))) {
-        return res.status(403).json({ error: 'Staff role required' });
-      }
-
       const projectId = req.params.id;
       if (!projectId) return res.status(400).json({ error: 'Missing project id' });
+
+      const access = await staffProjectAccess(db, decoded.uid, projectId);
+      if (!access.allowed) {
+        return res.status(403).json({ error: 'Only staff assigned to this project can view its bid summary' });
+      }
 
       const bidRequestsSnap = await db
         .collection('projects').doc(projectId)
