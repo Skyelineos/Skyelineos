@@ -50,6 +50,10 @@ import { getAuth } from 'firebase-admin/auth';
 export const TRUSTED_LINKED_VIA = new Set(['verified_email', 'invite', 'staff', 'staff_approved']);
 export const PRODUCTION_PROJECT_ID = 'skyelineos';
 export const BATCH_LIMIT = 400;
+// SKY-003 round 14 (Fix 4): schema version stamped into
+// system/bidMigration on a completed --apply run; the deploy
+// workflow requires it before deploying migration-dependent rules.
+export const MIGRATION_SCHEMA_VERSION = 1;
 
 const USAGE = `Usage: node scripts/migrate-bid-ownership.mjs --project <id> [--apply --confirm-backup [--allow-production]]
   --project <id>        Firebase project id (REQUIRED; never defaults).
@@ -1397,14 +1401,23 @@ export async function main(argv) {
     return 0;
   }
   validateArgs(args);
+  initializeApp({ credential: applicationDefault(), projectId: args.project });
+  const db = getFirestore();
+  const auth = getAuth();
+  return runMigration(args, { db, auth });
+}
+
+// SKY-003 round 14 (M-G7): the driver body, split from main() so the
+// test driver can call it with an in-memory fake Firestore/Auth and
+// prove the --apply suspension guard aborts BEFORE any phase or
+// write (the round-13 mutation check M-G7 removed the guard call
+// and zero tests failed — a coverage gap, not an absent guard).
+export async function runMigration(args, { db, auth }) {
   const runId = `run-${new Date().toISOString().replace(/[:.]/g, '-')}`;
   console.log(`migration ${runId} — project ${args.project} — ${args.apply ? 'APPLY' : 'DRY RUN (no writes)'}`);
   if (args.apply) {
     console.log('APPLY mode: backup confirmed with --confirm-backup. Writing changes + audit records.');
   }
-  initializeApp({ credential: applicationDefault(), projectId: args.project });
-  const db = getFirestore();
-  const auth = getAuth();
   // SKY-003 round 13 (Fix 4): --apply refuses unless bid writes are
   // suspended — see assertWritesSuspended above. The guard runs
   // before ANY phase reads, so a refused run writes nothing and
@@ -1454,6 +1467,25 @@ export async function main(argv) {
   if (ctx.apply) {
     await writeAuditRecords(db, ctx, countsBefore, countsAfter);
     console.log(`Audit records written: migrationRuns/${runId} (+ ${ctx.flagged.length} flagged docs, ${ctx.queueEntries.length} linkReviewQueue entries).`);
+    // SKY-003 round 14 (Fix 4, deployment certification): the
+    // migration-completion marker the deploy workflow gates on.
+    // The new rules depend on two migration-populated authorization
+    // fields (ownerDisputed: false, trustedInvitedSubIds); the
+    // workflow refuses to deploy unless this doc proves an --apply
+    // run completed against this project at the required schema
+    // version. Written only in apply mode, after every phase and
+    // the audit records — a dry run or an aborted apply never
+    // stamps it. Bump MIGRATION_SCHEMA_VERSION (here AND in
+    // .github/workflows/deploy-on-push.yml) whenever a future
+    // deploy depends on a new migration having run first.
+    await db.collection('system').doc('bidMigration').set({
+      schemaVersion: MIGRATION_SCHEMA_VERSION,
+      runId,
+      project: args.project,
+      completedAt: new Date().toISOString(),
+      flagged: ctx.flagged.length,
+    });
+    console.log(`Migration-completion marker written: system/bidMigration schemaVersion=${MIGRATION_SCHEMA_VERSION} runId=${runId}.`);
   } else {
     console.log('Dry run only — nothing was written. Re-run with --apply --confirm-backup (and Tyler\'s yes) to write.');
   }

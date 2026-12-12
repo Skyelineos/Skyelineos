@@ -43,6 +43,8 @@ import {
   phase5Verification,
   writeAuditRecords,
   assertWritesSuspended,
+  runMigration,
+  MIGRATION_SCHEMA_VERSION,
   ChunkedWriter,
 } from './migrate-bid-ownership.mjs';
 
@@ -1566,5 +1568,63 @@ describe('migration script: round 13 — Fix 4 write-suspension guard (--apply)'
       }),
     };
     await assert.rejects(() => assertWritesSuspended(throwingDb), /could not read/);
+  });
+});
+
+describe('migration script: round 14 — M-G7 driver-level suspension refusal + completion marker', () => {
+  // M-G7 (round-13 mutation check): removing the assertWritesSuspended
+  // call from the driver failed ZERO tests — the guard existed but
+  // nothing proved the DRIVER calls it before any phase/write. These
+  // tests call runMigration itself (the exact body main() runs)
+  // against the fake store.
+  test('unsuspended --apply aborts before any phase or write (M-G7)', async () => {
+    const db = new FakeFirestore(seedStore());
+    const auth = makeAuth(AUTH_MAP);
+    const before = snapshot(db.store);
+    await assert.rejects(
+      () => runMigration(
+        { project: 'skyelineos-staging', apply: true, confirmBackup: true, allowProduction: false, help: false },
+        { db, auth },
+      ),
+      /NOT suspended/,
+    );
+    // Byte-identical store: no phase ran, nothing was written — no
+    // stamps, no backfills, no audit records, no completion marker.
+    assert.equal(snapshot(db.store), before);
+    assert.equal(db.store.get('system/bidMigration'), undefined);
+    assert.equal([...db.store.keys()].some((k) => k.startsWith('migrationRuns/')), false);
+  });
+
+  test('suspended --apply completes and stamps the migration-completion marker (round 14, Fix 4)', async () => {
+    const seed = seedStore();
+    seed['system/maintenance'] = { bidsWriteSuspended: true };
+    const db = new FakeFirestore(seed);
+    const auth = makeAuth(AUTH_MAP);
+    const code = await runMigration(
+      { project: 'skyelineos-staging', apply: true, confirmBackup: true, allowProduction: false, help: false },
+      { db, auth },
+    );
+    // Flagged items remain in the seed, so exit code 1 — the marker
+    // still stamps: it proves the migration RAN to completion (the
+    // deploy gate), not that reconciliation is finished (the runbook
+    // gates that separately).
+    assert.equal(code, 1);
+    const marker = db.store.get('system/bidMigration');
+    assert.ok(marker, 'completion marker written');
+    assert.equal(marker.schemaVersion, MIGRATION_SCHEMA_VERSION);
+    assert.equal(marker.project, 'skyelineos-staging');
+    assert.match(marker.runId, /^run-/);
+  });
+
+  test('dry run writes no completion marker', async () => {
+    const db = new FakeFirestore(seedStore());
+    const auth = makeAuth(AUTH_MAP);
+    const before = snapshot(db.store);
+    await runMigration(
+      { project: 'skyelineos-staging', apply: false, confirmBackup: false, allowProduction: false, help: false },
+      { db, auth },
+    );
+    assert.equal(snapshot(db.store), before);
+    assert.equal(db.store.get('system/bidMigration'), undefined);
   });
 });

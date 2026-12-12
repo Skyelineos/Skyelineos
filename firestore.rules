@@ -1870,6 +1870,23 @@ service cloud.firestore {
       allow write: if false; // Cloud Function only
     }
 
+    // SKY-003 round 14 (Fix 4, deployment certification): migration-
+    // completion marker. scripts/migrate-bid-ownership.mjs stamps
+    // system/bidMigration (Admin SDK) after a completed --apply run;
+    // .github/workflows/deploy-on-push.yml reads it over the public
+    // Firestore REST endpoint and REFUSES to deploy unless
+    // schemaVersion meets the workflow's required version — the new
+    // rules depend on migration-populated authorization fields
+    // (ownerDisputed: false, trustedInvitedSubIds), so deploying
+    // ahead of the migration would strand legitimate historical
+    // bids/invitations. Not sensitive (a version number, a run id, a
+    // timestamp, a flag count), so world-readable like deployLock;
+    // only the migration (Admin SDK) writes it.
+    match /system/bidMigration {
+      allow read: if true;
+      allow write: if false; // migration script (Admin SDK) only
+    }
+
     // QA run records — status + per-check results streamed in by the workflow.
     // Admins read them in the dashboard QA panel; only Cloud Functions write.
     match /qa_runs/{runId} {
