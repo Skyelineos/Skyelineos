@@ -430,6 +430,11 @@ describe('invite tokens are never stored on bidRequest documents (SKY-003 round 
       'bidInviteTokens/tok-bbb': { projectId: 'proj-1', bidRequestId: 'br-1', vendorIndex: 1 },
       // A token for a DIFFERENT request must survive.
       'bidInviteTokens/tok-other': { projectId: 'proj-1', bidRequestId: 'br-2', vendorIndex: 0 },
+      // SKY-003 round 14 (Fix 3): a token for the SAME request id in
+      // a DIFFERENT project must survive — request ids are unique
+      // only within a project, and the old bidRequestId-only query
+      // deleted this live invitation link too.
+      'bidInviteTokens/tok-cross-project': { projectId: 'proj-2', bidRequestId: 'br-1', vendorIndex: 0 },
     });
     const app = makeApp();
     registerDeleteBidRequestRoute(app as any, db as any);
@@ -447,5 +452,6 @@ describe('invite tokens are never stored on bidRequest documents (SKY-003 round 
     expect(db.store.get('bidInviteTokens/tok-aaa')).toBeUndefined();
     expect(db.store.get('bidInviteTokens/tok-bbb')).toBeUndefined();
     expect(db.store.get('bidInviteTokens/tok-other')).toBeDefined();
+    expect(db.store.get('bidInviteTokens/tok-cross-project')).toBeDefined();
   });
 });

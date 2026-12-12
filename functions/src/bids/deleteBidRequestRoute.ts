@@ -77,7 +77,14 @@ export function registerDeleteBidRequestRoute(
       // dispatch route, which the old vendors[]-based cleanup missed
       // whenever the row had lost its token (e.g. after the migration
       // rebuilds vendors[] without tokens).
+      // SKY-003 round 14 (Fix 3, ChatGPT thirteenth review P2): the
+      // query is PROJECT-scoped too. A request document id is unique
+      // only within its project — querying by bidRequestId alone let
+      // deleting a request in one project delete another project's
+      // tokens for a same-id request, killing live invitation links
+      // on an unrelated job.
       const tokenSnap = await db.collection('bidInviteTokens')
+        .where('projectId', '==', data.projectId)
         .where('bidRequestId', '==', data.bidRequestId)
         .get();
       const tokensToDelete = tokenSnap.docs.map((d) => d.id);
