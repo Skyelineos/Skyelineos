@@ -7,9 +7,12 @@
   // `npm run check` (tsc) and Vite behave exactly as before.
   // `isolatedModules` lives here (not in the ts-jest transform options):
   // ts-jest 29 deprecates the transform-level option.
+  // `allowJs` lets ts-jest transform ESM-only JS deps Jest must load
+  // (wouter 3.3.5 has no CJS build — see jest.config.cjs).
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "jsx": "react-jsx",
-    "isolatedModules": true
+    "isolatedModules": true,
+    "allowJs": true
   }
 }

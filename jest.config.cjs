@@ -43,11 +43,14 @@ module.exports = {
   moduleNameMapper: {
     '^@/(.*)$': '<rootDir>/client/src/$1',
     '^@shared/(.*)$': '<rootDir>/shared/$1',
-    // Belt-and-suspenders for the package that actually failed:
-    // wouter 3.3.5 ships cjs/index.js as its require entry.
-    '^wouter$': '<rootDir>/node_modules/wouter/cjs/index.js',
   },
   transform: {
     '^.+\\.tsx?$': ['ts-jest', { tsconfig: '<rootDir>/tsconfig.jest.json' }],
+    // wouter 3.3.5 is ESM-only (exports default -> esm/index.js, no CJS
+    // build exists — proven by CI run 4 on draft PR #129, where a mapper
+    // to cjs/index.js failed to locate the module). Let ts-jest transform
+    // its JS to CJS instead; regexparam (its dep) ships a require build.
+    '^.+\\.jsx?$': ['ts-jest', { tsconfig: '<rootDir>/tsconfig.jest.json' }],
   },
+  transformIgnorePatterns: ['/node_modules/(?!(wouter)/)'],
 };
