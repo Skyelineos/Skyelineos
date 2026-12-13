@@ -2,9 +2,8 @@
 # Auth: WIF pool github-actions/provider github in project 889904512918,
 # condition: repository == Skyelineos/Skyelineos AND ref == refs/heads/staging.
 # SA: github-actions-deployer@skyelineos-staging.iam.gserviceaccount.com
-# NOTE: staging is Spark (no billing) as of Dec 13, 2026 — functions/storage
-# steps will fail until Tyler upgrades to Blaze. Indexes/rules/hosting run first-class;
-# functions step is continue-on-error until billing exists, then remove that flag.
+# NOTE: staging upgraded to Blaze Dec 13, 2026 (same billing account as prod).
+# Budget alerts pending (billingbudgets API unreachable from VM).
 
 name: Deploy to staging
 
@@ -72,12 +71,10 @@ jobs:
       - name: Deploy Firestore indexes
         run: firebase deploy --only firestore:indexes --project skyelineos-staging --config firebase.staging.json --force --non-interactive
       - name: Deploy Functions (needs Blaze)
-        continue-on-error: true
         run: firebase deploy --only functions --project skyelineos-staging --config firebase.staging.json --force --non-interactive
       - name: Deploy Firestore rules
         run: firebase deploy --only firestore:rules --project skyelineos-staging --config firebase.staging.json --force --non-interactive
       - name: Deploy Storage rules (needs Blaze bucket)
-        continue-on-error: true
         run: firebase deploy --only storage --project skyelineos-staging --config firebase.staging.json --force --non-interactive
       - name: Deploy Hosting
         run: firebase deploy --only hosting --project skyelineos-staging --config firebase.staging.json --force --non-interactive
