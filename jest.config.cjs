@@ -26,6 +26,9 @@
  */
 module.exports = {
   testEnvironment: 'jsdom',
+  // Polyfills fetch/TextEncoder for jsdom — importing firebase/auth in a
+  // test otherwise dies at module load (see jest.setup.cjs).
+  setupFiles: ['<rootDir>/jest.setup.cjs'],
   roots: ['<rootDir>/client/src'],
   testMatch: ['**/__tests__/**/*.test.tsx'],
   moduleNameMapper: {
