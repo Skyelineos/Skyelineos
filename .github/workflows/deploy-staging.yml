@@ -73,8 +73,11 @@ jobs:
       - name: Deploy Functions (needs Blaze)
         run: firebase deploy --only functions --project skyelineos-staging --config firebase.staging.json --force --non-interactive
       - name: Deploy Firestore rules
+        if: ${{ !cancelled() }}
         run: firebase deploy --only firestore:rules --project skyelineos-staging --config firebase.staging.json --force --non-interactive
       - name: Deploy Storage rules (needs Blaze bucket)
+        if: ${{ !cancelled() }}
         run: firebase deploy --only storage --project skyelineos-staging --config firebase.staging.json --force --non-interactive
       - name: Deploy Hosting
+        if: ${{ !cancelled() }}
         run: firebase deploy --only hosting --project skyelineos-staging --config firebase.staging.json --force --non-interactive
