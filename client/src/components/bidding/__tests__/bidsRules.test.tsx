@@ -106,15 +106,41 @@
  * `node:http` (see testUtils/emulatorHttp): fetch() is undefined under
  * jsdom (proven Dec 8, 2026 — SKY-003 fixes round).
  */
-import { describe, test, expect, jest, beforeAll } from '@jest/globals';
-import { getAuth, signInWithEmailAndPassword } from 'firebase/auth';
-import { addDoc, collection, deleteDoc, doc, getDoc, setDoc, updateDoc, query, where, getDocs } from 'firebase/firestore';
+import { describe, test, expect, jest, beforeAll, afterAll } from '@jest/globals';
+import http from 'node:http';
+import { deleteApp, type FirebaseApp } from 'firebase/app';
+import { getAuth, signInWithEmailAndPassword, signOut, type Auth } from 'firebase/auth';
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  setDoc,
+  updateDoc,
+  query,
+  where,
+  getDocs,
+  terminate,
+  type Firestore,
+} from 'firebase/firestore';
 import {
   assertEmulatorSafe,
   emulatorSignUp,
   emulatorVerifyEmail,
   emulatorCreateDoc,
 } from '@/testUtils/emulatorHttp';
+// Side-effect import ON PURPOSE: it is what runs the jest.mock factory
+// below. jest.mock factories are lazy — they run only when something
+// requires the mocked module. In the listener-lifecycle test,
+// SignoffQueueCard imports '@/lib/firebase', so the factory runs; in
+// THIS file nothing did (not this test, not testUtils/emulatorHttp, and
+// jest.config.cjs has no setupFiles). __skyelineosTestFirebase was never
+// set, so the first signIn() would throw a TypeError destructuring
+// undefined, and the teardown below would have had nothing to release.
+// The import resolves to the mock (jest.mock is hoisted above it); the
+// real module, with its import.meta.env config, is never loaded.
+import '@/lib/firebase';
 
 jest.setTimeout(60000);
 
@@ -174,6 +200,77 @@ async function seedUser(email: string, role: string): Promise<string> {
   });
   return uid;
 }
+
+// TEARDOWN — same failure mode as CI run 49079433048 (draft PR #129),
+// where the listener-lifecycle suite passed and Jest then hung ~14 min
+// ("Jest did not exit one second after the test run has completed")
+// because nothing released the Firebase SDK's live Node handles. This
+// suite holds the same ones:
+//  - the Firestore client's gRPC (@grpc/grpc-js, HTTP/2) channel to the
+//    emulator at 127.0.0.1:8080, opened by the first getDoc/addDoc and
+//    kept until the Firestore instance is terminated;
+//  - Auth's proactive token-refresh timer. Firestore subscribes to Auth
+//    token changes, so after each real signInWithEmailAndPassword Auth
+//    schedules a refresh setTimeout ~5 min before the 1-hour ID-token
+//    expiry (~55 min out) — alone enough to outlive a 15-minute CI step;
+//  - pooled keep-alive sockets from the emulator REST seeding
+//    (testUtils/emulatorHttp uses node:http's global agent).
+// No component is rendered and no onSnapshot listener is opened here
+// (every read is a one-shot getDoc/getDocs), so there is nothing to
+// unmount or unsubscribe.
+//
+// This afterAll is at FILE level on purpose: the four describe blocks
+// below all share the one test app from the '@/lib/firebase' mock. An
+// afterAll inside the first describe would delete the app before the
+// later blocks run. Jest runs a top-level afterAll once, after every
+// describe in the file has finished.
+//
+// Each step runs even if an earlier one throws. Errors are collected and
+// rethrown together at the end, so a broken teardown fails loudly
+// instead of hanging. No assertion depends on any of this.
+afterAll(async () => {
+  const errors: unknown[] = [];
+  const step = async (fn: () => unknown) => {
+    try {
+      await fn();
+    } catch (e) {
+      errors.push(e);
+    }
+  };
+  const fb = (globalThis as any).__skyelineosTestFirebase as
+    | { app: FirebaseApp; auth: Auth; db: Firestore }
+    | undefined;
+
+  if (fb) {
+    // 1. Terminate Firestore. This closes the gRPC channel to the
+    //    emulator (and any in-flight streams).
+    await step(() => terminate(fb.db));
+    // 2. Sign out. This clears the current user and stops Auth's
+    //    proactive-refresh timer.
+    await step(() => signOut(fb.auth));
+    // 3. Delete the app. This tears down every registered component
+    //    (Auth's internal listeners/timers, any remaining Firestore
+    //    state).
+    await step(() => deleteApp(fb.app));
+  } else {
+    // The side-effect import of '@/lib/firebase' above should always
+    // have run the mock factory. If it did not, nothing was set up to
+    // release. Say so instead of skipping silently.
+    errors.push(new Error('__skyelineosTestFirebase is not set: the @/lib/firebase mock factory never ran'));
+  }
+  // 4. Drop pooled keep-alive sockets from the emulator REST seeding
+  //    (node:http's global agent is keep-alive by default on Node 19+).
+  //    Idle pooled sockets are normally unref'd, so this is
+  //    belt-and-braces, not the fix.
+  await step(() => http.globalAgent.destroy());
+
+  if (errors.length > 0) {
+    throw new Error(
+      `bids-rules teardown failed (${errors.length}): ` +
+        errors.map((e) => (e instanceof Error ? e.message : String(e))).join(' | '),
+    );
+  }
+});
 
 describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
   let subUid = '';

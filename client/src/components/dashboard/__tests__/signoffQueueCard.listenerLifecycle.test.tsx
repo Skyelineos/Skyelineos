@@ -56,10 +56,13 @@
  * `node:http` (see testUtils/emulatorHttp): fetch() is undefined under
  * jsdom (proven Dec 8, 2026 — SKY-003 fixes round).
  */
-import { describe, test, expect, jest, beforeAll } from '@jest/globals';
+import { describe, test, expect, jest, beforeAll, afterAll } from '@jest/globals';
 import React from 'react';
-import { render, screen } from '@testing-library/react';
-import { getAuth, signInWithEmailAndPassword } from 'firebase/auth';
+import http from 'node:http';
+import { render, screen, type RenderResult } from '@testing-library/react';
+import { deleteApp, type FirebaseApp } from 'firebase/app';
+import { getAuth, signInWithEmailAndPassword, signOut, type Auth } from 'firebase/auth';
+import { terminate, type Firestore } from 'firebase/firestore';
 import { SignoffQueueCard } from '@/components/dashboard/SignoffQueueCard';
 import { AdminViewProvider } from '@/contexts/AdminViewContext';
 import {
@@ -185,6 +188,9 @@ const FIRESTORE_REST = `http://127.0.0.1:8080/v1/projects/${EMULATOR_PROJECT}/da
 const AUTH_REST = 'http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1';
 
 describe('SKY-004 listener-lifecycle regression: SignoffQueueCard vs emulator', () => {
+  // Kept so afterAll can unmount explicitly (see the teardown comment).
+  let rendered: RenderResult | null = null;
+
   beforeAll(async () => {
     // Fail fast: never run this suite against a real project or host.
     assertEmulatorSafe(EMULATOR_PROJECT);
@@ -260,6 +266,67 @@ describe('SKY-004 listener-lifecycle regression: SignoffQueueCard vs emulator', 
     await signInWithEmailAndPassword(auth, GC_EMAIL, GC_PASSWORD);
   });
 
+  // TEARDOWN — CI run 49079433048 (draft PR #129): this suite passed, then
+  // Jest printed "Jest did not exit one second after the test run has
+  // completed" and hung ~14 min until the step timed out. Nothing in the
+  // suite released the Firebase SDK's live Node handles:
+  //  - the Firestore client's gRPC (@grpc/grpc-js, HTTP/2) channel to the
+  //    emulator at 127.0.0.1:8080, plus the watch stream the card's
+  //    onSnapshot opened. Unsubscribing only removes the query target; the
+  //    channel lives until the Firestore instance is terminated;
+  //  - Auth's proactive token-refresh timer. Firestore subscribes to Auth
+  //    token changes, so after the real sign-in Auth schedules a refresh
+  //    setTimeout for ~5 min before the 1-hour ID-token expiry (~55 min out).
+  //    That timer alone outlives a 15-minute CI step.
+  // Each step runs even if an earlier one throws. Errors are collected and
+  // rethrown at the end, so a broken teardown fails loudly instead of
+  // hanging. No assertion depends on any of this.
+  afterAll(async () => {
+    const errors: unknown[] = [];
+    const step = async (fn: () => unknown) => {
+      try {
+        await fn();
+      } catch (e) {
+        errors.push(e);
+      }
+    };
+    const fb = (globalThis as any).__skyelineosTestFirebase as
+      | { app: FirebaseApp; auth: Auth; db: Firestore }
+      | undefined;
+
+    // 1. Unmount the card so its useEffect cleanup calls unsub() on the
+    //    onSnapshot listener. Don't rely on RTL's auto-cleanup ordering
+    //    relative to the terminate() below.
+    await step(() => {
+      rendered?.unmount();
+      rendered = null;
+    });
+    if (fb) {
+      // 2. Terminate Firestore. This closes the watch stream and the gRPC
+      //    channel to the emulator.
+      await step(() => terminate(fb.db));
+      // 3. Sign out. This clears the current user and stops Auth's
+      //    proactive-refresh timer.
+      await step(() => signOut(fb.auth));
+      // 4. Delete the app. This tears down every registered component
+      //    (Auth's internal listeners/timers, any remaining Firestore
+      //    state).
+      await step(() => deleteApp(fb.app));
+    }
+    // 5. Defensive: drop pooled keep-alive sockets from the emulator REST
+    //    seeding (testUtils/emulatorHttp uses node:http's global agent,
+    //    which is keep-alive by default on Node 19+). Idle pooled sockets
+    //    are normally unref'd, so this is belt-and-braces, not the fix.
+    await step(() => http.globalAgent.destroy());
+
+    if (errors.length > 0) {
+      throw new Error(
+        `listener-lifecycle teardown failed (${errors.length}): ` +
+          errors.map((e) => (e instanceof Error ? e.message : String(e))).join(' | '),
+      );
+    }
+  });
+
   test('delivers at most 100 docs with exactly one listener attach, all awaiting_signoff', async () => {
     const spy = getSpy();
     spy.attachCount = 0;
@@ -267,7 +334,7 @@ describe('SKY-004 listener-lifecycle regression: SignoffQueueCard vs emulator', 
     spy.deliveredStatuses = [];
     spy.snapshotCount = 0;
 
-    render(
+    rendered = render(
       <AdminViewProvider>
         <SignoffQueueCard />
       </AdminViewProvider>,
