@@ -2464,20 +2464,49 @@ describe('SKY-003 round 5 (Findings 1 + 2 + 10): verified-email user-profile cre
 
   test('auto-link without the linkedVia stamp is denied', async () => {
     // The stamp is REQUIRED, not optional — it is the provenance
-    // /api/bids/submit trusts. The contact is already linked to this
-    // caller (previous test), so the ONLY failing conjunct is the
-    // missing stamp.
+    // /api/bids/submit trusts.
+    //
+    // FIXTURE CORRECTION (CI run 49081792731): this test used to write to
+    // contact-r5-autolink, which the PREVIOUS test already stamped with
+    // linkedVia 'verified_email'. The rule checks the resulting document
+    // (request.resource.data.get('linkedVia', '') == 'verified_email'),
+    // and the old write re-sent the stored linkedUserId + the identical
+    // linkedAt — an empty diff whose post-image still carried the stored
+    // stamp. That post-image is identical to the compliant write's, and
+    // rules v2 cannot see which fields a client sent, so the write was
+    // (correctly) allowed: the stamp was never actually missing.
+    //
+    // The stamp is now genuinely absent: a dedicated contact carrying a
+    // LEGACY link to this caller with NO linkedVia (the unproven
+    // manual-claim shape, round 5 Finding 3). The email is verified and
+    // matches, the contact is linked to the caller, and the diff touches
+    // only linkedUserId/linkedAt — so the ONLY failing conjunct is the
+    // missing stamp. The control below proves it.
     await signIn(AUTOLINK_EMAIL);
     const { db } = getTestFirebase();
     const snap0 = await getDoc(doc(db, 'contacts', 'contact-r5-autolink'));
     const uid = (snap0.data() as any)?.linkedUserId as string;
     expect(uid).toBeTruthy();
+    await emulatorCreateDoc(FIRESTORE_REST, 'contacts', 'contact-r5-autolink-nostamp', {
+      email: { stringValue: AUTOLINK_EMAIL },
+      role: { stringValue: 'subcontractor' },
+      linkedUserId: { stringValue: uid },
+    });
     await expect(
-      updateDoc(doc(db, 'contacts', 'contact-r5-autolink'), {
+      updateDoc(doc(db, 'contacts', 'contact-r5-autolink-nostamp'), {
         linkedUserId: uid,
         linkedAt: new Date('2026-12-09T00:00:00Z'),
       }),
     ).rejects.toMatchObject({ code: 'permission-denied' });
+    // Control: the SAME write plus the stamp is allowed — the denial
+    // above is the stamp requirement, not any other conjunct.
+    await updateDoc(doc(db, 'contacts', 'contact-r5-autolink-nostamp'), {
+      linkedUserId: uid,
+      linkedAt: new Date('2026-12-09T00:00:00Z'),
+      linkedVia: 'verified_email',
+    });
+    const snap1 = await getDoc(doc(db, 'contacts', 'contact-r5-autolink-nostamp'));
+    expect((snap1.data() as any)?.linkedVia).toBe('verified_email');
   });
 
   test('unverified user cannot auto-link their own contact', async () => {
