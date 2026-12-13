@@ -1,0 +1,83 @@
+# Deploy to skyelineos-staging ONLY. Never production.
+# Auth: WIF pool github-actions/provider github in project 889904512918,
+# condition: repository == Skyelineos/Skyelineos AND ref == refs/heads/staging.
+# SA: github-actions-deployer@skyelineos-staging.iam.gserviceaccount.com
+# NOTE: staging is Spark (no billing) as of Dec 13, 2026 — functions/storage
+# steps will fail until Tyler upgrades to Blaze. Indexes/rules/hosting run first-class;
+# functions step is continue-on-error until billing exists, then remove that flag.
+
+name: Deploy to staging
+
+on:
+  push:
+    branches: [staging]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/staging'
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/889904512918/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: github-actions-deployer@skyelineos-staging.iam.gserviceaccount.com
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - run: npm ci --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund
+        working-directory: functions
+      - run: npm run build
+        working-directory: functions
+
+      # Staging web config (public identifiers, not secrets). Without these the
+      # bundle silently points at production — see staging rehearsal report.
+      - name: Build hosting bundle (staging config)
+        run: npm run build
+        env:
+          VITE_FIREBASE_API_KEY: AIzaSyBm8quDEOEycDA-ax3UGUHipqGCYddiX3I
+          VITE_FIREBASE_AUTH_DOMAIN: skyelineos-staging.firebaseapp.com
+          VITE_FIREBASE_PROJECT_ID: skyelineos-staging
+          VITE_FIREBASE_STORAGE_BUCKET: skyelineos-staging.firebasestorage.app
+          VITE_FIREBASE_MESSAGING_SENDER_ID: 889904512918
+          VITE_FIREBASE_APP_ID: 1:889904512918:web:4adb95a3a4777129f7e7b7
+
+      - run: npm install -g firebase-tools@14.27.0
+
+      # firebase.json pins hosting.site=skyelineos (prod). Generate a staging
+      # config without the site pin so it deploys to the staging default site.
+      - name: Generate staging firebase config
+        run: |
+          set -euo pipefail
+          jq 'del(.hosting.site)' firebase.json > firebase.staging.json
+          grep -q skyelineos-staging firebase.staging.json && exit 1 || true
+
+      - name: Deploy Firestore indexes
+        run: firebase deploy --only firestore:indexes --project skyelineos-staging --config firebase.staging.json --force --non-interactive
+      - name: Deploy Functions (needs Blaze)
+        continue-on-error: true
+        run: firebase deploy --only functions --project skyelineos-staging --config firebase.staging.json --force --non-interactive
+      - name: Deploy Firestore rules
+        run: firebase deploy --only firestore:rules --project skyelineos-staging --config firebase.staging.json --force --non-interactive
+      - name: Deploy Storage rules (needs Blaze bucket)
+        continue-on-error: true
+        run: firebase deploy --only storage --project skyelineos-staging --config firebase.staging.json --force --non-interactive
+      - name: Deploy Hosting
+        run: firebase deploy --only hosting --project skyelineos-staging --config firebase.staging.json --force --non-interactive
