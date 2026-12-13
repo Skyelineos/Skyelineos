@@ -28,11 +28,24 @@ module.exports = {
   // jsdom + Node's built-in fetch globals — importing firebase/auth in a
   // test otherwise dies at module load (see jest.environment.cjs).
   testEnvironment: '<rootDir>/jest.environment.cjs',
+  // Resolve packages to their CommonJS builds. Under jsdom defaults Jest
+  // picked wouter's ESM build (esm/index.js) and its CJS runtime died on
+  // the import syntax at SignoffQueueCard load — zero tests executed
+  // (CI run 3 on draft PR #129, Dec 12, 2026). 'require'/'node'
+  // conditions make the resolver prefer CJS entries across the import
+  // graph (wouter, lucide-react, radix, clsx, ...) instead of fixing
+  // one package per CI run.
+  testEnvironmentOptions: {
+    customExportConditions: ['require', 'node', 'default'],
+  },
   roots: ['<rootDir>/client/src'],
   testMatch: ['**/__tests__/**/*.test.tsx'],
   moduleNameMapper: {
     '^@/(.*)$': '<rootDir>/client/src/$1',
     '^@shared/(.*)$': '<rootDir>/shared/$1',
+    // Belt-and-suspenders for the package that actually failed:
+    // wouter 3.3.5 ships cjs/index.js as its require entry.
+    '^wouter$': '<rootDir>/node_modules/wouter/cjs/index.js',
   },
   transform: {
     '^.+\\.tsx?$': ['ts-jest', { tsconfig: '<rootDir>/tsconfig.jest.json' }],
