@@ -103,60 +103,67 @@ export async function emulatorSignUp(authRest: string, email: string, password: 
  * require a verified email for any email-based contact linkage, so tests
  * that prove the legitimate path must verify first).
  *
- * The Auth emulator has no "verify" button, so this runs the documented
- * out-of-band-code flow against the emulator's Identity Toolkit endpoints:
- * sign in → sendOobCode(VERIFY_EMAIL) → accounts:update with the returned
- * oobCode. If the emulator does not return an oobCode, it falls back to a
- * direct accounts:update with emailVerified: true (the emulator accepts
- * it). Either way the helper VERIFIES the result with accounts:lookup
- * before returning — a silent no-op would make the tests prove nothing.
+ * HOW (CI run 49081153205 fix): emailVerified is a PRIVILEGED field. The
+ * Auth emulator (like production Identity Toolkit) only honors it on
+ * accounts:update when the request is ADMIN-authenticated — the emulator
+ * treats `Authorization: Bearer owner` as admin credentials, which is
+ * exactly how firebase-admin's updateUser({ emailVerified: true }) reaches
+ * the emulator. The previous version sent it with a user-scoped idToken
+ * (ignored — the update returned 200 but the flag stayed false), after a
+ * sendOobCode(VERIFY_EMAIL) that never returns an oobCode unless the
+ * caller is admin and asks for returnOobLink, so the oob branch never
+ * ran either. The `?key=fake-api-key` query is kept so the request
+ * resolves to the same emulator project as signUp/signInWithPassword.
+ *
+ * Flow: sign in (resolve the uid) → admin accounts:update { localId,
+ * emailVerified: true } → sign in AGAIN (a token minted before the update
+ * carries email_verified=false; the rules read the claim from the token)
+ * → fail-loud self-checks: the lookup must name the SAME uid and show
+ * emailVerified true, and the fresh token's own email_verified claim must
+ * be true. A silent no-op would make the dependent tests prove nothing.
  */
 export async function emulatorVerifyEmail(
   authRest: string,
   email: string,
   password: string,
 ): Promise<string> {
-  const signIn = await httpJson(`${authRest}/accounts:signInWithPassword?key=fake-api-key`, {
-    method: 'POST',
-    body: { email, password, returnSecureToken: true },
-  });
-  if (signIn.status < 200 || signIn.status >= 300) {
-    throw new Error(`verify: sign-in failed: ${signIn.status} ${signIn.text}`);
-  }
-  const idToken = (JSON.parse(signIn.text) as { idToken: string }).idToken;
+  const signInOnce = async (label: string) => {
+    const res = await httpJson(`${authRest}/accounts:signInWithPassword?key=fake-api-key`, {
+      method: 'POST',
+      body: { email, password, returnSecureToken: true },
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`verify: ${label} sign-in failed: ${res.status} ${res.text}`);
+    }
+    return JSON.parse(res.text) as { idToken: string; localId: string };
+  };
 
-  const oob = await httpJson(`${authRest}/accounts:sendOobCode?key=fake-api-key`, {
-    method: 'POST',
-    body: { requestType: 'VERIFY_EMAIL', idToken },
-  });
-  if (oob.status < 200 || oob.status >= 300) {
-    throw new Error(`verify: sendOobCode failed: ${oob.status} ${oob.text}`);
-  }
-  const oobCode = (JSON.parse(oob.text) as { oobCode?: string }).oobCode;
-  let freshToken = '';
-  if (oobCode) {
-    const upd = await httpJson(`${authRest}/accounts:update?key=fake-api-key`, {
-      method: 'POST',
-      body: { oobCode, returnSecureToken: true },
-    });
-    if (upd.status < 200 || upd.status >= 300) {
-      throw new Error(`verify: accounts:update with oobCode failed: ${upd.status} ${upd.text}`);
-    }
-    freshToken = (JSON.parse(upd.text) as { idToken: string }).idToken;
-  } else {
-    // Emulator did not return an oobCode — direct set (emulator-only).
-    const upd = await httpJson(`${authRest}/accounts:update?key=fake-api-key`, {
-      method: 'POST',
-      body: { idToken, emailVerified: true, returnSecureToken: true },
-    });
-    if (upd.status < 200 || upd.status >= 300) {
-      throw new Error(`verify: direct accounts:update failed: ${upd.status} ${upd.text}`);
-    }
-    freshToken = (JSON.parse(upd.text) as { idToken: string }).idToken || idToken;
+  const first = await signInOnce('initial');
+  const uid = first.localId;
+  if (!uid) {
+    throw new Error(`verify: sign-in for ${email} returned no localId`);
   }
 
-  // Self-check: the lookup must show emailVerified true, or the tests
-  // that depend on this helper would silently prove the wrong thing.
+  // Admin-authenticated update — the only path on which the emulator
+  // honors emailVerified.
+  const upd = await httpJson(`${authRest}/accounts:update?key=fake-api-key`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer owner' },
+    body: { localId: uid, emailVerified: true },
+  });
+  if (upd.status < 200 || upd.status >= 300) {
+    throw new Error(`verify: admin accounts:update failed: ${upd.status} ${upd.text}`);
+  }
+
+  // Fresh token, minted AFTER the flag flipped.
+  const fresh = await signInOnce('post-verify');
+  const freshToken = fresh.idToken;
+  if (fresh.localId !== uid) {
+    throw new Error(`verify: post-verify sign-in resolved a different user (${fresh.localId} != ${uid})`);
+  }
+
+  // Self-check 1: the account record, looked up with the fresh token,
+  // must be the SAME user and show emailVerified true.
   const lookup = await httpJson(`${authRest}/accounts:lookup?key=fake-api-key`, {
     method: 'POST',
     body: { idToken: freshToken },
@@ -164,9 +171,27 @@ export async function emulatorVerifyEmail(
   if (lookup.status < 200 || lookup.status >= 300) {
     throw new Error(`verify: accounts:lookup failed: ${lookup.status} ${lookup.text}`);
   }
-  const verified = (JSON.parse(lookup.text) as { users?: { emailVerified?: boolean }[] }).users?.[0]?.emailVerified;
-  if (verified !== true) {
+  const user = (JSON.parse(lookup.text) as { users?: { localId?: string; emailVerified?: boolean }[] }).users?.[0];
+  if (user?.localId !== uid) {
+    throw new Error(`verify: lookup returned a different user (${user?.localId} != ${uid})`);
+  }
+  if (user.emailVerified !== true) {
     throw new Error('verify: emulator did not set emailVerified=true (lookup shows false)');
+  }
+
+  // Self-check 2: the rules read request.auth.token.email_verified, so
+  // the token itself must carry the claim (emulator JWTs are unsigned;
+  // the payload is plain base64url JSON).
+  const payloadPart = freshToken.split('.')[1] ?? '';
+  let claim: unknown;
+  try {
+    const b64 = payloadPart.replace(/-/g, '+').replace(/_/g, '/');
+    claim = (JSON.parse(Buffer.from(b64, 'base64').toString('utf8')) as { email_verified?: unknown }).email_verified;
+  } catch (e) {
+    throw new Error(`verify: could not decode the fresh idToken payload: ${(e as Error).message}`);
+  }
+  if (claim !== true) {
+    throw new Error(`verify: fresh idToken carries email_verified=${String(claim)}, expected true`);
   }
   return freshToken;
 }

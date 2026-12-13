@@ -1701,13 +1701,25 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
   test('a PM cannot touch trustedInvitedSubIds on a direct bid-request update (SKY-003 round 11, Fix 2)', async () => {
     // The PM IS assigned to proj-1, so the staff branch admits them —
     // the denial must come ONLY from the trusted-set lock.
+    // CI run 49081153205 fix: the write must actually CHANGE the field.
+    // br-1 is seeded with trustedInvitedSubIds: [subUid], and the old
+    // payload wrote that same value back — a no-op. The update rule
+    // checks diff(resource.data).affectedKeys(), which lists only keys
+    // whose value changed, so an identical write never "touches" the
+    // field and was (correctly) allowed: nothing changed. The attack
+    // the lock exists to stop is a staff client SELF-AUTHORIZING a uid,
+    // so the payload now adds the PM's own uid to the trusted set.
     await signIn(PM_EMAIL);
     const { db } = getTestFirebase();
     await expect(
       updateDoc(doc(db, 'projects', 'proj-1', 'bidRequests', 'br-1'), {
-        trustedInvitedSubIds: [subUid],
+        trustedInvitedSubIds: [subUid, pmUid],
       }),
     ).rejects.toMatchObject({ code: 'permission-denied' });
+    // And the stored trusted set is unchanged (the PM can read br-1 —
+    // they are assigned to proj-1).
+    const snap = await getDoc(doc(db, 'projects', 'proj-1', 'bidRequests', 'br-1'));
+    expect((snap.data() as any)?.trustedInvitedSubIds).toEqual([subUid]);
   });
 
   // SKY-003 round-8 follow-up (Fix 1, Claude verification): round 8
@@ -1965,7 +1977,13 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
     await expect(deleteDoc(doc(db, 'projects', 'proj-2', 'bidRequests', 'br-2'))).rejects.toMatchObject({
       code: 'permission-denied',
     });
-    const snap = await getDoc(doc(db, 'projects', 'proj-2', 'bidRequests', 'br-2'));
+    // CI run 49081153205 fix: read the survivor back as the GC. The PM
+    // is NOT assigned to proj-2, so the bidRequests READ rule denies
+    // them too (pmAssignedTo('proj-2') is false; br-2 carries only the
+    // designer's email) — the old PM read-back threw permission-denied
+    // even though the delete itself was correctly denied.
+    await signIn(GC_EMAIL);
+    const snap = await getDoc(doc(getTestFirebase().db, 'projects', 'proj-2', 'bidRequests', 'br-2'));
     expect(snap.exists()).toBe(true);
   });
 
@@ -2660,6 +2678,8 @@ describe('SKY-003 round 7 (P4): /clients reads are scoped to the linked homeowne
       status: 'pending_review',
     });
     const snap = await getDoc(ref);
-    expect(snap.exists).toBe(true);
+    // Modular SDK: exists is a METHOD — the bare property is a function,
+    // never `true` (CI run 49081153205).
+    expect(snap.exists()).toBe(true);
   });
 });
