@@ -1,6 +1,7 @@
 import { useCallback, useMemo } from 'react';
 import { useAuth } from '@/hooks/use-auth';
 import { useAdminView } from '@/contexts/AdminViewContext';
+import { toUiRole } from '@/lib/roleUi';
 
 export type UserRole = 'client' | 'subcontractor' | 'designer' | 'projectManager' | 'gc' | 'admin';
 
@@ -24,36 +25,17 @@ export type UserRole = 'client' | 'subcontractor' | 'designer' | 'projectManager
  * callbacks are now useCallback'd and the returned object is memoized, so
  * their identity only changes when the underlying user/role actually changes.
  */
-function getUserRole(userRole: string): UserRole {
-  // Normalize role names for consistent handling across frontend/backend
-  const normalizedRole = (userRole || '').toLowerCase().replace(/_/g, '');
-
-  switch (normalizedRole) {
-    case 'admin':
-      return 'admin';
-    case 'gc':                  // Skyeline Team — full GC access (Tyler)
-      return 'gc';
-    case 'projectManager':      // PM — operational delegate, NO financials
-    case 'pm':
-      return 'projectManager';
-    case 'client':
-    case 'homeowner':
-      return 'client';
-    case 'sub':                 // Subcontractor short form
-    case 'subcontractor':
-      return 'subcontractor';
-    case 'designer':
-      return 'designer';
-    default:
-      return 'client';
-  }
-}
+//
+// Isolation round (Dec 14, 2026 — P1): role mapping now lives in the pure
+// lib/roleUi.ts (toUiRole → shared/roleNormalize.ts canonicalRole), shared
+// with RoleGuard and roleRedirects. Re-exported here for existing importers.
+export { toUiRole };
 
 export function useRoleAccess() {
   const { user, isAuthenticated } = useAuth();
   const { isAdminView } = useAdminView();
 
-  const currentRole = useMemo(() => user ? getUserRole(user.role) : null, [user]);
+  const currentRole = useMemo(() => user ? toUiRole(user.role) : null, [user]);
 
   const hasRole = useCallback((allowedRoles: UserRole | UserRole[]): boolean => {
     if (!isAuthenticated || !user || !currentRole) {

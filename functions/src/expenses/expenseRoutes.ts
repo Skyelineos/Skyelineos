@@ -19,7 +19,11 @@ import * as admin from 'firebase-admin';
 import Anthropic from '@anthropic-ai/sdk';
 import { assignExpenseToDrawPeriod } from './drawRoutes';
 import { pushExpenseToQbo } from '../qbo/expenseSync';
-import { requireFinance } from '../middleware/rbac';
+import {
+  requireFinance,
+  requireProjectFinance,
+  requireProjectFinanceRead,
+} from '../middleware/rbac';
 import {
   requireProjectAccess,
   requireExpenseProjectAccess,
@@ -244,7 +248,9 @@ export function registerExpenseRoutes(
   //
   // Audit fix (2026-07-05): finance role (admin/gc/pm) AND project access.
   // Uses requireProjectAccess which reads req.body.projectId via extractProjectId.
-  app.post('/api/expenses/capture', requireFinance, requireProjectAccess, async (req: any, res: any) => {
+  // Isolation round (Dec 14 2026): PM capture stays allowed but ONLY on an
+  // assigned project (requireProjectAccess); global finance is GC-only.
+  app.post('/api/expenses/capture', requireProjectFinance, requireProjectAccess, async (req: any, res: any) => {
     try {
       const uid: string = req.user?.uid;
       if (!uid) {
@@ -465,8 +471,11 @@ export function registerExpenseRoutes(
   });
 
   // GET /api/projects/:projectId/expenses — list expenses for a project
-  // Any project member can read — expenses show up in the client's draw statement.
-  app.get('/api/projects/:projectId/expenses', requireProjectAccess, async (req: any, res: any) => {
+  // GC/admin + the project's homeowner (expenses show up in the client's
+  // draw statement). Isolation round (Dec 14 2026): subs, designers, and
+  // PMs are no longer admitted just for being on the project — matches the
+  // Firestore expenses read rule (GC-only) plus the client statement.
+  app.get('/api/projects/:projectId/expenses', requireProjectFinanceRead, requireProjectAccess, async (req: any, res: any) => {
     try {
       const projectId = String(req.params.projectId || '').trim();
       if (!projectId) {
@@ -498,7 +507,7 @@ export function registerExpenseRoutes(
   // Audit fix (2026-07-05): finance role AND resolved-project access. The
   // expense middleware handles the case where the client didn't hint the
   // projectId by looking it up via collectionGroup.
-  app.patch('/api/expenses/:expenseId', requireFinance, requireExpenseProjectAccess, async (req: any, res: any) => {
+  app.patch('/api/expenses/:expenseId', requireProjectFinance, requireExpenseProjectAccess, async (req: any, res: any) => {
     try {
       const uid: string = req.user?.uid;
       if (!uid) {

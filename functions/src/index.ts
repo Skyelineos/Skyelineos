@@ -29,11 +29,13 @@ import {
   requireAdmin,
   requireFinance,
   requireBidsStaff,
+  requireRole,
 } from './middleware/rbac';
 import {
   requireProjectAccess,
   requireExpenseProjectAccess,
 } from './middleware/requireProjectAccess';
+import { loadProjectContacts } from './contacts/projectContacts';
 
 // Initialize Firebase Admin
 admin.initializeApp();
@@ -290,24 +292,52 @@ app.get('/api/contacts', requireStaff, async (req: any, res: any) => {
 });
 
 // Project contacts list — anyone with project access can see who's on the team.
+// Isolation round (Dec 14 2026, P0 #3): this used to return the WHOLE
+// contacts collection (every sub/vendor/client in the company, full docs)
+// to any project member, homeowners and subs included. It now returns only
+// the contacts linked to THIS project, stripped to directory fields — see
+// contacts/projectContacts.ts.
 app.get('/api/contacts/project/:projectId', requireProjectAccess, async (req: any, res: any) => {
   try {
-    const projectId = req.params.projectId;
-    
-    console.log(`📋 Firebase Functions: Fetching contacts for project ${projectId}`);
-    
-    // Get all contacts from Firestore
-    const contactsSnapshot = await db.collection('contacts').get();
-    const contacts = contactsSnapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    }));
-    
-    console.log(`✅ Successfully retrieved ${contacts.length} project contacts from Firestore`);
+    const projectId = String(req.params.projectId);
+    const projectData = (req as any).project?.data || {};
+    const contacts = await loadProjectContacts(db, projectId, projectData);
     res.json(contacts);
   } catch (error) {
     console.error('❌ Firebase Functions get project contacts error:', error);
     res.status(500).json({ error: 'Failed to fetch project contacts' });
+  }
+});
+
+// Minimum-data client lookup (isolation round, Dec 14 2026, P0 #1). The
+// `clients` collection is GC/admin-only in firestore.rules (client docs have
+// no project linkage, so a PM cannot be scoped there). Project screens a PM
+// may open (ProjectOverview) still need the homeowner's name/email/phone:
+// this returns exactly those three fields for THIS project's sales client,
+// to staff who pass requireProjectAccess (admin/gc anywhere, PM only on an
+// assigned project). Never the client doc itself.
+app.get('/api/projects/:projectId/client-summary', requireStaff, requireProjectAccess, async (req: any, res: any) => {
+  try {
+    const projectData = (req as any).project?.data || {};
+    const salesClientId = projectData.salesClientId ? String(projectData.salesClientId) : '';
+    if (!salesClientId) {
+      res.json(null);
+      return;
+    }
+    const snap = await db.collection('clients').doc(salesClientId).get();
+    if (!snap.exists) {
+      res.json(null);
+      return;
+    }
+    const d = snap.data() || {};
+    res.json({
+      name: typeof d.name === 'string' ? d.name : '',
+      email: typeof d.email === 'string' ? d.email : '',
+      phone: typeof d.phone === 'string' ? d.phone : '',
+    });
+  } catch (error) {
+    console.error('[client-summary] error:', error);
+    res.status(500).json({ error: 'Failed to load client summary' });
   }
 });
 
@@ -1314,7 +1344,11 @@ app.post('/api/projects/:projectId/selections/:selectionId/approve', requireProj
 // ── Change Orders ─────────────────────────────────────────────────────────────
 
 // Change orders are read by clients (to decide) and staff (to manage).
-app.get('/api/projects/:projectId/change-orders', requireProjectAccess, async (req: any, res: any) => {
+// Isolation round (Dec 14 2026): subs and designers on the project are no
+// longer admitted (CO amounts are financial; the Firestore changeOrders
+// read rule admits only staff + the owning client). PM stays, scoped to
+// assigned projects by requireProjectAccess.
+app.get('/api/projects/:projectId/change-orders', requireRole('admin', 'gc', 'projectManager', 'client'), requireProjectAccess, async (req: any, res: any) => {
   try {
     const { projectId } = req.params;
     // SOURCE OF TRUTH: top-level `changeOrders/` filtered by projectId field
@@ -1328,7 +1362,8 @@ app.get('/api/projects/:projectId/change-orders', requireProjectAccess, async (r
   } catch (e) { res.status(500).json({ error: 'Failed to fetch change orders' }); }
 });
 
-// Change order create — finance-adjacent staff (admin/gc/pm).
+// Change order create — GC/admin (requireFinance; isolation round: PM
+// removed, matching the Firestore changeOrders create rule isGCOnly()).
 app.post('/api/projects/:projectId/change-orders', requireFinance, requireProjectAccess, async (req: any, res: any) => {
   try {
     const { projectId } = req.params;
@@ -1348,10 +1383,14 @@ app.post('/api/projects/:projectId/change-orders', requireFinance, requireProjec
   } catch (e) { res.status(500).json({ error: 'Failed to create change order' }); }
 });
 
-// Change-order approve/decline: allow anyone on the project team.
-// The client legitimately owns this decision on their own project; staff can
-// mirror it. IDOR fix ensures they can't do this on someone else's project.
-app.patch('/api/projects/:projectId/change-orders/:coId/decision', requireProjectAccess, async (req: any, res: any) => {
+// Change-order approve/decline: the client legitimately owns this decision
+// on their own project; GC/admin can mirror it. IDOR fix ensures they can't
+// do this on someone else's project.
+// Isolation round (Dec 14 2026): was "anyone on the project team" — an
+// assigned sub or designer could approve a CO and bump the project's
+// contractAmount. Now admin/gc/client only (Firestore: CO update is
+// isGCOnly(); the client decision runs through this route).
+app.patch('/api/projects/:projectId/change-orders/:coId/decision', requireRole('admin', 'gc', 'client'), requireProjectAccess, async (req: any, res: any) => {
   try {
     const { projectId, coId } = req.params;
     const { decision, decidedBy } = req.body; // decision: 'approved' | 'declined'
@@ -1374,7 +1413,10 @@ app.patch('/api/projects/:projectId/change-orders/:coId/decision', requireProjec
       const co = coSnap.data() as any;
       // Verify the CO actually belongs to the project in the URL — otherwise a
       // caller authorised on project A could mutate a CO on project B by id.
-      if (co.projectId && co.projectId !== projectId) throw new Error('CO_PROJECT_MISMATCH');
+      // Isolation round: a CO with NO projectId used to skip this check (the
+      // `co.projectId &&` guard), so it could be decided from any project the
+      // caller can access. Missing projectId now fails closed too.
+      if (co.projectId !== projectId) throw new Error('CO_PROJECT_MISMATCH');
 
       const shouldBumpContract = decision === 'approved' && co.status !== 'approved';
       // Read project doc up front (before any writes) so we satisfy the

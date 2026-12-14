@@ -18,6 +18,8 @@ import { CalendarDays, User, Building2, Wrench, Users, TrendingUp, Clock, AlertT
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { collection, getDocs, query as fsQuery, where } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { getScopedDocs, scopeKey } from '@/lib/projectScope';
+import { useProjectScope } from '@/hooks/useProjectScope';
 
 
 
@@ -29,10 +31,19 @@ export default function Schedule() {
   const isMobile = useIsMobile();
 
   // Fetch active projects directly from Firestore (org IAM blocks /api/projects)
+  // Isolation round (Dec 14 2026): PMs read only assigned projects + their
+  // tasks (rules reject an unfiltered PM list); admin/gc are unchanged.
+  const scope = useProjectScope();
   const { data: activeProjects = [], error: projectsError } = useQuery<any>({
-    queryKey: ['/api/projects'],
+    queryKey: ['/api/projects', scopeKey(scope)],
+    enabled: scope.kind !== 'loading',
     queryFn: async () => {
-      const snap = await getDocs(collection(db, 'projects'));
+      if (scope.kind === 'none') return [];
+      const snap = await getDocs(
+        scope.kind === 'projects'
+          ? fsQuery(collection(db, 'projects'), where('assignedUserIds', 'array-contains', String(user?.id ?? '')))
+          : collection(db, 'projects'),
+      );
       return snap.docs.map(d => ({ id: d.id, ...d.data() } as any));
     },
     select: (data: any[]) => data.filter(project => project.status === 'active'),
@@ -44,10 +55,11 @@ export default function Schedule() {
 
   // Fetch all tasks for statistics directly from Firestore.
   const { data: allTasks = [], error: tasksError } = useQuery<any>({
-    queryKey: ['/api/tasks/all-active'],
+    queryKey: ['/api/tasks/all-active', scopeKey(scope)],
+    enabled: scope.kind !== 'loading',
     queryFn: async () => {
-      const snap = await getDocs(collection(db, 'tasks'));
-      return snap.docs.map(d => ({ id: d.id, ...d.data() } as any));
+      const docs = await getScopedDocs({ db, collectionName: 'tasks', scope });
+      return docs.map(d => ({ id: d.id, ...d.data } as any));
     },
     retry: 2,
     staleTime: 2 * 60 * 1000,

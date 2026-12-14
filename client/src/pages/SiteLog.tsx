@@ -1,4 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
+import { listenScoped, tsMillis, type ProjectScope } from '@/lib/projectScope';
+import { useProjectScope } from '@/hooks/useProjectScope';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -219,14 +221,29 @@ export function SiteLogContent({ projectId: scopedProjectId }: { projectId?: str
   const [filterStatus, setFilterStatus] = useState<'all' | 'open' | 'resolved'>('all');
   const [projects, setProjects] = useState<{ id: string; name: string }[]>([]);
 
+  // Isolation round (Dec 14 2026): siteLogs reads are project-scoped for
+  // PMs, so a PM (or a project-embedded view) queries per project; admin/gc
+  // keep the single company-wide listener.
+  const roleScope = useProjectScope();
+  const scope: ProjectScope = useMemo(
+    () => (scopedProjectId ? { kind: 'projects', projectIds: [scopedProjectId] } : roleScope),
+    [scopedProjectId, roleScope],
+  );
   useEffect(() => {
-    const q = query(collection(db, 'siteLogs'), orderBy('createdAt', 'desc'));
-    const unsub = onSnapshot(q, snap => {
-      setLogs(snap.docs.map(d => ({ id: d.id, ...d.data() } as SiteLogDoc)));
-      setLoading(false);
-    }, () => setLoading(false));
-    return unsub;
-  }, []);
+    return listenScoped({
+      db,
+      collectionName: 'siteLogs',
+      scope,
+      allModeConstraints: [orderBy('createdAt', 'desc')],
+      onData: docs => {
+        const rows = docs.map(d => ({ id: d.id, ...d.data } as SiteLogDoc));
+        rows.sort((a: any, b: any) => tsMillis(b.createdAt) - tsMillis(a.createdAt));
+        setLogs(rows);
+        setLoading(false);
+      },
+      onError: () => setLoading(false),
+    });
+  }, [scope]);
 
   // Derive unique projects from loaded logs for the filter
   useEffect(() => {

@@ -6,6 +6,8 @@ import interactionPlugin from '@fullcalendar/interaction';
 import { useQuery } from '@tanstack/react-query';
 import { collection, getDocs, query as fsQuery, where, doc as fsDoc, updateDoc, serverTimestamp } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { getScopedDocs, scopeKey } from '@/lib/projectScope';
+import { useProjectScope } from '@/hooks/useProjectScope';
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/card';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
@@ -42,8 +44,12 @@ interface GlobalScheduleCalendarProps {
 
 export function GlobalScheduleCalendar({ projectId }: GlobalScheduleCalendarProps = {}) {
   // Fetch tasks directly from Firestore — global or project-scoped.
+  // Isolation round (Dec 14 2026): the global view is scoped per assigned
+  // project for PMs (rules reject an unfiltered PM list); admin/gc unchanged.
+  const scope = useProjectScope();
   const { data: tasks = [], isLoading, error } = useQuery<any>({
-    queryKey: projectId ? [`/api/projects/${projectId}/schedule`] : ['/api/tasks/all-active'],
+    queryKey: projectId ? [`/api/projects/${projectId}/schedule`] : ['/api/tasks/all-active', scopeKey(scope)],
+    enabled: !!projectId || scope.kind !== 'loading',
     queryFn: async () => {
       if (projectId) {
         const snap = await getDocs(fsQuery(
@@ -52,8 +58,8 @@ export function GlobalScheduleCalendar({ projectId }: GlobalScheduleCalendarProp
         ));
         return snap.docs.map(d => ({ id: d.id, ...d.data() } as any));
       }
-      const snap = await getDocs(collection(db, 'tasks'));
-      return snap.docs.map(d => ({ id: d.id, ...d.data() } as any));
+      const docs = await getScopedDocs({ db, collectionName: 'tasks', scope });
+      return docs.map(d => ({ id: d.id, ...d.data } as any));
     },
     retry: 2,
     staleTime: 2 * 60 * 1000,

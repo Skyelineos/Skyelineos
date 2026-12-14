@@ -334,7 +334,16 @@ export default function TakeoffStudio({ projectId, projectName, scope, estimateI
       const takeoffId = newId();
       const path = buildStoragePath(takeoffId, file.name);
       const sref = storageRef(storage, path);
-      const task = uploadBytesResumable(sref, file);
+      // Isolation round (storage.rules): subTakeoffs/** objects are readable
+      // only by GC/admin and their uploader, recorded in customMetadata
+      // (the Firestore subTakeoffs doc does not exist yet at upload time).
+      // subUserId is the sub's auth uid (the Firestore create rule requires
+      // subUserId == request.auth.uid).
+      const task = uploadBytesResumable(
+        sref,
+        file,
+        isSub ? { customMetadata: { uploaderUid: String(subUserId || '') } } : undefined,
+      );
       await new Promise<void>((resolve, reject) => {
         task.on(
           'state_changed',

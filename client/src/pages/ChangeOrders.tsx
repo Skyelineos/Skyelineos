@@ -1,9 +1,11 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import {
-  collection, query, orderBy, onSnapshot, addDoc, updateDoc,
+  collection, orderBy, onSnapshot, addDoc, updateDoc,
   doc, serverTimestamp
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { listenScoped, tsMillis, type ProjectScope } from '@/lib/projectScope';
+import { useProjectScope, useScopedProjectList } from '@/hooks/useProjectScope';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -151,30 +153,44 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
   const [isSaving, setIsSaving] = useState(false);
 
   // Subscribe to changeOrders
+  // Isolation round (Dec 14 2026): changeOrders reads are project-scoped
+  // for PMs → per-project queries; admin/gc keep one listener.
+  const roleScope = useProjectScope();
+  const scope: ProjectScope = useMemo(
+    () => (scopedProjectId ? { kind: 'projects', projectIds: [scopedProjectId] } : roleScope),
+    [scopedProjectId, roleScope],
+  );
   useEffect(() => {
-    const q = query(collection(db, 'changeOrders'), orderBy('createdAt', 'desc'));
-    const unsub = onSnapshot(q, (snap) => {
-      setChangeOrders(snap.docs.map(d => ({ id: d.id, ...d.data() } as ChangeOrder)));
-      setIsLoading(false);
-    }, () => setIsLoading(false));
-    return unsub;
-  }, []);
-
-  // Subscribe to projects
-  useEffect(() => {
-    const unsub = onSnapshot(collection(db, 'projects'), (snap) => {
-      setProjects(snap.docs.map(d => ({ id: d.id, name: (d.data() as { name: string }).name })));
+    return listenScoped({
+      db,
+      collectionName: 'changeOrders',
+      scope,
+      allModeConstraints: [orderBy('createdAt', 'desc')],
+      onData: (docs) => {
+        const rows = docs.map(d => ({ id: d.id, ...d.data } as ChangeOrder));
+        rows.sort((a: any, b: any) => tsMillis(b.createdAt) - tsMillis(a.createdAt));
+        setChangeOrders(rows);
+        setIsLoading(false);
+      },
+      onError: () => setIsLoading(false),
     });
-    return unsub;
-  }, []);
+  }, [scope]);
 
-  // Subscribe to clients
+  // Projects the caller may list (assigned only for a PM).
+  const scopedProjects = useScopedProjectList();
+  useEffect(() => { setProjects(scopedProjects); }, [scopedProjects]);
+
+  // Subscribe to clients — the clients collection is GC/admin-only
+  // (isolation round: no PM access, there is no project linkage on client
+  // docs). PMs skip the listener; the picker then lists none and existing
+  // COs keep showing their denormalized clientName.
   useEffect(() => {
+    if (roleScope.kind !== 'all') { setClients([]); return; }
     const unsub = onSnapshot(collection(db, 'clients'), (snap) => {
       setClients(snap.docs.map(d => ({ id: d.id, name: (d.data() as { name: string }).name })));
-    });
+    }, () => {});
     return unsub;
-  }, []);
+  }, [roleScope]);
 
   const handleProjectChange = (projectId: string) => {
     const proj = projects.find(p => p.id === projectId);

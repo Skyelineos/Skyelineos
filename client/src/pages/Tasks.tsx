@@ -1,7 +1,8 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import {
   collection,
   query,
+  where,
   orderBy,
   onSnapshot,
   addDoc,
@@ -11,6 +12,8 @@ import {
   serverTimestamp,
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { listenScoped, tsMillis, type ProjectScope } from '@/lib/projectScope';
+import { useProjectScope } from '@/hooks/useProjectScope';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { PageHeader } from '@/components/common/PageHeader';
 import { Button } from '@/components/ui/button';
@@ -233,31 +236,49 @@ export function TasksContent({
   const [isSaving, setIsSaving] = useState(false);
 
   // Subscribe to tasks
+  // Isolation round (Dec 14 2026): PMs subscribe per assigned project (the
+  // tasks rule rejects an unfiltered PM list); admin/gc keep one listener.
+  const roleScope = useProjectScope();
+  // Embedded on a project page (projectId prop) → that project only, for
+  // every role; otherwise the caller's company-wide scope.
+  const scope: ProjectScope = useMemo(
+    () => (scopedProjectId ? { kind: 'projects', projectIds: [scopedProjectId] } : roleScope),
+    [scopedProjectId, roleScope],
+  );
   useEffect(() => {
-    const q = query(collection(db, 'tasks'), orderBy('createdAt', 'desc'));
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        setTasks(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Task));
+    return listenScoped({
+      db,
+      collectionName: 'tasks',
+      scope,
+      allModeConstraints: [orderBy('createdAt', 'desc')],
+      onData: (docs) => {
+        const rows = docs.map((d) => ({ id: d.id, ...d.data }) as Task);
+        rows.sort((a: any, b: any) => tsMillis(b.createdAt) - tsMillis(a.createdAt));
+        setTasks(rows);
         setIsLoading(false);
       },
-      () => setIsLoading(false)
-    );
-    return unsub;
-  }, []);
+      onError: () => setIsLoading(false),
+    });
+  }, [scope]);
 
-  // Subscribe to projects
+  // Subscribe to projects (PMs: only assigned projects — the projects read
+  // rule rejects an unfiltered PM list).
+  const scopedUid = user?.id != null ? String(user.id) : '';
   useEffect(() => {
-    const unsub = onSnapshot(collection(db, 'projects'), (snap) => {
+    if (roleScope.kind === 'loading' || roleScope.kind === 'none') return;
+    const projectsQuery = roleScope.kind === 'projects'
+      ? query(collection(db, 'projects'), where('assignedUserIds', 'array-contains', scopedUid))
+      : collection(db, 'projects');
+    const unsub = onSnapshot(projectsQuery, (snap) => {
       setProjects(
         snap.docs.map((d) => ({
           id: d.id,
           name: (d.data() as { name: string }).name,
         }))
       );
-    });
+    }, () => {});
     return unsub;
-  }, []);
+  }, [roleScope, scopedUid]);
 
   // Subscribe to users
   useEffect(() => {

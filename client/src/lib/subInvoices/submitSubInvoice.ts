@@ -87,7 +87,12 @@ export async function submitSubInvoice(
     const ext = sanitizeExt(attachment.name);
     storagePath = `projects/${projectId}/sub-invoices/${subContactId}/${uuidish()}.${ext}`;
     const ref = storageRef(storage, storagePath);
-    const task = uploadBytesResumable(ref, attachment, { contentType: attachment.type });
+    // uploaderUid: sub-invoices/ is staff-only to read (storage.rules,
+    // isolation round) except the uploader re-reading their own object.
+    const task = uploadBytesResumable(ref, attachment, {
+      contentType: attachment.type,
+      customMetadata: { uploaderUid: user.uid },
+    });
     await new Promise<void>((resolve, reject) => {
       task.on(
         'state_changed',

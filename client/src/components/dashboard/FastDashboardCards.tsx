@@ -7,6 +7,8 @@ import { useLocation } from 'wouter';
 import { useEffect, useState } from 'react';
 import { collection, query, orderBy, limit, where, getDocs, onSnapshot } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { getScopedDocs, listenScoped } from '@/lib/projectScope';
+import { useProjectScope } from '@/hooks/useProjectScope';
 
 // Fast-loading dashboard cards with minimal API calls
 export function FastProjectsCard() {
@@ -117,20 +119,23 @@ export function FastFinancialCard() {
 export function FastScheduleCard() {
   const [, setLocation] = useLocation();
   const [tasks, setTasks] = useState<any[]>([]);
+  // Isolation round (Dec 14 2026): PMs query per assigned project.
+  const scope = useProjectScope();
 
   useEffect(() => {
-    const today = new Date().toISOString().split('T')[0];
-    const q = query(
-      collection(db, 'tasks'),
-      where('status', 'in', ['todo', 'in_progress']),
-      orderBy('dueDate', 'asc'),
-      limit(5)
-    );
-    const unsub = onSnapshot(q, snap => {
-      setTasks(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, () => {});
-    return unsub;
-  }, []);
+    return listenScoped({
+      db,
+      collectionName: 'tasks',
+      scope,
+      filters: [where('status', 'in', ['todo', 'in_progress']), limit(5)],
+      allModeConstraints: [orderBy('dueDate', 'asc')],
+      onData: docs => {
+        const rows: any[] = docs.map(d => ({ id: d.id, ...d.data }));
+        rows.sort((a, b) => String(a.dueDate || '').localeCompare(String(b.dueDate || '')));
+        setTasks(rows.slice(0, 5));
+      },
+    });
+  }, [scope]);
 
   const fmtDate = (d?: string) => {
     if (!d) return '';
@@ -173,23 +178,33 @@ export function FastScheduleCard() {
 export function FastUrgentCard() {
   const [, setLocation] = useLocation();
   const [urgentItems, setUrgentItems] = useState<any[]>([]);
+  // Isolation round (Dec 14 2026): PMs query per assigned project.
+  const scope = useProjectScope();
 
   useEffect(() => {
-    // Fetch blocked tasks + overdue tasks (dueDate < today)
-    const today = new Date().toISOString().split('T')[0];
-    const qBlocked = query(collection(db, 'tasks'), where('status', '==', 'blocked'), limit(5));
-    const unsub = onSnapshot(qBlocked, snap => {
-      const blocked = snap.docs.map(d => ({ id: d.id, urgency: 'critical', ...d.data() }));
-      // Also include high-priority tasks
-      getDocs(query(collection(db, 'tasks'), where('priority', '==', 'high'), where('status', 'in', ['todo', 'in_progress']), limit(5))).then(s2 => {
-        const high = s2.docs
-          .filter(d => !blocked.find(b => b.id === d.id))
-          .map(d => ({ id: d.id, urgency: 'high', ...d.data() }));
-        setUrgentItems([...blocked, ...high].slice(0, 4));
-      }).catch(() => setUrgentItems(blocked.slice(0, 4)));
-    }, () => {});
-    return unsub;
-  }, []);
+    // Fetch blocked tasks + high-priority open tasks
+    return listenScoped({
+      db,
+      collectionName: 'tasks',
+      scope,
+      filters: [where('status', '==', 'blocked'), limit(5)],
+      onData: docs => {
+        const blocked = docs.map(d => ({ id: d.id, urgency: 'critical', ...d.data }));
+        // Also include high-priority tasks
+        getScopedDocs({
+          db,
+          collectionName: 'tasks',
+          scope,
+          filters: [where('priority', '==', 'high'), where('status', 'in', ['todo', 'in_progress']), limit(5)],
+        }).then(highDocs => {
+          const high = highDocs
+            .filter(d => !blocked.find(b => b.id === d.id))
+            .map(d => ({ id: d.id, urgency: 'high', ...d.data }));
+          setUrgentItems([...blocked, ...high].slice(0, 4));
+        }).catch(() => setUrgentItems(blocked.slice(0, 4)));
+      },
+    });
+  }, [scope]);
 
   return (
     <Card className={`rounded-xl ${urgentItems.length > 0 ? 'border-orange-200 bg-orange-50' : 'border-green-200 bg-green-50'}`}>

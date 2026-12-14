@@ -1,0 +1,79 @@
+import { useEffect, useMemo, useState } from 'react';
+import { collection, getDocs, query, where } from 'firebase/firestore';
+import { db } from '@/lib/firebase';
+import { useAuth } from '@/hooks/use-auth';
+import {
+  fetchAssignedProjectIds,
+  scopeModeForRole,
+  type ProjectScope,
+} from '@/lib/projectScope';
+
+/**
+ * The caller's project scope for company-wide list screens — see
+ * lib/projectScope.ts. admin/gc resolve to { kind: 'all' } synchronously
+ * (no Firestore read, so their existing single-listener screens attach
+ * exactly once); PM / designer resolve to their assigned project ids after
+ * one projects query.
+ *
+ * SKY-004 discipline: the returned object's identity changes only when the
+ * scope's string key changes (mode + sorted ids), never per render, so it
+ * is safe in useEffect dependency arrays that own Firestore listeners.
+ */
+/**
+ * {id, name} of the projects the caller may list: every project for
+ * admin/gc, assigned projects for PM/designer (the projects read rule
+ * rejects an unfiltered PM/designer list), nothing for anyone else.
+ * One-shot read, refreshed when the scope changes.
+ */
+export function useScopedProjectList(): { id: string; name: string }[] {
+  const scope = useProjectScope();
+  const { user } = useAuth();
+  const uid = user?.firebaseUid || (user?.id != null ? String(user.id) : '');
+  const [list, setList] = useState<{ id: string; name: string }[]>([]);
+  useEffect(() => {
+    if (scope.kind === 'loading') return;
+    if (scope.kind === 'none') { setList([]); return; }
+    let cancelled = false;
+    const q = scope.kind === 'projects'
+      ? query(collection(db, 'projects'), where('assignedUserIds', 'array-contains', uid))
+      : collection(db, 'projects');
+    getDocs(q)
+      .then((snap) => {
+        if (cancelled) return;
+        setList(snap.docs.map((d) => ({ id: d.id, name: (d.data() as { name?: string }).name ?? d.id })));
+      })
+      .catch(() => { if (!cancelled) setList([]); });
+    return () => { cancelled = true; };
+  }, [scope, uid]);
+  return list;
+}
+
+export function useProjectScope(): ProjectScope {
+  const { user } = useAuth();
+  const uid = user?.firebaseUid || (user?.id != null ? String(user.id) : '');
+  const mode = user ? scopeModeForRole(user.role) : 'none';
+  const [ids, setIds] = useState<{ uid: string; ids: string[] } | null>(null);
+
+  useEffect(() => {
+    if (mode !== 'assigned' || !uid) return;
+    let cancelled = false;
+    fetchAssignedProjectIds(db, uid)
+      .then((list) => { if (!cancelled) setIds({ uid, ids: list }); })
+      .catch(() => { if (!cancelled) setIds({ uid, ids: [] }); });
+    return () => { cancelled = true; };
+  }, [mode, uid]);
+
+  const key =
+    mode === 'all' ? 'all'
+      : mode === 'none' || !uid ? 'none'
+        : ids && ids.uid === uid ? `projects:${ids.ids.join(',')}`
+          : 'loading';
+
+  return useMemo<ProjectScope>(() => {
+    if (key === 'all') return { kind: 'all' };
+    if (key === 'none') return { kind: 'none' };
+    if (key === 'loading') return { kind: 'loading' };
+    const list = key.slice('projects:'.length);
+    return { kind: 'projects', projectIds: list ? list.split(',') : [] };
+  }, [key]);
+}

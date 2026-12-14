@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
 import { useLocation } from 'wouter';
-import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
+import { limit, where } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { listenScoped } from '@/lib/projectScope';
+import { useProjectScope } from '@/hooks/useProjectScope';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { CheckCircle2, Clock, ChevronRight } from 'lucide-react';
 import { SignoffActions } from '@/components/tasks/SignoffActions';
@@ -48,6 +50,7 @@ export function SignoffQueueCard() {
   const [, setLocation] = useLocation();
   const { user } = useAuth();
   const { hasRole } = useRoleAccess();
+  const scope = useProjectScope();
   const [rows, setRows] = useState<QueueRow[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -64,12 +67,17 @@ export function SignoffQueueCard() {
     // and before the use-auth/useRoleAccess memoization fix this listener
     // resubscribed on every render, re-reading every awaiting-signoff task
     // from the server each time (~70k reads/min Dec 4–7).
-    const q = query(collection(db, 'tasks'), where('status', '==', 'awaiting_signoff'), limit(100));
-    const unsub = onSnapshot(
-      q,
-      snap => {
-        const next: QueueRow[] = snap.docs.map(d => {
-          const data = d.data() as any;
+    // Isolation round (Dec 14 2026): a PM's query is scoped per assigned
+    // project (the tasks rule rejects an unfiltered PM list); admin/gc keep
+    // the single company-wide listener (scope 'all').
+    const unsub = listenScoped({
+      db,
+      collectionName: 'tasks',
+      scope,
+      filters: [where('status', '==', 'awaiting_signoff'), limit(100)],
+      onData: docs => {
+        const next: QueueRow[] = docs.map(d => {
+          const data = d.data as any;
           return {
             id: d.id,
             title: data.title || data.name || '(untitled task)',
@@ -86,10 +94,10 @@ export function SignoffQueueCard() {
         setRows(next);
         setLoading(false);
       },
-      () => setLoading(false),
-    );
+      onError: () => setLoading(false),
+    });
     return () => unsub();
-  }, [user, hasRole]);
+  }, [user, hasRole, scope]);
 
   if (!hasRole(['admin', 'gc', 'projectManager'])) return null;
 

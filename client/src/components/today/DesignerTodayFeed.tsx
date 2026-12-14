@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { collection, query, where, onSnapshot, orderBy, limit } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { listenScoped } from '@/lib/projectScope';
+import { useProjectScope } from '@/hooks/useProjectScope';
 import { useAuth } from '@/hooks/use-auth';
 import { useAdminView } from '@/contexts/AdminViewContext';
 import { TodaySection, TodayRow, greeting, todayLabel } from './TodaySection';
@@ -61,19 +63,25 @@ export function DesignerTodayFeed() {
   }, [designerId]);
 
   // Tasks assigned with assigneeRole=designer or specifically to me
+  // Isolation round (Dec 14 2026): a designer reads tasks only on projects
+  // they are assigned to (assignedUserIds), so the query runs per assigned
+  // project; admin (incl. admin view) keeps the company-wide query.
+  const scope = useProjectScope();
   useEffect(() => {
     if (!designerId) return;
-    const q = query(
-      collection(db, 'tasks'),
-      where('assigneeRole', '==', 'designer'),
-      orderBy('dueDate', 'asc'),
-      limit(20),
-    );
-    return onSnapshot(q, snap => {
-      const items = snap.docs.map(d => ({ id: d.id, ...d.data() } as any));
-      setMyTasks(items.filter(t => t.status !== 'done').slice(0, 8));
-    }, () => {});
-  }, [designerId]);
+    return listenScoped({
+      db,
+      collectionName: 'tasks',
+      scope,
+      filters: [where('assigneeRole', '==', 'designer'), limit(20)],
+      allModeConstraints: [orderBy('dueDate', 'asc')],
+      onData: docs => {
+        const items = docs.map(d => ({ id: d.id, ...d.data } as any));
+        items.sort((a, b) => String(a.dueDate || '').localeCompare(String(b.dueDate || '')));
+        setMyTasks(items.filter(t => t.status !== 'done').slice(0, 8));
+      },
+    });
+  }, [designerId, scope]);
 
   return (
     <div className="space-y-4">

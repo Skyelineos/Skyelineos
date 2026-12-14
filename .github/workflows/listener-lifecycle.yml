@@ -43,6 +43,8 @@ on:
       - 'client/src/contexts/AdminViewContext.tsx'
       - 'client/src/lib/firebase.ts'
       - 'client/src/testUtils/**'
+      - 'client/src/__tests__/**'
+      - 'client/src/lib/**'
       - 'firestore.rules'
       - 'firebase.json'
       - '.firebaserc'
@@ -101,6 +103,18 @@ jobs:
 
       - name: Bid rules test (Firestore + Auth emulators)
         run: npm run test:bids-rules
+
+      - name: Role normalizer parity test (no emulator)
+        # Isolation round (Dec 14 2026, P1): useRoleAccess / RoleGuard /
+        # roleRedirects share shared/roleNormalize.ts; this proves the
+        # 'projectManager' case and client↔server parity.
+        run: npm run test:role-normalize
+
+      - name: Isolation rules test (Firestore + Storage emulators)
+        # Isolation round (Dec 14 2026, P0): PM / client / designer / sub
+        # project isolation across two projects, Firestore + Storage, plus
+        # a pre-cutoff-token denial (session cutoff intact).
+        run: npm run test:isolation-rules
 
       - name: Session cutoff test (Firestore + Auth emulators)
         # SKY-003 round-5 follow-up: the test:session-cutoff script
