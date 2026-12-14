@@ -13,7 +13,25 @@ service firebase.storage {
     // ── Predicates ────────────────────────────────────────────────────────────
     // Pulled from firestore.rules. Storage rules can't import, so re-declare.
 
-    function isSignedIn() { return request.auth != null; }
+    // P0 round 2 / P1: same EMERGENCY SESSION CUTOFF as firestore.rules
+    // isSignedIn() — sessions that started before the cutoff are refused on
+    // every signed-in branch (public-read assets are unaffected). Keep the
+    // constant identical to firestore.rules; remove both together.
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.token.auth_time > 1796582400;
+    }
+
+    // P0 round 2 / P1: customMetadata.uploaderUid grants the uploader
+    // re-read access (isUploader()) and is trusted by the compliance
+    // route, so it must never name anyone but the writer. Any write that
+    // carries uploaderUid must set it to request.auth.uid; deletes
+    // (request.resource == null) and writes without the key pass.
+    function uploaderUidBound() {
+      return request.resource == null
+        || request.resource.metadata == null
+        || request.resource.metadata.get('uploaderUid', request.auth.uid) == request.auth.uid;
+    }
 
     // users/{uid}.role lookup (Cloud Functions stamp this on first login).
     // Defensive: returns null if the user doc doesn't exist (which can happen
@@ -121,7 +139,8 @@ service firebase.storage {
 
     // ── User-owned scratch space ──────────────────────────────────────────────
     match /users/{userId}/{allPaths=**} {
-      allow read, write: if isSignedIn() && request.auth.uid == userId;
+      allow read: if isSignedIn() && request.auth.uid == userId;
+      allow write: if isSignedIn() && request.auth.uid == userId && uploaderUidBound();
     }
 
     // ── Project files ─────────────────────────────────────────────────────────
@@ -157,10 +176,10 @@ service firebase.storage {
                 || isAssignedSub(projectId)
                 || isProjectClient(projectId)))
         || (isSignedIn() && isUploader());
-      allow write: if isProjectStaff(projectId)
+      allow write: if uploaderUidBound() && (isProjectStaff(projectId)
         || (folder in ['takeoffs', 'rfis', 'channels'] && isAssignedDesigner(projectId))
         || (folder in ['rfis', 'channels', 'compliance', 'sub-invoices'] && isAssignedSub(projectId))
-        || (folder in ['recommendationPhotos', 'channels'] && isProjectClient(projectId));
+        || (folder in ['recommendationPhotos', 'channels'] && isProjectClient(projectId)));
     }
 
     // ── Bid attachments — staff + the OWNING sub only ─────────────────────────
@@ -173,8 +192,8 @@ service firebase.storage {
     match /bids/{projectId}/{subId}/{allPaths=**} {
       allow read: if isProjectStaff(projectId)
         || (isSignedIn() && userRole() == 'sub' && request.auth.uid == subId);
-      allow write: if isProjectStaff(projectId)
-        || (isSignedIn() && userRole() == 'sub' && request.auth.uid == subId);
+      allow write: if uploaderUidBound() && (isProjectStaff(projectId)
+        || (isSignedIn() && userRole() == 'sub' && request.auth.uid == subId));
     }
 
     // ── Site-log media ────────────────────────────────────────────────────────
@@ -185,7 +204,9 @@ service firebase.storage {
     // un-prefixed object now resolves {projectId} to a non-project name and
     // is readable by admin/GC only (isGCOnly short-circuits).
     match /site-logs/{projectId}/{allPaths=**} {
-      allow read, write: if isProjectStaff(projectId) || isProjectClient(projectId);
+      allow read: if isProjectStaff(projectId) || isProjectClient(projectId);
+      allow write: if uploaderUidBound()
+        && (isProjectStaff(projectId) || isProjectClient(projectId));
     }
 
     // ── Vendor bills — GC/admin only ──────────────────────────────────────────
@@ -194,7 +215,8 @@ service firebase.storage {
     // the any-signed-in fallback, which let EVERY user read/write every bill.
     // Bills are company financials (Firestore: financials is isGCOnly()).
     match /bills/{allPaths=**} {
-      allow read, write: if isGCOnly();
+      allow read: if isGCOnly();
+      allow write: if isGCOnly() && uploaderUidBound();
     }
 
     // ── Sub takeoff PDFs — the owning sub + GC ────────────────────────────────
@@ -209,16 +231,17 @@ service firebase.storage {
         && (userRole() == 'sub' || isGCOnly())
         && request.resource.metadata != null
         && request.resource.metadata.get('uploaderUid', '') == request.auth.uid;
-      allow update, delete: if isGCOnly() || (isSignedIn() && isUploader()
+      allow update, delete: if uploaderUidBound() && (isGCOnly() || (isSignedIn() && isUploader()
         && (request.resource == null
-            || request.resource.metadata.get('uploaderUid', '') == request.auth.uid));
+            || request.resource.metadata.get('uploaderUid', '') == request.auth.uid)));
     }
 
     // ── Content Studio media ──────────────────────────────────────────────────
     // No client code writes content/** today (server reads via Admin SDK).
     // Staff-only both ways; the project-scoped branch follows project staff.
     match /content/{allPaths=**} {
-      allow read, write: if isGCOnly();
+      allow read: if isGCOnly();
+      allow write: if isGCOnly() && uploaderUidBound();
     }
 
     // ── Communication Center attachments ─────────────────────────────────────
@@ -232,10 +255,14 @@ service firebase.storage {
       return firestore.get(/databases/(default)/documents/communications/$(threadId)).data;
     }
     match /communications/{threadId}/{allPaths=**} {
-      allow read, write: if isStaff()
+      allow read: if isStaff()
         || (isSignedIn()
             && firestore.exists(/databases/(default)/documents/communications/$(threadId))
             && request.auth.uid in commThread(threadId).get('memberUids', []));
+      allow write: if uploaderUidBound() && (isStaff()
+        || (isSignedIn()
+            && firestore.exists(/databases/(default)/documents/communications/$(threadId))
+            && request.auth.uid in commThread(threadId).get('memberUids', [])));
     }
 
     // ── Global assets — public read, staff-only write ─────────────────────────
@@ -248,27 +275,27 @@ service firebase.storage {
 
     match /styleQuiz/{allPaths=**} {
       allow read: if true;
-      allow write: if isStaff();
+      allow write: if isStaff() && uploaderUidBound();
     }
 
     match /styleLibrary/{allPaths=**} {
       allow read: if true;
-      allow write: if isStaff();
+      allow write: if isStaff() && uploaderUidBound();
     }
 
     match /public/{allPaths=**} {
       allow read: if true;
-      allow write: if isStaff();
+      allow write: if isStaff() && uploaderUidBound();
     }
 
     match /branding/{allPaths=**} {
       allow read: if true;
-      allow write: if isStaff();
+      allow write: if isStaff() && uploaderUidBound();
     }
 
     match /salesPitch/{allPaths=**} {
       allow read: if true;
-      allow write: if isStaff();
+      allow write: if isStaff() && uploaderUidBound();
     }
   }
 }

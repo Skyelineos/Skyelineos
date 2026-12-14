@@ -55,6 +55,25 @@ export const BATCH_LIMIT = 400;
 // workflow requires it before deploying migration-dependent rules.
 export const MIGRATION_SCHEMA_VERSION = 1;
 
+// P0 round 2 / P1: the system/bidMigration marker body. `complete` /
+// status 'complete' ONLY when no items were flagged; a run with flagged
+// items is recorded with status 'flagged' and complete: false so the
+// deploy gate (.github/workflows/deploy-on-push.yml) refuses it.
+export function buildMigrationMarker({ runId, project, flaggedCount, now = new Date() }) {
+  const flagged = Number.isInteger(flaggedCount) && flaggedCount >= 0 ? flaggedCount : NaN;
+  if (Number.isNaN(flagged)) throw new Error('buildMigrationMarker: flaggedCount must be a non-negative integer');
+  const complete = flagged === 0;
+  return {
+    schemaVersion: MIGRATION_SCHEMA_VERSION,
+    runId,
+    project,
+    completedAt: now.toISOString(),
+    flagged,
+    complete,
+    status: complete ? 'complete' : 'flagged',
+  };
+}
+
 const USAGE = `Usage: node scripts/migrate-bid-ownership.mjs --project <id> [--apply --confirm-backup [--allow-production]]
   --project <id>        Firebase project id (REQUIRED; never defaults).
   --apply               Write changes. Without it, this is a DRY RUN: reads
@@ -1478,14 +1497,21 @@ export async function runMigration(args, { db, auth }) {
     // stamps it. Bump MIGRATION_SCHEMA_VERSION (here AND in
     // .github/workflows/deploy-on-push.yml) whenever a future
     // deploy depends on a new migration having run first.
-    await db.collection('system').doc('bidMigration').set({
-      schemaVersion: MIGRATION_SCHEMA_VERSION,
+    //
+    // P0 round 2 / P1: a run that leaves flagged items is NOT complete.
+    // The marker is still written (it records that the run happened and
+    // how many items need staff reconciliation), but with an explicit
+    // status: 'complete' ONLY when flagged == 0, otherwise 'flagged'
+    // (complete: false). The deploy gate requires status == 'complete'
+    // AND flagged == 0, so a flagged run can no longer certify a deploy.
+    // Reconcile the flagged items, re-run --apply, and a clean run
+    // overwrites this marker with status 'complete'.
+    await db.collection('system').doc('bidMigration').set(buildMigrationMarker({
       runId,
       project: args.project,
-      completedAt: new Date().toISOString(),
-      flagged: ctx.flagged.length,
-    });
-    console.log(`Migration-completion marker written: system/bidMigration schemaVersion=${MIGRATION_SCHEMA_VERSION} runId=${runId}.`);
+      flaggedCount: ctx.flagged.length,
+    }));
+    console.log(`Migration marker written: system/bidMigration schemaVersion=${MIGRATION_SCHEMA_VERSION} runId=${runId} status=${ctx.flagged.length ? 'flagged' : 'complete'} flagged=${ctx.flagged.length}.`);
   } else {
     console.log('Dry run only — nothing was written. Re-run with --apply --confirm-backup (and Tyler\'s yes) to write.');
   }

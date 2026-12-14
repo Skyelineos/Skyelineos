@@ -143,3 +143,135 @@ All of these are wired into `.github/workflows/listener-lifecycle.yml`.
 9. `SubBidSubmissionForm`: if a sub has no linked uid and its upload path is keyed by email or contact id, the `bids/{pid}/{subId}` uid check denies the upload.
 10. `rbac.normalizeRole` and `shared/roleNormalize` disagree on `homeowner` and `pending_team`. The parity test pins only the cases they share. Moving the server onto the shared module is a follow-up.
 11. The status in `docs/pm-project-isolation-plan.md` has not been updated.
+
+> Residuals 1–3 above are revisited in **P0 round 2 → Residuals** below; that section supersedes them.
+
+---
+
+# P0 round 2
+
+## Status
+
+- **P0-1 to P0-5** are committed as `c18d4e5` (round 2a) and `3a21a5a` (round 2b).
+- **P1** is edited in the working tree but **not committed, not run and not deployed**. This session could not run `jest`, `node --test`, `tsc` or the emulators, so every test below is written but unconfirmed.
+- **CI must be green before merge.** Everything in the round 1 list above, plus:
+  - `npm run test:verify-indexes`
+  - `node --test scripts/migrate-bid-ownership.test.mjs`
+  - `npm run test:bids-security`, which now also picks up `functions/src/compliance/__tests__/uploadRoute.test.ts`
+
+## What was fixed
+
+### P0-1 — PM privilege escalation on project membership (`c18d4e5`)
+- `PATCH /api/projects/:id` no longer spreads the request body wholesale. A PM may change only allowlisted operational fields (`PM_PROJECT_UPDATE_FIELDS`, which mirrors the `projects` update rule).
+- Membership changes are GC/admin only: `assignedUserIds`, client links, and designer approval.
+
+### P0-2 — Route rows filtered like the matching read rules (`c18d4e5`)
+- `/api/tasks`, `/api/documents`, the purchase-order lists, selections and `financials` routes now filter rows by role, using the same predicates as the Firestore read rule for each collection.
+- `financials` is admin/GC only.
+
+### P0-3 — Purchase-order sign IDOR (`c18d4e5`)
+- `requireProjectAccess` now has a purchase-order-keyed variant. It resolves the project from the purchase order itself, not from a caller-supplied id.
+
+### P0-4 — Global routes scoped; dashboard revenue gate (`3a21a5a`)
+- Estimates, tasks, documents, contact PATCH and the dashboard revenue aggregate were open to any staff role. They are now admin/GC, or a PM on assigned projects only.
+- Roles come from the users doc, not the token.
+- Bodies are no longer spread wholesale.
+- Contact and client names are no longer written to Cloud Logging.
+
+### P0-5 — `storagePath` guard (`3a21a5a`)
+- These routes used to read any path the caller supplied, through the Admin SDK: analyze-bill, bid analysis, and estimate import/extract.
+- They now pass through the shared storage path guard in `functions/src/middleware/projectScope.ts`.
+
+### P1 — this round (working tree)
+
+**1. `storage.rules`**
+- **Session cutoff:** `isSignedIn()` now carries the same session cutoff as `firestore.rules` (`request.auth.token.auth_time > 1796582400`).
+  - It applies to every signed-in branch, including `users/{uid}`.
+  - Public-read asset paths (`styleQuiz`, `styleLibrary`, `public`, `branding`, `salesPitch`) are unaffected.
+  - Remove both cutoffs together.
+- **uploaderUid binding:** a new `uploaderUidBound()` is ANDed into every write rule.
+  - Any write that carries `customMetadata.uploaderUid` must set it to `request.auth.uid`.
+  - Deletes, and writes without the key, pass unchanged.
+  - This closes spoofing, for example a sub stamping another user's uid to hand them read access via `isUploader()`, or to fake who uploaded a compliance doc.
+  - Paths covered: `users/**`, `projects/**`, `bids/**`, `site-logs/**`, `bills/**`, `subTakeoffs/**` (create was already bound; update is now bound too), `content/**`, `communications/**`, and the staff-write asset paths.
+- **Writers checked:** the only client writers are `uploadComplianceDoc`, `submitSubInvoice` and `TakeoffStudio`. All three already stamp `user.uid` (or `subUserId`, which the Firestore create rule pins to `auth.uid`), so none of them break.
+
+**2. `functions/src/compliance/uploadRoute.ts` (`POST /api/compliance/upload`)**
+- Before recording compliance or setting the D-016 award-gate flags, the route now does four things:
+  - **Exact path shape:** `storagePath` must be exactly `projects/{projectId}/compliance/{subContactId}/{type}-{ts}.{ext}`. No `..`, `//`, `\`, extra segments, or `/` inside the ids.
+  - **URL match:** `fileUrl` must be an https download URL whose `/o/` segment is this exact encoded path.
+  - **Object check:** it reads the real object with the Admin SDK (`bucket().file(path).getMetadata()`):
+    - a missing object returns 404;
+    - an object whose `customMetadata.uploaderUid` isn't the caller returns 403;
+    - a size that differs from `sizeBytes`, an object over 10 MB, or a disallowed content type returns 400.
+  - **Stored values:** it records Storage's real `size` and `contentType`, not the client's claims.
+- New pure helpers: `isValidCompliancePath`, `checkComplianceObject`, `fileUrlMatchesPath`. They are unit-tested in `functions/src/compliance/__tests__/uploadRoute.test.ts`.
+
+**3. Residual PM-global Firestore collections** (see Residuals for the ones left alone)
+- New helper `staffWriteScoped(pid)`: the same as `isGC()` for admin/GC. A PM passes only when the doc has no `projectId`, or names a project they are assigned to.
+- **`actionItems`:** create and update use `staffWriteScoped`, checked on both the old and the new `projectId`.
+- **`decisions`:** the same for create and update.
+- **`projectReviews`:** approve/share updates use `staffWriteScoped`.
+- **`timesheets`:**
+  - Read is GC/admin, or a PM assigned to the timesheet's project, or the owner (`userId == uid`).
+  - Create and update use `staffWriteScoped`, or the existing owner branch.
+  - Why this is safe: the unfiltered team-view query in `Timesheet.tsx` only runs for admin/GC (`isAdminOrGc`), and a PM's own-entries query (`userId ==`) is proven by the owner branch.
+- **Unchanged:** sub, client and designer branches. No portal read was touched.
+- Emulator tests are in `client/src/__tests__/isolationRules.test.tsx` under "P1 residual collections".
+
+**4. Migration marker** (`scripts/migrate-bid-ownership.mjs`)
+- `system/bidMigration` used to be stamped on every `--apply` run, even with flagged items left (exit code 1). The deploy gate checked only `schemaVersion`.
+- The marker is now built by `buildMigrationMarker()`:
+  - `status: 'complete'` and `complete: true` only when `flagged == 0`;
+  - otherwise `status: 'flagged'` and `complete: false`, plus the count.
+- `.github/workflows/deploy-on-push.yml` now fails closed unless `flagged` is present and equal to 0, and `status` (when present) is `'complete'`. Legacy markers without `status` are judged on `flagged` alone.
+- Tests are in `scripts/migrate-bid-ownership.test.mjs` (round 14 describe).
+
+**5. Index readiness** (`scripts/verify-firestore-indexes.mjs`)
+- Lists the live composite indexes through the Firestore Admin REST API (read-only, using ADC).
+- Checks that every index in `firestore.indexes.json` exists and is `READY`.
+- Exit codes: 0 means all ready, 1 means missing or still building, 2 means a usage or auth error.
+
+How to run it:
+```bash
+gcloud auth application-default login   # once per machine (or GOOGLE_APPLICATION_CREDENTIALS)
+npm run verify:indexes                   # = node scripts/verify-firestore-indexes.mjs --project skyelineos
+node scripts/verify-firestore-indexes.mjs --project <staging-id>
+# offline / CI without creds: save the REST list response, then compare
+#   GET https://firestore.googleapis.com/v1/projects/<id>/databases/(default)/collectionGroups/-/indexes
+node scripts/verify-firestore-indexes.mjs --project <id> --from-file live-indexes.json
+npm run test:verify-indexes              # unit tests for the comparison logic
+```
+- If it reports `MISSING` or `NOT READY`, run `firebase deploy --only firestore:indexes --project <id>`, wait until the run reports READY, then deploy the rules and code that depend on those indexes.
+- Note that `npm run deploy:rules` deploys **rules only**, not indexes.
+- Run it before every rules deploy in this series: a query whose index is missing fails with `FAILED_PRECONDITION`, which looks exactly like a permissions break in the UI.
+
+## Breakage flags / TODOs
+
+- **TODO — sessions:** Storage cutoff — any Storage session older than the cutoff (a token issued before 2026-12-06 18:40 UTC) now gets denied on every signed-in path. Firestore has done this since Dec 6, so in practice everyone has already re-authenticated.
+- **TODO — compliance uploads:**
+  - **Wrong bucket:** the route checks the *default* bucket (`admin.storage().bucket()`). If the client app ever uploads to a different bucket, every registration will 404.
+  - **Uploads before the metadata change:** compliance objects uploaded before the `uploaderUid` client change can't be re-registered. They have no metadata, so the route returns 403. New uploads are fine.
+- **TODO — PM writes:**
+  - A PM can still *see* action items, decisions and pending reviews on unassigned projects, because reads are residual.
+  - But they can no longer tick them done, edit them or approve them. The Comm Center checkbox (`CommDigest`, `ThreadToolsBar`) and `PendingReviewsCard` will show a permission error for those rows.
+  - This is intended. Hide the controls for rows that are out of scope.
+- **TODO — deploys:** Deploy gate — if the production `system/bidMigration` was stamped by a run that had flagged items, **every deploy-on-push is now blocked** until the flagged items are reconciled and a clean `--apply` run rewrites the marker. This is intended: do not hand-write the marker. Check the current value first (Firebase Console → `system/bidMigration.flagged`).
+- **Pre-existing bugs, found and not fixed (out of P1 scope):**
+  - `decisions` client read compares `request.auth.uid` against `projects.clientIds`, which holds **contact** ids, so homeowners almost never match.
+  - `ClientDecisions.tsx` `addDoc('decisions')`, run as a client, is denied (create is staff-only).
+  - Fix both with `clientOwnsProjectId()` after product sign-off.
+- **Pre-existing bug, found and not fixed:** `timesheets` create's owner branch reads `resource.data`, which is null on create, so a non-staff user can't create their own timesheet. This is unchanged.
+
+## Residuals (left staff-global for PMs, with the reason)
+
+| Collection | Why it wasn't scoped |
+|---|---|
+| `communications` (read/write) | The staff inbox runs an **unfiltered** `orderBy(lastMessageAt)` query (`lib/communications/firestore.ts:151`), so a projectId-scoped read would deny the whole inbox for PMs. Threads are keyed by `subjectRef.{type,id}`, not `projectId`, and lead/client threads have no project. Storage `communications/**` follows the same model. |
+| `actionItems`, `decisions` (**read**) | Queried by `sourceThreadId` and by `clientId` (`listen*ForThread`, `listen*ForSubject` client), which a projectId rule can't prove. Writes are now scoped (P1). |
+| `projectReviews` (**read**) | `PendingReviewsCard` lists by `status == 'pending'` only. Updates are scoped (P1). |
+| `contacts` | This is the company directory (subs, vendors, employees) with no `projectId`. The project-scoped API `/api/contacts/project/:id` was fixed in round 1. |
+| `lots` | Pre-project land inventory with no `projectId`. TODO: the comment says "GC/admin only" but the rule is `isGC()` (includes PM). Decide whether to switch it to `isGCOnly()`; that is a product call, not a scoping one. |
+| `inspiration`, `styleReactions`, `styleProfiles` | Pre-project lead data keyed by client uid / contact id with no `projectId`. Designer read is also global, because designers review leads before assignment. |
+| `clientActivity` | Keyed by portal user `uid` with no `projectId`. It is read per user by staff (`fetchClientActivity`). |
+| `commsLog` | No `projectId` on the write path, and `CommsLog.tsx` runs an unfiltered `orderBy(loggedAt)` list. |

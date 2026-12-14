@@ -322,4 +322,62 @@ describe('storage isolation', () => {
     await assertFails(read('subB', 'site-logs/projA/logA/entry1.jpg'));
     await assertSucceeds(read('clientA', 'site-logs/projA/logA/entry1.jpg'));
   });
+
+  // ── P0 round 2 / P1 ────────────────────────────────────────────────────
+  const writeMeta = (who: Who, path: string, uploaderUid: string, authTime = FRESH_AUTH_TIME) =>
+    as(who, authTime).storage().ref(path)
+      .put(BYTES, { customMetadata: { uploaderUid } })
+      .then((snap) => snap);
+
+  test('P1: session cutoff applies to storage (pre-cutoff session denied)', async () => {
+    const stale = as('gc', CUTOFF - 60).storage();
+    await assertFails(stale.ref('projects/projA/plans/plan-a.pdf').getMetadata());
+    await assertFails(stale.ref('projects/projA/plans/stale.pdf').put(BYTES).then((s) => s));
+    await assertSucceeds(read('gc', 'projects/projA/plans/plan-a.pdf'));
+  });
+  test('P1: uploaderUid must equal the writer (no spoofing)', async () => {
+    await assertSucceeds(writeMeta('subA', 'projects/projA/compliance/contact-sub-a/coi-1.pdf', UID.subA));
+    await assertFails(writeMeta('subA', 'projects/projA/compliance/contact-sub-a/coi-2.pdf', UID.subB));
+    await assertFails(writeMeta('subA', 'projects/projA/sub-invoices/inv-1.pdf', UID.gc));
+    await assertFails(writeMeta('gc', 'projects/projA/plans/staff-spoof.pdf', UID.subA));
+    await assertFails(writeMeta('subA', `subTakeoffs/t1/plan.pdf`, UID.subB));
+    await assertSucceeds(writeMeta('subA', `subTakeoffs/t2/plan.pdf`, UID.subA));
+  });
+});
+
+// ── P0 round 2 / P1: residual staff-global collections — PM write scope ──
+describe('P1 residual collections', () => {
+  beforeAll(async () => {
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await db.doc('decisions/decB').set({ projectId: 'projB', title: 'B', createdBy: UID.gc, visibility: 'internal' });
+      await db.doc('actionItems/aiB').set({ projectId: 'projB', title: 'B', createdBy: UID.gc, status: 'open' });
+      await db.doc('actionItems/aiLead').set({ clientId: 'lead-1', title: 'lead', createdBy: UID.gc, status: 'open' });
+      await db.doc('timesheets/tsB').set({ projectId: 'projB', userId: 'someone-else', hours: 4 });
+      await db.doc('timesheets/tsOwnB').set({ projectId: 'projB', userId: UID.pmA, hours: 2 });
+      await db.doc('projectReviews/revB').set({ projectId: 'projB', clientUid: UID.clientB, status: 'pending' });
+    });
+  });
+
+  test('PM creates decisions/action items only on assigned projects (or none)', async () => {
+    await assertSucceeds(fs('pmA').collection('decisions').add({ projectId: 'projA', title: 'ok', createdBy: UID.pmA }));
+    await assertFails(fs('pmA').collection('decisions').add({ projectId: 'projB', title: 'x', createdBy: UID.pmA }));
+    await assertSucceeds(fs('pmA').collection('actionItems').add({ clientId: 'lead-1', title: 'lead', createdBy: UID.pmA }));
+    await assertFails(fs('pmA').collection('actionItems').add({ projectId: 'projB', title: 'x', createdBy: UID.pmA }));
+    await assertSucceeds(fs('gc').collection('decisions').add({ projectId: 'projB', title: 'gc', createdBy: UID.gc }));
+  });
+  test('PM updates only on assigned projects; reads stay staff-global (documented residual)', async () => {
+    await assertFails(fs('pmA').doc('actionItems/aiB').update({ status: 'done' }));
+    await assertSucceeds(fs('pmA').doc('actionItems/aiLead').update({ status: 'done' }));
+    await assertFails(fs('pmA').doc('decisions/decB').update({ title: 'y' }));
+    await assertSucceeds(fs('pmA').doc('decisions/decB').get());
+    await assertFails(fs('pmA').doc('projectReviews/revB').update({ status: 'approved' }));
+    await assertSucceeds(fs('gc').doc('projectReviews/revB').update({ status: 'approved' }));
+  });
+  test('timesheets: PM reads others only on assigned projects; own always', async () => {
+    await assertFails(fs('pmA').doc('timesheets/tsB').get());
+    await assertSucceeds(fs('pmA').doc('timesheets/tsOwnB').get());
+    await assertSucceeds(fs('pmA').collection('timesheets').where('userId', '==', UID.pmA).get());
+    await assertSucceeds(fs('gc').doc('timesheets/tsB').get());
+  });
 });

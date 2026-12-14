@@ -80,6 +80,10 @@ service cloud.firestore {
     // residual (staff-wide, not project-keyed): communications, actionItems,
     // decisions, contacts, inspiration/style* (pre-project lead data). See
     // docs/pm-project-isolation-plan.md.
+    // P0 round 2 / P1: PM WRITES on decisions / actionItems / projectReviews
+    // and PM access to others' timesheets are now project-scoped
+    // (staffWriteScoped / pmAssignedTo). Remaining read residuals + reasons
+    // are listed in docs/isolation-summary.md ("P0 round 2").
     function pmInList(projectData) {
       return isProjectManager()
         && 'assignedUserIds' in projectData
@@ -279,6 +283,19 @@ service cloud.firestore {
       return isClient() && pid is string && pid != ''
         && exists(/databases/$(database)/documents/projects/$(pid))
         && clientOwnsProject(pid);
+    }
+
+    // ── P0 round 2 / P1: staff WRITE scope for staff-global collections ────
+    // Drop-in replacement for isGC() on the write side of collections whose
+    // docs MAY carry a projectId but whose READS must stay staff-global
+    // (PM list queries filter by thread / client / status, so a
+    // projectId-scoped read rule could not be proven and would deny the
+    // whole query). Admin/GC: identical to isGC(). PM: only when the doc
+    // has no projectId (lead/client-keyed — unchanged) or names a project
+    // the PM is assigned to. Single-doc writes need no query proof.
+    function staffWriteScoped(pid) {
+      return isGCOnly()
+        || (isProjectManager() && (pid == null || pid == '' || pmAssignedTo(pid)));
     }
 
     // Users — field-level profile ownership (SKY-003 round 4, ChatGPT
@@ -1192,10 +1209,15 @@ service cloud.firestore {
 
     // Communication Center — Action Items (staff-internal). Manually created from
     // a conversation; the AI may create these in Phase 3 (still staff-only).
+    // P0 round 2 / P1: PM writes scoped to assigned projects
+    // (staffWriteScoped). READ stays isGC() — documented residual
+    // (thread/client-keyed queries; see docs/isolation-summary.md).
     match /actionItems/{itemId} {
       allow read: if isGC();
-      allow create: if isGC() && request.resource.data.createdBy == request.auth.uid;
-      allow update: if isGC();
+      allow create: if staffWriteScoped(request.resource.data.get('projectId', ''))
+        && request.resource.data.createdBy == request.auth.uid;
+      allow update: if staffWriteScoped(resource.data.get('projectId', ''))
+        && staffWriteScoped(request.resource.data.get('projectId', ''));
       allow delete: if isAdmin();
     }
 
@@ -1222,8 +1244,12 @@ service cloud.firestore {
                  )
                )
            );
-      allow create: if isGC() && request.resource.data.createdBy == request.auth.uid;
-      allow update: if isGC();
+      // P0 round 2 / P1: PM writes scoped to assigned projects; READ
+      // residual documented in docs/isolation-summary.md.
+      allow create: if staffWriteScoped(request.resource.data.get('projectId', ''))
+        && request.resource.data.createdBy == request.auth.uid;
+      allow update: if staffWriteScoped(resource.data.get('projectId', ''))
+        && staffWriteScoped(request.resource.data.get('projectId', ''));
       allow delete: if isAdmin();
     }
 
@@ -1309,9 +1335,21 @@ service cloud.firestore {
     // request.auth.uid with no isSignedIn(), so a pre-cutoff session
     // could still read/update their own timesheet. isGC() already
     // carries the cutoff; only the uid disjunct needed the guard.)
+    // P0 round 2 / P1: PM access to OTHER people's timesheets is scoped to
+    // assigned projects (was any timesheet company-wide). The team view
+    // (Timesheet.tsx unfiltered query) is admin/gc-only in the UI, and a
+    // PM's own-entries query (userId == uid) is proven by the own-doc
+    // branch, so no live query loses access. Every timesheet carries
+    // projectId (Timesheet.tsx save() requires it).
     match /timesheets/{sheetId} {
-      allow read: if isGC() || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow create, update: if isGC() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow read: if isGCOnly()
+        || pmAssignedTo(resource.data.get('projectId', ''))
+        || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if staffWriteScoped(request.resource.data.get('projectId', ''))
+        || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow update: if (staffWriteScoped(resource.data.get('projectId', ''))
+            && staffWriteScoped(request.resource.data.get('projectId', '')))
+        || (isSignedIn() && resource.data.userId == request.auth.uid);
       allow delete: if isAdmin();
     }
 
@@ -1717,7 +1755,11 @@ service cloud.firestore {
         || (isSignedIn() && resource.data.clientUid == request.auth.uid);
       allow create: if isSignedIn()
         && request.resource.data.clientUid == request.auth.uid;
-      allow update: if isGC();
+      // P0 round 2 / P1: approve/share by a PM only on assigned projects.
+      // READ stays isGC() — PendingReviewsCard lists by status only
+      // (documented residual).
+      allow update: if staffWriteScoped(resource.data.get('projectId', ''))
+        && staffWriteScoped(request.resource.data.get('projectId', ''));
       allow delete: if isAdmin();
     }
 

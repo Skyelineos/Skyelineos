@@ -217,6 +217,27 @@ jobs:
             echo "::error::Deploy blocked — migration schemaVersion $SCHEMA_VERSION is below the required $REQUIRED_MIGRATION_SCHEMA_VERSION. Run the current migration per the rollout runbook, then re-run this job."
             exit 1
           fi
+          # P0 round 2 / P1: a run that left flagged items is NOT a
+          # completed migration. Require flagged == 0 (integer, present)
+          # and, when the newer status field exists, status == 'complete'.
+          # Legacy markers (written before status existed) carry only the
+          # flagged count — that count alone must be 0. FAIL CLOSED.
+          FLAGGED=$(echo "$RESP" | jq -r '.fields.flagged.integerValue // empty')
+          STATUS=$(echo "$RESP" | jq -r '.fields.status.stringValue // empty')
+          echo "bidMigration.flagged       = ${FLAGGED:-<missing>}"
+          echo "bidMigration.status        = ${STATUS:-<legacy: none>}"
+          if ! echo "$FLAGGED" | grep -Eq '^[0-9]+$'; then
+            echo "::error::Deploy blocked — system/bidMigration has no integer flagged count. Failing closed; re-run the migration (--apply) so it writes a current marker."
+            exit 1
+          fi
+          if [ "$FLAGGED" -ne 0 ]; then
+            echo "::error::Deploy blocked — the last migration run left $FLAGGED flagged item(s) (migrationRuns/$RUN_ID/flagged). Reconcile them, re-run the migration with --apply until it reports 0 flagged, then re-run this job."
+            exit 1
+          fi
+          if [ -n "$STATUS" ] && [ "$STATUS" != "complete" ]; then
+            echo "::error::Deploy blocked — system/bidMigration status is '$STATUS', not 'complete'. Failing closed."
+            exit 1
+          fi
           echo "Migration gate satisfied — proceeding."
 
       # Authenticate to Google Cloud via Workload Identity Federation.

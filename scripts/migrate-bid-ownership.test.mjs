@@ -45,6 +45,7 @@ import {
   assertWritesSuspended,
   runMigration,
   MIGRATION_SCHEMA_VERSION,
+  buildMigrationMarker,
   ChunkedWriter,
 } from './migrate-bid-ownership.mjs';
 
@@ -1604,16 +1605,32 @@ describe('migration script: round 14 — M-G7 driver-level suspension refusal + 
       { project: 'skyelineos-staging', apply: true, confirmBackup: true, allowProduction: false, help: false },
       { db, auth },
     );
-    // Flagged items remain in the seed, so exit code 1 — the marker
-    // still stamps: it proves the migration RAN to completion (the
-    // deploy gate), not that reconciliation is finished (the runbook
-    // gates that separately).
+    // Flagged items remain in the seed, so exit code 1. P0 round 2 / P1:
+    // the marker is still written as a run record, but it must NOT claim
+    // completion — status 'flagged', complete: false, flagged > 0 — so
+    // the deploy gate refuses it.
     assert.equal(code, 1);
     const marker = db.store.get('system/bidMigration');
-    assert.ok(marker, 'completion marker written');
+    assert.ok(marker, 'run marker written');
     assert.equal(marker.schemaVersion, MIGRATION_SCHEMA_VERSION);
     assert.equal(marker.project, 'skyelineos-staging');
     assert.match(marker.runId, /^run-/);
+    assert.ok(marker.flagged > 0, 'flagged count recorded');
+    assert.equal(marker.complete, false);
+    assert.equal(marker.status, 'flagged');
+  });
+
+  test('marker body: complete only when flagged == 0 (P0 round 2 / P1)', () => {
+    const clean = buildMigrationMarker({ runId: 'run-x', project: 'p', flaggedCount: 0 });
+    assert.equal(clean.complete, true);
+    assert.equal(clean.status, 'complete');
+    assert.equal(clean.flagged, 0);
+    const dirty = buildMigrationMarker({ runId: 'run-x', project: 'p', flaggedCount: 3 });
+    assert.equal(dirty.complete, false);
+    assert.equal(dirty.status, 'flagged');
+    assert.equal(dirty.flagged, 3);
+    assert.throws(() => buildMigrationMarker({ runId: 'run-x', project: 'p', flaggedCount: -1 }));
+    assert.throws(() => buildMigrationMarker({ runId: 'run-x', project: 'p', flaggedCount: undefined }));
   });
 
   test('dry run writes no completion marker', async () => {
