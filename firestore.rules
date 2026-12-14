@@ -498,7 +498,10 @@ service cloud.firestore {
     match /clients/{clientId} {
       allow read: if isGCOnly()
         || (isClient() && resource.data.get('linkedUserId', '') == request.auth.uid)
-        || (isClient() && emailVerified()
+        // Verified-email self read has no role check: a brand-new homeowner
+        // has no users/{uid} role doc yet on first sign-in, and a verified
+        // email matching the doc proves it is their own record.
+        || (isSignedIn() && emailVerified()
             && request.auth.token.email is string
             && resource.data.get('email', '') is string
             && resource.data.get('email', '').lower() == request.auth.token.email.lower());
