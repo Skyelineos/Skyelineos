@@ -476,3 +476,224 @@ Rules are not filters. Each item below reads `projects/{id}`, or runs an unscope
 6. **Pre-existing and unchanged** (see round 2):
    - The `decisions` client branch compares `auth.uid` against `clientIds`, which hold contact ids.
    - `ClientDecisions` create is denied for clients.
+
+---
+
+# P0 round 4 (ChatGPT round-3 HOLD blockers A–E + commProjectId)
+
+## Status
+
+- **Edited in the working tree only.** Nothing was committed, run or deployed, and no production data was touched. This session ran no shell, `tsc`, `jest` or emulator. Every test below is written but not yet run.
+- **CI must be green before merge.** Everything in rounds 1–3, plus:
+  - `functions/src/__tests__/p0Round4Routes.test.ts` (run by `npm run test:bids-security`)
+  - the new "P0 round 4" block in `client/src/__tests__/isolationRules.test.tsx` (`npm run test:isolation-rules`)
+  - the existing `functions/src/auth/__tests__/postSignupLinkRoute.test.ts`, which must stay green (the route changed; see Blocker A)
+- **Session cutoff:** `auth_time > 1796582400` is unchanged in `firestore.rules` and `storage.rules`. `storage.rules` was not edited this round. A source assertion in the new route tests pins the cutoff, and the emulator block has pre-cutoff denials for the new branches.
+- **Deploy order:** functions + hosting → rules → revoke pending invites (see the token invalidation plan below and `DEPLOY.md`).
+
+## Blocker A: `portalInvites` was publicly enumerable
+
+**Problem.** The rule was `allow read: if true`. Anyone, anonymous included, could list the collection and read every token and invitee email. A token is the invitation capability: it lets the holder register and link to the invitee's contact before verifying their email.
+
+**Fix.**
+- **`firestore.rules` `portalInvites`:**
+  - Read is now `isGCOnly()`.
+  - Create, update and delete stay `isGC()`.
+  - The invitee self-update branch (flip your own invite to `used`) is **removed**.
+- **New `functions/src/auth/portalInviteResolveRoute.ts`, `POST /api/portal-invites/resolve`:**
+  - It is public and registered before the `/api` gate.
+  - The token must pass a charset/length check (`/^[A-Za-z0-9_-]{16,128}$/`), or the route returns 404 without reading Firestore.
+  - Lookup is an exact token match through the Admin SDK, never a list.
+  - The invite must be `pending` and unexpired. A missing or unparseable expiry fails closed (`isInviteExpired`).
+  - It returns **only** `{ email, firstName, phone, role }`. Never the doc id, token, contactId or invitedBy.
+  - Not found, used, revoked, expired or malformed all return **the same** generic 404 body, so the route can't be used to probe token state.
+  - A best-effort in-memory throttle allows 30 requests per 10 minutes per IP and returns 429 above that.
+- **`client/src/pages/SignIn.tsx`:**
+  - The `?invite=` prefill now calls the resolve endpoint instead of `getDocs(portalInvites where token ==)`.
+  - The client-side `setDoc(portalInvites/{id}, {status:'used'})` was removed.
+  - Consumption is server-only.
+- **`functions/src/auth/postSignupLinkRoute.ts`:**
+  - The invite path already consumed the invite inside its redemption transaction.
+  - The **early-return** paths (`already_linked`, verified `email_match`) now also consume a presented invite, through a new `consumePresentedInvite`.
+  - It is transactional and best-effort, and only consumes when the invite is pending, the token matches, and the invite's email equals the caller's email.
+  - Without this, removing the client update would have left those tokens pending.
+- **`PortalActivityPanel`** (GC UI) keeps its direct read, which GC/admin are allowed.
+
+**Token invalidation plan (REQUIRED at deploy; not run by this session).**
+- Treat every invite that was `pending` while the public-read rule was live as **compromised**. Fixing the rule does not undo earlier harvesting: a harvested token still redeems through `post-signup-link`.
+- New script `scripts/revoke-pending-portal-invites.mjs`:
+  - **Dry run by default.** `--apply` writes, and prod also requires `--confirm-prod`.
+  - For each pending invite it sets `status:'revoked'`, **deletes `token`**, and stamps `revokedAt` and `revokedReason`.
+  - It prints a reissue list (inviteId, contactId, role, channel, masked email). It never prints tokens.
+- Order:
+  1. Deploy functions + hosting.
+  2. Deploy rules.
+  3. Run the script with `--apply --confirm-prod`.
+  4. Staff reissue fresh invites from the app (new token, 30-day expiry).
+
+  This is written into `DEPLOY.md`. Revoking **after** the rule change closes the window where a token could be harvested and then used.
+- **Do NOT run `--apply` against prod from an agent session.**
+
+**Tests.**
+- Route tests:
+  - A valid token returns exactly the four prefill fields.
+  - Used, revoked, expired, no-expiry, unknown and malformed tokens (13 cases, including non-strings and an object) all get the identical 404 body.
+  - Resolving never mutates the store.
+  - `invitePrefill` fails closed.
+  - Throttle 429.
+  - Wiring: the route is registered before the `/api` gate.
+  - Rules-source parity: no `if true` and no `request.auth.token.email` in the block.
+  - `SignIn.tsx` no longer touches `portalInvites` directly.
+- Emulator tests:
+  - Anonymous `get`, `list` and a `where(token ==)` query are denied.
+  - Client, sub (including the invitee), designer and PM `get`/`list`/query are denied.
+  - GC and admin can read.
+  - The invitee self-update is denied.
+  - A client create is denied.
+  - GC create and update are allowed.
+
+## Blocker B: `POST /api/contacts/list-mine`
+
+**Problem.** It matched on email even when the email was unverified, returned contacts linked to **another** user, and returned full contact docs.
+
+**Fix.** The handler moved to `contacts/contactRoutes.ts`, with the logic in `contactScope.listMineForCaller`:
+- A match on `linkedUserId == uid` is always included.
+- Email and `additionalEmails` matches count **only** when `req.user.email_verified === true`.
+- A contact linked to a different uid is never returned, even on an exact verified-email match.
+- Rows use the DTO `MINE_CONTACT_FIELDS`: `id, name, company, email, role, type, trade, trades`, plus a derived `linkedToYou`. No notes, taxId, phone, pricing or `linkedUserId`.
+- The inline `index.ts` handler was removed.
+
+No client code calls this route today, so nothing in the UI changes.
+
+**Tests:**
+- Unverified email: only the linked match comes back.
+- Verified email: own linked contact, plus unlinked email and `additionalEmails` matches.
+- A contact linked to another uid is excluded.
+- The DTO allowlist holds on every row.
+- Anon gets 401.
+- Wiring: the inline handler is gone.
+
+## Blocker C: selection approve, and client change-order create
+
+**Problems.**
+- `POST /api/projects/:p/selections/:s/approve` let any project member approve, including a PM, sub or designer.
+- It trusted `body.approvedBy`.
+- It created the change order with `.add()` before updating the selection, as separate writes, so a double click or a race created duplicate COs.
+- Separately, the Firestore `changeOrders` create rule was `isGCOnly() || isClient()`: any homeowner could create any CO, on any project, with any fields.
+
+**Fix.**
+- **New `functions/src/projects/selectionApproveRoute.ts`:**
+  - Access: `requireRole('admin','gc','client')`, then `requireProjectAccess`. The client must own the project (`clientOwnsProject`). PM, sub, designer and other clients get 403.
+  - Approver identity comes from auth: `approvedBy` is the uid, and `approvedByName`, `approvedByEmail` and `approvedByRole` come from the token and profile. CO `initiatedBy` is the same uid. Body identity fields are ignored.
+  - **One transaction**:
+    - Re-approving the **same** option is idempotent. It returns the existing state (`alreadyApproved: true`) with no write.
+    - Approving a **different** option on an approved selection returns 409; staff must reset it first.
+    - Otherwise it writes the selection and, when over allowance, a CO at the deterministic id `sel-<projectId>-<selectionId>-<optionId>`. The CO doc is read inside the transaction and reused if it already exists.
+    - Concurrent approves therefore produce exactly one CO.
+- **`client-portal/SelectionsTab.tsx`:**
+  - Now uses `authFetch`. The old plain `fetch` sent no bearer token, so the `/api` gate always returned 401; client approval in this tab never worked.
+  - It no longer sends `approvedBy`.
+- **`firestore.rules` `changeOrders` create.** The one live client writer is `SelectionsBoard.tsx:74`, the overage CO, so the client branch is now exactly that shape:
+  - `clientOwnsProjectId(projectId)`;
+  - a `keys().hasOnly([...])` allowlist of what SelectionsBoard writes;
+  - `status == 'pending'`;
+  - `amount` is a number from 0 to 10,000,000;
+  - a non-empty `sourceSelectionId`;
+  - `createdAt`, if present, `== request.time`.
+
+  Staff create (`isGCOnly()`) is unchanged.
+
+**Tests:**
+- Route tests:
+  - PM-A, PM-B, sub, designer and the other client get 403; anon gets 401. No CO and no write.
+  - Owning client succeeds, and the spoofed `approvedBy`/`initiatedBy` never reach the docs.
+  - GC and admin succeed, recorded as themselves.
+  - A double approve creates one CO.
+  - **Three concurrent approves (client + GC) create exactly one CO.**
+  - A different option returns 409.
+  - 400/404 edge cases.
+  - Wiring.
+- Emulator tests:
+  - Owning-client create succeeds.
+  - Other project, other client, empty projectId and a missing project are denied.
+  - Spoofed `status:'approved'`, `decidedBy`, `approvedAt`, `totalAmount`, a negative, string or oversized amount, an empty or missing `sourceSelectionId`, and a non-server `createdAt` are all denied.
+  - Sub, designer and PM are denied; GC is unchanged.
+
+## Blocker D: daily workflow, digest and materials containment
+
+**Problem.** In `tasks/dailyWorkflowRoute.ts`:
+- `GET /api/projects/:id/daily-workflow` was open to any project member, including client, sub and designer. Its response includes sub names and **phones**, escalation text and materials.
+- `GET /api/daily-digest` was `requireStaff`, so any PM got every active project.
+- `PATCH /api/project-tasks/:taskId`, `GET …/recommend-sub` and `POST /api/material-orders/:id/{order,delivered,delayed}` were `requireStaff` with **no project check**, since they are keyed by doc id.
+- `GET /api/projects/:id/materials` was open to any member and returned full `material_orders` docs.
+
+**Fix: containment.** All eight routes are now `requireGcOnly`. The two project-keyed ones keep `requireProjectAccess` after it. `GET /:id/tasks` (role-filtered in round 2) and `POST generate-tasks` (staff + project) are unchanged.
+
+**Tests:** for every route, PM-A, PM-B, client, designer and sub get 403 and anon gets 401, with no store mutation. GC and admin pass every gate. The tasks and generate-tasks routes are pinned as unchanged.
+
+**Frontend breakage (intended until these routes are properly scoped):**
+- `components/workflow/DailyWorkflowCard.tsx` (calls `/api/projects/:id/daily-workflow`): for **every non-GC role, PM included**, the card shows its error state.
+  - **Follow-up:** hide the card for non-GC roles, or build a PM-scoped DTO without sub phones.
+- `pages/DailyDigest.tsx` (calls `/api/daily-digest`): **PMs** get 403.
+  - **Follow-up:** a digest built from `accessibleProjectIds`, or hide the page for PMs.
+- No client code calls `project-tasks` PATCH, `recommend-sub`, `material-orders/*` or `/materials`. `useTaskMutations` only invalidates a query key.
+
+## Blocker E: sensitive logging
+
+**Fixes.**
+- **`POST /api/contacts` (contact create)** logged `req.headers`, which includes the caller's **bearer ID token**, plus the full request body and the full doc before save. It moved to `contacts/contactRoutes.ts`, `registerContactCreateRoute`. Logs now carry only the new doc id and type. Validation, role→type mapping and the response are unchanged, except that a 500 no longer returns `details: error.message`.
+- **`/qbo/oauth/callback` (`index.ts`)** logged the first and last 3 characters of `QBO_CLIENT_SECRET`, and the first and last 5 of the client id. It now logs lengths only.
+- **Sweep.** I searched `functions/src` for console lines that log `req.headers`, `headers.authorization`, `req.body`, `JSON.stringify(req.body`, `idToken`, `token` or `*secret*.slice(`:
+  - Nothing else matched on a single line.
+  - `bidTokenEndpoint` already passes tokens through `redactToken`.
+
+**Tests:**
+- Contact create runs with spied `console.*`. On the success path and both 400 paths, no log contains the bearer token, cookie, email, phone, notes or name.
+- The route stays staff-only.
+- Wiring: the inline handler is gone.
+- A **source sweep** fails CI if any single-line `console.*` call in `functions/src` (tests excluded) matches the patterns above.
+
+## `commProjectId`: `projectId` and `subjectRef.id` must agree
+
+**Problem.** `commProjectId(t)` preferred the explicit `projectId` and ignored `subjectRef`. A thread with `projectId: A` and `subjectRef: {type:'project', id: B}` was therefore treated as project A.
+
+**Fix.**
+- When both are present and disagree, `commProjectId` returns `''` (unscoped), which means GC/admin only and **neither** PM.
+- A present but non-string `projectId` is also unscoped.
+- New helpers `commPidField` and `commRefPid`.
+- This applies everywhere `commStaff` is used: thread read/create/update, messages and extractions.
+- The round-3 `r3Field` thread (`projectId` A, `subjectRef` of type `client`) is unaffected.
+
+**Tests (emulator):**
+- Matching thread: PM-A can read the thread and its messages and can post; PM-B is denied.
+- Mismatched thread: both PMs are denied on read, message read, message create and update; GC is allowed.
+- Non-string `projectId`: GC only.
+- A PM cannot create a mismatched thread, and cannot turn a matching thread into a mismatched one.
+
+## Residuals (not fixed this round)
+
+1. **Contact create still spreads the request body.** A PM can set `linkedUserId` / `linkedVia` on a **new** contact; round 2b's `changedProtectedContactFields` covers PATCH only.
+   - Fix: strip or deny the protected fields on create for non-GC callers.
+   - Not in the blocker list, so not changed here.
+2. **`SelectionsBoard.tsx` writes the overage CO directly (`addDoc`).** The rule now pins its project, shape and status, but that path is **not idempotent**: a double click there can still create two COs. It also can't prove the amount equals the real overage, because rules can't read the option math.
+   - Fix: move SelectionsBoard to the server approve endpoint, then deny client CO create entirely.
+3. The CO `initiatedBy` / `clientId` fields on the client path are not bound to the caller. SelectionsBoard passes a contact id, so it can't be pinned to `auth.uid`. These fields are display and audit only; no server path trusts them.
+4. **The resolve throttle is per-instance, in-memory and best-effort.** The real protection is token entropy (~88 bits from the client generator) plus the exact-match lookup.
+   - Fix: a Firestore- or Redis-backed limiter, if abuse shows up.
+5. **Daily workflow and materials are contained, not scoped.** PMs lose the daily-workflow card and digest until a scoped DTO lands (see the Blocker D breakage list).
+6. **The logging sweep only checks single lines.** Multi-line console calls are not caught. These error-response logs remain and contain no request secrets:
+   - SendGrid `err.response.body`
+   - the QBO token-exchange error text, which is also echoed to the browser by the OAuth callback
+   - `aiInbox`/`paymentLink` `e.body`
+7. **PMs:** they can still **create** portal invites (`isGC()`) but can no longer **read** them. `PortalActivityPanel` invite status was already empty for PMs since round 3, through `clientActivity`.
+
+## Frontend breakage summary (this round)
+
+| Surface | Who | Effect |
+|---|---|---|
+| `DailyWorkflowCard` | every non-GC role (PM, client, sub, designer) | 403 error state. Hide or scope (follow-up) |
+| `DailyDigest` page | PM | 403. Hide or scope (follow-up) |
+| `PortalActivityPanel` invite status | PM | denied (was already degraded) |
+| SignIn `?invite=` | invitee | now resolves through the server; behavior unchanged |
+| `SelectionsTab` approve | owning client | **now works** (was always 401). PM/sub/designer get 403 by design |
+| `SelectionsBoard` overage CO | owning client | unchanged shape still allowed. Any other shape or project is denied |

@@ -66,9 +66,8 @@ export default function SignIn() {
 
   // Registration modal state
   const [registerOpen, setRegisterOpen] = useState(false);
-  // Set when arriving via ?invite=<token>; lets us mark the invite consumed
-  // once the visitor finishes signing up.
-  const [inviteDocId, setInviteDocId] = useState<string | null>(null);
+  // (P0 round 4: the invite is consumed server-side by
+  // /api/sub/post-signup-link — the client no longer tracks the invite doc.)
   const [resetOpen, setResetOpen] = useState(false);
   const [resetEmail, setResetEmail] = useState("");
   const [resetSending, setResetSending] = useState(false);
@@ -122,14 +121,20 @@ export default function SignIn() {
     if (!token) return;
     (async () => {
       try {
-        const snap = await getDocs(query(
-          collection(db, 'portalInvites'),
-          where('token', '==', token),
-        ));
-        if (snap.empty) return;
-        const data = snap.docs[0].data() as any;
-        if (data.status !== 'pending') return;
-        setInviteDocId(snap.docs[0].id);
+        // P0 round 4 (Blocker A): portalInvites is no longer client-readable
+        // (it was world-readable, so every token could be listed). The
+        // server resolves the token and returns ONLY prefill fields for a
+        // pending, unexpired invite; anything else is a generic 404.
+        const resp = await fetch('/api/portal-invites/resolve', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token }),
+        });
+        if (!resp.ok) return;
+        const data = (await resp.json().catch(() => null)) as
+          | { email?: string; firstName?: string; phone?: string }
+          | null;
+        if (!data) return;
         setRegEmail(String(data.email || ''));
         setRegName(String(data.firstName || ''));
         // Phone-only invites (texted): prefill the phone so the contact links
@@ -589,19 +594,10 @@ export default function SignIn() {
         } catch { /* best-effort; the AuthContext recovery retries after verification */ }
       }
 
-      // If they arrived via a portal invite link, mark that invite consumed so
-      // the one-time token can't be reused and staff can see it was claimed.
-      // Best-effort — a narrow Firestore rule lets the just-registered user
-      // flip only their own invite (matched by email) to 'used'.
-      if (inviteDocId) {
-        try {
-          await setDoc(doc(db, 'portalInvites', inviteDocId), {
-            status: 'used',
-            claimedAt: serverTimestamp(),
-            claimedByUid: uid,
-          }, { merge: true });
-        } catch { /* best-effort */ }
-      }
+      // (P0 round 4: the invite is consumed by /api/sub/post-signup-link
+      // above, inside its redemption transaction. The old client-side
+      // setDoc(status:'used') relied on an invitee self-update rule that
+      // has been removed.)
 
       setRegisterOpen(false);
 

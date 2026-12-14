@@ -674,3 +674,130 @@ describe('P0 round 3 — PM project root + comms collections', () => {
     await assertFails(as('pmA', CUTOFF - 60).firestore().doc('commsLog/r3A').get());
   });
 });
+
+// ── P0 round 4 (ChatGPT round-3 HOLD blockers A + C + commProjectId) ──────
+describe('P0 round 4', () => {
+  const INVITEE_EMAIL = `${UID.subA}@skyelineos.test`; // matches as('subA') token email
+
+  beforeAll(async () => {
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      // Blocker A — an outstanding invite naming subA's email
+      await db.doc('portalInvites/r4Inv').set({
+        token: 'r4tok000000000000000001', contactId: 'c-r4', email: INVITEE_EMAIL,
+        role: 'sub', status: 'pending', expiresAt: '2099-01-01T00:00:00.000Z',
+      });
+      // commProjectId agreement
+      const thread = (extra: Record<string, unknown>) => ({ visibility: 'internal', memberUids: [], createdBy: UID.gc, ...extra });
+      await db.doc('communications/r4Match').set(thread({ projectId: 'projA', subjectRef: { type: 'project', id: 'projA' } }));
+      await db.doc('communications/r4Mismatch').set(thread({ projectId: 'projA', subjectRef: { type: 'project', id: 'projB' } }));
+      await db.doc('communications/r4BadPid').set(thread({ projectId: 42, subjectRef: { type: 'project', id: 'projA' } }));
+      for (const t of ['r4Match', 'r4Mismatch', 'r4BadPid']) {
+        await db.doc(`communications/${t}/messages/m1`).set({ authorUid: UID.gc, text: 'hi', source: 'human' });
+      }
+    });
+  });
+
+  // Blocker A — portalInvites is no longer world-readable
+  test('portalInvites: anonymous get AND list are denied', async () => {
+    const anon = env.unauthenticatedContext().firestore();
+    await assertFails(anon.doc('portalInvites/r4Inv').get());
+    await assertFails(anon.collection('portalInvites').get());
+    await assertFails(anon.collection('portalInvites').where('token', '==', 'r4tok000000000000000001').get());
+  });
+  test('portalInvites: signed-in non-GC (client, sub — even the invitee — designer, PM) cannot get or list', async () => {
+    for (const who of ['clientA', 'subA', 'subB', 'designerA', 'pmA', 'pmB'] as Who[]) {
+      await assertFails(fs(who).doc('portalInvites/r4Inv').get());
+      await assertFails(fs(who).collection('portalInvites').get());
+      await assertFails(fs(who).collection('portalInvites').where('token', '==', 'r4tok000000000000000001').get());
+    }
+  });
+  test('portalInvites: GC/admin read + manage; the invitee self-consume branch is gone', async () => {
+    await assertSucceeds(fs('gc').doc('portalInvites/r4Inv').get());
+    await assertSucceeds(fs('admin').collection('portalInvites').get());
+    // invitee (email matches) can no longer flip their own invite to 'used'
+    await assertFails(fs('subA').doc('portalInvites/r4Inv').update({ status: 'used', claimedByUid: UID.subA }));
+    await assertFails(fs('clientA').collection('portalInvites').add({ token: 'x', email: 'x@y.z', status: 'pending' }));
+    await assertSucceeds(fs('gc').collection('portalInvites').add({ token: 'r4tok-gc-created-000001', email: 'n@y.z', status: 'pending' }));
+    await assertSucceeds(fs('gc').doc('portalInvites/r4Inv').update({ status: 'revoked' }));
+  });
+
+  // Blocker C — client changeOrders create is scoped + shaped
+  const validCo = (over: Record<string, unknown> = {}) => ({
+    projectId: 'projA',
+    title: 'Selection Overage — Kitchen',
+    description: 'over allowance',
+    amount: 1500,
+    status: 'pending',
+    sourceSelectionId: 'selA',
+    initiatedBy: 'contact-client-a',
+    clientId: 'contact-client-a',
+    ...over,
+  });
+  test('changeOrders: owning client may create the selection-overage shape on THEIR project', async () => {
+    await assertSucceeds(fs('clientA').collection('changeOrders').add(validCo()));
+  });
+  test('changeOrders: client create on ANOTHER project is denied', async () => {
+    await assertFails(fs('clientA').collection('changeOrders').add(validCo({ projectId: 'projB' })));
+    await assertFails(fs('clientB').collection('changeOrders').add(validCo()));
+    await assertFails(fs('clientA').collection('changeOrders').add(validCo({ projectId: '' })));
+    await assertFails(fs('clientA').collection('changeOrders').add(validCo({ projectId: 'no-such-project' })));
+  });
+  test('changeOrders: spoofed status / extra fields / bad amounts are denied', async () => {
+    const c = () => fs('clientA').collection('changeOrders');
+    await assertFails(c().add(validCo({ status: 'approved' })));
+    await assertFails(c().add(validCo({ decidedBy: UID.clientA })));
+    await assertFails(c().add(validCo({ approvedAt: '2026-12-14' })));
+    await assertFails(c().add(validCo({ totalAmount: 1 })));
+    await assertFails(c().add(validCo({ amount: -500 })));
+    await assertFails(c().add(validCo({ amount: '1500' })));
+    await assertFails(c().add(validCo({ amount: 99999999999 })));
+    await assertFails(c().add(validCo({ sourceSelectionId: '' })));
+    await assertFails(c().add(validCo({ createdAt: '2020-01-01' }))); // must be serverTimestamp if sent
+    const noSel: Record<string, unknown> = validCo();
+    delete noSel.sourceSelectionId;
+    await assertFails(c().add(noSel));
+  });
+  test('changeOrders: sub / designer / PM cannot create; GC/admin unchanged', async () => {
+    for (const who of ['subA', 'designerA', 'pmA'] as Who[]) {
+      await assertFails(fs(who).collection('changeOrders').add(validCo()));
+    }
+    await assertSucceeds(fs('gc').collection('changeOrders').add({ projectId: 'projB', title: 'GC CO', amount: 10, status: 'approved' }));
+  });
+
+  // commProjectId — projectId and subjectRef.id must agree
+  test('comm thread with MATCHING projectId + subjectRef: assigned PM allowed', async () => {
+    await assertSucceeds(fs('pmA').doc('communications/r4Match').get());
+    await assertSucceeds(fs('pmA').doc('communications/r4Match/messages/m1').get());
+    await assertSucceeds(fs('pmA').collection('communications/r4Match/messages').add({ authorUid: UID.pmA, text: 'ok', source: 'human' }));
+    await assertFails(fs('pmB').doc('communications/r4Match').get());
+  });
+  test('comm thread with MISMATCHED projectId vs subjectRef: fails closed for BOTH PMs; GC only', async () => {
+    for (const who of ['pmA', 'pmB'] as Who[]) {
+      await assertFails(fs(who).doc('communications/r4Mismatch').get());
+      await assertFails(fs(who).doc('communications/r4Mismatch/messages/m1').get());
+      await assertFails(fs(who).collection('communications/r4Mismatch/messages').add({ authorUid: UID[who], text: 'x', source: 'human' }));
+      await assertFails(fs(who).doc('communications/r4Mismatch').update({ title: 'x' }));
+    }
+    await assertSucceeds(fs('gc').doc('communications/r4Mismatch').get());
+  });
+  test('comm thread with a non-string projectId is unscoped (GC only)', async () => {
+    await assertFails(fs('pmA').doc('communications/r4BadPid').get());
+    await assertSucceeds(fs('gc').doc('communications/r4BadPid').get());
+  });
+  test('PM cannot CREATE a mismatched thread, nor make a matching one mismatched', async () => {
+    await assertFails(fs('pmA').collection('communications').add({
+      projectId: 'projA', subjectRef: { type: 'project', id: 'projB' },
+      visibility: 'internal', memberUids: [UID.pmA], createdBy: UID.pmA,
+    }));
+    await assertSucceeds(fs('pmA').collection('communications').add({
+      projectId: 'projA', subjectRef: { type: 'project', id: 'projA' },
+      visibility: 'internal', memberUids: [UID.pmA], createdBy: UID.pmA,
+    }));
+    await assertFails(fs('pmA').doc('communications/r4Match').update({ subjectRef: { type: 'project', id: 'projB' } }));
+  });
+  test('session cutoff still applies to the round-4 branches', async () => {
+    await assertFails(as('gc', CUTOFF - 60).firestore().doc('portalInvites/r4Inv').get());
+    await assertFails(as('clientA', CUTOFF - 60).firestore().collection('changeOrders').add(validCo()));
+  });
+});

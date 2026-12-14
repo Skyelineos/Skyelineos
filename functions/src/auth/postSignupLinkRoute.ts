@@ -160,6 +160,39 @@ export function registerPostSignupLinkRoute(
       const company = (payload.company || '').trim();
       const inviteToken = typeof payload.inviteToken === 'string' ? payload.inviteToken.trim() : '';
 
+      // P0 round 4 (Blocker A): the client can no longer flip its own
+      // invite to 'used' (that rule branch was removed with the public
+      // read), so the server consumes it. The invite branch (1b) below
+      // consumes inside its transaction; the EARLY-RETURN paths
+      // (already linked / verified-email match) call this so a presented
+      // token never lingers as pending. Only an invite that is pending AND
+      // names the caller's email is consumed; best-effort, never fails
+      // the request.
+      const consumePresentedInvite = async (): Promise<void> => {
+        if (!inviteToken || !email) return;
+        try {
+          const snap = await db.collection('portalInvites')
+            .where('token', '==', inviteToken)
+            .limit(1)
+            .get();
+          if (snap.empty) return;
+          const ref = snap.docs[0].ref;
+          await db.runTransaction(async (tx: any) => {
+            const cur = await tx.get(ref);
+            const inv = cur.exists ? (cur.data() as any) : null;
+            if (!inv || inv.status !== 'pending' || inv.token !== inviteToken) return;
+            if (String(inv.email || '').toLowerCase().trim() !== email) return;
+            tx.update(ref, {
+              status: 'used',
+              claimedAt: admin.firestore.FieldValue.serverTimestamp(),
+              claimedByUid: uid,
+            });
+          });
+        } catch (e: any) {
+          console.warn('[post-signup-link] invite consume failed (non-fatal):', e?.message || e);
+        }
+      };
+
       // ── 0. Idempotency: skip if the client-side flow already linked.
       // SignIn.tsx runs a client-side email+phone+name matcher; this
       // endpoint runs after that completes and only fills in cases the
@@ -167,6 +200,7 @@ export function registerPostSignupLinkRoute(
       const userSnap = await db.collection('users').doc(uid).get();
       const existingUser = userSnap.exists ? (userSnap.data() as any) : null;
       if (existingUser?.linkedContactId) {
+        await consumePresentedInvite();
         return res.json({
           ok: true,
           outcome: 'already_linked',
@@ -223,6 +257,7 @@ export function registerPostSignupLinkRoute(
             console.warn('[post-signup-link] email match contact already linked to another uid:', contactDoc.id);
           } else {
             const linked = await linkContact(contactDoc, 'verified_email');
+            await consumePresentedInvite();
             return res.json({
               ok: true,
               outcome: 'email_match',

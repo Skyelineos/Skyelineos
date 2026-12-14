@@ -157,3 +157,62 @@ export async function listUnclaimedSubsForCaller(
   });
   return { ok: true, contacts: out };
 }
+
+// ── list-mine (P0 round 4, Blocker B) ─────────────────────────────────────
+
+/**
+ * Fields a list-mine row carries (allowlist). Enough for a "this is you"
+ * claim/confirm UI — never notes, taxId, phone, compliance, pricing, or the
+ * linkage internals beyond the derived `linkedToYou` flag.
+ */
+export const MINE_CONTACT_FIELDS = ['name', 'company', 'email', 'role', 'type', 'trade', 'trades'] as const;
+
+export interface MineCaller {
+  uid: unknown;
+  email?: unknown;
+  emailVerified?: unknown;
+}
+
+function minimalMine(id: string, data: Record<string, any>, uid: string): Record<string, any> {
+  const out: Record<string, any> = { id };
+  for (const f of MINE_CONTACT_FIELDS) if (data[f] !== undefined) out[f] = data[f];
+  out.linkedToYou = data.linkedUserId === uid;
+  return out;
+}
+
+/**
+ * The caller's own contact card(s):
+ *   - linkedUserId == uid → always;
+ *   - email / additionalEmails == token email → ONLY when the token email is
+ *     verified, and ONLY when the contact is unlinked or linked to the
+ *     caller (a contact linked to a DIFFERENT uid is never returned, even on
+ *     an exact verified-email match).
+ * Rows are the MINE_CONTACT_FIELDS DTO.
+ */
+export async function listMineForCaller(
+  db: admin.firestore.Firestore,
+  caller: MineCaller,
+): Promise<Record<string, any>[]> {
+  const uid = typeof caller.uid === 'string' ? caller.uid : '';
+  if (!uid) return [];
+  const out = new Map<string, Record<string, any>>();
+
+  const byLink = await db.collection('contacts').where('linkedUserId', '==', uid).limit(50).get();
+  byLink.docs.forEach((d) => out.set(d.id, minimalMine(d.id, d.data() || {}, uid)));
+
+  const email = typeof caller.email === 'string' ? caller.email.trim().toLowerCase() : '';
+  if (!email || caller.emailVerified !== true) return Array.from(out.values());
+
+  const admitEmailMatch = (id: string, data: Record<string, any>) => {
+    const linked = typeof data.linkedUserId === 'string' ? data.linkedUserId : '';
+    if (linked && linked !== uid) return; // never someone else's card
+    out.set(id, minimalMine(id, data, uid));
+  };
+  const byEmail = await db.collection('contacts').where('email', '==', email).limit(50).get();
+  byEmail.docs.forEach((d) => admitEmailMatch(d.id, d.data() || {}));
+  try {
+    const byExtra = await db.collection('contacts').where('additionalEmails', 'array-contains', email).limit(50).get();
+    byExtra.docs.forEach((d) => admitEmailMatch(d.id, d.data() || {}));
+  } catch { /* index may not exist — ignore */ }
+  return Array.from(out.values());
+}

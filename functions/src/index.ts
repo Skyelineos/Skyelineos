@@ -61,7 +61,10 @@ import { loadProjectContacts } from './contacts/projectContacts';
 // P0 round 3 — PM project DTO, contact scoping, social publish routes.
 import { sanitizeProjectForRole } from './projects/projectDto';
 import { searchContactsForCaller } from './contacts/contactScope';
-import { registerContactDirectoryRoutes } from './contacts/contactRoutes';
+import { registerContactDirectoryRoutes, registerContactCreateRoute } from './contacts/contactRoutes';
+// P0 round 4 — selection approve (Blocker C) + portal-invite resolve (Blocker A).
+import { registerSelectionApproveRoute } from './projects/selectionApproveRoute';
+import { registerPortalInviteResolveRoute } from './auth/portalInviteResolveRoute';
 import { registerInstagramRoutes } from './social/instagramRoutes';
 
 // Initialize Firebase Admin
@@ -112,6 +115,7 @@ const authMiddleware = createAuthMiddleware(db);
 //   GET  /api/bid-requests/by-token/:token        Magic-link landing (token is auth)
 //   POST /api/leads/intake                        LEAD_INTAKE_SECRET shared secret
 //   POST /api/leads/public-intake                 Honeypot + strict validation
+//   POST /api/portal-invites/resolve              Invite token is the capability (minimal prefill, generic 404)
 //   GET  /api/ingestionLab/oauth/{gmail|drive}/callback   Google redirect (state nonce gates)
 //   GET  /api/health                              Liveness probe
 //
@@ -147,6 +151,11 @@ registerBidTokenEndpoint(app, admin.firestore());
 registerLeadIntakeRoute(app, admin.firestore());
 registerQboWebhookRoutes(app, admin.firestore()); // POST /api/qbo/webhook + GET /api/qbo/sync-customers
 registerApPublicRoutes(app, admin.firestore()); // POST /api/ap/telegram-callback (no auth)
+// P0 round 4 (Blocker A): POST /api/portal-invites/resolve — public (the
+// visitor has no account yet). Exact token lookup, pending + unexpired only,
+// minimal prefill fields, generic 404 otherwise. Replaces the world-readable
+// portalInvites Firestore rule.
+registerPortalInviteResolveRoute(app, admin.firestore());
 
 // /api/health stays public (liveness probe).
 app.get('/api/health', async (_req: any, res: any) => {
@@ -775,64 +784,10 @@ app.delete('/api/trades/:id', requireGcOnly, async (req: any, res: any) => {
   }
 });
 
-// Contacts endpoints with full CRUD — staff only (contacts are the sub/vendor CRM).
-app.post('/api/contacts', requireStaff, async (req: any, res: any) => {
-  try {
-    console.log('🔍 Firebase Functions: Received contact creation request v2');
-    console.log('📋 Request headers:', req.headers);
-    console.log('📋 Request body type:', typeof req.body);
-    console.log('📋 Request body:', JSON.stringify(req.body, null, 2));
-    
-    const contactData = req.body;
-    
-    // Validate that we received actual data
-    if (!contactData || typeof contactData !== 'object') {
-      console.error('❌ Invalid request body - not an object:', contactData);
-      return res.status(400).json({ error: 'Invalid request body - expected JSON object' });
-    }
-    
-    // Ensure we have required fields
-    if (!contactData.name || typeof contactData.name !== 'string' || contactData.name.trim() === '') {
-      console.error('❌ Missing or invalid name field:', contactData.name);
-      return res.status(400).json({ error: 'Name is required and must be a non-empty string' });
-    }
-    
-    // Ensure type field exists, map from role if needed
-    if (!contactData.type && contactData.role) {
-      contactData.type = contactData.role;
-      console.log('🔄 Mapped role to type:', contactData.role, '→', contactData.type);
-    }
-    
-    // Default type if none provided
-    if (!contactData.type) {
-      contactData.type = 'client';
-      console.log('🔄 Set default type: client');
-    }
-    
-    console.log('📋 Final contact data before save:', JSON.stringify(contactData, null, 2));
-    
-    // Add contact to Firestore
-    const docRef = await db.collection('contacts').add({
-      ...contactData,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
-    });
-    
-    // Get the created contact
-    const contactDoc = await docRef.get();
-    const contact = {
-      id: contactDoc.id,
-      ...contactDoc.data()
-    };
-    
-    console.log(`✅ Successfully created contact "${contact.name}" with ID: ${contact.id} and type: ${contact.type}`);
-    res.status(201).json(contact);
-  } catch (error) {
-    console.error('❌ Firebase Functions create contact error:', error);
-    console.error('❌ Error stack:', (error as Error).stack);
-    res.status(500).json({ error: 'Failed to create contact', details: (error as Error).message });
-  }
-});
+// Contacts create — staff only (contacts are the sub/vendor CRM).
+// P0 round 4 (Blocker E): moved to contacts/contactRoutes.ts. The inline
+// handler logged req.headers (the caller's bearer token) and the full body.
+registerContactCreateRoute(app, db);
 
 // P0-4 (isolation round 2b): the body used to be spread wholesale, so any
 // PM could rewrite a contact's linkedUserId / linkedVia (the bid-ownership
@@ -1379,53 +1334,12 @@ app.patch('/api/projects/:projectId/selections/:selectionId', requireStaff, requ
   } catch (e) { res.status(500).json({ error: 'Failed to update selection' }); }
 });
 
-// Client approves a selection option — auto-creates change order if over allowance
-// Any project member (client picks their own; staff can approve on the client's behalf for the offline flow).
-app.post('/api/projects/:projectId/selections/:selectionId/approve', requireProjectAccess, async (req: any, res: any) => {
-  try {
-    const { projectId, selectionId } = req.params;
-    const { optionId, approvedBy } = req.body;
-    const selRef = db.collection('projects').doc(projectId).collection('selections').doc(selectionId);
-    const selDoc = await selRef.get();
-    if (!selDoc.exists) return res.status(404).json({ error: 'Selection not found' });
-    const sel = selDoc.data() as any;
-    const option = sel.options?.find((o: any) => o.id === optionId);
-    if (!option) return res.status(404).json({ error: 'Option not found' });
-
-    let changeOrderId: string | null = null;
-    const overage = (option.totalCost || 0) - (sel.allowanceAmount || 0);
-
-    if (overage > 0) {
-      // SOURCE OF TRUTH: top-level `changeOrders/{coId}` keyed by projectId field.
-      // Pre-migration this wrote to projects/{projectId}/changeOrders/ — the
-      // subcollection nobody reads, so selection-overage COs created here were
-      // silently invisible to the client portal. Mirrors T0-4 decision-route fix.
-      const coRef = await db.collection('changeOrders').add({
-        projectId,
-        title: `${sel.category} Selection Overage`,
-        description: `Approved selection "${option.name}" exceeds the $${sel.allowanceAmount?.toLocaleString()} allowance by $${overage.toLocaleString()}.`,
-        amount: overage,
-        status: 'pending',
-        sourceSelectionId: selectionId,
-        initiatedBy: approvedBy,
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-      changeOrderId = coRef.id;
-    }
-
-    await selRef.update({
-      selectedOptionId: optionId,
-      approvedBy,
-      approvedAt: admin.firestore.FieldValue.serverTimestamp(),
-      status: changeOrderId ? 'pending_change_order' : 'approved',
-      changeOrderId,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
-    const updated = await selRef.get();
-    res.json({ id: updated.id, ...updated.data(), changeOrderId });
-  } catch (e) { console.error(e); res.status(500).json({ error: 'Failed to approve selection' }); }
-});
+// Client approves a selection option — auto-creates change order if over allowance.
+// P0 round 4 (Blocker C): moved to projects/selectionApproveRoute.ts. Owning
+// client or GC/admin only (was any project member incl. PM/sub/designer);
+// approver identity from the auth uid (body approvedBy ignored); one
+// transaction + deterministic CO id so a double approve creates ONE CO.
+registerSelectionApproveRoute(app, db);
 
 // ── Change Orders ─────────────────────────────────────────────────────────────
 
@@ -1604,28 +1518,10 @@ app.post('/api/ai/render', async (req: any, res: any) => {
 // public IAM, so the claim flow lives as Express routes on the existing api
 // function instead of as standalone callables.
 
-// List the signed-in user's matched contacts (linkedUserId or email match).
-app.post('/api/contacts/list-mine', authMiddleware, async (req: any, res: any) => {
-  try {
-    const uid: string = req.user.uid;
-    const email: string = ((req.user.email || '') as string).toLowerCase().trim();
-    const out = new Map<string, any>();
-    const byLink = await db.collection('contacts').where('linkedUserId', '==', uid).limit(50).get();
-    byLink.docs.forEach((d: any) => out.set(d.id, { id: d.id, ...d.data() }));
-    if (email) {
-      const byEmail = await db.collection('contacts').where('email', '==', email).limit(50).get();
-      byEmail.docs.forEach((d: any) => out.set(d.id, { id: d.id, ...d.data() }));
-      try {
-        const byExtra = await db.collection('contacts').where('additionalEmails', 'array-contains', email).limit(50).get();
-        byExtra.docs.forEach((d: any) => out.set(d.id, { id: d.id, ...d.data() }));
-      } catch { /* index may not exist — ignore */ }
-    }
-    res.json({ contacts: Array.from(out.values()) });
-  } catch (e: any) {
-    console.error('[contacts/list-mine]', e);
-    res.status(500).json({ error: e.message || String(e) });
-  }
-});
+// (POST /api/contacts/list-mine — P0 round 4 (Blocker B): moved to
+// contacts/contactRoutes.ts + contactScope.listMineForCaller, registered with
+// GET /api/contacts above. Email matches now require a VERIFIED token email,
+// contacts linked to another uid are excluded, and rows are a minimal DTO.)
 
 // (POST /api/contacts/list-unclaimed-subs — P0 round 3: moved to
 // contacts/contactRoutes.ts, registered with GET /api/contacts above.)
@@ -2089,10 +1985,12 @@ app.get('/qbo/oauth/callback', async (req: any, res: any) => {
     const rawSec = process.env.QBO_CLIENT_SECRET || '';
     const qboClientId = rawCid.trim();
     const qboClientSecret = rawSec.trim();
-    // Diagnostic: log lengths + edge chars so we can verify the function is
-    // reading the right bytes (without leaking the full secret).
-    console.log('[qbo/oauth/callback] cid raw len:', rawCid.length, 'trim len:', qboClientId.length, 'first5:', qboClientId.slice(0, 5), 'last5:', qboClientId.slice(-5));
-    console.log('[qbo/oauth/callback] sec raw len:', rawSec.length, 'trim len:', qboClientSecret.length, 'first3:', qboClientSecret.slice(0, 3), 'last3:', qboClientSecret.slice(-3));
+    // Diagnostic: lengths only. P0 round 4 (Blocker E): this used to log the
+    // first/last characters of the client id AND the client SECRET — any
+    // part of a secret in Cloud Logging is a leak. Lengths are enough to
+    // spot a whitespace/truncation problem.
+    console.log('[qbo/oauth/callback] cid raw len:', rawCid.length, 'trim len:', qboClientId.length);
+    console.log('[qbo/oauth/callback] sec raw len:', rawSec.length, 'trim len:', qboClientSecret.length);
     const basic = Buffer.from(`${qboClientId}:${qboClientSecret}`).toString('base64');
     const body = new URLSearchParams({
       grant_type: 'authorization_code',

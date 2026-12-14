@@ -81,6 +81,32 @@ This deploys:
 - **Firestore rules** → security rules
 - **Storage rules**
 
+### One-time: P0 round 4 portal-invite revocation (PR #129)
+
+The `portalInvites` collection was world-readable before PR #129, so every
+invite token that was **pending** while that rule was live must be treated as
+compromised. When deploying PR #129 to production:
+
+1. Deploy **functions + hosting first** (`npm run deploy:functions`, then
+   `npm run deploy:hosting`). That ships the new `POST /api/portal-invites/resolve`
+   endpoint and the SignIn page that uses it.
+2. Deploy **rules** (`npm run deploy:rules`). After this, nobody can read or
+   list `portalInvites` except GC/admin.
+3. **Immediately** revoke every pending invite. Start with a dry run and
+   review the reissue list:
+   ```
+   FIREBASE_PROJECT_ID=skyelineos node scripts/revoke-pending-portal-invites.mjs
+   FIREBASE_PROJECT_ID=skyelineos node scripts/revoke-pending-portal-invites.mjs --apply --confirm-prod
+   ```
+   This sets `status: 'revoked'` and deletes the token. It prints a reissue
+   list with masked emails and never prints tokens.
+4. Reissue a fresh invite to each contact on the list from the app ("Invite to
+   portal"). Each new invite gets a new token with a 30-day expiry.
+
+Run step 3 **after** step 2, so a token can't be harvested between the
+revocation and the rule change. Invites a GC sends after step 3 are new and
+safe. Details are in `docs/isolation-summary.md` under "P0 round 4".
+
 ---
 
 ## STEP 8 — Create Your Admin Account

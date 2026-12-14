@@ -1163,12 +1163,28 @@ service cloud.firestore {
     // P0 round 3 (Blocker 2): the project a thread belongs to — an explicit
     // projectId field, else subjectRef.id when subjectRef.type == 'project'
     // (threads are keyed by subjectRef; lead/client threads have none → '').
+    // P0 round 4: when BOTH are present they must agree. A thread whose
+    // projectId names one project while subjectRef names another is
+    // treated as UNSCOPED ('') — fail closed: GC/admin only, never a PM
+    // assigned to either project. A present-but-non-string projectId is
+    // likewise unscoped (it can't be trusted to identify a project).
+    function commPidField(t) {
+      return t.get('projectId', '') is string ? t.get('projectId', '') : '';
+    }
+    function commRefPid(t) {
+      return t.get('subjectRef', {}).get('type', '') == 'project'
+          && t.get('subjectRef', {}).get('id', '') is string
+        ? t.get('subjectRef', {}).get('id', '')
+        : '';
+    }
     function commProjectId(t) {
-      return t.get('projectId', '') is string && t.get('projectId', '') != ''
-        ? t.get('projectId', '')
-        : (t.get('subjectRef', {}).get('type', '') == 'project'
-            ? t.get('subjectRef', {}).get('id', '')
-            : '');
+      return (t.get('projectId', null) != null && !(t.get('projectId', null) is string))
+        ? ''
+        : (commPidField(t) == ''
+            ? commRefPid(t)
+            : ((commRefPid(t) == '' || commRefPid(t) == commPidField(t))
+                ? commPidField(t)
+                : ''));
     }
     // Staff access to a thread: admin/GC any thread; a PM only a thread of
     // an assigned project. Unscoped (lead/client) threads are GC/admin only.
@@ -1340,11 +1356,33 @@ service cloud.firestore {
     }
 
     // ISOLATION ROUND: PM read scoped to assigned projects (was isGC()).
+    // P0 round 4 (Blocker C): client create was a bare isClient() — ANY
+    // homeowner could create a CO on ANY project with ANY fields (status
+    // 'approved', decidedBy, a negative amount, …). The one live client
+    // writer is the selection-overage CO in client-portal/SelectionsBoard
+    // (addDoc after the homeowner approves an over-allowance selection), so
+    // the client branch is now exactly that shape: the client's OWN project
+    // (clientOwnsProjectId), the writer's field allowlist, status 'pending',
+    // a finite non-negative amount (≤ $10M), a non-empty sourceSelectionId,
+    // and createdAt (if sent) == request.time (serverTimestamp). Staff create
+    // unchanged (isGCOnly()).
     match /changeOrders/{orderId} {
       allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
         || clientOwns(resource.data)
         || (isClient() && 'projectId' in resource.data && clientOwnsProject(resource.data.projectId));
-      allow create: if isGCOnly() || isClient(); // clients create COs when approving overages
+      allow create: if isGCOnly()
+        || (clientOwnsProjectId(request.resource.data.get('projectId', ''))
+            && request.resource.data.keys().hasOnly([
+                 'projectId', 'title', 'description', 'amount', 'status',
+                 'sourceSelectionId', 'initiatedBy', 'clientId', 'createdAt'])
+            && request.resource.data.get('status', '') == 'pending'
+            && request.resource.data.get('amount', null) is number
+            && request.resource.data.amount >= 0
+            && request.resource.data.amount <= 10000000
+            && request.resource.data.get('sourceSelectionId', '') is string
+            && request.resource.data.get('sourceSelectionId', '') != ''
+            && (!('createdAt' in request.resource.data)
+                || request.resource.data.createdAt == request.time));
       allow update, delete: if isGCOnly();
     }
 
@@ -1832,23 +1870,23 @@ service cloud.firestore {
       allow write: if isGC();
     }
 
-    // Portal invites — tokens created by a GC that anonymous visitors can
-    // resolve on the sign-in page to pre-fill email + auto-link to a contact
-    // after they register. Read is open by design (a token is itself the
-    // capability); write is GC-only.
+    // Portal invites — one-time tokens a GC issues so an invitee can register
+    // and auto-link to their contact.
+    // P0 round 4 (Blocker A): read was `if true`, so ANYONE (anonymous
+    // included) could LIST the collection and dump every outstanding token +
+    // invitee email — the token is the capability, so that was a full
+    // invitation takeover. Now:
+    //   * read: GC/admin only (PortalActivityPanel). The sign-in page resolves
+    //     a token through POST /api/portal-invites/resolve (Admin SDK; returns
+    //     minimal prefill fields for a valid pending token, generic 404
+    //     otherwise — never the doc, never a list).
+    //   * the invitee self-update branch (flip own invite to 'used') is
+    //     REMOVED: POST /api/sub/post-signup-link consumes the invite inside
+    //     its redemption transaction (Admin SDK), so no client needs it.
+    //   * create/update/delete unchanged for staff (isGC()).
     match /portalInvites/{inviteId} {
-      allow read: if true;
-      allow create, delete: if isGC();
-      // GC can edit freely. Otherwise, the just-registered invitee may flip
-      // ONLY their own invite (matched by email) to 'used' — nothing else —
-      // so the one-time token is consumed at signup.
-      allow update: if isGC() || (
-        isSignedIn()
-        && request.resource.data.diff(resource.data).affectedKeys()
-             .hasOnly(['status', 'claimedAt', 'claimedByUid'])
-        && request.resource.data.status == 'used'
-        && resource.data.email == request.auth.token.email
-      );
+      allow read: if isGCOnly();
+      allow create, update, delete: if isGC();
     }
 
     // Portal-invite email templates — staff-managed library of selectable
