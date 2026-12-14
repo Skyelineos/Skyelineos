@@ -95,6 +95,46 @@ export async function accessibleProjectIds(
   return out.sort();
 }
 
+/** Fetch project docs by id (missing ids are skipped). P0-4. */
+export async function projectsByIds(
+  db: admin.firestore.Firestore,
+  ids: string[],
+): Promise<Array<{ id: string; [k: string]: any }>> {
+  if (!ids.length) return [];
+  const snaps = await db.getAll(...ids.map((id) => db.collection('projects').doc(id)));
+  return snaps.filter((s) => s.exists).map((s) => ({ id: s.id, ...(s.data() || {}) }));
+}
+
+export type ProjectWriteDecision =
+  | { ok: true; projectId: string }
+  | { ok: false; status: number; error: string };
+
+/**
+ * P0-4: staff write keyed by a BODY projectId (POST /api/tasks). Mirrors
+ * `allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''))`:
+ *   admin/gc       → allowed (projectId optional, as in the rules)
+ *   projectManager → projectId REQUIRED and the PM must be assigned to it
+ *   anyone else    → 403
+ */
+export async function checkStaffProjectWrite(
+  db: admin.firestore.Firestore,
+  uid: string,
+  rawRole: unknown,
+  rawProjectId: unknown,
+): Promise<ProjectWriteDecision> {
+  const role = normalizeRole(rawRole);
+  const pid = rawProjectId == null ? '' : String(rawProjectId).trim();
+  if (GC_ROLES.has(role)) return { ok: true, projectId: pid };
+  if (role !== 'projectManager') return { ok: false, status: 403, error: 'Insufficient permissions' };
+  if (!pid) return { ok: false, status: 400, error: 'projectId required' };
+  const snap = await db.collection('projects').doc(pid).get();
+  if (!snap.exists) return { ok: false, status: 404, error: 'Project not found' };
+  if (!(await callerCanAccessProject(db, uid, role, snap.data() || {}))) {
+    return { ok: false, status: 403, error: 'Not assigned to this project' };
+  }
+  return { ok: true, projectId: pid };
+}
+
 /** Query `collection where projectId == pid` for each id and merge. */
 export async function docsForProjects(
   db: admin.firestore.Firestore,

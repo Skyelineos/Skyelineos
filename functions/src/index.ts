@@ -46,7 +46,17 @@ import {
   isPoSigner,
   splitProjectUpdate,
   changedRejectedProjectFields,
+  // P0-4 / P0-5 (isolation round 2b)
+  accessibleProjectIds,
+  docsForProjects,
+  projectsByIds,
+  checkStaffProjectWrite,
+  changedProtectedContactFields,
+  requireAuthorizedStoragePath,
 } from './middleware/projectScope';
+// Aliased so they cannot collide with any later declaration in this file.
+import { normalizeRole as normalizeRoleP0 } from './middleware/rbac';
+import { callerCanAccessProject as callerCanAccessProjectP0 } from './middleware/requireProjectAccess';
 import { loadProjectContacts } from './contacts/projectContacts';
 
 // Initialize Firebase Admin
@@ -217,14 +227,16 @@ registerApRoutes(app, db);          // /api/ap/{scan,invoices,:id,summary}
 
 // Real Firestore API endpoints
 // Global project list — staff only. Clients/subs use per-project endpoints.
+// P0-4 (isolation round 2b): was company-wide for any staff role. admin/gc
+// still get every project; a PM gets ONLY assigned projects (projects read
+// rule: isGCOnly() || pmInList()).
 app.get('/api/projects', requireStaff, async (req: any, res: any) => {
   try {
-    const projectsSnapshot = await db.collection('projects').get();
-    const projects = projectsSnapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    }));
-    
+    const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
+    const projects = scope === 'all'
+      ? (await db.collection('projects').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
+      : await projectsByIds(db, scope);
+
     console.log(`📊 Firebase Functions: Retrieved ${projects.length} projects from Firestore`);
     res.json(projects);
   } catch (error) {
@@ -234,6 +246,12 @@ app.get('/api/projects', requireStaff, async (req: any, res: any) => {
 });
 
 // Real Firestore contacts endpoints with normalization — staff-only view of the CRM.
+// P0-4 review: left staff-wide ON PURPOSE — matches the contacts read rule
+// (`allow read: if isGC()`, which includes PM). contacts carry no project
+// key, so the rules document this as a staff-wide residual
+// (docs/pm-project-isolation-plan.md). Narrowing the API alone would not
+// close anything (a PM can read the collection directly). Client/sub/
+// designer are already 403 via requireStaff.
 app.get('/api/contacts', requireStaff, async (req: any, res: any) => {
   try {
     console.log('🔍 Firebase Functions: Fetching contacts from Firestore...');
@@ -261,9 +279,8 @@ app.get('/api/contacts', requireStaff, async (req: any, res: any) => {
       return normalizedContact;
     });
     
+    // (P0-4: stopped logging every contact / client name to Cloud Logging.)
     console.log(`📋 Firebase Functions: Retrieved ${contacts.length} contacts from Firestore`);
-    console.log('📋 Contact names:', contacts.map(c => c.name));
-    console.log('📋 Client contacts:', contacts.filter(c => c.type === 'client').map(c => c.name));
     
     // If no contacts in Firestore, return some default contacts
     if (contacts.length === 0) {
@@ -606,8 +623,14 @@ app.get('/api/projects/:id/photos', requireProjectAccess, async (req: any, res: 
 });
 
 // Real Firestore estimates endpoints
-// Global estimate list reveals contract pricing across all projects — staff only.
-app.get('/api/estimates', requireStaff, async (req: any, res: any) => {
+// Global estimate list reveals contract pricing across all projects.
+// P0-4 (isolation round 2b): was requireStaff (any PM read every estimate
+// company-wide). The estimates read rule is isGCOnly() (+ the owning client,
+// who has per-project routes), so this is now admin/gc only.
+// TODO(P0-4): any PM-reachable screen still calling GET /api/estimates now
+// gets 403 — intended per D-001 (PMs don't see financials), same call as
+// /api/estimates/approved in P0-2.
+app.get('/api/estimates', requireGcOnly, async (req: any, res: any) => {
   try {
     const estimatesSnapshot = await db.collection('estimates').get();
     const estimates = estimatesSnapshot.docs.map(doc => ({
@@ -868,12 +891,36 @@ app.post('/api/contacts', requireStaff, async (req: any, res: any) => {
   }
 });
 
+// P0-4 (isolation round 2b): the body used to be spread wholesale, so any
+// PM could rewrite a contact's linkedUserId / linkedVia (the bid-ownership
+// proof), role/type (first-sign-in portal role), email, or compliance (the
+// award gate). Contacts stay staff-editable (rules: update isGC()), but a
+// PM may not CHANGE CONTACT_PROTECTED_FIELDS (an unchanged echo from the
+// full-form editor is fine); admin/gc may. id/createdAt are never written.
 app.patch('/api/contacts/:id', requireStaff, async (req: any, res: any) => {
   try {
-    const contactId = req.params.id;
-    const updateData = req.body;
-    
-    await db.collection('contacts').doc(contactId).update({
+    const contactId = String(req.params.id || '');
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : null;
+    if (!body) return res.status(400).json({ error: 'Invalid request body' });
+
+    const ref = db.collection('contacts').doc(contactId);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Contact not found' });
+
+    if (!isGcOrAdmin(req.userProfile?.role)) {
+      const denied = changedProtectedContactFields(body, snap.data() || {});
+      if (denied.length > 0) {
+        return res.status(403).json({
+          error: 'Insufficient permissions to change these contact fields',
+          fields: denied,
+        });
+      }
+    }
+    const updateData: Record<string, unknown> = { ...body };
+    delete updateData.id;
+    delete updateData.createdAt;
+
+    await ref.update({
       ...updateData,
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
     });
@@ -902,14 +949,16 @@ app.delete('/api/contacts/:id', requireAdmin, async (req: any, res: any) => {
 });
 
 // Real Firestore documents endpoints — staff only for the global view.
+// P0-4: admin/gc read all; a PM reads only documents on assigned projects
+// (documents read rule: isProjectScopedStaff(projectId)). Documents with no
+// projectId are GC-only, as in the rules.
 app.get('/api/documents', requireStaff, async (req: any, res: any) => {
   try {
-    const documentsSnapshot = await db.collection('documents').get();
-    const documents = documentsSnapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    }));
-    
+    const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
+    const documents = scope === 'all'
+      ? (await db.collection('documents').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
+      : await docsForProjects(db, 'documents', scope);
+
     console.log(`📄 Retrieved ${documents.length} documents from Firestore`);
     res.json(documents);
   } catch (error) {
@@ -919,14 +968,15 @@ app.get('/api/documents', requireStaff, async (req: any, res: any) => {
 });
 
 // Real Firestore tasks endpoints — global list is staff-only.
+// P0-4: admin/gc read all; a PM reads only tasks on assigned projects
+// (tasks read rule: isProjectScopedStaff(projectId)).
 app.get('/api/tasks', requireStaff, async (req: any, res: any) => {
   try {
-    const tasksSnapshot = await db.collection('tasks').get();
-    const tasks = tasksSnapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    }));
-    
+    const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
+    const tasks = scope === 'all'
+      ? (await db.collection('tasks').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
+      : await docsForProjects(db, 'tasks', scope);
+
     console.log(`✅ Retrieved ${tasks.length} tasks from Firestore`);
     res.json(tasks);
   } catch (error) {
@@ -935,17 +985,16 @@ app.get('/api/tasks', requireStaff, async (req: any, res: any) => {
   }
 });
 
+// P0-4: same scoping as GET /api/tasks. (projectId == + isActive == is an
+// equality-only query, served by the single-field indexes — no composite.)
 app.get('/api/tasks/all-active', requireStaff, async (req: any, res: any) => {
   try {
-    const tasksSnapshot = await db.collection('tasks')
-      .where('isActive', '==', true)
-      .get();
-    
-    const tasks = tasksSnapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    }));
-    
+    const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
+    const tasks = scope === 'all'
+      ? (await db.collection('tasks').where('isActive', '==', true).get())
+          .docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
+      : await docsForProjects(db, 'tasks', scope, (q) => q.where('isActive', '==', true));
+
     console.log(`✅ Retrieved ${tasks.length} active tasks from Firestore`);
     res.json(tasks);
   } catch (error) {
@@ -955,24 +1004,30 @@ app.get('/api/tasks/all-active', requireStaff, async (req: any, res: any) => {
 });
 
 // Real Firestore search endpoint — staff-only cross-project search.
+// P0-4: projects + tasks are scoped like GET /api/projects and /api/tasks
+// (PM → assigned projects only). Contacts stay staff-wide, matching the
+// contacts read rule (isGC()) — see GET /api/contacts.
 app.get('/api/search', requireStaff, async (req: any, res: any) => {
   try {
     const query = req.query.q?.toString().toLowerCase() || '';
-    
+
     if (!query || query.length < 2) {
       return res.json([]);
     }
 
+    const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
+
     // Search across projects, contacts, and tasks
-    const searchResults = [];
-    
+    const searchResults: any[] = [];
+
     // Search projects
-    const projectsSnapshot = await db.collection('projects').get();
-    const projects = projectsSnapshot.docs.map(doc => ({
-      id: doc.id,
+    const projectRows: any[] = scope === 'all'
+      ? (await db.collection('projects').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
+      : await projectsByIds(db, scope);
+    const projects = projectRows.map((p: any) => ({
       type: 'project',
-      ...doc.data()
-    })).filter(item => 
+      ...p,
+    })).filter((item: any) =>
       item.name?.toLowerCase().includes(query) ||
       item.clientName?.toLowerCase().includes(query)
     );
@@ -990,12 +1045,13 @@ app.get('/api/search', requireStaff, async (req: any, res: any) => {
     );
     
     // Search tasks
-    const tasksSnapshot = await db.collection('tasks').get();
-    const tasks = tasksSnapshot.docs.map(doc => ({
-      id: doc.id,
+    const taskRows: any[] = scope === 'all'
+      ? (await db.collection('tasks').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
+      : await docsForProjects(db, 'tasks', scope);
+    const tasks = taskRows.map((t: any) => ({
       type: 'task',
-      ...doc.data()
-    })).filter(item => 
+      ...t,
+    })).filter((item: any) =>
       item.title?.toLowerCase().includes(query) ||
       item.description?.toLowerCase().includes(query)
     );
@@ -1090,8 +1146,14 @@ app.patch('/api/projects/:id', requireStaff, requireProjectAccess, async (req: a
   }
 });
 
-// Estimate create — staff only (has cost/margin data).
-app.post('/api/estimates', requireStaff, async (req: any, res: any) => {
+// Estimate create (has cost/margin data).
+// P0-4 (isolation round 2b): was requireStaff with no project check — any
+// PM could create an estimate on ANY project. The estimates write rule is
+// isGCOnly(), so create / update / delete are now admin/gc only.
+// TODO(P0-4): if a PM-facing estimate builder writes through these routes
+// it now gets 403 — intended per D-001 (direct Firestore writes were
+// already denied to PMs by the rules, so the API was the only bypass).
+app.post('/api/estimates', requireGcOnly, async (req: any, res: any) => {
   try {
     const estimateData = req.body;
     
@@ -1119,8 +1181,8 @@ app.post('/api/estimates', requireStaff, async (req: any, res: any) => {
   }
 });
 
-// Delete an estimate — staff only.
-app.delete('/api/estimates/:id', requireStaff, async (req: any, res: any) => {
+// Delete an estimate — admin/gc only (P0-4: rules write isGCOnly()).
+app.delete('/api/estimates/:id', requireGcOnly, async (req: any, res: any) => {
   try {
     const estimateId = req.params.id;
     
@@ -1149,11 +1211,12 @@ app.delete('/api/estimates/:id', requireStaff, async (req: any, res: any) => {
   }
 });
 
-// Update (partial merge) an estimate — staff only.
+// Update (partial merge) an estimate — admin/gc only (P0-4: was any staff
+// role on any project; rules write isGCOnly()).
 // Accepts any subset of: name, status, lineItems, totalCost, totalSubCost,
 // markup, notes. Merges into the existing Firestore doc so callers only need
 // to send changed fields.
-app.put('/api/estimates/:id', requireStaff, async (req: any, res: any) => {
+app.put('/api/estimates/:id', requireGcOnly, async (req: any, res: any) => {
   try {
     const estimateId = String(req.params.id || '').trim();
     if (!estimateId) {
@@ -1207,14 +1270,23 @@ app.put('/api/estimates/:id', requireStaff, async (req: any, res: any) => {
 });
 
 // Task create — staff only.
+// P0-4 (isolation round 2b): was any staff role on any project. Mirrors the
+// tasks create rule isProjectScopedStaff(projectId): admin/gc anywhere
+// (projectId optional); a PM must name a project they are assigned to.
 app.post('/api/tasks', requireStaff, async (req: any, res: any) => {
   try {
-    const taskData = req.body;
-    
+    const taskData = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+
     if (!taskData.title) {
       return res.status(400).json({ error: 'Task title is required' });
     }
-    
+
+    const scope = await checkStaffProjectWrite(db, req.user.uid, req.userProfile?.role, taskData.projectId);
+    if (!scope.ok) {
+      const denied = scope as { status: number; error: string };
+      return res.status(denied.status).json({ error: denied.error });
+    }
+
     const docRef = await db.collection('tasks').add({
       ...taskData,
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -1236,25 +1308,45 @@ app.post('/api/tasks', requireStaff, async (req: any, res: any) => {
 });
 
 // Dashboard endpoint with real Firestore data
+// P0-4 (isolation round 2b): this had NO role gate — any authenticated
+// user (homeowner, sub, designer, pending_gc) got company-wide project +
+// task stats, the 5 most recent full project docs, and company revenue.
+// Now every role is scoped to the projects it can access (same membership
+// as requireProjectAccess / the projects read rule), tasks are row-filtered
+// like the tasks read rule, and totalRevenue is admin/gc only (null for
+// everyone else — financial per D-001). pending_gc / unknown roles get an
+// empty dashboard. Kept open to all roles (scoped) rather than 403'd so a
+// portal screen that calls it degrades to "your projects" instead of
+// erroring.
 app.get('/api/dashboard', async (req: any, res: any) => {
   try {
+    const uid: string = req.user.uid;
+    const role = req.userProfile?.role;
+    const scope = await accessibleProjectIds(db, uid, role);
+    const isGc = scope === 'all';
+
     // Get project statistics
-    const projectsSnapshot = await db.collection('projects').get();
-    const projects = projectsSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-    
-    const activeProjects = projects.filter(p => p.status === 'in_progress' || p.status === 'active');
-    const completedProjects = projects.filter(p => p.status === 'completed');
-    
-    // Calculate total revenue from completed projects
-    const totalRevenue = completedProjects.reduce((sum, project) => {
-      return sum + (project.actualCost || project.estimatedBudget || 0);
-    }, 0);
-    
-    // Get task statistics  
-    const tasksSnapshot = await db.collection('tasks').get();
-    const tasks = tasksSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-    const completedTasks = tasks.filter(t => t.status === 'completed');
-    const overdueTasks = tasks.filter(t => t.status !== 'completed' && new Date(t.dueDate) < new Date());
+    const projects: any[] = isGc
+      ? (await db.collection('projects').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
+      : await projectsByIds(db, scope);
+
+    const activeProjects = projects.filter((p: any) => p.status === 'in_progress' || p.status === 'active');
+    const completedProjects = projects.filter((p: any) => p.status === 'completed');
+
+    // Calculate total revenue from completed projects (admin/gc only)
+    const totalRevenue = isGc
+      ? completedProjects.reduce((sum: number, project: any) => {
+          return sum + (project.actualCost || project.estimatedBudget || 0);
+        }, 0)
+      : null;
+
+    // Get task statistics
+    const rawTasks: any[] = isGc
+      ? (await db.collection('tasks').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
+      : await docsForProjects(db, 'tasks', scope);
+    const tasks = filterTasksForRole(role, uid, rawTasks);
+    const completedTasks = tasks.filter((t: any) => t.status === 'completed');
+    const overdueTasks = tasks.filter((t: any) => t.status !== 'completed' && new Date(t.dueDate) < new Date());
     
     const dashboardData = {
       totalProjects: projects.length,
@@ -1723,9 +1815,17 @@ app.post('/api/contacts/claim', authMiddleware, async (req: any, res: any) => {
 // Routed through the api Express app (instead of standalone callable) to avoid
 // Cloud Run IAM 'allUsers' which is blocked by org policy.
 
-app.post('/api/analyze-bill', authMiddleware, async (req: any, res: any) => {
+// P0-5 (isolation round 2b): storagePath was read verbatim with the Admin
+// SDK, so ANY signed-in user could have the server download ANY object in
+// the bucket (bid packages, compliance docs, another project's files) and
+// get its contents back as extracted text. requireAuthorizedStoragePath
+// ('bill') now requires admin/gc AND a normalized path under bills/
+// (Bills page uploads bills/{YYYY-MM}/{file}); the handler only ever reads
+// req.authorizedStoragePath.
+app.post('/api/analyze-bill', authMiddleware, requireAuthorizedStoragePath('bill'), async (req: any, res: any) => {
   try {
-    const { storagePath, mimeType } = req.body || {};
+    const { mimeType } = req.body || {};
+    const storagePath: string = req.authorizedStoragePath;
     if (!storagePath) return res.status(400).json({ error: 'storagePath required' });
 
     const Anthropic = require('@anthropic-ai/sdk');
@@ -1792,9 +1892,16 @@ Rules:
 
 // ── Content Studio: Claude Vision analyzes media for caption + tags ────────
 
-app.post('/api/content/analyze-media', authMiddleware, async (req: any, res: any) => {
+// P0-5 (isolation round 2b): same arbitrary-path read as analyze-bill.
+// requireAuthorizedStoragePath('contentMedia'): admin/gc may analyze
+// content/**; admin/gc or an ASSIGNED PM may analyze a non-sensitive
+// projects/{pid}/** or site-logs/{pid}/** object of a project they can
+// access. Sensitive project folders (bid packages, compliance, estimates,
+// sub invoices, …) and every other prefix are refused.
+app.post('/api/content/analyze-media', authMiddleware, requireAuthorizedStoragePath('contentMedia'), async (req: any, res: any) => {
   try {
-    const { storagePath, mimeType, projectName, projectPhase } = req.body || {};
+    const { mimeType, projectName, projectPhase } = req.body || {};
+    const storagePath: string = req.authorizedStoragePath;
     if (!storagePath) return res.status(400).json({ error: 'storagePath required' });
 
     const Anthropic = require('@anthropic-ai/sdk');
@@ -1923,17 +2030,40 @@ app.get('/api/designer/access-requests', authMiddleware, async (req: any, res: a
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
+// P0-4 (isolation round 2b): the role came from req.user.role (a token
+// custom claim, not the users/{uid} SSOT every other gate uses) and a PM
+// could resolve a request for ANY project — including approving, which
+// writes assignedDesignerId (designer-of-record membership: GC/admin only
+// per the projects update rule / PM_PROJECT_UPDATE_FIELDS, P0-1). Now:
+//   admin/gc → approve or deny any request
+//   PM       → DENY only, and only for a project they are assigned to
+//   others   → 403
+// A request with no projectId fails closed.
+// TODO(P0-4): the old comment intended PMs to APPROVE designer access too.
+// That is a membership change, which P0-1 made GC/admin-only; a PM's
+// approve click now gets 403. If PM approval is wanted, route it through a
+// GC confirmation (like pendingSubAssignments) rather than reopening this.
 app.patch('/api/designer/access-requests/:reqId', authMiddleware, async (req: any, res: any) => {
   try {
-    const { status } = req.body; // 'approved' | 'denied'
-    const role = req.user.role;
-    // PM is GC's delegate for project-operational work — approving a designer's access to a project qualifies.
-    if (role !== 'admin' && role !== 'gc' && role !== 'projectManager') return res.status(403).json({ error: 'Admin only' });
+    const { status } = req.body || {}; // 'approved' | 'denied'
+    const role = normalizeRoleP0(req.userProfile?.role);
+    const isGc = isGcOrAdmin(role);
+    if (!isGc && role !== 'projectManager') return res.status(403).json({ error: 'Insufficient permissions' });
     if (!['approved', 'denied'].includes(status)) return res.status(400).json({ error: 'Invalid status' });
+    if (!isGc && status === 'approved') {
+      return res.status(403).json({ error: 'Only admin/GC can approve designer access (changes project membership)' });
+    }
 
     const reqDoc = await db.collection('accessRequests').doc(req.params.reqId).get();
     if (!reqDoc.exists) return res.status(404).json({ error: 'Request not found' });
     const data = reqDoc.data()!;
+    const targetProjectId = data.projectId != null ? String(data.projectId).trim() : '';
+    if (!targetProjectId) return res.status(400).json({ error: 'Access request has no projectId' });
+    const projSnap = await db.collection('projects').doc(targetProjectId).get();
+    if (!projSnap.exists) return res.status(404).json({ error: 'Project not found' });
+    if (!isGc && !(await callerCanAccessProjectP0(db, req.user.uid, role, projSnap.data() || {}))) {
+      return res.status(403).json({ error: 'Not assigned to this project' });
+    }
 
     await db.collection('accessRequests').doc(req.params.reqId).update({
       status,
@@ -1943,7 +2073,7 @@ app.patch('/api/designer/access-requests/:reqId', authMiddleware, async (req: an
 
     // If approved, assign designer to the project
     if (status === 'approved') {
-      await db.collection('projects').doc(data.projectId.toString()).update({
+      await db.collection('projects').doc(targetProjectId).update({
         assignedDesignerId: data.designerId,
         assignedDesignerName: data.designerName,
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),

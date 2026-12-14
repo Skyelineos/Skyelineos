@@ -28,6 +28,7 @@ import {
   requireProjectAccess,
   requireExpenseProjectAccess,
 } from '../middleware/requireProjectAccess';
+import { requireAuthorizedStoragePath } from '../middleware/projectScope';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -250,7 +251,17 @@ export function registerExpenseRoutes(
   // Uses requireProjectAccess which reads req.body.projectId via extractProjectId.
   // Isolation round (Dec 14 2026): PM capture stays allowed but ONLY on an
   // assigned project (requireProjectAccess); global finance is GC-only.
-  app.post('/api/expenses/capture', requireProjectFinance, requireProjectAccess, async (req: any, res: any) => {
+  //
+  // P0-5 (isolation round 2b): a pre-uploaded storagePath used to be read
+  // verbatim with the Admin SDK (and then handed back as a 7-day signed
+  // URL), so a PM assigned to project A could pull ANY bucket object —
+  // project B's files, bid packages, compliance docs — by passing
+  // projectId=A + an arbitrary path. requireAuthorizedStoragePath
+  // ('expenseReceipt') runs AFTER requireProjectAccess and requires the
+  // path to live under expenses/{projectId}/ or a non-sensitive
+  // projects/{projectId}/ folder of THAT (already access-checked) project.
+  // Optional: the inline-base64 capture path has no storagePath.
+  app.post('/api/expenses/capture', requireProjectFinance, requireProjectAccess, requireAuthorizedStoragePath('expenseReceipt', { optional: true }), async (req: any, res: any) => {
     try {
       const uid: string = req.user?.uid;
       if (!uid) {
@@ -278,7 +289,9 @@ export function registerExpenseRoutes(
       //   (a) a pre-uploaded Storage path (storagePath), or
       //   (b) an inline base64 image we upload to Storage ourselves.
       // Either way we run Claude vision on the bytes.
-      let receiptStoragePath: string | null = body.storagePath || null;
+      // Only the path vetted by requireAuthorizedStoragePath — never the
+      // raw body value.
+      let receiptStoragePath: string | null = req.authorizedStoragePath || null;
       let receiptImageUrl: string | null = null;
       let extraction: ReceiptExtraction | null = null;
 
