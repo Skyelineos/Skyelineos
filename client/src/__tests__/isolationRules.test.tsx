@@ -343,6 +343,118 @@ describe('storage isolation', () => {
     await assertFails(writeMeta('subA', `subTakeoffs/t1/plan.pdf`, UID.subB));
     await assertSucceeds(writeMeta('subA', `subTakeoffs/t2/plan.pdf`, UID.subA));
   });
+  test('P1: pre-cutoff session is denied even with a correct uploaderUid', async () => {
+    const stale = CUTOFF - 60;
+    await assertFails(writeMeta('subA', 'projects/projA/compliance/contact-sub-a/coi-stale.pdf', UID.subA, stale));
+    await assertFails(writeMeta('subA', `bids/projA/${UID.subA}/quote-stale.pdf`, UID.subA, stale));
+    await assertFails(writeMeta('gc', 'bills/2026-12/bill-stale.pdf', UID.gc, stale));
+    await assertFails(as('subA', stale).storage().ref(`bids/projA/${UID.subA}/quote-1-a.pdf`).getMetadata());
+    // same writes with a fresh session pass
+    await assertSucceeds(writeMeta('subA', 'projects/projA/compliance/contact-sub-a/coi-fresh.pdf', UID.subA));
+    await assertSucceeds(writeMeta('gc', 'bills/2026-12/bill-fresh.pdf', UID.gc));
+  });
+  test('P1: uploaderUid bound on bids / bills / site-logs / project staff paths', async () => {
+    // own uid → allowed
+    await assertSucceeds(writeMeta('subA', `bids/projA/${UID.subA}/quote-own.pdf`, UID.subA));
+    await assertSucceeds(writeMeta('gc', 'projects/projA/plans/staff-own.pdf', UID.gc));
+    await assertSucceeds(writeMeta('pmA', 'projects/projA/plans/pm-own.pdf', UID.pmA));
+    await assertSucceeds(writeMeta('clientA', 'site-logs/projA/logA/client-own.jpg', UID.clientA));
+    // someone else's uid → denied, even on a path the writer may otherwise write
+    await assertFails(writeMeta('subA', `bids/projA/${UID.subA}/quote-spoof.pdf`, UID.gc));
+    await assertFails(writeMeta('gc', 'bills/2026-12/bill-spoof.pdf', UID.admin));
+    await assertFails(writeMeta('pmA', 'projects/projA/plans/pm-spoof.pdf', UID.pmB));
+    await assertFails(writeMeta('clientA', 'site-logs/projA/logA/client-spoof.jpg', UID.subA));
+    await assertFails(writeMeta('designerA', 'projects/projA/rfis/des-spoof.jpg', UID.subA));
+    await assertSucceeds(writeMeta('designerA', 'projects/projA/rfis/des-own.jpg', UID.designerA));
+  });
+});
+
+// ── P0-1 (round 2): PM project-root update allowlist ─────────────────────
+// Uses its own project doc (projP) so membership/financial edits here can't
+// disturb the projA/projB fixtures above. Field list mirrors
+// PM_PROJECT_UPDATE_FIELDS (functions/src/middleware/projectScope.ts);
+// parity is pinned by functions/src/__tests__/p0Routes.test.ts.
+describe('P0-1 projects update — PM field allowlist', () => {
+  const P = 'projects/projP';
+  const MEMBERS = [UID.pmA, UID.designerA, UID.subA];
+  beforeAll(async () => {
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      await ctx.firestore().doc(P).set({
+        name: 'Project P',
+        status: 'planning',
+        assignedUserIds: MEMBERS,
+        assignedDesignerId: UID.designerA,
+        clientIds: ['contact-client-a'],
+        salesClientId: 'clientDocA',
+        designerContactId: 'c-designer-p',
+        estimatedBudget: 900000,
+        contractAmount: 950000,
+        createdBy: UID.gc,
+      });
+    });
+  });
+
+  test('PM-A (assigned) may change operational fields', async () => {
+    await assertSucceeds(fs('pmA').doc(P).update({ name: 'Project P (PM edit)', status: 'active', progress: 10 }));
+    await assertSucceeds(fs('pmA').doc(P).update({ currentPhase: 'framing', scheduleSignedOff: true, updatedBy: UID.pmA }));
+  });
+
+  const DENIED: Record<string, unknown> = {
+    // membership
+    assignedUserIds: [...MEMBERS, UID.pmB],
+    team: [UID.pmB],
+    assignedProjectManager: UID.pmB,
+    projectManagerId: UID.pmB,
+    assignedDesignerId: 'iso-other-designer',
+    // client linkage
+    clientIds: ['contact-client-b'],
+    clientId: 'contact-client-b',
+    clientUid: UID.clientB,
+    salesClientId: 'clientDocB',
+    // designer of record
+    designerChoice: 'other',
+    designerContactId: 'c-designer-x',
+    // financial
+    estimatedBudget: 1,
+    contractAmount: 1,
+    budget: 1,
+    actualCost: 1,
+    allowances: [],
+    // ownership
+    createdBy: UID.pmA,
+  };
+  test.each(Object.keys(DENIED))('PM-A cannot change %s', async (field) => {
+    await assertFails(fs('pmA').doc(P).update({ [field]: DENIED[field] }));
+    // bundling it with an allowed field doesn't help
+    await assertFails(fs('pmA').doc(P).update({ name: 'bundle', [field]: DENIED[field] }));
+  });
+
+  test('PM-A echoing UNCHANGED GC-only fields passes (diff().affectedKeys)', async () => {
+    await assertSucceeds(fs('pmA').doc(P).update({
+      name: 'Project P (echo)',
+      assignedUserIds: MEMBERS,
+      clientIds: ['contact-client-a'],
+      estimatedBudget: 900000,
+    }));
+  });
+
+  test('PM-B (not assigned) cannot change even an allowed field', async () => {
+    await assertFails(fs('pmB').doc(P).update({ name: 'hijack' }));
+  });
+
+  test('client / designer / sub cannot change allowed or denied fields', async () => {
+    for (const who of ['clientA', 'designerA', 'subA'] as Who[]) {
+      await assertFails(fs(who).doc(P).update({ name: `by ${who}` }));
+      await assertFails(fs(who).doc(P).update({ assignedUserIds: [...MEMBERS, UID[who]] }));
+    }
+  });
+
+  test('admin / GC may change membership, client, designer, and financial fields', async () => {
+    await assertSucceeds(fs('gc').doc(P).update({ estimatedBudget: 910000, contractAmount: 960000 }));
+    await assertSucceeds(fs('admin').doc(P).update({ designerContactId: 'c-designer-p2', salesClientId: 'clientDocA' }));
+    // keeps PM-A assigned so test order doesn't matter
+    await assertSucceeds(fs('gc').doc(P).update({ assignedUserIds: [...MEMBERS, UID.pmB] }));
+  });
 });
 
 // ── P0 round 2 / P1: residual staff-global collections — PM write scope ──
