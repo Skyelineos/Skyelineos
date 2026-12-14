@@ -218,6 +218,7 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
         type: formData.type,
         reason: formData.reason,
         status: 'pending' as COStatus,
+        origin: 'gc', // P0 round 5: builder-issued marker (direct create is GC/admin-only in rules)
         createdAt: serverTimestamp()
       });
       // Wave-2: fire change_order_created — server resolves the project's

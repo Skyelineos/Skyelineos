@@ -64,6 +64,7 @@ import { searchContactsForCaller } from './contacts/contactScope';
 import { registerContactDirectoryRoutes, registerContactCreateRoute } from './contacts/contactRoutes';
 // P0 round 4 — selection approve (Blocker C) + portal-invite resolve (Blocker A).
 import { registerSelectionApproveRoute } from './projects/selectionApproveRoute';
+import { registerChangeOrderRoutes } from './projects/changeOrderRoutes';
 import { registerPortalInviteResolveRoute } from './auth/portalInviteResolveRoute';
 import { registerInstagramRoutes } from './social/instagramRoutes';
 
@@ -1342,130 +1343,9 @@ app.patch('/api/projects/:projectId/selections/:selectionId', requireStaff, requ
 registerSelectionApproveRoute(app, db);
 
 // ── Change Orders ─────────────────────────────────────────────────────────────
-
-// Change orders are read by clients (to decide) and staff (to manage).
-// Isolation round (Dec 14 2026): subs and designers on the project are no
-// longer admitted (CO amounts are financial; the Firestore changeOrders
-// read rule admits only staff + the owning client). PM stays, scoped to
-// assigned projects by requireProjectAccess.
-app.get('/api/projects/:projectId/change-orders', requireRole('admin', 'gc', 'projectManager', 'client'), requireProjectAccess, async (req: any, res: any) => {
-  try {
-    const { projectId } = req.params;
-    // SOURCE OF TRUTH: top-level `changeOrders/` filtered by projectId field
-    // (audit Workflow 7 / Section 6.3). Pre-migration this read from the
-    // subcollection — missing all top-level COs that client.tsx writes.
-    const snap = await db.collection('changeOrders')
-      .where('projectId', '==', projectId)
-      .orderBy('createdAt', 'desc')
-      .get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data(), createdAt: d.data().createdAt?.toDate?.()?.toISOString() || null })));
-  } catch (e) { res.status(500).json({ error: 'Failed to fetch change orders' }); }
-});
-
-// Change order create — GC/admin (requireFinance; isolation round: PM
-// removed, matching the Firestore changeOrders create rule isGCOnly()).
-app.post('/api/projects/:projectId/change-orders', requireFinance, requireProjectAccess, async (req: any, res: any) => {
-  try {
-    const { projectId } = req.params;
-    // SOURCE OF TRUTH: top-level `changeOrders/` keyed by projectId field.
-    // Pre-migration this wrote to projects/{projectId}/changeOrders/ —
-    // the subcollection nobody reads. Mirrors T0-4 decision-route fix.
-    // projectId stamped AFTER ...req.body so callers can't spoof it.
-    const ref = await db.collection('changeOrders').add({
-      ...req.body,
-      projectId,
-      status: 'pending',
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
-    const doc = await ref.get();
-    res.status(201).json({ id: doc.id, ...doc.data() });
-  } catch (e) { res.status(500).json({ error: 'Failed to create change order' }); }
-});
-
-// Change-order approve/decline: the client legitimately owns this decision
-// on their own project; GC/admin can mirror it. IDOR fix ensures they can't
-// do this on someone else's project.
-// Isolation round (Dec 14 2026): was "anyone on the project team" — an
-// assigned sub or designer could approve a CO and bump the project's
-// contractAmount. Now admin/gc/client only (Firestore: CO update is
-// isGCOnly(); the client decision runs through this route).
-app.patch('/api/projects/:projectId/change-orders/:coId/decision', requireRole('admin', 'gc', 'client'), requireProjectAccess, async (req: any, res: any) => {
-  try {
-    const { projectId, coId } = req.params;
-    const { decision, decidedBy } = req.body; // decision: 'approved' | 'declined'
-    if (!['approved', 'declined'].includes(decision)) return res.status(400).json({ error: 'Invalid decision' });
-
-    // SOURCE OF TRUTH: top-level `changeOrders/{coId}` (audit Workflow 7 / Section 6.3).
-    // The old code wrote to the subcollection `projects/{projectId}/changeOrders/{coId}`,
-    // which nobody reads — so approvals silently no-op'd from the user's perspective.
-    const coRef = db.collection('changeOrders').doc(coId);
-    const projectRef = db.collection('projects').doc(projectId);
-
-    // Run inside a transaction so two simultaneous approvals can't both add
-    // the CO amount to contractAmount (causing double-counting). Firestore
-    // requires ALL reads to happen before ANY writes inside a transaction,
-    // so we read the CO + (conditionally) the project first, then issue
-    // every tx.update at the end.
-    const result = await db.runTransaction(async (tx) => {
-      const coSnap = await tx.get(coRef);
-      if (!coSnap.exists) throw new Error('CO_NOT_FOUND');
-      const co = coSnap.data() as any;
-      // Verify the CO actually belongs to the project in the URL — otherwise a
-      // caller authorised on project A could mutate a CO on project B by id.
-      // Isolation round: a CO with NO projectId used to skip this check (the
-      // `co.projectId &&` guard), so it could be decided from any project the
-      // caller can access. Missing projectId now fails closed too.
-      if (co.projectId !== projectId) throw new Error('CO_PROJECT_MISMATCH');
-
-      const shouldBumpContract = decision === 'approved' && co.status !== 'approved';
-      // Read project doc up front (before any writes) so we satisfy the
-      // Firestore read-before-write constraint.
-      let projSnap: any = null;
-      if (shouldBumpContract) {
-        projSnap = await tx.get(projectRef);
-      }
-
-      // ── writes from here down ────────────────────────────────────────────
-      tx.update(coRef, {
-        status: decision,
-        decidedBy,
-        decidedAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-
-      // On approve, atomically bump the project's contractAmount so the
-      // budget cards (ProjectFinancialsCard, ClientFinancials) reflect the
-      // new contract value immediately. Idempotency note: if this route is
-      // somehow called twice on an already-approved CO, the second call
-      // sees status === 'approved' and skips the bump.
-      if (shouldBumpContract && projSnap && projSnap.exists) {
-        const proj = projSnap.data() as any;
-        const base = Number(proj.contractAmount ?? proj.budget ?? 0) || 0;
-        const delta = Number(co.totalAmount ?? co.amount ?? 0) || 0;
-        tx.update(projectRef, {
-          contractAmount: base + delta,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        });
-      }
-      return { sourceSelectionId: co.sourceSelectionId || null };
-    });
-
-    // Selection bookkeeping happens outside the transaction (different doc tree).
-    if (decision === 'approved' && result.sourceSelectionId) {
-      await db.collection('projects').doc(projectId).collection('selections').doc(result.sourceSelectionId).update({
-        status: 'approved',
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-    }
-    res.json({ success: true, decision });
-  } catch (e: any) {
-    if (e?.message === 'CO_NOT_FOUND') return res.status(404).json({ error: 'Change order not found' });
-    if (e?.message === 'CO_PROJECT_MISMATCH') return res.status(400).json({ error: 'Change order does not belong to this project' });
-    console.error('CO decision failed', e);
-    res.status(500).json({ error: 'Failed to process decision' });
-  }
-});
+// P0 round 5: moved to projects/changeOrderRoutes.ts. Client decisions are
+// origin-gated (gc/server only), decidedBy from auth, transitions validated.
+registerChangeOrderRoutes(app, db);
 
 // ── AI Rendering ──────────────────────────────────────────────────────────────
 

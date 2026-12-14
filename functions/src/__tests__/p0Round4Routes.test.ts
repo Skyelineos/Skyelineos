@@ -506,8 +506,7 @@ describe('Blocker C: POST /api/projects/:projectId/selections/:selectionId/appro
     expect(db.store.get('projects/projA/selections/selOver').selectedOptionId).toBe('opt1');
   });
 
-  test('missing optionId → 400; unknown option / selection → 404', async () => {
-    expect((await approve('clientA', 'selOver', {})).status).toBe(400);
+  test('unknown option / selection → 404 (no optionId = items shape, round 5)', async () => {
     expect((await approve('clientA', 'selOver', { optionId: 'nope' })).status).toBe(404);
     expect((await approve('clientA', 'selMissing', { optionId: 'opt1' })).status).toBe(404);
   });

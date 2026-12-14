@@ -1,32 +1,32 @@
 // POST /api/projects/:projectId/selections/:selectionId/approve
 //
-// P0 round 4 (Blocker C) — extracted from index.ts so it can be driven
-// route-level in tests. Three defects fixed:
+// P0 round 4 (Blocker C) + round 5 (ChatGPT round-4 HOLD: the ACTIVE portal
+// path, SelectionsBoard.tsx, bypassed this route and wrote the selection +
+// overage CO directly from the browser). This route is now the ONLY way a
+// homeowner approval happens; firestore.rules denies direct client CO
+// creation and restricts direct client selection updates to preference /
+// needs-more-time fields.
 //
-//  1. WHO: was requireProjectAccess alone, so ANY project member — an
-//     assigned PM, sub, or designer — could approve a homeowner's selection
-//     and mint an overage change order. Now requireRole('admin','gc',
-//     'client') + requireProjectAccess: the OWNING client (ownership checked
-//     by requireProjectAccess via clientOwnsProject) or GC/admin (offline
-//     approval on the client's behalf). PM / sub / designer → 403; a client
-//     of another project → 403.
-//  2. IDENTITY: `approvedBy` came from the request body (any value). The
-//     approver is now the verified caller: approvedBy = auth uid, plus
-//     approvedByName / approvedByEmail / approvedByRole from the resolved
-//     profile. CO initiatedBy is the same uid. Body identity fields are
-//     ignored.
-//  3. ATOMICITY: the CO was created with .add() and the selection updated
-//     afterwards in separate writes, so a double-click / retry / concurrent
-//     approve created DUPLICATE change orders. Now one Firestore transaction
-//     reads the selection, and:
-//       - already approved / pending_change_order with the SAME option →
-//         idempotent: returns the existing state, no write, no second CO;
-//       - already approved with a DIFFERENT option → 409 (re-selection is a
-//         staff action: reset the selection first);
-//       - otherwise writes the selection + (if over allowance) a CO at the
-//         DETERMINISTIC id selectionOverageCoId(projectId, selectionId,
-//         optionId). The CO doc is read inside the transaction; if it
-//         already exists it is reused, never duplicated.
+// Two selection shapes are supported, both priced SERVER-side from the
+// stored selection doc (the request body never carries money):
+//   - options shape: body { optionId } — overage = option.totalCost − allowance
+//   - items shape (SelectionsBoard / ClientDecisions): no optionId —
+//     overage = Σ proposed items' totalCost (fallback: non-removed items)
+//     − allowanceAmount. Proposed items flip to 'approved'.
+//
+// Guarantees:
+//  1. WHO: owning client or GC/admin (requireRole + requireProjectAccess).
+//     PM / sub / designer / other-project client → 403.
+//  2. IDENTITY: approvedBy / initiatedBy from the verified auth uid; body
+//     identity fields ignored.
+//  3. LOCK/STATE: a locked selection cannot be approved (403, checked
+//     server-side — Admin SDK bypasses rules). A client may only approve a
+//     selection awaiting them ('Checking w/ Client') when that field is set.
+//  4. ATOMICITY: one transaction; deterministic CO id; same-option /
+//     already-approved replay is idempotent (no second CO); approving a
+//     different option after approval → 409.
+//  5. CO ORIGIN: the overage CO is stamped origin:'server' — the marker the
+//     CO decision route requires before a homeowner may approve a CO.
 
 import * as admin from 'firebase-admin';
 import { requireRole } from '../middleware/rbac';
@@ -43,10 +43,16 @@ export function selectionOverageCoId(projectId: string, selectionId: string, opt
 
 const APPROVED_STATES = new Set(['approved', 'pending_change_order']);
 
-// Tagged error (checked by property, not instanceof, so it survives any
-// downlevel Error-subclass prototype quirks).
 function approveError(httpStatus: number, message: string): Error & { httpStatus: number } {
   return Object.assign(new Error(message), { httpStatus });
+}
+
+/** Items-shape total, mirroring SelectionsBoard's display math. */
+export function selectionItemsTotal(sel: any): number {
+  const items = Array.isArray(sel?.items) ? sel.items : [];
+  const proposed = items.filter((i: any) => i?.status === 'proposed');
+  const counted = proposed.length > 0 ? proposed : items.filter((i: any) => i?.status !== 'removed');
+  return counted.reduce((sum: number, i: any) => sum + (Number(i?.totalCost) || 0), 0);
 }
 
 export function registerSelectionApproveRoute(app: any, db: admin.firestore.Firestore): void {
@@ -57,19 +63,16 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
     async (req: any, res: any) => {
       try {
         const { projectId, selectionId } = req.params;
-        const optionId = req.body?.optionId;
-        if (typeof optionId !== 'string' || optionId.trim() === '') {
-          return res.status(400).json({ error: 'optionId required' });
-        }
-
-        // Identity comes from the verified token + resolved profile, NEVER
-        // the body (body.approvedBy / initiatedBy are ignored).
+        const optionId = typeof req.body?.optionId === 'string' && req.body.optionId.trim() !== ''
+          ? req.body.optionId
+          : null;
         const uid: string = req.user.uid;
+        const role = String(req.userRole || req.userProfile?.role || '');
         const approver = {
           approvedBy: uid,
           approvedByName: String(req.userProfile?.name || req.user?.name || ''),
           approvedByEmail: String(req.user?.email || req.userProfile?.email || ''),
-          approvedByRole: String(req.userRole || req.userProfile?.role || ''),
+          approvedByRole: role,
         };
 
         const selRef = db.collection('projects').doc(projectId).collection('selections').doc(selectionId);
@@ -78,55 +81,90 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
           const selSnap = await tx.get(selRef);
           if (!selSnap.exists) throw approveError(404, 'Selection not found');
           const sel = (selSnap.data() || {}) as any;
-          const option = Array.isArray(sel.options) ? sel.options.find((o: any) => o?.id === optionId) : null;
-          if (!option) throw approveError(404, 'Option not found');
 
-          if (APPROVED_STATES.has(sel.status)) {
-            if (sel.selectedOptionId === optionId) {
-              // Idempotent replay — same option already approved.
-              return { changeOrderId: (sel.changeOrderId ?? null) as string | null, replay: true };
+          const alreadyApproved = APPROVED_STATES.has(sel.status) || sel.clientApprovalStatus === 'Approved';
+          if (alreadyApproved) {
+            if (optionId && sel.selectedOptionId && sel.selectedOptionId !== optionId) {
+              throw approveError(409, 'Selection already approved — ask the builder to reset it before choosing another option');
             }
-            throw approveError(409,'Selection already approved — ask the builder to reset it before choosing another option');
+            return {
+              changeOrderId: (sel.changeOrderId ?? null) as string | null,
+              overage: Number(sel.approvedOverage) || 0,
+              replay: true,
+            };
           }
 
-          const overage = (Number(option.totalCost) || 0) - (Number(sel.allowanceAmount) || 0);
+          // Locked = finalized; Admin SDK writes bypass the rules' locked
+          // check, so enforce it here (after the idempotent-replay return).
+          if (sel.locked === true) throw approveError(403, 'Selection is locked');
+
+          // A homeowner approves only what is awaiting them. GC/admin may
+          // record an offline approval from any non-approved state.
+          if (role === 'client' && sel.clientApprovalStatus
+              && sel.clientApprovalStatus !== 'Checking w/ Client') {
+            throw approveError(409, 'Selection is not awaiting client approval');
+          }
+
+          // Price it from the STORED selection, never the body.
+          let total: number;
+          let option: any = null;
+          if (optionId) {
+            option = Array.isArray(sel.options) ? sel.options.find((o: any) => o?.id === optionId) : null;
+            if (!option) throw approveError(404, 'Option not found');
+            total = Number(option.totalCost) || 0;
+          } else {
+            total = selectionItemsTotal(sel);
+          }
+          const allowance = Number(sel.allowanceAmount) || 0;
+          const overage = total - allowance;
+
           let changeOrderId: string | null = null;
           let coRef: any = null;
           let coExists = false;
           if (overage > 0) {
-            changeOrderId = selectionOverageCoId(projectId, selectionId, optionId);
+            changeOrderId = selectionOverageCoId(projectId, selectionId, optionId || 'items');
             coRef = db.collection('changeOrders').doc(changeOrderId);
-            // Reads before writes (Firestore transaction rule).
             const coSnap = await tx.get(coRef);
             coExists = coSnap.exists;
           }
 
-          // ── writes ──────────────────────────────────────────────────────
           if (coRef && !coExists) {
-            // SOURCE OF TRUTH: top-level `changeOrders/{coId}` keyed by projectId.
             tx.set(coRef, {
               projectId,
-              title: `${sel.category} Selection Overage`,
-              description: `Approved selection "${option.name}" exceeds the $${Number(sel.allowanceAmount || 0).toLocaleString()} allowance by $${overage.toLocaleString()}.`,
+              title: option
+                ? `${sel.category} Selection Overage`
+                : `Selection Overage — ${sel.room || ''} ${sel.area || ''}`.trim(),
+              description: option
+                ? `Approved selection "${option.name}" exceeds the $${allowance.toLocaleString()} allowance by $${overage.toLocaleString()}.`
+                : `Client approved ${sel.room || ''} ${sel.area || ''} (${sel.category || 'selection'}). Total exceeds allowance by $${overage.toLocaleString()}.`,
               amount: overage,
               status: 'pending',
+              origin: 'server',
               sourceSelectionId: selectionId,
-              sourceOptionId: optionId,
+              ...(optionId ? { sourceOptionId: optionId } : {}),
               initiatedBy: uid,
               initiatedByName: approver.approvedByName,
               createdAt: admin.firestore.FieldValue.serverTimestamp(),
               updatedAt: admin.firestore.FieldValue.serverTimestamp(),
             });
           }
-          tx.update(selRef, {
-            selectedOptionId: optionId,
+
+          const update: Record<string, any> = {
             ...approver,
             approvedAt: admin.firestore.FieldValue.serverTimestamp(),
+            clientApprovalStatus: 'Approved',
             status: changeOrderId ? 'pending_change_order' : 'approved',
             changeOrderId,
+            approvedOverage: Math.max(0, overage),
             updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-          });
-          return { changeOrderId, replay: false };
+          };
+          if (optionId) update.selectedOptionId = optionId;
+          if (Array.isArray(sel.items)) {
+            update.items = sel.items.map((i: any) =>
+              i?.status === 'proposed' ? { ...i, status: 'approved' } : i);
+          }
+          tx.update(selRef, update);
+          return { changeOrderId, overage: Math.max(0, overage), replay: false };
         });
 
         const updated = await selRef.get();
@@ -134,6 +172,7 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
           id: updated.id,
           ...updated.data(),
           changeOrderId: outcome.changeOrderId,
+          overage: outcome.overage,
           alreadyApproved: outcome.replay,
         });
       } catch (e: any) {

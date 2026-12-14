@@ -19,6 +19,7 @@
  *   - "Review Change Order" → navigates to change-orders tab
  */
 
+import { authFetch } from '@/lib/authFetch';
 import { useState, useEffect, useMemo } from 'react';
 import {
   collection,
@@ -184,11 +185,17 @@ function SelectionCard({
   const handleApprove = async () => {
     setApproving(true);
     try {
-      await updateDoc(doc(db, 'projects', projectId, 'selections', sel.id), {
-        clientApprovalStatus: 'Approved',
-        clientApprovedAt: serverTimestamp(),
-        clientApprovedBy: auth.currentUser?.uid || '',
+      // P0 round 5: server-side approval (prices overage, mints CO, stamps
+      // identity from auth). Direct client selection approval is denied.
+      const res = await authFetch(`/api/projects/${projectId}/selections/${sel.id}/approve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
       });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || 'Failed to approve selection');
+      }
       // Log a decision entry
       await addDoc(collection(db, 'decisions'), {
         projectId,

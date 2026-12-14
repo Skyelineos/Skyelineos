@@ -1,7 +1,8 @@
 import { logDecision } from '@/lib/decisions/logDecision';
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { collection, getDocs, addDoc, updateDoc, doc, orderBy, query as fsQuery, serverTimestamp } from 'firebase/firestore';
+import { collection, getDocs, orderBy, query as fsQuery } from 'firebase/firestore';
+import { authFetch } from '@/lib/authFetch';
 import { db } from '@/lib/firebase';
 import { Card, CardContent, CardHeader } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -60,33 +61,18 @@ export default function SelectionsBoard({ projectId, clientId }: SelectionsBoard
   });
 
   const approveMutation = useMutation({
-    mutationFn: async ({ sel, overage }: { sel: Selection; overage: number }) => {
-      const updatedItems = sel.items.map(item =>
-        item.status === 'proposed' ? { ...item, status: 'approved' as const } : item
-      );
-      await updateDoc(doc(db, 'projects', projectId, 'selections', sel.id), {
-        clientApprovalStatus: 'Approved',
-        items: updatedItems,
-        updatedAt: serverTimestamp(),
+    // P0 round 5: approval runs server-side only. The server prices the
+    // overage from the stored selection, stamps identity from auth, and
+    // mints at most one CO (deterministic id) — no direct Firestore writes.
+    mutationFn: async ({ sel }: { sel: Selection; overage: number }) => {
+      const res = await authFetch(`/api/projects/${projectId}/selections/${sel.id}/approve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
       });
-      let overageCoId: string | null = null;
-      if (overage > 0) {
-        const coRef = await addDoc(collection(db, 'changeOrders'), {
-          projectId,
-          title: `Selection Overage — ${sel.room} ${sel.area}`,
-          description: `Client approved ${sel.room} ${sel.area} (${sel.category}). Total exceeds allowance by $${overage.toLocaleString()}.`,
-          amount: overage,
-          status: 'pending',
-          sourceSelectionId: sel.id,
-          initiatedBy: clientId,
-          clientId,
-          createdAt: serverTimestamp(),
-        });
-        overageCoId = coRef.id;
-      }
-      // Log a client-visible decision so the audit trail carries the fact
-      // "on X date the homeowner approved this selection" independent of
-      // any later edit to the selection or CO doc.
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to approve selection');
+      const overage = Number(data.overage) || 0;
       await logDecision({
         projectId,
         kind: 'selection',
@@ -95,7 +81,7 @@ export default function SelectionsBoard({ projectId, clientId }: SelectionsBoard
           ? `Client approved ${sel.category}. Exceeded allowance by $${overage.toLocaleString()} — CO pending.`
           : `Client approved ${sel.category}. Within allowance.`,
         subjectRef: { collection: `projects/${projectId}/selections`, id: sel.id, label: `${sel.room} ${sel.area}` },
-        context: { room: sel.room, area: sel.area, category: sel.category, overage, overageCoId },
+        context: { room: sel.room, area: sel.area, category: sel.category, overage, overageCoId: data.changeOrderId ?? null },
         visibility: 'client-visible',
         clientId,
       });

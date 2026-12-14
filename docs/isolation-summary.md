@@ -697,3 +697,47 @@ No client code calls this route today, so nothing in the UI changes.
 | SignIn `?invite=` | invitee | now resolves through the server; behavior unchanged |
 | `SelectionsTab` approve | owning client | **now works** (was always 401). PM/sub/designer get 403 by design |
 | `SelectionsBoard` overage CO | owning client | unchanged shape still allowed. Any other shape or project is denied |
+
+---
+
+# P0 round 5 (ChatGPT round-4 HOLD — blocker C, active-portal bypass)
+
+Round 4 built a correct server approve route, but the ACTIVE portal
+(`SkyelineClientPortal` → `SelectionsBoard`) never called it: it updated
+the selection and `addDoc`'d the overage CO directly, and the CO decision
+endpoint would approve any pending CO on the project — so a homeowner
+could fabricate a CO at any amount and self-approve it into
+`contractAmount`.
+
+**Fix.**
+- `SelectionsBoard` and `ClientDecisions` approve via
+  `POST /api/projects/:p/selections/:s/approve` (authenticated). The route
+  now supports the board's **items** shape as well as options, prices the
+  overage from the stored selection, enforces `locked`, requires
+  `clientApprovalStatus == 'Checking w/ Client'` for clients, and stamps
+  the CO `origin: 'server'`.
+- `firestore.rules`: direct client `changeOrders` create **denied**
+  (GC/admin only); direct client selection updates restricted by `diff()`
+  to preference / needs-more-time fields (no approval, allowance, lock,
+  items, or lifecycle beyond `Client-Reviewing`).
+- CO routes extracted to `projects/changeOrderRoutes.ts`: create stamps
+  `origin: 'gc'` + `createdBy` (spoofed origin/decidedBy stripped);
+  decision is **origin-gated** for clients (`gc`/`server` only — legacy
+  no-origin COs fail closed for homeowners, GC/admin can still decide),
+  `decidedBy` from auth, transitions validated (pending → approved/
+  declined; replay idempotent, no double contract bump; flips → 409).
+- `ChangeOrdersTab` decision call is now authenticated (`authFetch`) and
+  sends no `decidedBy`. Staff CO create in `ChangeOrders.tsx` stamps
+  `origin: 'gc'` (direct create is `isGCOnly()` in rules).
+- `DEPLOY.md` launch sequence reconciled with the workflow's fixed order
+  (indexes → functions → Firestore rules → Storage → hosting), plus the
+  legacy-CO reissue note.
+
+**Tests.** `functions/src/__tests__/p0Round5Routes.test.ts` (15): items
+portal flow priced server-side, double/concurrent approve = one CO,
+locked 403, not-awaiting 409, fabricated $10M CO approval 403 with
+contract unchanged, GC CO approved exactly once with forged `decidedBy`
+ignored, cross-project denied, create stamping, portal/rules source
+sweeps. Emulator rules block updated: client CO create denied in every
+shape; selection allowance/lock/approval direct writes denied,
+preference/needs-more-time still allowed.

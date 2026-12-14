@@ -1356,33 +1356,20 @@ service cloud.firestore {
     }
 
     // ISOLATION ROUND: PM read scoped to assigned projects (was isGC()).
-    // P0 round 4 (Blocker C): client create was a bare isClient() — ANY
-    // homeowner could create a CO on ANY project with ANY fields (status
-    // 'approved', decidedBy, a negative amount, …). The one live client
-    // writer is the selection-overage CO in client-portal/SelectionsBoard
-    // (addDoc after the homeowner approves an over-allowance selection), so
-    // the client branch is now exactly that shape: the client's OWN project
-    // (clientOwnsProjectId), the writer's field allowlist, status 'pending',
-    // a finite non-negative amount (≤ $10M), a non-empty sourceSelectionId,
-    // and createdAt (if sent) == request.time (serverTimestamp). Staff create
-    // unchanged (isGCOnly()).
+    // P0 round 5 (ChatGPT round-4 HOLD, blocker C): direct client CO
+    // creation is DENIED entirely. Round 4 allowed the selection-overage
+    // shape, but a homeowner could fabricate a pending CO at any amount
+    // and self-approve it via the decision endpoint, inflating
+    // contractAmount. SelectionsBoard/ClientDecisions now approve through
+    // POST /api/projects/:p/selections/:s/approve, which prices the
+    // overage server-side and stamps origin:'server'; staff creates are
+    // origin:'gc'. The decision route accepts client decisions only for
+    // those origins. Create here is GC/admin only (isGCOnly()).
     match /changeOrders/{orderId} {
       allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
         || clientOwns(resource.data)
         || (isClient() && 'projectId' in resource.data && clientOwnsProject(resource.data.projectId));
-      allow create: if isGCOnly()
-        || (clientOwnsProjectId(request.resource.data.get('projectId', ''))
-            && request.resource.data.keys().hasOnly([
-                 'projectId', 'title', 'description', 'amount', 'status',
-                 'sourceSelectionId', 'initiatedBy', 'clientId', 'createdAt'])
-            && request.resource.data.get('status', '') == 'pending'
-            && request.resource.data.get('amount', null) is number
-            && request.resource.data.amount >= 0
-            && request.resource.data.amount <= 10000000
-            && request.resource.data.get('sourceSelectionId', '') is string
-            && request.resource.data.get('sourceSelectionId', '') != ''
-            && (!('createdAt' in request.resource.data)
-                || request.resource.data.createdAt == request.time));
+      allow create: if isGCOnly();
       allow update, delete: if isGCOnly();
     }
 
@@ -1482,11 +1469,19 @@ service cloud.firestore {
         // SSOT: subs on the project may read selections promoted into the SSOT.
         || (resource.data.get('inSsot', false) == true
             && isAssignedSub(projectId));
-      // Client can approve their own project's selections when not locked
+      // P0 round 5: clients may NOT approve selections (or touch money /
+      // lock / options / items) by direct write — approval is server-only
+      // (selectionApproveRoute). The remaining direct client writes are
+      // preference + needs-more-time, field-restricted via diff().
       allow update: if isClient()
         && clientOwnsProject(projectId)
         && resource.data.get('locked', false) == false
-        && request.resource.data.clientApprovalStatus == 'Approved';
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+             'clientPreference', 'lifecycle',
+             'clientNeedsMoreTime', 'clientNeedsMoreTimeAt', 'clientNeedsMoreTimeBy',
+             'updatedAt'])
+        && (!('lifecycle' in request.resource.data.diff(resource.data).affectedKeys())
+            || request.resource.data.lifecycle == 'Client-Reviewing');
       // GC (and an assigned PM) can always write (lock/unlock, order status, finalize)
       allow create, update: if isProjectScopedStaff(projectId);
       // Designer can write only when not locked

@@ -692,6 +692,12 @@ describe('P0 round 4', () => {
       await db.doc('communications/r4Match').set(thread({ projectId: 'projA', subjectRef: { type: 'project', id: 'projA' } }));
       await db.doc('communications/r4Mismatch').set(thread({ projectId: 'projA', subjectRef: { type: 'project', id: 'projB' } }));
       await db.doc('communications/r4BadPid').set(thread({ projectId: 42, subjectRef: { type: 'project', id: 'projA' } }));
+      // Round 5 — a selection awaiting the homeowner on projA
+      await db.doc('projects/projA/selections/selR5').set({
+        room: 'Kitchen', area: 'Backsplash', category: 'Tile',
+        allowanceAmount: 1000, locked: false, clientApprovalStatus: 'Checking w/ Client',
+        items: [{ id: 'i1', status: 'proposed', totalCost: 2500 }],
+      });
       for (const t of ['r4Match', 'r4Mismatch', 'r4BadPid']) {
         await db.doc(`communications/${t}/messages/m1`).set({ authorUid: UID.gc, text: 'hi', source: 'human' });
       }
@@ -722,7 +728,8 @@ describe('P0 round 4', () => {
     await assertSucceeds(fs('gc').doc('portalInvites/r4Inv').update({ status: 'revoked' }));
   });
 
-  // Blocker C — client changeOrders create is scoped + shaped
+  // Blocker C (round 5) — direct client CO creation is DENIED entirely;
+  // the server approve route is the only homeowner path to a CO.
   const validCo = (over: Record<string, unknown> = {}) => ({
     projectId: 'projA',
     title: 'Selection Overage — Kitchen',
@@ -734,35 +741,37 @@ describe('P0 round 4', () => {
     clientId: 'contact-client-a',
     ...over,
   });
-  test('changeOrders: owning client may create the selection-overage shape on THEIR project', async () => {
-    await assertSucceeds(fs('clientA').collection('changeOrders').add(validCo()));
-  });
-  test('changeOrders: client create on ANOTHER project is denied', async () => {
-    await assertFails(fs('clientA').collection('changeOrders').add(validCo({ projectId: 'projB' })));
-    await assertFails(fs('clientB').collection('changeOrders').add(validCo()));
-    await assertFails(fs('clientA').collection('changeOrders').add(validCo({ projectId: '' })));
-    await assertFails(fs('clientA').collection('changeOrders').add(validCo({ projectId: 'no-such-project' })));
-  });
-  test('changeOrders: spoofed status / extra fields / bad amounts are denied', async () => {
-    const c = () => fs('clientA').collection('changeOrders');
-    await assertFails(c().add(validCo({ status: 'approved' })));
-    await assertFails(c().add(validCo({ decidedBy: UID.clientA })));
-    await assertFails(c().add(validCo({ approvedAt: '2026-12-14' })));
-    await assertFails(c().add(validCo({ totalAmount: 1 })));
-    await assertFails(c().add(validCo({ amount: -500 })));
-    await assertFails(c().add(validCo({ amount: '1500' })));
-    await assertFails(c().add(validCo({ amount: 99999999999 })));
-    await assertFails(c().add(validCo({ sourceSelectionId: '' })));
-    await assertFails(c().add(validCo({ createdAt: '2020-01-01' }))); // must be serverTimestamp if sent
-    const noSel: Record<string, unknown> = validCo();
-    delete noSel.sourceSelectionId;
-    await assertFails(c().add(noSel));
+  test('changeOrders: owning client CANNOT create even the old selection-overage shape', async () => {
+    await assertFails(fs('clientA').collection('changeOrders').add(validCo()));
+    await assertFails(fs('clientA').collection('changeOrders').add(validCo({ amount: 10000000 })));
+    await assertFails(fs('clientA').collection('changeOrders').add(validCo({ origin: 'server' })));
+    await assertFails(fs('clientB').collection('changeOrders').add(validCo({ projectId: 'projB' })));
   });
   test('changeOrders: sub / designer / PM cannot create; GC/admin unchanged', async () => {
     for (const who of ['subA', 'designerA', 'pmA'] as Who[]) {
       await assertFails(fs(who).collection('changeOrders').add(validCo()));
     }
-    await assertSucceeds(fs('gc').collection('changeOrders').add({ projectId: 'projB', title: 'GC CO', amount: 10, status: 'approved' }));
+    await assertSucceeds(fs('gc').collection('changeOrders').add({ projectId: 'projB', title: 'GC CO', amount: 10, status: 'pending', origin: 'gc' }));
+    await assertSucceeds(fs('admin').collection('changeOrders').add({ projectId: 'projA', title: 'Admin CO', amount: 10, status: 'pending', origin: 'gc' }));
+  });
+  // Round 5 — direct client selection updates are field-restricted
+  test('selections: client cannot approve / change allowance / lock / items directly', async () => {
+    const sel = () => fs('clientA').doc('projects/projA/selections/selR5');
+    await assertFails(sel().update({ clientApprovalStatus: 'Approved' }));
+    await assertFails(sel().update({ allowanceAmount: 999999 }));
+    await assertFails(sel().update({ locked: true }));
+    await assertFails(sel().update({ items: [] }));
+    await assertFails(sel().update({ status: 'approved' }));
+    await assertFails(sel().update({ clientPreference: { optionId: 'x' }, allowanceAmount: 5 }));
+    await assertFails(sel().update({ lifecycle: 'GC-Approved' }));
+  });
+  test('selections: client preference + needs-more-time still work; other client denied', async () => {
+    await assertSucceeds(fs('clientA').doc('projects/projA/selections/selR5')
+      .update({ clientPreference: { optionId: null, note: 'love it' }, lifecycle: 'Client-Reviewing' }));
+    await assertSucceeds(fs('clientA').doc('projects/projA/selections/selR5')
+      .update({ clientNeedsMoreTime: true }));
+    await assertFails(fs('clientB').doc('projects/projA/selections/selR5')
+      .update({ clientNeedsMoreTime: true }));
   });
 
   // commProjectId — projectId and subjectRef.id must agree

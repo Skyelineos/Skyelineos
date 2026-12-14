@@ -1,3 +1,4 @@
+import { authFetch } from '@/lib/authFetch';
 import { useEffect, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { collection, onSnapshot, where, query as fsQuery } from 'firebase/firestore';
@@ -55,10 +56,12 @@ export default function ChangeOrdersTab({ projectId, clientId, projectBudget = 0
 
   const decisionMutation = useMutation({
     mutationFn: async ({ coId, decision }: { coId: string; decision: 'approved' | 'declined' }) => {
-      const res = await fetch(`/api/projects/${projectId}/change-orders/${coId}/decision`, {
+      // P0 round 5: authenticated; decidedBy is stamped server-side from
+      // the auth token, never sent by the client.
+      const res = await authFetch(`/api/projects/${projectId}/change-orders/${coId}/decision`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ decision, decidedBy: clientId, note: declineNote }),
+        body: JSON.stringify({ decision, note: declineNote }),
       });
       if (!res.ok) throw new Error('Failed');
       return res.json();
