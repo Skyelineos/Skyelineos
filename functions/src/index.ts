@@ -34,7 +34,19 @@ import {
 import {
   requireProjectAccess,
   requireExpenseProjectAccess,
+  requirePoProjectAccess,
 } from './middleware/requireProjectAccess';
+// P0 isolation round 2 — role/row scoping for Admin SDK routes (mirrors
+// firestore.rules read predicates) + the PM project-field allowlist.
+import {
+  isGcOrAdmin,
+  filterTasksForRole,
+  filterSelectionsForRole,
+  filterPurchaseOrdersForRole,
+  isPoSigner,
+  splitProjectUpdate,
+  changedRejectedProjectFields,
+} from './middleware/projectScope';
 import { loadProjectContacts } from './contacts/projectContacts';
 
 // Initialize Firebase Admin
@@ -498,19 +510,25 @@ app.delete('/api/projects/:id', requireGcOnly, requireProjectAccess, async (req:
 });
 
 // Real Firestore project tasks endpoints
-// Any project member (client/sub/designer/staff) can read tasks for a project they have access to.
+// Any project member (client/sub/designer/staff) can reach this route, but
+// the ROWS are filtered by role exactly like the `tasks` read rule (P0-2):
+// client → visibleToClient only; sub → only tasks assigned to them.
+// NOTE: registerDailyWorkflowRoutes() (tasks/dailyWorkflowRoute.ts) registers
+// the same path EARLIER, so that handler is the one Express actually runs;
+// it applies the same filter. This one stays filtered as defense-in-depth.
 app.get('/api/projects/:id/tasks', requireProjectAccess, async (req: any, res: any) => {
   try {
     const projectId = req.params.id;
     const tasksSnapshot = await db.collection('tasks')
       .where('projectId', '==', projectId)
       .get();
-    
-    const tasks = tasksSnapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    }));
-    
+
+    const tasks = filterTasksForRole(
+      req.projectRole,
+      req.user.uid,
+      tasksSnapshot.docs.map((doc: any) => ({ id: doc.id, ...doc.data() })),
+    );
+
     console.log(`📋 Retrieved ${tasks.length} tasks for project ${projectId}`);
     res.json(tasks);
   } catch (error) {
@@ -519,18 +537,20 @@ app.get('/api/projects/:id/tasks', requireProjectAccess, async (req: any, res: a
   }
 });
 
+// Same rows as /tasks → same role filter as the `tasks` read rule (P0-2).
 app.get('/api/projects/:id/schedule', requireProjectAccess, async (req: any, res: any) => {
   try {
     const projectId = req.params.id;
     const tasksSnapshot = await db.collection('tasks')
       .where('projectId', '==', projectId)
       .get();
-    
-    const tasks = tasksSnapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    }));
-    
+
+    const tasks = filterTasksForRole(
+      req.projectRole,
+      req.user.uid,
+      tasksSnapshot.docs.map((doc: any) => ({ id: doc.id, ...doc.data() })),
+    );
+
     res.json({
       projectId: projectId,
       tasks: tasks,
@@ -603,8 +623,22 @@ app.get('/api/estimates', requireStaff, async (req: any, res: any) => {
   }
 });
 
-// Approved estimates reveal contract pricing — project members only.
+// Approved estimates reveal contract pricing. Mirrors the `estimates` read
+// rule (P0-2): admin/gc, or the client who owns the project
+// (requireProjectAccess already proved ownership). PM/sub/designer → 403
+// (D-001: PMs don't see financials).
+// TODO(P0-2): DocumentsTab / PurchaseOrdersSection also call
+// /api/estimates/approved on the GC documents page, which PMs can open —
+// a PM now gets 403 there (the approved-estimate panel renders empty).
+// Intended per D-001; revisit if PMs need a price-stripped view.
+function canReadApprovedEstimates(req: any): boolean {
+  return isGcOrAdmin(req.projectRole) || req.projectRole === 'client';
+}
+
 app.get('/api/projects/:id/estimates/approved', requireProjectAccess, async (req: any, res: any) => {
+  if (!canReadApprovedEstimates(req)) {
+    return res.status(403).json({ error: 'Insufficient permissions' });
+  }
   try {
     const projectId = req.params.id;
     const estimatesSnapshot = await db.collection('estimates')
@@ -626,6 +660,9 @@ app.get('/api/projects/:id/estimates/approved', requireProjectAccess, async (req
 
 // Duplicate of the above with :projectId param — same gate.
 app.get('/api/estimates/approved/:projectId', requireProjectAccess, async (req: any, res: any) => {
+  if (!canReadApprovedEstimates(req)) {
+    return res.status(403).json({ error: 'Insufficient permissions' });
+  }
   try {
     const projectId = req.params.projectId;
     const estimatesSnapshot = await db.collection('estimates')
@@ -1021,13 +1058,27 @@ app.post('/api/projects', requireGcOnly, async (req: any, res: any) => {
 });
 
 // Project update — staff (admin/gc/pm) AND assigned to the project.
+// P0-1 (isolation round 2): the body is NO LONGER spread wholesale. A PM may
+// only change PM_PROJECT_UPDATE_FIELDS (projectScope.ts — same list as the
+// projects update rule in firestore.rules); membership / client / designer /
+// financial / ownership fields are GC/admin only. An unchanged echo of a
+// GC-only field (the edit form sends the whole doc) is dropped silently; an
+// actual change is a 403. id/createdAt/createdBy are never patchable.
 app.patch('/api/projects/:id', requireStaff, requireProjectAccess, async (req: any, res: any) => {
   try {
     const projectId = req.params.id;
-    const updateData = req.body;
-    
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const { allowed, rejected } = splitProjectUpdate(req.projectRole, body);
+    const denied = changedRejectedProjectFields(rejected, body, req.project?.data || {});
+    if (denied.length > 0) {
+      return res.status(403).json({
+        error: 'Insufficient permissions to change these project fields',
+        fields: denied,
+      });
+    }
+
     await db.collection('projects').doc(projectId).update({
-      ...updateData,
+      ...allowed,
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
     });
     
@@ -1254,11 +1305,17 @@ registerAdminUsersRoutes(app, db);
 // ── Selections ────────────────────────────────────────────────────────────────
 
 // Selections — any project member can read (client sees their own to pick).
+// P0-2: rows filtered like the selections read rule — an assigned sub sees
+// only selections promoted into the SSOT (inSsot == true).
 app.get('/api/projects/:projectId/selections', requireProjectAccess, async (req: any, res: any) => {
   try {
     const { projectId } = req.params;
     const snap = await db.collection('projects').doc(projectId).collection('selections').orderBy('createdAt', 'asc').get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data(), createdAt: d.data().createdAt?.toDate?.()?.toISOString() || null })));
+    const rows = filterSelectionsForRole(
+      req.projectRole,
+      snap.docs.map((d: any) => ({ id: d.id, ...d.data() })),
+    );
+    res.json(rows.map((r: any) => ({ ...r, createdAt: r.createdAt?.toDate?.()?.toISOString() || null })));
   } catch (e) { res.status(500).json({ error: 'Failed to fetch selections' }); }
 });
 
@@ -2522,7 +2579,12 @@ app.get('/api/invoices', requireFinance, async (_req: any, res: any) => {
   } catch (e) { res.json([]); }
 });
 
+// P0-2: `financials` read rule is isGCOnly() — PM/client/sub/designer → 403
+// even when they belong to the project. Only caller is the GC budget page.
 app.get('/api/invoices/project/:projectId', requireProjectAccess, async (req: any, res: any) => {
+  if (!isGcOrAdmin(req.projectRole)) {
+    return res.status(403).json({ error: 'Insufficient permissions' });
+  }
   try {
     const snap = await db.collection('financials')
       .where('projectId', '==', req.params.projectId)
@@ -2566,23 +2628,41 @@ app.get('/api/purchase-orders', requireStaff, async (_req: any, res: any) => {
   } catch (e) { res.json([]); }
 });
 
+// P0-2: both PO list routes mirror the `purchaseOrders` read rule —
+// admin/gc and an assigned PM (requireProjectAccess proved assignment) read
+// every PO on the project; a sub reads only POs naming them as vendor;
+// client/designer → 403 (no PO access in the rules).
 app.get('/api/purchase-orders/project/:projectId', requireProjectAccess, async (req: any, res: any) => {
+  if (filterPurchaseOrdersForRole(req.projectRole, req.user.uid, []) === null) {
+    return res.status(403).json({ error: 'Insufficient permissions' });
+  }
   try {
     const snap = await db.collection('purchaseOrders')
       .where('projectId', '==', req.params.projectId)
       .orderBy('createdAt', 'desc')
       .get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    res.json(filterPurchaseOrdersForRole(
+      req.projectRole,
+      req.user.uid,
+      snap.docs.map((d: any) => ({ id: d.id, ...d.data() })),
+    ) || []);
   } catch (e) { res.json([]); }
 });
 
 app.get('/api/purchase-orders/available/:projectId', requireProjectAccess, async (req: any, res: any) => {
+  if (filterPurchaseOrdersForRole(req.projectRole, req.user.uid, []) === null) {
+    return res.status(403).json({ error: 'Insufficient permissions' });
+  }
   try {
     const snap = await db.collection('purchaseOrders')
       .where('projectId', '==', req.params.projectId)
       .where('status', 'in', ['draft', 'sent'])
       .get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    res.json(filterPurchaseOrdersForRole(
+      req.projectRole,
+      req.user.uid,
+      snap.docs.map((d: any) => ({ id: d.id, ...d.data() })),
+    ) || []);
   } catch (e) { res.json([]); }
 });
 
@@ -2607,11 +2687,40 @@ app.post('/api/purchase-orders/:poId/send', requireStaff, async (req: any, res: 
   } catch (e) { res.status(500).json({ error: 'Failed to send PO' }); }
 });
 
-app.post('/api/purchase-orders/:poId/sign', requireProjectAccess, async (req: any, res: any) => {
+// P0-3 (isolation round 2): was an IDOR — requireProjectAccess resolved the
+// project from a caller-supplied body/query projectId (the path only has
+// :poId), then ANY PO id was signed. Now requirePoProjectAccess derives the
+// project from the PO doc itself (a mismatching hint is a 403), and only the
+// intended signer may sign:
+//   * the sub/vendor named on the PO (isPoSigner: subId/subUserId/vendorId/
+//     vendorUid == caller uid), or
+//   * admin/gc recording a signature on the vendor's behalf (the GC
+//     documents page Sign button) — stamped signedOnBehalf: true.
+// PM / client / designer / any other sub → 403.
+// TODO(P0-3): PurchaseOrdersSection renders a Sign button in the CLIENT
+// portal (SkyelineClientPortal → DocumentsTab); clients are not a PO party
+// and now get 403 — hide the button there. A vendor named on the PO but not
+// on the project's assignedUserIds is also denied by requireProjectAccess;
+// if suppliers need to sign without project assignment, relax that here.
+app.post('/api/purchase-orders/:poId/sign', requirePoProjectAccess, async (req: any, res: any) => {
   try {
-    await db.collection('purchaseOrders').doc(req.params.poId).update({
+    const uid: string = req.user.uid;
+    const po = req.po?.data || {};
+    const isSigner = isPoSigner(po, uid);
+    const onBehalf = !isSigner && isGcOrAdmin(req.projectRole);
+    if (!isSigner && !onBehalf) {
+      return res.status(403).json({ error: 'Only the vendor on this purchase order may sign it' });
+    }
+    const status = String(po.status || '');
+    if (status === 'signed') return res.status(409).json({ error: 'Purchase order already signed' });
+    if (['cancelled', 'canceled', 'void', 'voided'].includes(status)) {
+      return res.status(409).json({ error: `Purchase order is ${status}` });
+    }
+    await db.collection('purchaseOrders').doc(req.po.id).update({
       status: 'signed',
       signedAt: admin.firestore.FieldValue.serverTimestamp(),
+      signedBy: uid,
+      signedOnBehalf: onBehalf,
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     });
     res.json({ success: true });

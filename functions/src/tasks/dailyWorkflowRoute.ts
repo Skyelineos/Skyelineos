@@ -17,6 +17,7 @@ import type { Express, Request, Response } from 'express';
 import type { Firestore } from 'firebase-admin/firestore';
 import { requireStaff } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
+import { filterTasksForRole } from '../middleware/projectScope';
 import {
   generateProjectTaskList,
   recommendSubForTask,
@@ -283,17 +284,30 @@ export function registerDailyWorkflowRoutes(app: Express, db: Firestore) {
   });
 
   // GET /api/projects/:id/tasks
-  // NOTE: this handler shadows the earlier `/api/projects/:id/tasks` in
-  // index.ts — registration order gives that one priority (Express runs
-  // middleware in order). Keep project access enforcement here as
-  // defense-in-depth in case the earlier route is removed.
+  // CORRECTION (P0 isolation round 2): the old note here had it backwards.
+  // registerDailyWorkflowRoutes() is called near the TOP of index.ts (before
+  // the inline `/api/projects/:id/tasks` handler), so THIS handler is the one
+  // Express runs and the index.ts one is shadowed.
+  // P0-2: rows are role-filtered with the same helper as the `tasks` read
+  // rule. project_tasks docs carry neither visibleToClient nor assignedSubId
+  // (assignment is assignedContactId + assignedPhone), so clients and subs
+  // get an EMPTY list (fail-closed) — they previously received every task,
+  // including sub contact phones. Staff (admin/gc, assigned PM) and the
+  // assigned designer still get the full list.
+  // TODO(P0-2): DocumentsTab in the client portal calls this route; it now
+  // shows no tasks for a homeowner. If clients need a task view, add an
+  // explicit visibleToClient flag to project_tasks and let the filter pass it.
   app.get('/api/projects/:id/tasks', requireProjectAccess, async (req: Request, res: Response) => {
     try {
       const snap = await db
         .collection('project_tasks')
         .where('projectId', '==', req.params.id)
         .get();
-      const tasks = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const tasks = filterTasksForRole(
+        (req as any).projectRole,
+        (req as any).user.uid,
+        snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Record<string, any>),
+      );
       res.json({ count: tasks.length, tasks });
     } catch (err: any) {
       console.error('[listTasks] error:', err);

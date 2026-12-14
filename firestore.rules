@@ -371,8 +371,32 @@ service cloud.firestore {
         || (isSub() && request.auth.uid in resource.data.assignedUserIds);
       // Only admin/GC create new projects (D-001: PMs can't create/delete).
       allow create: if isGCOnly();
-      // A PM may edit only a project they're assigned to; admin/GC any.
-      allow update: if isGCOnly() || pmInList(resource.data);
+      // Admin/GC may edit any project field.
+      allow update: if isGCOnly();
+      // P0-1 (isolation round 2 — PM privilege escalation): the old rule was
+      // `isGCOnly() || pmInList(resource.data)` with NO field restriction, so
+      // an assigned PM could add themselves/others to assignedUserIds on ANY
+      // project field set, relink the client, swap the designer of record,
+      // or rewrite contract/budget numbers. A PM may now change ONLY the
+      // operational allowlist below — MUST match PM_PROJECT_UPDATE_FIELDS in
+      // functions/src/middleware/projectScope.ts (PATCH /api/projects/:id
+      // enforces the same list server-side). Membership (assignedUserIds,
+      // team, PM/designer assignment), client linkage, designer-of-record,
+      // financial and ownership fields are GC/admin only. diff() only lists
+      // CHANGED keys, so an unchanged echo of a GC-only field still passes.
+      allow update: if pmInList(resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'name', 'description', 'notes', 'status', 'projectType',
+          'address', 'city', 'state', 'zip', 'buildLocation', 'squareFootage',
+          'startDate', 'targetCompletion', 'progress', 'currentPhase',
+          'scopeStatement', 'specialConsiderations', 'plansDocIds',
+          'scheduleTemplateId', 'scheduleSignedOff', 'scheduleSignedOffAt',
+          'scheduleSignedOffBy', 'estimatedSchedule',
+          'estimatedScheduleStartDate', 'estimatedScheduleSource',
+          'estimatedSchedulePublishedAt', 'estimatedSchedulePublishedSignature',
+          'bidSetApproval', 'bidSetApprovedAt', 'designStatus', 'setupStep',
+          'updatedAt', 'updatedBy'
+        ]);
       // The homeowner may confirm or request a correction on their build
       // location — only the buildLocation key, and only the status/notes/
       // confirmation fields. They cannot move the pin or change the address.
