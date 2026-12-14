@@ -79,7 +79,11 @@ export function ClaimContactDialog({ open, onClose }: Props) {
     (async () => {
       setLoading(true);
       try {
-        const data = await callApi('/api/contacts/list-unclaimed-subs');
+        // P0 round 3: no bulk listing for non-staff. The server returns only
+        // unlinked sub contacts whose email EXACTLY matches this verified
+        // sign-in email (body.email must equal it).
+        const email = auth.currentUser?.email || '';
+        const data = await callApi('/api/contacts/list-unclaimed-subs', { email });
         if (cancelled) return;
         setContacts(data.contacts || []);
       } catch (e) {

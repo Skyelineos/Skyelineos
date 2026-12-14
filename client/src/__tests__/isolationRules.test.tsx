@@ -471,18 +471,20 @@ describe('P1 residual collections', () => {
     });
   });
 
-  test('PM creates decisions/action items only on assigned projects (or none)', async () => {
+  test('PM creates decisions/action items only on assigned projects (round 3: never unscoped)', async () => {
     await assertSucceeds(fs('pmA').collection('decisions').add({ projectId: 'projA', title: 'ok', createdBy: UID.pmA }));
     await assertFails(fs('pmA').collection('decisions').add({ projectId: 'projB', title: 'x', createdBy: UID.pmA }));
-    await assertSucceeds(fs('pmA').collection('actionItems').add({ clientId: 'lead-1', title: 'lead', createdBy: UID.pmA }));
+    // P0 round 3 (Blocker 2): a PM may no longer write an unscoped (lead/client-keyed) doc
+    await assertFails(fs('pmA').collection('actionItems').add({ clientId: 'lead-1', title: 'lead', createdBy: UID.pmA }));
     await assertFails(fs('pmA').collection('actionItems').add({ projectId: 'projB', title: 'x', createdBy: UID.pmA }));
     await assertSucceeds(fs('gc').collection('decisions').add({ projectId: 'projB', title: 'gc', createdBy: UID.gc }));
+    await assertSucceeds(fs('gc').collection('actionItems').add({ clientId: 'lead-1', title: 'gc lead', createdBy: UID.gc }));
   });
-  test('PM updates only on assigned projects; reads stay staff-global (documented residual)', async () => {
+  test('PM updates only on assigned projects; reads are scoped too (round 3)', async () => {
     await assertFails(fs('pmA').doc('actionItems/aiB').update({ status: 'done' }));
-    await assertSucceeds(fs('pmA').doc('actionItems/aiLead').update({ status: 'done' }));
+    await assertFails(fs('pmA').doc('actionItems/aiLead').update({ status: 'done' }));
     await assertFails(fs('pmA').doc('decisions/decB').update({ title: 'y' }));
-    await assertSucceeds(fs('pmA').doc('decisions/decB').get());
+    await assertFails(fs('pmA').doc('decisions/decB').get());
     await assertFails(fs('pmA').doc('projectReviews/revB').update({ status: 'approved' }));
     await assertSucceeds(fs('gc').doc('projectReviews/revB').update({ status: 'approved' }));
   });
@@ -491,5 +493,184 @@ describe('P1 residual collections', () => {
     await assertSucceeds(fs('pmA').doc('timesheets/tsOwnB').get());
     await assertSucceeds(fs('pmA').collection('timesheets').where('userId', '==', UID.pmA).get());
     await assertSucceeds(fs('gc').doc('timesheets/tsB').get());
+  });
+});
+
+// ── P0 round 3 ────────────────────────────────────────────────────────────
+// Blocker 1: no direct PM read of the project root doc (financials, client
+// contact info, membership internals live there; rules cannot field-filter).
+// PMs get the operational allowlist via the API (functions route tests:
+// functions/src/__tests__/p0Round3Routes.test.ts).
+// Blocker 2: communications (+messages, extractions), actionItems,
+// decisions, projectReviews, clientActivity, commsLog are PM-scoped to
+// assigned projects for read AND write; unscoped docs are GC/admin only;
+// lots are GC/admin only.
+describe('P0 round 3 — PM project root + comms collections', () => {
+  beforeAll(async () => {
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await db.doc('projects/projA').update({ estimatedBudget: 2700000, clientEmail: 'a@private.test' });
+      const thread = (extra: Record<string, unknown>) => ({ visibility: 'internal', memberUids: [], createdBy: UID.gc, ...extra });
+      await db.doc('communications/r3ProjA').set(thread({ subjectRef: { type: 'project', id: 'projA' } }));
+      await db.doc('communications/r3ProjB').set(thread({ subjectRef: { type: 'project', id: 'projB' } }));
+      await db.doc('communications/r3Field').set(thread({ projectId: 'projA', subjectRef: { type: 'client', id: 'c-1' } }));
+      // unscoped lead thread that even LISTS PM-A as a member
+      await db.doc('communications/r3Lead').set(thread({ subjectRef: { type: 'lead', id: 'lead-1' }, memberUids: [UID.pmA], visibility: 'restricted' }));
+      for (const t of ['r3ProjA', 'r3ProjB', 'r3Lead']) {
+        await db.doc(`communications/${t}/messages/m1`).set({ authorUid: UID.gc, text: 'hi', source: 'human' });
+        await db.doc(`communications/${t}/extractions/x1`).set({ status: 'pending' });
+      }
+      await db.doc('communications/thread1/messages/m1').set({ authorUid: UID.clientA, text: 'hello', source: 'human' });
+      await db.doc('actionItems/r3A').set({ projectId: 'projA', title: 'A', createdBy: UID.gc, status: 'open' });
+      await db.doc('actionItems/r3B').set({ projectId: 'projB', title: 'B', createdBy: UID.gc, status: 'open' });
+      await db.doc('actionItems/r3None').set({ clientId: 'lead-1', title: 'lead', createdBy: UID.gc, status: 'open' });
+      await db.doc('decisions/r3A').set({ projectId: 'projA', title: 'A', visibility: 'internal', createdBy: UID.gc });
+      await db.doc('decisions/r3B').set({ projectId: 'projB', title: 'B', visibility: 'internal', createdBy: UID.gc });
+      await db.doc('decisions/r3None').set({ title: 'none', visibility: 'internal', createdBy: UID.gc });
+      await db.doc('projectReviews/r3A').set({ projectId: 'projA', clientUid: UID.clientA, status: 'pending' });
+      await db.doc('projectReviews/r3B').set({ projectId: 'projB', clientUid: UID.clientB, status: 'pending' });
+      await db.doc('projectReviews/r3None').set({ clientUid: UID.clientB, status: 'pending' });
+      await db.doc('clientActivity/r3None').set({ uid: UID.clientA, type: 'view' });
+      await db.doc('clientActivity/r3A').set({ uid: UID.clientA, type: 'view', projectId: 'projA' });
+      await db.doc('commsLog/r3A').set({ projectId: 'projA', summary: 'A call' });
+      await db.doc('commsLog/r3B').set({ projectId: 'projB', summary: 'B call' });
+      await db.doc('commsLog/r3None').set({ summary: 'lead call' });
+      await db.doc('lots/r3Lot').set({ name: 'Lot 7', askingPrice: 400000 });
+    });
+  });
+
+  // Blocker 1
+  test('PM-A / PM-B cannot read the project root doc directly (single get or list)', async () => {
+    await assertFails(fs('pmA').doc('projects/projA').get());
+    await assertFails(fs('pmB').doc('projects/projB').get());
+    await assertFails(fs('pmB').doc('projects/projA').get());
+    await assertFails(fs('pmA').collection('projects').where('assignedUserIds', 'array-contains', UID.pmA).get());
+  });
+  test('admin/GC and assigned client/designer/sub reads are unchanged (not widened)', async () => {
+    await assertSucceeds(fs('gc').doc('projects/projA').get());
+    await assertSucceeds(fs('admin').collection('projects').get());
+    await assertSucceeds(fs('clientA').doc('projects/projA').get());
+    await assertSucceeds(fs('designerA').doc('projects/projA').get());
+    await assertSucceeds(fs('subA').doc('projects/projA').get());
+    await assertFails(fs('subA').doc('projects/projB').get());
+    await assertFails(fs('designerA').doc('projects/projB').get());
+  });
+  test('PM-A keeps project subcollections and the operational update allowlist', async () => {
+    await assertSucceeds(fs('pmA').doc('projects/projA/rooms/roomA').get());
+    await assertSucceeds(fs('pmA').doc('projects/projA').update({ notes: 'PM note (round 3)' }));
+    await assertFails(fs('pmA').doc('projects/projA').update({ estimatedBudget: 1 }));
+  });
+
+  // Blocker 2 — communications
+  test('comm threads: PM-A reads only assigned-project threads; unscoped threads GC-only', async () => {
+    await assertSucceeds(fs('pmA').doc('communications/r3ProjA').get());
+    await assertSucceeds(fs('pmA').doc('communications/r3Field').get());
+    await assertFails(fs('pmA').doc('communications/r3ProjB').get());
+    await assertFails(fs('pmA').doc('communications/r3Lead').get()); // member, but unscoped
+    await assertFails(fs('pmA').doc('communications/thread1').get());
+    await assertFails(fs('pmB').doc('communications/r3ProjA').get());
+    await assertFails(fs('pmA').collection('communications').get()); // unfiltered inbox
+    for (const t of ['r3ProjA', 'r3ProjB', 'r3Lead', 'thread1']) {
+      await assertSucceeds(fs('gc').doc(`communications/${t}`).get());
+    }
+    await assertSucceeds(fs('gc').collection('communications').get());
+  });
+  test('comm threads: portal member access preserved', async () => {
+    await assertSucceeds(fs('clientA').doc('communications/thread1').get());
+    await assertSucceeds(fs('clientA').doc('communications/thread1/messages/m1').get());
+    await assertSucceeds(fs('clientA').collection('communications/thread1/messages').add({
+      authorUid: UID.clientA, text: 'still works', source: 'human',
+    }));
+    await assertFails(fs('clientA').doc('communications/r3ProjA').get());
+    await assertFails(fs('subB').doc('communications/thread1').get());
+  });
+  test('comm messages + extractions: PM scoped to assigned projects', async () => {
+    await assertSucceeds(fs('pmA').doc('communications/r3ProjA/messages/m1').get());
+    await assertFails(fs('pmA').doc('communications/r3ProjB/messages/m1').get());
+    await assertFails(fs('pmA').doc('communications/r3Lead/messages/m1').get());
+    await assertSucceeds(fs('pmA').collection('communications/r3ProjA/messages').add({ authorUid: UID.pmA, text: 'ok', source: 'human' }));
+    await assertFails(fs('pmA').collection('communications/r3ProjB/messages').add({ authorUid: UID.pmA, text: 'x', source: 'human' }));
+    await assertFails(fs('pmA').collection('communications/r3Lead/messages').add({ authorUid: UID.pmA, text: 'x', source: 'human' }));
+    await assertFails(fs('pmA').doc('communications/r3ProjB/messages/m1').update({ text: 'edit' }));
+    await assertSucceeds(fs('pmA').doc('communications/r3ProjA/extractions/x1').get());
+    await assertFails(fs('pmA').doc('communications/r3ProjB/extractions/x1').get());
+    await assertFails(fs('pmA').doc('communications/r3Lead/extractions/x1').get());
+    await assertFails(fs('pmA').doc('communications/r3ProjB/extractions/x1').update({ status: 'dismissed' }));
+    await assertSucceeds(fs('gc').doc('communications/r3Lead/extractions/x1').get());
+  });
+  test('comm threads: PM create/update only on assigned projects; cannot move a thread', async () => {
+    const mk = (who: Who, subjectRef: Record<string, string>, visibility = 'internal') =>
+      fs(who).collection('communications').add({ subjectRef, visibility, memberUids: [UID[who]], createdBy: UID[who] });
+    await assertSucceeds(mk('pmA', { type: 'project', id: 'projA' }));
+    await assertFails(mk('pmA', { type: 'project', id: 'projB' }));
+    await assertFails(mk('pmA', { type: 'lead', id: 'lead-9' }));
+    await assertFails(mk('pmA', { type: 'lead', id: 'lead-9' }, 'client')); // no member-branch backdoor
+    await assertSucceeds(mk('gc', { type: 'lead', id: 'lead-9' }));
+    await assertSucceeds(fs('pmA').doc('communications/r3ProjA').update({ title: 'renamed' }));
+    await assertFails(fs('pmA').doc('communications/r3ProjB').update({ title: 'hijack' }));
+    await assertFails(fs('pmA').doc('communications/r3Lead').update({ lastMessageText: 'x' }));
+    await assertFails(fs('pmA').doc('communications/r3ProjA').update({ subjectRef: { type: 'project', id: 'projB' } }));
+  });
+
+  // Blocker 2 — projectId-keyed staff collections
+  test('actionItems / decisions / projectReviews: PM read scoped, unscoped GC-only', async () => {
+    for (const coll of ['actionItems', 'decisions', 'projectReviews']) {
+      await assertSucceeds(fs('pmA').doc(`${coll}/r3A`).get());
+      await assertFails(fs('pmA').doc(`${coll}/r3B`).get());
+      await assertFails(fs('pmA').doc(`${coll}/r3None`).get());
+      await assertFails(fs('pmB').doc(`${coll}/r3A`).get());
+      await assertFails(fs('pmA').collection(coll).get());
+      await assertSucceeds(fs('pmA').collection(coll).where('projectId', '==', 'projA').get());
+      for (const id of ['r3A', 'r3B', 'r3None']) await assertSucceeds(fs('gc').doc(`${coll}/${id}`).get());
+    }
+    // the submitting homeowner still reads their own review
+    await assertSucceeds(fs('clientA').doc('projectReviews/r3A').get());
+  });
+  test('actionItems / decisions / projectReviews: PM writes scoped, never unscoped or cross-project', async () => {
+    await assertSucceeds(fs('pmA').doc('actionItems/r3A').update({ status: 'done' }));
+    await assertFails(fs('pmA').doc('actionItems/r3None').update({ status: 'done' }));
+    await assertFails(fs('pmA').doc('actionItems/r3A').update({ projectId: 'projB' }));
+    await assertFails(fs('pmA').doc('actionItems/r3A').update({ projectId: '' }));
+    await assertFails(fs('pmA').collection('actionItems').add({ projectId: '', title: 'x', createdBy: UID.pmA }));
+    await assertFails(fs('pmA').collection('actionItems').add({ projectId: null, title: 'x', createdBy: UID.pmA }));
+    await assertFails(fs('pmA').collection('decisions').add({ title: 'x', createdBy: UID.pmA }));
+    await assertFails(fs('pmA').doc('decisions/r3None').update({ title: 'y' }));
+    await assertFails(fs('pmA').doc('projectReviews/r3None').update({ status: 'approved' }));
+    await assertSucceeds(fs('pmA').doc('projectReviews/r3A').update({ status: 'approved' }));
+    await assertSucceeds(fs('gc').doc('actionItems/r3None').update({ status: 'done' }));
+  });
+  test('clientActivity: unscoped events GC-only; PM only with an assigned projectId', async () => {
+    await assertFails(fs('pmA').doc('clientActivity/r3None').get());
+    await assertFails(fs('pmB').doc('clientActivity/r3A').get());
+    await assertSucceeds(fs('pmA').doc('clientActivity/r3A').get());
+    await assertSucceeds(fs('gc').doc('clientActivity/r3None').get());
+    await assertFails(fs('pmA').collection('clientActivity').where('uid', '==', UID.clientA).get());
+  });
+  test('commsLog: PM read/write scoped; unscoped + unfiltered list GC-only', async () => {
+    await assertSucceeds(fs('pmA').doc('commsLog/r3A').get());
+    await assertFails(fs('pmA').doc('commsLog/r3B').get());
+    await assertFails(fs('pmA').doc('commsLog/r3None').get());
+    await assertFails(fs('pmA').collection('commsLog').get());
+    await assertSucceeds(fs('pmA').collection('commsLog').add({ projectId: 'projA', summary: 'ok' }));
+    await assertFails(fs('pmA').collection('commsLog').add({ projectId: 'projB', summary: 'x' }));
+    await assertFails(fs('pmA').collection('commsLog').add({ summary: 'unscoped' }));
+    await assertFails(fs('pmA').doc('commsLog/r3A').update({ projectId: 'projB' }));
+    await assertFails(fs('pmA').doc('commsLog/r3None').delete());
+    await assertSucceeds(fs('gc').collection('commsLog').get());
+    await assertSucceeds(fs('gc').collection('commsLog').add({ summary: 'gc unscoped' }));
+  });
+  test('lots: GC/admin only — no PM, client, designer or sub', async () => {
+    for (const who of ['pmA', 'pmB', 'clientA', 'designerA', 'subA'] as Who[]) {
+      await assertFails(fs(who).doc('lots/r3Lot').get());
+      await assertFails(fs(who).collection('lots').add({ name: `by ${who}` }));
+      await assertFails(fs(who).doc('lots/r3Lot').update({ askingPrice: 1 }));
+    }
+    await assertSucceeds(fs('gc').doc('lots/r3Lot').get());
+    await assertSucceeds(fs('admin').doc('lots/r3Lot').update({ askingPrice: 410000 }));
+    await assertSucceeds(fs('gc').collection('lots').add({ name: 'Lot 8' }));
+  });
+  test('session cutoff still applies to the new branches', async () => {
+    await assertFails(as('gc', CUTOFF - 60).firestore().doc('lots/r3Lot').get());
+    await assertFails(as('pmA', CUTOFF - 60).firestore().doc('commsLog/r3A').get());
   });
 });

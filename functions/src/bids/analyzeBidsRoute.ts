@@ -8,11 +8,11 @@
 // new onCall/onRequest exports — same pattern as registerExtractEstimateRoute):
 //
 //   POST /api/bid-compare/extract-bid
-//     body: { storagePath, mimeType? }
+//     body: { projectId, storagePath, mimeType? }
 //     -> { bid: ExtractedBid }   (one subcontractor bid PDF -> structured scope + pricing)
 //
 //   POST /api/bid-compare/analyze
-//     body: { trade?, bids: ExtractedBid[], planStoragePaths?: string[], planMimeTypes?: string[] }
+//     body: { projectId, trade?, bids: ExtractedBid[], planStoragePaths?: string[], planMimeTypes?: string[] }
 //     -> { expectedScope: PlanScope | null, comparison: BidComparison }
 //        (optionally reads the plan set to derive the scope that SHOULD be bid,
 //         then levels every bid against it and recommends a winner)
@@ -22,8 +22,109 @@
 // analyze. Nothing here is Tools-only.
 
 import * as admin from 'firebase-admin';
+import { normalizeRole } from '../middleware/rbac';
+import { normalizeStoragePath } from '../middleware/projectScope';
+import { isPmAssignedToProject } from './pmAssignment';
 
 const MODEL = 'claude-sonnet-4-6';
+
+// ── P0 round 3 (Blocker 3): project + path authorization ───────────────────
+//
+// Both routes used to read ANY caller-supplied storagePath /
+// planStoragePaths[] with the Admin SDK for any admin/GC/PM — no project,
+// no assignment check — so a PM (or a GC by mistake) could pull another
+// project's bid pricing, compliance docs, or any object in the bucket
+// through Claude. Now every request names a projectId and:
+//   - admin/gc: the project must exist;
+//   - projectManager: must be assigned to it (isPmAssignedToProject — the
+//     same assignedUserIds check every bid staff route uses);
+//   - EVERY path must be a plain relative object name (no traversal,
+//     absolute, URL, backslash, or percent-encoded tricks) inside a folder
+//     of THAT project the tool legitimately reads:
+//       bid  → projects/{pid}/bid-compare/<file>   (BidCompareTool upload,
+//                                                    lib/bidCompare/uploadBidAttachment.ts)
+//              projects/{pid}/bid-submissions/<file> (portal bid attachments)
+//              bids/{pid}/<subId>/<file>            (sub-uploaded quotes)
+//       plan → projects/{pid}/bid-compare/<file>
+//              projects/{pid}/plans/<file>           (setup-wizard plan set)
+//   - one bad path rejects the WHOLE request (no partial reads).
+// GC/admin are held to the request's project too. Response shapes unchanged.
+
+export type BidFileKind = 'bid' | 'plan';
+
+export type BidCompareAuthDecision =
+  | { ok: true; projectId: string; paths: string[] }
+  | { ok: false; status: number; error: string };
+
+/** Pure: is `raw` an allowed object path for `kind` inside project `pid`? */
+export function bidComparePathAllowed(pid: string, raw: unknown, kind: BidFileKind): string | null {
+  if (typeof raw !== 'string' || /%[0-9a-f]{2}/i.test(raw)) return null;
+  const path = normalizeStoragePath(raw);
+  if (!path) return null;
+  const segs = path.split('/');
+  if (segs[0] === 'projects' && segs[1] === pid) {
+    if (segs.length !== 4) return null;
+    if (segs[2] === 'bid-compare') return path;
+    if (kind === 'bid' && segs[2] === 'bid-submissions') return path;
+    if (kind === 'plan' && segs[2] === 'plans') return path;
+    return null;
+  }
+  if (kind === 'bid' && segs[0] === 'bids' && segs[1] === pid && segs.length === 4) return path;
+  return null;
+}
+
+function cleanProjectId(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const pid = raw.trim();
+  if (!pid || pid.length > 128 || pid.includes('/') || pid === '.' || pid === '..') return '';
+  return pid;
+}
+
+/**
+ * Decide whether the caller may have the server read `rawPaths` for the
+ * bid-compare tool on project `rawProjectId`. Never touches Storage.
+ */
+export async function authorizeBidCompare(
+  db: admin.firestore.Firestore,
+  uid: string,
+  rawRole: unknown,
+  rawProjectId: unknown,
+  rawPaths: unknown[],
+  kind: BidFileKind,
+): Promise<BidCompareAuthDecision> {
+  const projectId = cleanProjectId(rawProjectId);
+  if (!projectId) return { ok: false, status: 400, error: 'projectId required' };
+  const paths: string[] = [];
+  for (const raw of rawPaths) {
+    const ok = bidComparePathAllowed(projectId, raw, kind);
+    if (!ok) {
+      return {
+        ok: false,
+        status: 403,
+        error: `Every ${kind} path must be a file in this project's bid/plan folders`,
+      };
+    }
+    paths.push(ok);
+  }
+  const role = normalizeRole(rawRole);
+  if (role === 'admin' || role === 'gc') {
+    const snap = await db.collection('projects').doc(projectId).get();
+    if (!snap.exists) return { ok: false, status: 404, error: 'Project not found' };
+    return { ok: true, projectId, paths };
+  }
+  if (role === 'projectManager') {
+    if (!(await isPmAssignedToProject(db, projectId, uid))) {
+      return { ok: false, status: 403, error: 'Not assigned to this project' };
+    }
+    return { ok: true, projectId, paths };
+  }
+  return { ok: false, status: 403, error: 'Only staff can use bid comparison' };
+}
+
+export interface BidCompareDeps {
+  /** Firestore for the project/assignment check (tests inject a fake). */
+  db?: () => admin.firestore.Firestore;
+}
 
 // Anthropic's PDF/document support + the image types we accept.
 const SUPPORTED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
@@ -33,19 +134,19 @@ const SUPPORTED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/we
 // upload only the trade-relevant sheets.
 const MAX_PLAN_FILES = 6;
 
-export function registerBidCompareRoutes(app: any, authMiddleware: any): void {
+export function registerBidCompareRoutes(app: any, authMiddleware: any, deps: BidCompareDeps = {}): void {
+  const getDb = deps.db || (() => admin.firestore());
   // SKY-003 round 14 follow-up sweep: these routes previously sat
   // behind authentication only — ANY signed-in user (client, sub)
   // could have the server download an arbitrary storagePath with
   // the Admin SDK and return its extracted bid pricing, and burn
   // Anthropic API spend doing it. Bid leveling is a staff tool
-  // (Tools section), so require a staff role. The request carries
-  // no projectId (extract takes a storagePath; analyze takes
-  // already-extracted bids inline), so PM assignment scoping does
-  // not apply cleanly here — staff-role is the gate, the same trust
-  // level as the other staff bid views.
+  // (Tools section), so require a staff role first.
+  // P0 round 3: requests now carry a projectId; PM assignment + path
+  // ownership (for GC/admin too) are enforced by authorizeBidCompare()
+  // in each handler, before any Storage read.
   const requireBidsStaff = (req: any, res: any, next: any) => {
-    const role = String(req.userProfile?.role || '');
+    const role = normalizeRole(req.userProfile?.role);
     if (role !== 'admin' && role !== 'gc' && role !== 'projectManager') {
       return res.status(403).json({ error: 'Only staff can use bid comparison' });
     }
@@ -55,13 +156,22 @@ export function registerBidCompareRoutes(app: any, authMiddleware: any): void {
   // ── 1. Extract one subcontractor bid PDF into structured scope + pricing ──
   app.post('/api/bid-compare/extract-bid', authMiddleware, requireBidsStaff, async (req: any, res: any) => {
     try {
-      const { storagePath, mimeType } = req.body || {};
+      const { storagePath, mimeType, projectId } = req.body || {};
       if (!storagePath) return res.status(400).json({ error: 'storagePath required' });
+      if (!projectId) return res.status(400).json({ error: 'projectId required' });
+
+      const auth = await authorizeBidCompare(
+        getDb(), req.user?.uid, req.userProfile?.role, projectId, [storagePath], 'bid',
+      );
+      if (!auth.ok) {
+        const denied = auth as { status: number; error: string };
+        return res.status(denied.status).json({ error: denied.error });
+      }
 
       const apiKey = process.env.ANTHROPIC_API_KEY;
       if (!apiKey) return res.status(500).json({ error: 'ANTHROPIC_API_KEY not configured' });
 
-      const { buffer, detectedMime } = await downloadFromStorage(storagePath, mimeType);
+      const { buffer, detectedMime } = await downloadFromStorage(auth.paths[0], mimeType);
       const isPdf = detectedMime === 'application/pdf';
       const isImage = SUPPORTED_IMAGE_TYPES.includes(detectedMime);
       const isText = detectedMime === 'text/plain';
@@ -108,10 +218,25 @@ export function registerBidCompareRoutes(app: any, authMiddleware: any): void {
   // ── 2. Level all bids against (optional) plan scope + recommend a winner ──
   app.post('/api/bid-compare/analyze', authMiddleware, requireBidsStaff, async (req: any, res: any) => {
     try {
-      const { trade, bids, planStoragePaths, planMimeTypes } = req.body || {};
+      const { trade, bids, planStoragePaths, planMimeTypes, projectId } = req.body || {};
       if (!Array.isArray(bids) || bids.length === 0) {
         return res.status(400).json({ error: 'bids[] required (extract each bid first)' });
       }
+      if (!projectId) return res.status(400).json({ error: 'projectId required' });
+      if (planStoragePaths != null && !Array.isArray(planStoragePaths)) {
+        return res.status(400).json({ error: 'planStoragePaths must be an array' });
+      }
+      // Authorize the project and EVERY supplied plan path (not just the
+      // first MAX_PLAN_FILES) — a mixed array is rejected as a whole.
+      const auth = await authorizeBidCompare(
+        getDb(), req.user?.uid, req.userProfile?.role, projectId,
+        Array.isArray(planStoragePaths) ? planStoragePaths : [], 'plan',
+      );
+      if (!auth.ok) {
+        const denied = auth as { status: number; error: string };
+        return res.status(denied.status).json({ error: denied.error });
+      }
+      const planPaths = auth.paths;
 
       const apiKey = process.env.ANTHROPIC_API_KEY;
       if (!apiKey) return res.status(500).json({ error: 'ANTHROPIC_API_KEY not configured' });
@@ -121,11 +246,11 @@ export function registerBidCompareRoutes(app: any, authMiddleware: any): void {
 
       // 2a. Optional: derive the expected scope from the plan set.
       let expectedScope: any = null;
-      if (Array.isArray(planStoragePaths) && planStoragePaths.length > 0) {
+      if (planPaths.length > 0) {
         try {
           expectedScope = await extractPlanScope(
             client,
-            planStoragePaths.slice(0, MAX_PLAN_FILES),
+            planPaths.slice(0, MAX_PLAN_FILES),
             Array.isArray(planMimeTypes) ? planMimeTypes : [],
             trade,
           );

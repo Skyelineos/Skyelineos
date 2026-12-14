@@ -48,9 +48,38 @@ export function scopeModeForRole(rawRole: unknown): ScopeMode {
   return 'none';
 }
 
-/** Project ids whose assignedUserIds contains uid (the query the projects
- *  read rule can prove for a PM / designer). */
-export async function fetchAssignedProjectIds(db: Firestore, uid: string): Promise<string[]> {
+/**
+ * {id, name} of the PM's assigned projects via GET /api/projects (P0 round
+ * 3). A projectManager can no longer read projects/{id} docs directly — the
+ * projects read rule dropped pmInList() because rules cannot hide the
+ * financial / client-contact / membership fields — so the PM's project list
+ * comes from the API, which returns only assigned projects and only the
+ * operational field allowlist (functions/src/projects/projectDto.ts).
+ */
+export async function fetchPmProjectsViaApi(): Promise<{ id: string; name: string }[]> {
+  // Lazy import keeps this module free of the auth/fetch layer for callers
+  // (and tests) that only use the pure helpers.
+  const { authFetch } = await import('./authFetch');
+  const res = await authFetch('/api/projects');
+  if (!res.ok) throw new Error(`GET /api/projects failed (${res.status})`);
+  const rows: unknown = await res.json();
+  if (!Array.isArray(rows)) return [];
+  return rows
+    .filter((p): p is { id: unknown; name?: unknown } => !!p && typeof p === 'object' && 'id' in p)
+    .map((p) => ({ id: String(p.id), name: typeof p.name === 'string' && p.name ? p.name : String(p.id) }));
+}
+
+/** Project ids the caller is assigned to. PM → GET /api/projects (see
+ *  fetchPmProjectsViaApi); designer → the assignedUserIds query the
+ *  projects read rule can prove for a designer. */
+export async function fetchAssignedProjectIds(
+  db: Firestore,
+  uid: string,
+  rawRole?: unknown,
+): Promise<string[]> {
+  if (canonicalRole(rawRole) === 'projectManager') {
+    return (await fetchPmProjectsViaApi()).map((p) => p.id).sort();
+  }
   const snap = await getDocs(
     query(collection(db, 'projects'), where('assignedUserIds', 'array-contains', uid)),
   );

@@ -1,0 +1,159 @@
+// P0 round 3 (Blocker 5): contact directory scoping for the API.
+//
+//   GET  /api/contacts                    — GC/admin: whole directory (unchanged)
+//                                           PM: only contacts on their assigned
+//                                           projects, directory DTO (allowlist)
+//   GET  /api/search                      — contact hits follow the same split
+//   POST /api/contacts/list-unclaimed-subs — GC/admin: unchanged bulk list;
+//                                           everyone else: ONLY unlinked sub
+//                                           contacts whose email EXACTLY equals
+//                                           the caller's VERIFIED token email
+//                                           (and the email they supplied), as a
+//                                           minimal DTO. No bulk listing.
+//
+// The Admin SDK bypasses firestore.rules, so these helpers are the access
+// control. The PM path reuses accessibleProjectIds (same membership test as
+// requireProjectAccess) and loadProjectContacts (round 1, targeted reads,
+// never a whole-collection scan, PROJECT_CONTACT_FIELDS allowlist).
+
+import type * as admin from 'firebase-admin';
+import { normalizeRole } from '../middleware/rbac';
+import { accessibleProjectIds, GC_ROLES } from '../middleware/projectScope';
+import { loadProjectContacts } from './projectContacts';
+
+/** The legacy GC-facing normalization of a full contact doc (unchanged). */
+export function normalizeContactRow(id: string, data: Record<string, any>): Record<string, any> {
+  return {
+    id,
+    ...data,
+    role: data.role || data.type || 'client',
+    type: data.type || data.role || 'client',
+    associatedProjects: Array.isArray(data.associatedProjects)
+      ? data.associatedProjects
+      : (data.associatedProjects ? [data.associatedProjects] : []),
+    tags: Array.isArray(data.tags) ? data.tags : (data.tags ? [data.tags] : []),
+    trades: Array.isArray(data.trades) ? data.trades : (data.trade ? [data.trade] : []),
+  };
+}
+
+export interface ContactListResult {
+  scope: 'all' | 'projects' | 'none';
+  contacts: Record<string, any>[];
+}
+
+/**
+ * Contacts the caller may list.
+ *   admin/gc       → every contact, full normalized doc ('all')
+ *   projectManager → contacts on assigned projects only, directory DTO
+ *   anyone else    → none (routes gate with requireStaff first anyway)
+ */
+export async function contactsForCaller(
+  db: admin.firestore.Firestore,
+  uid: string,
+  rawRole: unknown,
+): Promise<ContactListResult> {
+  const role = normalizeRole(rawRole);
+  if (GC_ROLES.has(role)) {
+    const snap = await db.collection('contacts').get();
+    return { scope: 'all', contacts: snap.docs.map((d) => normalizeContactRow(d.id, d.data() || {})) };
+  }
+  if (role !== 'projectManager') return { scope: 'none', contacts: [] };
+
+  const scope = await accessibleProjectIds(db, uid, role);
+  if (scope === 'all' || scope.length === 0) return { scope: 'projects', contacts: [] };
+  const merged = new Map<string, Record<string, any>>();
+  for (const pid of scope) {
+    const snap = await db.collection('projects').doc(pid).get();
+    if (!snap.exists) continue;
+    const rows = await loadProjectContacts(db, pid, snap.data() || {});
+    rows.forEach((r) => merged.set(String(r.id), r));
+  }
+  return { scope: 'projects', contacts: Array.from(merged.values()) };
+}
+
+/** Contact hits for /api/search (q already lower-cased, length >= 2). */
+export async function searchContactsForCaller(
+  db: admin.firestore.Firestore,
+  uid: string,
+  rawRole: unknown,
+  q: string,
+): Promise<Record<string, any>[]> {
+  const { contacts } = await contactsForCaller(db, uid, rawRole);
+  const has = (v: unknown) => typeof v === 'string' && v.toLowerCase().includes(q);
+  return contacts
+    .filter((c) => has(c.name) || has(c.email) || has(c.company))
+    .map((c) => ({ ...c, type: 'contact' }));
+}
+
+// ── list-unclaimed-subs ────────────────────────────────────────────────────
+
+const SUB_ROLES = new Set(['sub', 'subcontractor', 'vendor']);
+
+/** Minimal fields a self-claim candidate row carries (allowlist). */
+export const UNCLAIMED_SUB_FIELDS = ['name', 'company', 'email', 'role', 'type', 'trade', 'trades'] as const;
+
+function isUnlinkedSub(data: Record<string, any>): boolean {
+  if (data.linkedUserId) return false;
+  const role = String(data.role || '').toLowerCase().trim();
+  const type = String(data.type || '').toLowerCase().trim();
+  return SUB_ROLES.has(role) || SUB_ROLES.has(type);
+}
+
+function minimalUnclaimed(id: string, data: Record<string, any>): Record<string, any> {
+  const out: Record<string, any> = { id };
+  for (const f of UNCLAIMED_SUB_FIELDS) if (data[f] !== undefined) out[f] = data[f];
+  return out;
+}
+
+export interface UnclaimedCaller {
+  uid: string;
+  role: unknown;
+  /** Token email + verification flag (req.user from authMiddleware). */
+  email?: unknown;
+  emailVerified?: unknown;
+}
+
+export type UnclaimedResult =
+  | { ok: true; contacts: Record<string, any>[] }
+  | { ok: false; status: number; error: string };
+
+/**
+ * GC/admin: the legacy bulk list (unchanged). Anyone else: the caller must
+ * supply `requestedEmail`, it must equal their VERIFIED token email
+ * (case-insensitive), and only unlinked sub-type contacts with exactly that
+ * email come back, stripped to UNCLAIMED_SUB_FIELDS.
+ */
+export async function listUnclaimedSubsForCaller(
+  db: admin.firestore.Firestore,
+  caller: UnclaimedCaller,
+  requestedEmail: unknown,
+): Promise<UnclaimedResult> {
+  if (GC_ROLES.has(normalizeRole(caller.role))) {
+    const snap = await db.collection('contacts').limit(2000).get();
+    const out: Record<string, any>[] = [];
+    snap.docs.forEach((d) => {
+      const data = d.data() || {};
+      if (isUnlinkedSub(data)) out.push({ id: d.id, ...data });
+    });
+    return { ok: true, contacts: out };
+  }
+
+  const tokenEmail = typeof caller.email === 'string' ? caller.email.trim().toLowerCase() : '';
+  const wanted = typeof requestedEmail === 'string' ? requestedEmail.trim().toLowerCase() : '';
+  if (!wanted) return { ok: false, status: 400, error: 'email required' };
+  if (caller.emailVerified !== true || !tokenEmail) {
+    return { ok: false, status: 403, error: 'A verified sign-in email is required' };
+  }
+  if (wanted !== tokenEmail) {
+    return { ok: false, status: 403, error: 'email must match your verified sign-in email' };
+  }
+
+  const snap = await db.collection('contacts').where('email', '==', tokenEmail).limit(10).get();
+  const out: Record<string, any>[] = [];
+  snap.docs.forEach((d) => {
+    const data = d.data() || {};
+    const stored = typeof data.email === 'string' ? data.email.trim().toLowerCase() : '';
+    if (stored === tokenEmail && isUnlinkedSub(data)) out.push(minimalUnclaimed(d.id, data));
+  });
+  return { ok: true, contacts: out };
+}

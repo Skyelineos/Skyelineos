@@ -58,6 +58,11 @@ import {
 import { normalizeRole as normalizeRoleP0 } from './middleware/rbac';
 import { callerCanAccessProject as callerCanAccessProjectP0 } from './middleware/requireProjectAccess';
 import { loadProjectContacts } from './contacts/projectContacts';
+// P0 round 3 — PM project DTO, contact scoping, social publish routes.
+import { sanitizeProjectForRole } from './projects/projectDto';
+import { searchContactsForCaller } from './contacts/contactScope';
+import { registerContactDirectoryRoutes } from './contacts/contactRoutes';
+import { registerInstagramRoutes } from './social/instagramRoutes';
 
 // Initialize Firebase Admin
 admin.initializeApp();
@@ -233,9 +238,11 @@ registerApRoutes(app, db);          // /api/ap/{scan,invoices,:id,summary}
 app.get('/api/projects', requireStaff, async (req: any, res: any) => {
   try {
     const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
-    const projects = scope === 'all'
+    const rows = scope === 'all'
       ? (await db.collection('projects').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
       : await projectsByIds(db, scope);
+    // P0 round 3 (Blocker 1): a PM gets the operational allowlist only.
+    const projects = rows.map((p: any) => sanitizeProjectForRole(req.userProfile?.role, p));
 
     console.log(`📊 Firebase Functions: Retrieved ${projects.length} projects from Firestore`);
     res.json(projects);
@@ -245,80 +252,12 @@ app.get('/api/projects', requireStaff, async (req: any, res: any) => {
   }
 });
 
-// Real Firestore contacts endpoints with normalization — staff-only view of the CRM.
-// P0-4 review: left staff-wide ON PURPOSE — matches the contacts read rule
-// (`allow read: if isGC()`, which includes PM). contacts carry no project
-// key, so the rules document this as a staff-wide residual
-// (docs/pm-project-isolation-plan.md). Narrowing the API alone would not
-// close anything (a PM can read the collection directly). Client/sub/
-// designer are already 403 via requireStaff.
-app.get('/api/contacts', requireStaff, async (req: any, res: any) => {
-  try {
-    console.log('🔍 Firebase Functions: Fetching contacts from Firestore...');
-    const contactsSnapshot = await db.collection('contacts').get();
-    const contacts = contactsSnapshot.docs.map(doc => {
-      const data = doc.data();
-      // Normalize role/type fields for frontend compatibility
-      const normalizedContact = {
-        id: doc.id,
-        ...data,
-        // Ensure both role and type fields exist
-        role: data.role || data.type || 'client',
-        type: data.type || data.role || 'client',
-        // Normalize array fields
-        associatedProjects: Array.isArray(data.associatedProjects) 
-          ? data.associatedProjects 
-          : (data.associatedProjects ? [data.associatedProjects] : []),
-        tags: Array.isArray(data.tags) 
-          ? data.tags 
-          : (data.tags ? [data.tags] : []),
-        trades: Array.isArray(data.trades) 
-          ? data.trades 
-          : (data.trade ? [data.trade] : [])
-      };
-      return normalizedContact;
-    });
-    
-    // (P0-4: stopped logging every contact / client name to Cloud Logging.)
-    console.log(`📋 Firebase Functions: Retrieved ${contacts.length} contacts from Firestore`);
-    
-    // If no contacts in Firestore, return some default contacts
-    if (contacts.length === 0) {
-      console.log('📋 No contacts found in Firestore, returning default contacts');
-      const defaultContacts = [
-        {
-          id: "1",
-          name: "ABC Construction",
-          type: "subcontractor",
-          role: "subcontractor",
-          trade: "Electrical",
-          email: "contact@abcconstruction.com",
-          phone: "(555) 123-4567",
-          associatedProjects: [],
-          tags: [],
-          trades: ["Electrical"]
-        },
-        {
-          id: "2", 
-          name: "Johnson Family",
-          type: "client",
-          role: "client",
-          email: "johnsons@email.com",
-          phone: "(555) 987-6543",
-          associatedProjects: [],
-          tags: [],
-          trades: []
-        }
-      ];
-      res.json(defaultContacts);
-    } else {
-      res.json(contacts);
-    }
-  } catch (error) {
-    console.error('❌ Firebase Functions get contacts error:', error);
-    res.status(500).json({ error: 'Failed to fetch contacts' });
-  }
-});
+// Contacts directory — GET /api/contacts + POST /api/contacts/list-unclaimed-subs.
+// P0 round 3 (Blocker 5): moved to contacts/contactRoutes.ts. GC/admin keep
+// the full directory; a PM gets only contacts on assigned projects (directory
+// DTO); list-unclaimed-subs is an exact verified-email match for non-GC.
+// Client/sub/designer are 403 on GET /api/contacts via requireStaff.
+registerContactDirectoryRoutes(app, db, authMiddleware);
 
 // Project contacts list — anyone with project access can see who's on the team.
 // Isolation round (Dec 14 2026, P0 #3): this used to return the WHOLE
@@ -359,10 +298,13 @@ app.get('/api/projects/:projectId/client-summary', requireStaff, requireProjectA
       return;
     }
     const d = snap.data() || {};
+    // P0 round 3 (Blocker 1): client contact info (email/phone) is GC/admin
+    // only. A PM gets the homeowner's display name; email/phone are blank.
+    const gcView = isGcOrAdmin(req.userProfile?.role);
     res.json({
       name: typeof d.name === 'string' ? d.name : '',
-      email: typeof d.email === 'string' ? d.email : '',
-      phone: typeof d.phone === 'string' ? d.phone : '',
+      email: gcView && typeof d.email === 'string' ? d.email : '',
+      phone: gcView && typeof d.phone === 'string' ? d.phone : '',
     });
   } catch (error) {
     console.error('[client-summary] error:', error);
@@ -435,11 +377,12 @@ app.get('/api/projects/:id', requireProjectAccess, async (req: any, res: any) =>
       return res.status(404).json({ error: 'Project not found' });
     }
     
-    const project = {
+    // P0 round 3 (Blocker 1): a PM gets the operational allowlist only.
+    const project = sanitizeProjectForRole(req.userProfile?.role, {
       id: projectDoc.id,
       ...projectDoc.data()
-    };
-    
+    });
+
     console.log(`✅ Successfully retrieved project ${projectId} from Firestore`);
     res.json(project);
   } catch (error) {
@@ -1005,8 +948,8 @@ app.get('/api/tasks/all-active', requireStaff, async (req: any, res: any) => {
 
 // Real Firestore search endpoint — staff-only cross-project search.
 // P0-4: projects + tasks are scoped like GET /api/projects and /api/tasks
-// (PM → assigned projects only). Contacts stay staff-wide, matching the
-// contacts read rule (isGC()) — see GET /api/contacts.
+// (PM → assigned projects only). P0 round 3: contacts follow GET
+// /api/contacts (PM → assigned-project contacts, directory DTO).
 app.get('/api/search', requireStaff, async (req: any, res: any) => {
   try {
     const query = req.query.q?.toString().toLowerCase() || '';
@@ -1024,25 +967,18 @@ app.get('/api/search', requireStaff, async (req: any, res: any) => {
     const projectRows: any[] = scope === 'all'
       ? (await db.collection('projects').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
       : await projectsByIds(db, scope);
+    // P0 round 3 (Blocker 1): PM project hits carry the operational allowlist only.
     const projects = projectRows.map((p: any) => ({
       type: 'project',
-      ...p,
+      ...sanitizeProjectForRole(req.userProfile?.role, p),
     })).filter((item: any) =>
       item.name?.toLowerCase().includes(query) ||
       item.clientName?.toLowerCase().includes(query)
     );
-    
-    // Search contacts
-    const contactsSnapshot = await db.collection('contacts').get();
-    const contacts = contactsSnapshot.docs.map(doc => ({
-      id: doc.id,
-      type: 'contact',
-      ...doc.data()
-    })).filter(item => 
-      item.name?.toLowerCase().includes(query) ||
-      item.email?.toLowerCase().includes(query) ||
-      item.company?.toLowerCase().includes(query)
-    );
+
+    // Search contacts — P0 round 3 (Blocker 5): GC/admin search the whole
+    // directory; a PM only contacts on assigned projects (directory DTO).
+    const contacts = await searchContactsForCaller(db, req.user.uid, req.userProfile?.role, query);
     
     // Search tasks
     const taskRows: any[] = scope === 'all'
@@ -1357,7 +1293,8 @@ app.get('/api/dashboard', async (req: any, res: any) => {
       totalTasks: tasks.length,
       completedTasks: completedTasks.length,
       overdueTasks: overdueTasks.length,
-      recentProjects: projects.slice(0, 5),
+      // P0 round 3 (Blocker 1): PM gets the operational allowlist only.
+      recentProjects: projects.slice(0, 5).map((p: any) => sanitizeProjectForRole(role, p)),
       upcomingTasks: tasks.filter(t => t.status !== 'completed').slice(0, 5)
     };
     
@@ -1690,29 +1627,8 @@ app.post('/api/contacts/list-mine', authMiddleware, async (req: any, res: any) =
   }
 });
 
-// List every sub-type contact with no linkedUserId yet (claim candidates).
-app.post('/api/contacts/list-unclaimed-subs', authMiddleware, async (_req: any, res: any) => {
-  try {
-    // Match any sub-like contact case-insensitively across both role and type
-    // (the old exact where('role','==','subcontractor') queries missed
-    // 'Subcontractor', 'vendor', and type-only records). Single-tenant, so a
-    // full scan + in-memory filter is cheap and far more reliable.
-    const SUB_ROLES = new Set(['sub', 'subcontractor', 'vendor']);
-    const snap = await db.collection('contacts').limit(2000).get();
-    const out: any[] = [];
-    snap.docs.forEach((d: any) => {
-      const data = d.data();
-      if (data.linkedUserId) return; // already claimed/linked
-      const role = String(data.role || '').toLowerCase().trim();
-      const type = String(data.type || '').toLowerCase().trim();
-      if (SUB_ROLES.has(role) || SUB_ROLES.has(type)) out.push({ id: d.id, ...data });
-    });
-    res.json({ contacts: out });
-  } catch (e: any) {
-    console.error('[contacts/list-unclaimed-subs]', e);
-    res.status(500).json({ error: e.message || String(e) });
-  }
-});
+// (POST /api/contacts/list-unclaimed-subs — P0 round 3: moved to
+// contacts/contactRoutes.ts, registered with GET /api/contacts above.)
 
 // Claim a contact with one of three modes: claim | replace | add.
 //
@@ -2119,196 +2035,11 @@ app.delete('/api/catalog/:itemId', authMiddleware, async (req: any, res: any) =>
 });
 
 // ── Instagram Graph API ───────────────────────────────────────────────────────
-// Posts to @skyelinehomes via Meta Graph API v25.0. Uses non-expiring Page Access
-// Token + IG Business Account ID from Secret Manager. Storage objects are exposed
-// to IG via short-lived signed URLs (1h) so Graph API can fetch them.
-
-const FB_GRAPH = 'https://graph.facebook.com/v25.0';
-
-async function igCreds() {
-  // .trim() — Secret Manager values set via stdin can have trailing newlines that
-  // corrupt URLs (Graph API returns "string did not match the expected pattern").
-  const igUserId = (process.env.META_IG_BUSINESS_ID || '').trim();
-  const accessToken = (process.env.META_PAGE_ACCESS_TOKEN || '').trim();
-  if (!igUserId || !accessToken) throw new Error('Meta credentials not configured');
-  return { igUserId, accessToken };
-}
-
-async function signedUrlFor(storagePath: string): Promise<string> {
-  const file = admin.storage().bucket().file(storagePath);
-  const [exists] = await file.exists();
-  if (!exists) throw new Error(`File not found at ${storagePath}`);
-  const [url] = await file.getSignedUrl({
-    action: 'read',
-    expires: Date.now() + 60 * 60 * 1000, // 1h — IG fetches within seconds
-    version: 'v4',
-  });
-  return url;
-}
-
-// Poll a Reel/video container until status_code === FINISHED (or fail/timeout)
-async function waitForContainer(containerId: string, accessToken: string, timeoutMs = 5 * 60 * 1000): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const r = await fetch(`${FB_GRAPH}/${containerId}?fields=status_code,status&access_token=${accessToken}`);
-    const j: any = await r.json();
-    if (j.status_code === 'FINISHED') return;
-    if (j.status_code === 'ERROR' || j.status_code === 'EXPIRED') {
-      throw new Error(`Container ${containerId} failed: ${j.status || j.status_code}`);
-    }
-    await new Promise(rs => setTimeout(rs, 3000));
-  }
-  throw new Error(`Container ${containerId} timed out`);
-}
-
-// GET account info — confirms Meta wiring works, surfaces follower count
-app.get('/api/instagram/account', authMiddleware, async (_req: any, res: any) => {
-  try {
-    const { igUserId, accessToken } = await igCreds();
-    const r = await fetch(`${FB_GRAPH}/${igUserId}?fields=username,name,followers_count,media_count,profile_picture_url,biography&access_token=${accessToken}`);
-    const data: any = await r.json();
-    if (!r.ok) return res.status(500).json({ error: data.error?.message || 'Graph API error' });
-    res.json(data);
-  } catch (e: any) { res.status(500).json({ error: e.message }); }
-});
-
-// Publish a single-image post
-app.post('/api/instagram/publish-photo', authMiddleware, async (req: any, res: any) => {
-  try {
-    const { storagePath, caption } = req.body || {};
-    if (!storagePath) return res.status(400).json({ error: 'storagePath required' });
-    const { igUserId, accessToken } = await igCreds();
-    const imageUrl = await signedUrlFor(storagePath);
-
-    const createParams = new URLSearchParams({ image_url: imageUrl, access_token: accessToken });
-    if (caption) createParams.set('caption', caption);
-    const createRes = await fetch(`${FB_GRAPH}/${igUserId}/media`, { method: 'POST', body: createParams });
-    const createJson: any = await createRes.json();
-    if (!createRes.ok) return res.status(500).json({ error: createJson.error?.message || 'IG create failed', details: createJson });
-
-    const publishRes = await fetch(`${FB_GRAPH}/${igUserId}/media_publish`, {
-      method: 'POST',
-      body: new URLSearchParams({ creation_id: createJson.id, access_token: accessToken }),
-    });
-    const publishJson: any = await publishRes.json();
-    if (!publishRes.ok) return res.status(500).json({ error: publishJson.error?.message || 'IG publish failed', details: publishJson });
-
-    res.json({ mediaId: publishJson.id, permalink: `https://www.instagram.com/p/${publishJson.id}` });
-  } catch (e: any) {
-    console.error('[ig publish-photo] error:', e);
-    res.status(500).json({ error: e.message });
-  }
-});
-
-// Publish a Reel (video). Polls container until FINISHED before publishing.
-app.post('/api/instagram/publish-reel', authMiddleware, async (req: any, res: any) => {
-  try {
-    const { storagePath, caption, shareToFeed } = req.body || {};
-    if (!storagePath) return res.status(400).json({ error: 'storagePath required' });
-    const { igUserId, accessToken } = await igCreds();
-    const videoUrl = await signedUrlFor(storagePath);
-
-    const createParams = new URLSearchParams({
-      media_type: 'REELS',
-      video_url: videoUrl,
-      access_token: accessToken,
-      share_to_feed: shareToFeed === false ? 'false' : 'true',
-    });
-    if (caption) createParams.set('caption', caption);
-
-    const createRes = await fetch(`${FB_GRAPH}/${igUserId}/media`, { method: 'POST', body: createParams });
-    const createJson: any = await createRes.json();
-    if (!createRes.ok) return res.status(500).json({ error: createJson.error?.message || 'IG reel create failed', details: createJson });
-
-    await waitForContainer(createJson.id, accessToken);
-
-    const publishRes = await fetch(`${FB_GRAPH}/${igUserId}/media_publish`, {
-      method: 'POST',
-      body: new URLSearchParams({ creation_id: createJson.id, access_token: accessToken }),
-    });
-    const publishJson: any = await publishRes.json();
-    if (!publishRes.ok) return res.status(500).json({ error: publishJson.error?.message || 'IG reel publish failed', details: publishJson });
-
-    res.json({ mediaId: publishJson.id });
-  } catch (e: any) {
-    console.error('[ig publish-reel] error:', e);
-    res.status(500).json({ error: e.message });
-  }
-});
-
-// Publish a carousel (2-10 images)
-app.post('/api/instagram/publish-carousel', authMiddleware, async (req: any, res: any) => {
-  try {
-    const { storagePaths, caption } = req.body || {};
-    if (!Array.isArray(storagePaths) || storagePaths.length < 2 || storagePaths.length > 10) {
-      return res.status(400).json({ error: 'storagePaths must be array of 2-10 images' });
-    }
-    const { igUserId, accessToken } = await igCreds();
-
-    // Step 1: create child containers
-    const childIds: string[] = [];
-    for (const path of storagePaths) {
-      const imageUrl = await signedUrlFor(path);
-      const r = await fetch(`${FB_GRAPH}/${igUserId}/media`, {
-        method: 'POST',
-        body: new URLSearchParams({ image_url: imageUrl, is_carousel_item: 'true', access_token: accessToken }),
-      });
-      const j: any = await r.json();
-      if (!r.ok) return res.status(500).json({ error: j.error?.message || 'Carousel child failed', details: j });
-      childIds.push(j.id);
-    }
-
-    // Step 2: create carousel container
-    const carouselParams = new URLSearchParams({
-      media_type: 'CAROUSEL',
-      children: childIds.join(','),
-      access_token: accessToken,
-    });
-    if (caption) carouselParams.set('caption', caption);
-    const carouselRes = await fetch(`${FB_GRAPH}/${igUserId}/media`, { method: 'POST', body: carouselParams });
-    const carouselJson: any = await carouselRes.json();
-    if (!carouselRes.ok) return res.status(500).json({ error: carouselJson.error?.message || 'Carousel create failed', details: carouselJson });
-
-    // Step 3: publish
-    const publishRes = await fetch(`${FB_GRAPH}/${igUserId}/media_publish`, {
-      method: 'POST',
-      body: new URLSearchParams({ creation_id: carouselJson.id, access_token: accessToken }),
-    });
-    const publishJson: any = await publishRes.json();
-    if (!publishRes.ok) return res.status(500).json({ error: publishJson.error?.message || 'Carousel publish failed', details: publishJson });
-
-    res.json({ mediaId: publishJson.id });
-  } catch (e: any) {
-    console.error('[ig publish-carousel] error:', e);
-    res.status(500).json({ error: e.message });
-  }
-});
-
-// List recent IG media (for Reels analyzer + history view)
-app.get('/api/instagram/recent-media', authMiddleware, async (req: any, res: any) => {
-  try {
-    const { igUserId, accessToken } = await igCreds();
-    const limit = req.query.limit || 25;
-    const fields = 'id,caption,media_type,media_url,thumbnail_url,permalink,timestamp,like_count,comments_count';
-    const r = await fetch(`${FB_GRAPH}/${igUserId}/media?fields=${fields}&limit=${limit}&access_token=${accessToken}`);
-    const data: any = await r.json();
-    if (!r.ok) return res.status(500).json({ error: data.error?.message || 'Graph API error' });
-    res.json(data);
-  } catch (e: any) { res.status(500).json({ error: e.message }); }
-});
-
-// Per-post insights (impressions, reach, etc.)
-app.get('/api/instagram/insights/:mediaId', authMiddleware, async (req: any, res: any) => {
-  try {
-    const { accessToken } = await igCreds();
-    // Different metrics for Reels vs feed posts; request superset, IG drops what doesn't apply
-    const metrics = 'reach,likes,comments,shares,saved,plays,total_interactions';
-    const r = await fetch(`${FB_GRAPH}/${req.params.mediaId}/insights?metric=${metrics}&access_token=${accessToken}`);
-    const data: any = await r.json();
-    if (!r.ok) return res.status(500).json({ error: data.error?.message || 'Graph API error' });
-    res.json(data);
-  } catch (e: any) { res.status(500).json({ error: e.message }); }
-});
+// P0 round 3 (Blocker 4): moved to social/instagramRoutes.ts. Every route is
+// admin/gc only (was auth-only), and publish paths must be existing image /
+// video objects under the social directory content/** (was: any path in the
+// bucket, signed with the Admin SDK). Response shapes unchanged.
+registerInstagramRoutes(app, authMiddleware);
 
 // ─── QuickBooks Online OAuth routes (folded into api function) ──────────────
 // Org IAM blocks new public Cloud Functions, so the OAuth flow piggybacks on

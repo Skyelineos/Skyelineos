@@ -4,9 +4,11 @@ import { db } from '@/lib/firebase';
 import { useAuth } from '@/hooks/use-auth';
 import {
   fetchAssignedProjectIds,
+  fetchPmProjectsViaApi,
   scopeModeForRole,
   type ProjectScope,
 } from '@/lib/projectScope';
+import { canonicalRole } from '@shared/roleNormalize';
 
 /**
  * The caller's project scope for company-wide list screens — see
@@ -29,11 +31,20 @@ export function useScopedProjectList(): { id: string; name: string }[] {
   const scope = useProjectScope();
   const { user } = useAuth();
   const uid = user?.firebaseUid || (user?.id != null ? String(user.id) : '');
+  const isPm = canonicalRole(user?.role) === 'projectManager';
   const [list, setList] = useState<{ id: string; name: string }[]>([]);
   useEffect(() => {
     if (scope.kind === 'loading') return;
     if (scope.kind === 'none') { setList([]); return; }
     let cancelled = false;
+    if (isPm) {
+      // P0 round 3: PMs cannot read projects/{id} directly — use the
+      // sanitized, assignment-scoped API list.
+      fetchPmProjectsViaApi()
+        .then((rows) => { if (!cancelled) setList(rows); })
+        .catch(() => { if (!cancelled) setList([]); });
+      return () => { cancelled = true; };
+    }
     const q = scope.kind === 'projects'
       ? query(collection(db, 'projects'), where('assignedUserIds', 'array-contains', uid))
       : collection(db, 'projects');
@@ -44,7 +55,7 @@ export function useScopedProjectList(): { id: string; name: string }[] {
       })
       .catch(() => { if (!cancelled) setList([]); });
     return () => { cancelled = true; };
-  }, [scope, uid]);
+  }, [scope, uid, isPm]);
   return list;
 }
 
@@ -52,16 +63,17 @@ export function useProjectScope(): ProjectScope {
   const { user } = useAuth();
   const uid = user?.firebaseUid || (user?.id != null ? String(user.id) : '');
   const mode = user ? scopeModeForRole(user.role) : 'none';
+  const role = user?.role;
   const [ids, setIds] = useState<{ uid: string; ids: string[] } | null>(null);
 
   useEffect(() => {
     if (mode !== 'assigned' || !uid) return;
     let cancelled = false;
-    fetchAssignedProjectIds(db, uid)
+    fetchAssignedProjectIds(db, uid, role)
       .then((list) => { if (!cancelled) setIds({ uid, ids: list }); })
       .catch(() => { if (!cancelled) setIds({ uid, ids: [] }); });
     return () => { cancelled = true; };
-  }, [mode, uid]);
+  }, [mode, uid, role]);
 
   const key =
     mode === 'all' ? 'all'

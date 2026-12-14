@@ -275,3 +275,204 @@ npm run test:verify-indexes              # unit tests for the comparison logic
 | `inspiration`, `styleReactions`, `styleProfiles` | Pre-project lead data keyed by client uid / contact id with no `projectId`. Designer read is also global, because designers review leads before assignment. |
 | `clientActivity` | Keyed by portal user `uid` with no `projectId`. It is read per user by staff (`fetchClientActivity`). |
 | `commsLog` | No `projectId` on the write path, and `CommsLog.tsx` runs an unfiltered `orderBy(loggedAt)` list. |
+
+> **P0 round 3 supersedes this table** for `communications`, `actionItems`, `decisions`, `projectReviews`, `clientActivity`, `commsLog`, `lots` and the `/api/contacts` API. See below.
+
+---
+
+# P0 round 3
+
+## Status
+
+- **Edited in the working tree only.** Not committed, not run, not deployed. This session could not run `tsc`, `jest` or the emulators, so every test below is written but unconfirmed.
+- **CI must be green before merge.** Everything in rounds 1–2, plus:
+  - `functions/src/__tests__/p0Round3Routes.test.ts` (picked up by `npm run test:bids-security`)
+  - the new "P0 round 3" block in `client/src/__tests__/isolationRules.test.tsx` (`npm run test:isolation-rules`)
+- **Session cutoff:** `auth_time > 1796582400` is unchanged in both `firestore.rules` and `storage.rules`. `storage.rules` was not edited this round. Bracket balance after the edits: `firestore.rules` parens 1613/1613, braces 288/288.
+- **Deploy order:** deploy functions + hosting **before or together with** the rules. Once the rules land, a PM can only see projects through the new API paths. An old SPA still reading `projects/{id}` directly has every PM breakage listed below, with no fallback.
+
+## What changed, per blocker
+
+### Blocker 1 — PM project reads are field-restricted
+- **`firestore.rules` `projects/{projectId}` read:** `pmInList(resource.data)` removed. A PM can no longer `get` or list project root docs directly. Rules cannot field-filter a read, and the root doc holds financials, client contact info and membership/designer internals.
+  - Unchanged: admin/GC, the owning client, and assigned designers/subs.
+  - Project **subcollections** are unaffected: their rules `get()` the project doc, which is not subject to the read rule.
+  - The PM **update** allowlist is unchanged, since updates do not need read access.
+- **New `functions/src/projects/projectDto.ts`:**
+  - `PM_PROJECT_READ_FIELDS` is an **allowlist**: `PM_PROJECT_UPDATE_FIELDS` plus read-only operational fields (`clientName`, `phase`, lot/size fields, cover image, completion/move-in dates, archive flags, `createdAt`).
+  - `sanitizeProjectForRole()` returns the allowlisted copy for `projectManager` (any alias) and the unchanged doc for every other role.
+- **API paths now sanitized for PMs:** `GET /api/projects`, `GET /api/projects/:id`, `GET /api/dashboard` (`recentProjects`) and `GET /api/search` (project hits).
+- **`GET /api/projects/:projectId/client-summary`:** `email`/`phone` now go to admin/GC only. A PM gets the name, with email and phone as `''`. **This changes round 1, which deliberately gave PMs all three.** It follows the "PM cannot retrieve client contact info" acceptance criterion.
+- **Frontend (minimal, to keep round-1 pages working):**
+  - `lib/projectScope.fetchAssignedProjectIds` (now takes a role) and `hooks/useScopedProjectList` resolve a PM's projects through `GET /api/projects` (new `fetchPmProjectsViaApi`) instead of querying `projects`. Designers still use the Firestore query.
+  - So the round-1 scoped pages keep working for PMs: Tasks, Schedule, GlobalScheduleCalendar, SiteLog, ChangeOrders, Safety, GlobalDocuments, and the scoped dashboard cards.
+  - `BidCompareTool`'s project picker now uses `useScopedProjectList`. It was an unfiltered `getDocs(projects)`, which already failed for PMs.
+
+### Blocker 2 — Global comms for PMs
+- **`staffWriteScoped(pid)`** is now `isGCOnly() || pmAssignedTo(pid)`. A PM with a null, empty or missing projectId is denied, because `pmAssignedTo` requires a non-empty string.
+- **`communications/{threadId}`:**
+  - New helpers:
+    - `commProjectId(t)`: the explicit `projectId`, else `subjectRef.id` when `subjectRef.type == 'project'`, else `''`.
+    - `commStaff(t)`: `isGCOnly() || pmAssignedTo(commProjectId(t))`.
+  - Read, create and update use `commStaff` where they used `isGC()`. Update checks both the old and new doc, so a PM cannot move a thread.
+  - `commMember` now **excludes PMs**, so an unscoped (lead/client) thread stays GC/admin-only even when a PM is listed in `memberUids`.
+  - Portal members (client/designer/sub) keep their exact previous access.
+- **`communications/{id}/messages`:** read and create use `commStaff || commMember`. Update/delete use `commStaff`, or the author when the author is not a PM.
+- **`communications/{id}/extractions`:** read and update use `commStaff`.
+- **`actionItems`, `decisions`, `projectReviews`:**
+  - Read uses `isProjectScopedStaff(resource.data.get('projectId',''))`.
+  - The existing client branches (decisions `client-visible`, projectReviews `clientUid`) are untouched.
+  - Writes go through the fixed `staffWriteScoped`.
+- **`clientActivity`:** read uses `isProjectScopedStaff(projectId)`. Events carry no `projectId` today, so in practice reads are GC/admin-only. Self-create is unchanged.
+- **`commsLog`:** read, create, update (old and new doc) and delete use `isProjectScopedStaff(projectId)`.
+- **`lots`:** every operation is `isGCOnly()`.
+- Storage `communications/**` was **not** changed (see residuals).
+
+### Blocker 3 — Bid-comparison Storage reads (`functions/src/bids/analyzeBidsRoute.ts`)
+- Both routes now **require `projectId`**. New `authorizeBidCompare()`:
+  - admin/GC: the project must exist (404 if not).
+  - PM: must be assigned to it (`isPmAssignedToProject`, the shared helper).
+  - Everyone else: 403.
+- **Every path** must pass `bidComparePathAllowed()`:
+  - It must be a plain relative name: no traversal, absolute path, URL, backslash, `//` or `%xx` encoding.
+  - It must be exactly one file inside the named project:
+    - **bid:** `projects/{pid}/bid-compare/<f>`, `projects/{pid}/bid-submissions/<f>`, `bids/{pid}/<subId>/<f>`
+    - **plan:** `projects/{pid}/bid-compare/<f>`, `projects/{pid}/plans/<f>`
+  - These folders come from the real writers: `lib/bidCompare/uploadBidAttachment.ts`, `lib/bidSubmissions/uploadBidAttachment.ts`, `SubBidSubmissionForm`, and the setup-wizard `Step5Plans`.
+- **One bad path rejects the whole request**, including paths beyond `MAX_PLAN_FILES`. This is checked before any Storage read or Anthropic call.
+- GC/admin are path-restricted to the request's project too.
+- The response shape is unchanged. The staff gate now uses `normalizeRole` (alias-tolerant).
+- **Frontend:** `BidCompareTool` sends `projectId` on both calls.
+
+### Blocker 4 — Instagram publish (`functions/src/social/instagramRoutes.ts`, moved out of `index.ts`)
+- **Every** `/api/instagram/*` route (account, publish-photo/reel/carousel, recent-media, insights) is now `requireGcOnly`. They were auth-only.
+- **Social directory = `content/`**, the existing Content Studio media tree. It is GC/admin-only in `storage.rules` and already the GC branch of `/api/content/analyze-media`. No new prefix was invented, and no client code calls these routes today.
+- **Path checks:** `checkSocialMediaPath()` uses the shared `normalizeStoragePath`, rejects `%xx`, and requires the `content/` prefix.
+- **Object checks:** `verifySocialObject()` confirms the object **exists**. Its stored `contentType` must be:
+  - `image/jpeg|png` for a photo or carousel item;
+  - `video/mp4|quicktime` for a reel.
+
+  This runs **before** any URL is signed or anything is sent to Meta.
+- A carousel with any bad item is rejected as a whole.
+- Small hardening: `insights/:mediaId` must be alphanumeric/underscore, and the `recent-media` `limit` is clamped to 1–100.
+- Response shapes are unchanged.
+
+### Blocker 5 — Contacts (`functions/src/contacts/contactScope.ts`, `contactRoutes.ts`)
+- **`GET /api/contacts`** (moved out of `index.ts`):
+  - admin/GC: the full normalized directory, unchanged, including the empty-install placeholder.
+  - PM: only contacts tied to assigned projects. Built from round 1's `loadProjectContacts` (targeted reads) and the `PROJECT_CONTACT_FIELDS` allowlist DTO.
+  - client/designer/sub: still 403.
+- **`GET /api/search`:**
+  - Contact hits come from `searchContactsForCaller`, with the same split. It no longer scans the whole `contacts` collection for PMs.
+  - Client/designer/sub were already 403 (`requireStaff`).
+- **`POST /api/contacts/list-unclaimed-subs`:**
+  - admin/GC: the bulk list, unchanged.
+  - Everyone else must send `body.email`, and it must equal their **verified** token email (case-insensitive).
+    - Missing email: 400.
+    - Mismatched or unverified email: 403.
+  - The response holds only unlinked sub-type contacts with exactly that email, stripped to `UNCLAIMED_SUB_FIELDS`.
+  - `ClaimContactDialog` now sends the signed-in email.
+
+## Tests added (written, NOT run)
+
+### `functions/src/__tests__/p0Round3Routes.test.ts`
+The extracted route modules are registered on a fake Express app and driven through their real handler chains, against a fake Firestore, a fake Storage bucket and a fake `fetch`.
+
+Identities: admin, gc, pmA, pmB (alias `project_manager`), clientA, designerA, subA, and anon.
+
+- **Blocker 1:**
+  - The allowlist contains no restricted field, and unknown fields are dropped.
+  - The `/api/projects` and `/:id` composition is checked per identity.
+  - Wiring is pinned for `/api/projects`, `/:id`, dashboard, search and client-summary.
+  - Rules parity: no `pmInList` in the projects read rule, and the cutoff is present.
+- **Blocker 3:**
+  - extract for eight identities
+  - a missing or malformed projectId
+  - cross-project paths, for PM and GC
+  - 14 traversal, encoded and foreign-folder paths
+  - legitimate bid sources
+  - a GC naming an unknown project (404)
+  - analyze with a mixed array, for PM and GC
+  - a bad path past `MAX_PLAN_FILES`
+  - plan-only folders, and non-array plans
+- **Blocker 4:**
+  - eight identities on publish-photo, checking that nothing is signed or fetched on a deny
+  - every IG route is GC-only
+  - foreign prefixes
+  - traversal and encoded paths
+  - a missing object
+  - a wrong content type for photo and for reel
+  - a mixed carousel, which signs nothing
+  - prefix pinning, and the `index.ts` wiring
+- **Blocker 5:**
+  - GC gets the full directory.
+  - PM-A and PM-B are scoped, and their rows carry DTO keys only.
+  - client/designer/sub get 403; anon gets 401.
+  - Search leakage is checked for PM and the portal roles.
+  - list-unclaimed-subs:
+    - the exact-match minimal DTO
+    - no bulk listing for any non-GC role
+    - a mismatched or unverified email is refused
+    - GC bulk listing is unchanged
+
+### `client/src/__tests__/isolationRules.test.tsx` — "P0 round 3" (emulator)
+- **Project root:** PM direct read and list are denied. GC, client, designer and sub reads are unchanged. A PM keeps subcollection reads and the update allowlist.
+- **Comm threads, messages and extractions:**
+  - PM read, write and create are scoped.
+  - The member backdoor is closed for PMs.
+  - A PM cannot move a thread.
+  - Portal member access is preserved.
+  - The unfiltered PM inbox is denied.
+- **actionItems, decisions and projectReviews:** reads and writes are scoped, unscoped docs are GC-only, and a scoped `projectId ==` query passes.
+- **Also covered:** clientActivity, commsLog, lots, and the cutoff on the new branches.
+
+**Changed existing assertions (intended flips)** in "P1 residual collections" — these are now `assertFails`:
+- a PM creating or updating an unscoped `actionItems` doc;
+- a PM reading `decisions/decB` (projB).
+
+## Frontend breakage risks (PM role; NOT fixed this round — flagged follow-up)
+Rules are not filters. Each item below reads `projects/{id}`, or runs an unscoped comms query, directly. Once the rules deploy, **a PM is denied**; admin, GC, client, designer and sub are unaffected.
+
+- **Project root reads:**
+  - Pages:
+    - `ProjectOverview`, `Schedule` (project header), `Tasks` (project list), `Timesheet`, `Reports`, `Messages`
+    - `ProjectDesigner`, `ProjectTakeoff` and `LumberTakeoff` (project name/fields)
+    - the Projects list, via `hooks/useOptimizedProjects`
+  - Components:
+    - `layout/ProjectSidebar`, `projects/ProjectProgressView`, `StageTrackerByProjectId`, `WorkingEditProjectForm` (load)
+    - `schedule/ScheduleSignoffBanner`, `PublishScheduleButton`
+    - `site-log/NewLogDialog`, `messaging/ProjectChat`, `today/GCTodayFeed`
+    - dashboard cards: `FastDashboardCards`, `MissingTasksAlertCard`, `ScheduleSlipAlarmCard`, `UnsignedSchedulesCard`
+  - Libs: `buildLocation`, `ssot/bidSet`, `schedule/publishSchedule`, `progressUtils`, `taskDefaults`, `projectDefaults`, `projectBudgetMode`.
+  - **Recommended fix:** a `useProject(id)` hook that uses `getDoc` for admin/GC, client, designer and sub, and `GET /api/projects/:id` for PMs. Then convert these call sites.
+  - **Writes are unaffected** (the PM update allowlist still applies), except code that reads before writing in a transaction.
+- **ProjectOverview client card:** for PMs, the round-1 fallback (`/client-summary`) now returns the name only.
+- **Comm Center for PMs:**
+  - `lib/communications/firestore.ts` runs an unfiltered `orderBy(lastMessageAt)` inbox query, which is denied as a whole.
+  - The `listen*ForThread` / `listen*ForSubject` queries on actionItems and decisions (by `sourceThreadId` / `clientId`) are denied.
+  - As a result, `CommDigest` and `ThreadToolsBar` are empty or show an error.
+  - **Fix:** query project threads per assigned project (`subjectRef.type == 'project'`, `subjectRef.id == pid`), and add `projectId ==` to the thread-scoped listeners.
+- **`PendingReviewsCard`** (filters on `status == 'pending'` only) is denied for PMs. Fix: query `projectId ==` per assigned project, or hide the card for PMs.
+- **`CommsLog.tsx`:** its unfiltered `orderBy(loggedAt)` is denied for PMs, and PM writes without a `projectId` are denied.
+- **`PortalActivityPanel` / `lib/clientActivity.fetchClientActivity`:** empty or an error for PMs. clientActivity reads are GC/admin only now.
+- **Lots** (`ImportCenter` lots import, any lots screen): a PM is denied. This is intended.
+- **Sub claim dialog (`ClaimContactDialog`):**
+  - A sub now sees only the unlinked contact(s) matching their own verified email.
+  - The "GC entered me under a different email" self-claim browse no longer works. That case now goes through staff (`AdminLinkQueue` / Contacts UI), or a direct `/api/contacts/claim` with a known `contactId` (still queued for review).
+- **PM Contacts page / pickers using `GET /api/contacts`:** a PM now sees only assigned-project contacts, with directory fields.
+- **BidCompareTool:** if the user switches the project picker after uploading, analyze returns 403, because the earlier uploads belong to the old project. They must re-upload.
+
+## Residual TODOs (not fixed this round, with the reason)
+1. **The `contacts` Firestore read rule is still `isGC()`, so PMs are company-wide there.**
+   - About 40 client files read `contacts` directly as staff: bid send modals, sub pickers, the Contacts page, project setup. Narrowing the rule now would break PM bidding wholesale.
+   - The API is fixed, but **a PM can still read the directory directly**. Blocker 5's direct-Firestore half stays open.
+   - Fix: move PM screens to `/api/contacts` (now scoped), then make the contacts read rule `isGCOnly()` plus the verified-email self-read.
+2. **Storage `communications/{threadId}/**` still admits any staff role, so PMs are unscoped there.**
+   - Scoping a PM needs the thread doc *and* its project doc. With `users/{uid}` that is 3 cross-service reads, over the 2-read budget the round-1 storage rules hold to.
+   - Options: stamp `projectId` and `assignedUserIds` onto the thread doc (server-side), or deny PMs and serve attachments through an API.
+3. **PM frontend migration** off direct `projects/{id}` reads (list above). Until it lands, those PM screens degrade.
+4. **Project-shaped data in other API routes was not audited this round** (for example `daily-workflow` and the digest routes may embed project fields). Sweep every `db.collection('projects')` read in `functions/src` that responds to a PM.
+5. **`clientActivity` has no `projectId`**, so PMs never see portal engagement, even on assigned projects. Stamp `projectId` on write if PMs need it.
+6. **Pre-existing and unchanged** (see round 2):
+   - The `decisions` client branch compares `auth.uid` against `clientIds`, which hold contact ids.
+   - `ClientDecisions` create is denied for clients.

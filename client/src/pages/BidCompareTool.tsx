@@ -8,9 +8,8 @@
 // (functions/src/bids/analyzeBidsRoute.ts). All calls go through authFetch so
 // the Firebase ID token rides along to the api Express app's authMiddleware.
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Link } from 'wouter';
-import { collection, getDocs } from 'firebase/firestore';
 import {
   ArrowLeft,
   Upload,
@@ -29,8 +28,8 @@ import { AppLayout } from '@/components/layout/AppLayout';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { db } from '@/lib/firebase';
 import { authFetch } from '@/lib/authFetch';
+import { useScopedProjectList } from '@/hooks/useProjectScope';
 import { uploadBidAttachment } from '@/lib/bidCompare/uploadBidAttachment';
 
 const GOLD = '#C9A96E';
@@ -105,7 +104,6 @@ function newId(): string {
 }
 
 export default function BidCompareTool() {
-  const [projects, setProjects] = useState<ProjectOption[]>([]);
   const [projectId, setProjectId] = useState('');
   const [trade, setTrade] = useState('');
   const [bids, setBids] = useState<BidEntry[]>([]);
@@ -117,30 +115,16 @@ export default function BidCompareTool() {
   const bidInputRef = useRef<HTMLInputElement>(null);
   const planInputRef = useRef<HTMLInputElement>(null);
 
-  // Load projects for the selector.
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      try {
-        const snap = await getDocs(collection(db, 'projects'));
-        if (!active) return;
-        const opts = snap.docs
-          .map((d) => {
-            const data = d.data() as any;
-            const label =
-              data.name || data.projectName || data.title || data.clientName || data.address || d.id;
-            return { id: d.id, label: String(label) };
-          })
-          .sort((a, b) => a.label.localeCompare(b.label));
-        setProjects(opts);
-      } catch (e) {
-        console.warn('[BidCompareTool] failed to load projects', e);
-      }
-    })();
-    return () => {
-      active = false;
-    };
-  }, []);
+  // Projects for the selector — scoped (P0 round 3): admin/gc see every
+  // project; a PM sees only assigned projects (via the sanitized
+  // /api/projects — PMs can no longer read project docs directly).
+  const scopedProjects = useScopedProjectList();
+  const projects = useMemo<ProjectOption[]>(
+    () => scopedProjects
+      .map((p) => ({ id: p.id, label: String(p.name || p.id) }))
+      .sort((a, b) => a.label.localeCompare(b.label)),
+    [scopedProjects],
+  );
 
   const readyBids = useMemo(
     () => bids.filter((b) => b.status === 'done' && b.bid).map((b) => b.bid as ExtractedBid),
@@ -176,7 +160,9 @@ export default function BidCompareTool() {
         const res = await authFetch('/api/bid-compare/extract-bid', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ storagePath: up.storagePath, mimeType: up.mimeType }),
+          // projectId is required server-side (P0 round 3): the route checks
+          // PM assignment and that the path lives in this project's folders.
+          body: JSON.stringify({ projectId, storagePath: up.storagePath, mimeType: up.mimeType }),
         });
         if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `Extract failed (${res.status})`);
         const { bid } = await res.json();
@@ -229,6 +215,7 @@ export default function BidCompareTool() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          projectId,
           trade: trade || null,
           bids: readyBids,
           planStoragePaths: readyPlans.map((p) => p.storagePath),
