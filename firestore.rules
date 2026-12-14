@@ -1373,12 +1373,20 @@ service cloud.firestore {
       allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
         || clientOwns(resource.data)
         || (isClient() && 'projectId' in resource.data && clientOwnsProject(resource.data.projectId));
-      allow create: if isGCOnly();
+      // Round 7: contractAmountApplied is server-only proof that an
+      // approval bumped contractAmount. Direct creates may not claim it
+      // (or a server sourceSelectionId link); direct updates may not
+      // touch it. Legacy approved COs without the marker fail closed
+      // (409) on void in the decision route — manual reconciliation.
+      allow create: if isGCOnly()
+        && request.resource.data.get('contractAmountApplied', false) == false
+        && !('sourceSelectionId' in request.resource.data);
       allow update: if isGCOnly()
         && !request.resource.data.diff(resource.data).affectedKeys()
           .hasAny(['status', 'amount', 'totalAmount', 'projectId', 'origin',
                    'decidedBy', 'decidedByName', 'decidedByRole', 'decidedAt',
-                   'previousStatus', 'sourceSelectionId']);
+                   'previousStatus', 'sourceSelectionId', 'sourceOptionId',
+                   'contractAmountApplied']);
       allow delete: if isGCOnly();
     }
 

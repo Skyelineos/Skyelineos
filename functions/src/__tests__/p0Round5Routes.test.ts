@@ -239,6 +239,10 @@ function seed() {
   s['changeOrders/coServer'] = { projectId: 'projA', title: 'Server CO', amount: 2000, status: 'pending', origin: 'server', sourceSelectionId: 'selItems' };
   s['changeOrders/coProjB'] = { projectId: 'projB', title: 'B CO', amount: 3000, status: 'pending', origin: 'gc' };
   s['changeOrders/coDeclined'] = { projectId: 'projA', title: 'Declined', amount: 100, status: 'declined', origin: 'gc' };
+  // Round 7 marker states on approved COs
+  s['changeOrders/coLegacyApproved'] = { projectId: 'projA', title: 'Legacy approved', amount: 4000, status: 'approved', origin: 'gc' };
+  s['changeOrders/coApprovedNotApplied'] = { projectId: 'projA', title: 'Approved not applied', amount: 3000, status: 'approved', origin: 'gc', contractAmountApplied: false };
+  s['changeOrders/coApprovedApplied'] = { projectId: 'projA', title: 'Approved applied', amount: 5000, status: 'approved', origin: 'gc', contractAmountApplied: true };
   // Round 6: fail-closed clientApprovalStatus states
   const itemsSel = (over: any) => ({
     room: 'Kitchen', area: 'Floor', category: 'Tile', allowanceAmount: 100,
@@ -331,7 +335,7 @@ describe('round 5: CO decision origin gate + transitions', () => {
     const out = await decide('clientA', 'coGc', { decision: 'approved', decidedBy: 'u-spoofed' });
     expect(out.status).toBe(200);
     expect(contract()).toBe(107000);
-    expect(db.store.get('changeOrders/coGc')).toMatchObject({ status: 'approved', decidedBy: UID.clientA });
+    expect(db.store.get('changeOrders/coGc')).toMatchObject({ status: 'approved', decidedBy: UID.clientA, contractAmountApplied: true });
     const again = await decide('clientA', 'coGc');
     expect(again.status).toBe(200);
     expect(again.body.alreadyDecided).toBe(true);
@@ -362,11 +366,12 @@ describe('round 5: CO decision origin gate + transitions', () => {
 
   test('CO create API stamps origin gc + createdBy, strips spoofed origin/decidedBy; client cannot create', async () => {
     const create = (who: Caller) => call(app, 'POST /api/projects/:projectId/change-orders',
-      makeReq(who, { params: { projectId: 'projA' }, body: { title: 'X', amount: 5, origin: 'server', decidedBy: 'u-spoofed', status: 'approved' } }));
+      makeReq(who, { params: { projectId: 'projA' }, body: { title: 'X', amount: 5, origin: 'server', decidedBy: 'u-spoofed', status: 'approved', contractAmountApplied: true, sourceSelectionId: 'selItems' } }));
     expect((await create('clientA')).status).toBe(403);
     const out = await create('gc');
     expect(out.status).toBe(201);
-    expect(out.body).toMatchObject({ origin: 'gc', createdBy: UID.gc, status: 'pending' });
+    expect(out.body).toMatchObject({ origin: 'gc', createdBy: UID.gc, status: 'pending', contractAmountApplied: false });
+    expect(out.body.sourceSelectionId).toBeUndefined();
     expect(out.body.decidedBy).toBeUndefined();
   });
 });
@@ -389,7 +394,9 @@ describe('round 5: portal source sweeps (no direct writes remain)', () => {
   test('rules: no client changeOrders create branch; selection client update is diff-restricted', () => {
     const rules = read('firestore.rules');
     const coBlock = rules.slice(rules.indexOf('match /changeOrders/{orderId}'), rules.indexOf('// Safety forms'));
-    expect(coBlock).toMatch(/allow create: if isGCOnly\(\);/);
+    expect(coBlock).toMatch(/allow create: if isGCOnly\(\)/);
+    expect(coBlock).toMatch(/contractAmountApplied', false\) == false/);
+    expect(coBlock).toMatch(/'contractAmountApplied'\]\)/);
     expect(coBlock).not.toMatch(/clientOwnsProjectId/);
     expect(rules).toMatch(/affectedKeys\(\)\.hasOnly\(\[/);
   });
@@ -464,7 +471,7 @@ describe('round 6 P1: GC decisions via endpoint (canonical, exactly-once contrac
     expect(contract()).toBe(107000);
     expect((await decide('gc', 'coGc', 'voided')).status).toBe(200);
     expect(contract()).toBe(100000);
-    expect(db.store.get('changeOrders/coGc')).toMatchObject({ status: 'voided', previousStatus: 'approved' });
+    expect(db.store.get('changeOrders/coGc')).toMatchObject({ status: 'voided', previousStatus: 'approved', contractAmountApplied: false });
     const replay = await decide('gc', 'coGc', 'voided');
     expect(replay.body.alreadyDecided).toBe(true);
     expect(contract()).toBe(100000);
@@ -480,5 +487,111 @@ describe('round 6 P1: GC decisions via endpoint (canonical, exactly-once contrac
     const coBlock = rules.slice(rules.indexOf('match /changeOrders/{orderId}'), rules.indexOf('// Safety forms'));
     expect(coBlock).toMatch(/affectedKeys\(\)/);
     expect(coBlock).toMatch(/'status', 'amount', 'totalAmount'/);
+  });
+});
+
+describe('round 7: legacy options require optionId; contractAmountApplied marker; void returns selection to GC review', () => {
+  const APPROVE_KEY = 'POST /api/projects/:projectId/selections/:selectionId/approve';
+  const DECIDE_KEY = 'PATCH /api/projects/:projectId/change-orders/:coId/decision';
+  const app = makeApp();
+  beforeEach(() => {
+    app.routes.clear();
+    registerSelectionApproveRoute(app, db as any);
+    registerChangeOrderRoutes(app, db as any);
+  });
+  const approve = (who: Caller, selectionId: string, body: any = {}) =>
+    call(app, APPROVE_KEY, makeReq(who, { params: { projectId: 'projA', selectionId }, body }));
+  const decide = (who: Caller, coId: string, decision: string) =>
+    call(app, DECIDE_KEY, makeReq(who, { params: { projectId: 'projA', coId }, body: { decision } }));
+  const contract = () => db.store.get('projects/projA').contractAmount;
+
+  test('legacy options approval without optionId → 400, no write, no CO (client and GC)', async () => {
+    const before = snapshot();
+    expect((await approve('clientA', 'selLegacyOpt')).status).toBe(400);
+    expect((await approve('clientA', 'selLegacyOpt', { optionId: '' })).status).toBe(400);
+    expect((await approve('gc', 'selLegacyOpt')).status).toBe(400);
+    expect(snapshot()).toBe(before);
+    // with optionId it still works and the minted CO starts unapplied
+    const out = await approve('clientA', 'selLegacyOpt', { optionId: 'opt1' });
+    expect(out.status).toBe(200);
+    expect(db.store.get(`changeOrders/${out.body.changeOrderId}`))
+      .toMatchObject({ status: 'pending', origin: 'server', contractAmountApplied: false });
+  });
+
+  test('new approval sets marker true transactionally with the contract bump', async () => {
+    const out = await decide('clientA', 'coGc', 'approved');
+    expect(out.status).toBe(200);
+    expect(out.body.contractAmountApplied).toBe(true);
+    expect(contract()).toBe(107000);
+    expect(db.store.get('changeOrders/coGc').contractAmountApplied).toBe(true);
+  });
+
+  test('void approved marker=true subtracts once and flips marker false', async () => {
+    expect((await decide('gc', 'coApprovedApplied', 'voided')).status).toBe(200);
+    expect(contract()).toBe(95000);
+    expect(db.store.get('changeOrders/coApprovedApplied'))
+      .toMatchObject({ status: 'voided', contractAmountApplied: false });
+    const replay = await decide('gc', 'coApprovedApplied', 'voided');
+    expect(replay.body.alreadyDecided).toBe(true);
+    expect(contract()).toBe(95000);
+  });
+
+  test('void approved marker=false proceeds with NO subtraction', async () => {
+    expect((await decide('gc', 'coApprovedNotApplied', 'voided')).status).toBe(200);
+    expect(contract()).toBe(100000);
+    expect(db.store.get('changeOrders/coApprovedNotApplied'))
+      .toMatchObject({ status: 'voided', contractAmountApplied: false });
+  });
+
+  test('void legacy approved CO (no marker) → 409 manual reconciliation, zero writes', async () => {
+    const before = snapshot();
+    const out = await decide('gc', 'coLegacyApproved', 'voided');
+    expect(out.status).toBe(409);
+    expect(out.body.error).toMatch(/manual reconciliation/);
+    expect(snapshot()).toBe(before);
+    expect(contract()).toBe(100000);
+  });
+
+  test('voiding approved overage CO returns selection to GC review; re-approval mints a fresh CO', async () => {
+    // client approves items selection → server CO (overage 2000)
+    const approved = await approve('clientA', 'selItems');
+    expect(approved.status).toBe(200);
+    const coId = approved.body.changeOrderId;
+    // CO approved → contract bump + marker + selection approved
+    expect((await decide('clientA', coId, 'approved')).status).toBe(200);
+    expect(contract()).toBe(102000);
+    expect(db.store.get(`changeOrders/${coId}`).contractAmountApplied).toBe(true);
+    expect(db.store.get('projects/projA/selections/selItems'))
+      .toMatchObject({ status: 'approved', clientApprovalStatus: 'Approved', changeOrderId: coId });
+    // GC voids → contract reversed, marker false, selection back to GC review
+    expect((await decide('gc', coId, 'voided')).status).toBe(200);
+    expect(contract()).toBe(100000);
+    expect(db.store.get(`changeOrders/${coId}`))
+      .toMatchObject({ status: 'voided', contractAmountApplied: false });
+    const sel = db.store.get('projects/projA/selections/selItems');
+    expect(sel.clientApprovalStatus).toBe('Checking w/ Builder');
+    expect(sel.status).toBe('pending_approval');
+    expect(sel.changeOrderId).toBeNull();
+    expect(sel.approvedOverage).toBe(0);
+    expect(sel.items.map((i: any) => i.status)).toEqual(['proposed', 'proposed', 'removed']);
+    // client cannot re-approve while it sits with the builder
+    expect((await approve('clientA', 'selItems')).status).toBe(409);
+    // GC sends it back to the client; re-approval mints a NEW pending CO
+    db.store.set('projects/projA/selections/selItems', { ...sel, clientApprovalStatus: 'Checking w/ Client' });
+    const again = await approve('clientA', 'selItems');
+    expect(again.status).toBe(200);
+    expect(again.body.changeOrderId).toBe(`${coId}-r2`);
+    expect(db.store.get(`changeOrders/${coId}-r2`))
+      .toMatchObject({ status: 'pending', amount: 2000, contractAmountApplied: false });
+    expect(db.store.get(`changeOrders/${coId}`).status).toBe('voided');
+  });
+
+  test('voiding a PENDING overage CO does not reset the selection', async () => {
+    const approved = await approve('clientA', 'selItems');
+    const coId = approved.body.changeOrderId;
+    expect((await decide('gc', coId, 'voided')).status).toBe(200);
+    expect(contract()).toBe(100000);
+    expect(db.store.get('projects/projA/selections/selItems'))
+      .toMatchObject({ clientApprovalStatus: 'Approved', status: 'pending_change_order', changeOrderId: coId });
   });
 });

@@ -26,6 +26,16 @@
 // same decision is an idempotent no-op. firestore.rules also forbids
 // direct status/amount/origin/decided* updates, so this route is the
 // only decision path for every role.
+// Round 7 (pre-production): contractAmountApplied marker. A new approval
+// sets it true in the SAME transaction that bumps contractAmount, so the
+// marker is proof the bump happened. Voiding an approved CO subtracts
+// only when the marker is exactly true (then flips it false); explicit
+// false = known not applied, void proceeds with no subtraction; a
+// missing/non-boolean marker on an approved CO is legacy-ambiguous
+// (pre-round-7 approvals may or may not have bumped) → 409, manual
+// reconciliation, no writes. Voiding an approved selection-overage CO
+// also returns its selection to GC review ('Checking w/ Builder') in
+// the same transaction.
 
 import * as admin from 'firebase-admin';
 import { requireRole, requireFinance } from '../middleware/rbac';
@@ -64,12 +74,13 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
     async (req: any, res: any) => {
       try {
         const { projectId } = req.params;
-        const { origin: _o, createdBy: _c, decidedBy: _d, decidedAt: _da, ...body } = req.body || {};
+        const { origin: _o, createdBy: _c, decidedBy: _d, decidedAt: _da, contractAmountApplied: _caa, sourceSelectionId: _ss, sourceOptionId: _so, ...body } = req.body || {};
         const ref = await db.collection('changeOrders').add({
           ...body,
           projectId,
           status: 'pending',
           origin: 'gc',
+          contractAmountApplied: false,
           createdBy: req.user.uid,
           createdAt: admin.firestore.FieldValue.serverTimestamp(),
           updatedAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -115,7 +126,7 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
           // replay is an idempotent no-op (exactly-once contract effect).
           if (co.status === decision
               || (decision === 'declined' && co.status === 'rejected')) {
-            return { sourceSelectionId: co.sourceSelectionId || null, replay: true };
+            return { sourceSelectionId: co.sourceSelectionId || null, replay: true, contractAmountApplied: co.contractAmountApplied === true };
           }
           const allowed = co.status === 'pending'
             || (co.status === 'approved' && decision === 'voided');
@@ -124,18 +135,55 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
           }
 
           const delta = Number(co.totalAmount ?? co.amount ?? 0);
-          const contractDelta = decision === 'approved' ? delta
-            : (decision === 'voided' && co.status === 'approved') ? -delta
-            : 0;
-          if (contractDelta !== 0 && !Number.isFinite(delta)) {
-            throw coError(400, 'Change order amount is invalid');
+          const marker = co.contractAmountApplied;
+          let contractDelta = 0;
+          let nextMarker = marker === true;
+          if (decision === 'approved') {
+            if (marker === true) {
+              throw coError(409, 'Change order amount is already applied to the contract — manual reconciliation required');
+            }
+            if (!Number.isFinite(delta)) throw coError(400, 'Change order amount is invalid');
+            contractDelta = delta;
+            nextMarker = true;
+          } else if (decision === 'voided' && co.status === 'approved') {
+            if (marker === true) {
+              if (!Number.isFinite(delta)) throw coError(400, 'Change order amount is invalid');
+              contractDelta = -delta;
+              nextMarker = false;
+            } else if (marker === false) {
+              nextMarker = false; // known not applied: no subtraction
+            } else {
+              throw coError(409, 'Legacy approved change order has no contractAmountApplied marker — manual reconciliation required before voiding');
+            }
+          } else {
+            // pending → declined/voided: no contract effect. A true marker
+            // here is inconsistent (applied but never approved) — fail
+            // closed rather than silently losing the reversal.
+            if (marker === true) {
+              throw coError(409, 'Change order amount is marked applied but the change order is not approved — manual reconciliation required');
+            }
+            nextMarker = false;
           }
+
+          // All reads before writes (Firestore transaction rule).
           let projSnap: any = null;
-          if (contractDelta !== 0) projSnap = await tx.get(projectRef);
+          if (decision === 'approved' || contractDelta !== 0) {
+            projSnap = await tx.get(projectRef);
+            if (!projSnap.exists) {
+              throw coError(409, 'Project not found — contract amount cannot be updated');
+            }
+          }
+          const selectionRef = typeof co.sourceSelectionId === 'string' && co.sourceSelectionId
+            ? db.collection('projects').doc(projectId).collection('selections').doc(co.sourceSelectionId)
+            : null;
+          const selSnap = selectionRef ? await tx.get(selectionRef) : null;
+          const sel = selSnap && selSnap.exists ? (selSnap.data() as any) : null;
+          const selectionLinked = !!sel && sel.changeOrderId === coId;
 
           tx.update(coRef, {
             status: decision,
             previousStatus: co.status,
+            contractAmountApplied: nextMarker,
             decidedBy: uid,
             decidedByName: String(req.userProfile?.name || req.user?.name || ''),
             decidedByRole: role,
@@ -144,7 +192,7 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
             updatedAt: admin.firestore.FieldValue.serverTimestamp(),
           });
 
-          if (contractDelta !== 0 && projSnap && projSnap.exists) {
+          if (projSnap && projSnap.exists && contractDelta !== 0) {
             const proj = projSnap.data() as any;
             const base = Number(proj.contractAmount ?? proj.budget ?? 0) || 0;
             tx.update(projectRef, {
@@ -152,16 +200,32 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
               updatedAt: admin.firestore.FieldValue.serverTimestamp(),
             });
           }
-          return { sourceSelectionId: co.sourceSelectionId || null, replay: false };
+
+          if (selectionRef && selectionLinked && decision === 'approved') {
+            tx.update(selectionRef, {
+              status: 'approved',
+              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            });
+          }
+          if (selectionRef && selectionLinked && decision === 'voided' && co.status === 'approved') {
+            // Approved overage CO voided: selection goes back to GC
+            // review, unlinked from the voided CO, items proposed again
+            // so a later re-approval re-prices from the stored items.
+            tx.update(selectionRef, {
+              clientApprovalStatus: 'Checking w/ Builder',
+              status: 'pending_approval',
+              changeOrderId: null,
+              approvedOverage: 0,
+              ...(Array.isArray(sel.items)
+                ? { items: sel.items.map((i: any) => (i?.status === 'approved' ? { ...i, status: 'proposed' } : i)) }
+                : {}),
+              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            });
+          }
+          return { sourceSelectionId: co.sourceSelectionId || null, replay: false, contractAmountApplied: nextMarker };
         });
 
-        if (decision === 'approved' && result.sourceSelectionId && !result.replay) {
-          await db.collection('projects').doc(projectId)
-            .collection('selections').doc(result.sourceSelectionId)
-            .update({ status: 'approved', updatedAt: admin.firestore.FieldValue.serverTimestamp() })
-            .catch(() => undefined);
-        }
-        res.json({ success: true, decision, alreadyDecided: result.replay });
+        res.json({ success: true, decision, alreadyDecided: result.replay, contractAmountApplied: result.contractAmountApplied });
       } catch (e: any) {
         if (e && typeof e.httpStatus === 'number') return res.status(e.httpStatus).json({ error: e.message });
         console.error('CO decision failed', e?.message || e);

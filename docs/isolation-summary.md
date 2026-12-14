@@ -762,3 +762,35 @@ preference/needs-more-time still allowed.
   concurrent, canonical decline, client void 403, void-approved reversal
   exactly once, source sweeps) + emulator rules test (GC direct
   status/amount/origin update denied, title edit allowed).
+
+### Round 7 — pre-production CO integrity (ChatGPT pass: audit + staging)
+
+- **Legacy options approval requires `optionId`.** A legacy options
+  selection (`pending_approval`, no `clientApprovalStatus`, or options
+  present with no items) approved without `optionId` used to fall
+  through to the items total (usually 0) and approve with no overage
+  CO. Now 400 before any write, for client and GC alike.
+- **`contractAmountApplied` marker.** Server/GC CO creates start
+  `false` (spoofed values stripped in the API; direct Firestore creates
+  may not claim `true` or a `sourceSelectionId`, direct updates may not
+  touch the marker — rules-enforced). A new approval sets it `true` in
+  the same transaction that bumps `contractAmount`. Voiding an approved
+  CO subtracts only when the marker is exactly `true` (then flips it
+  `false`); explicit `false` voids with no subtraction; a missing or
+  non-boolean marker on an approved CO is legacy-ambiguous → **409,
+  manual reconciliation, zero writes**. A `true` marker on a
+  pending/declining CO also fails closed (409).
+- **Void returns the selection to GC review.** Voiding an approved
+  selection-overage CO, in the same transaction, sets its selection to
+  `clientApprovalStatus: 'Checking w/ Builder'`, `status:
+  'pending_approval'`, unlinks `changeOrderId`, zeroes
+  `approvedOverage`, and flips approved items back to `proposed`.
+  Re-approval after GC sends it back mints a fresh revision-suffixed CO
+  (`…-r2`) instead of re-pointing at the voided one. Voiding a pending
+  CO does not reset the selection. Selection approval state on CO
+  approval is now written in the decision transaction (was post-hoc).
+- Tests: round-7 block in `p0Round5Routes.test.ts` (legacy no-optionId
+  400 + snapshot unchanged, marker true on approval, void
+  true/false/missing marker paths, selection GC-review reset +
+  re-approval revision CO, pending void no reset) + emulator rules
+  assertions (direct marker update/create spoof denied).

@@ -764,6 +764,12 @@ describe('P0 round 4', () => {
     await assertFails(co().update({ origin: 'server' }));
     await assertFails(co().update({ decidedBy: UID.gc }));
     await assertFails(fs('admin').doc('changeOrders/coA').update({ status: 'declined' }));
+    // Round 7: contractAmountApplied is server-only
+    await assertFails(co().update({ contractAmountApplied: true }));
+    await assertFails(fs('gc').collection('changeOrders').add(
+      { projectId: 'projA', title: 'Spoofed marker', amount: 10, status: 'pending', origin: 'gc', contractAmountApplied: true }));
+    await assertFails(fs('gc').collection('changeOrders').add(
+      { projectId: 'projA', title: 'Spoofed source', amount: 10, status: 'pending', origin: 'gc', sourceSelectionId: 'selR5' }));
     await assertSucceeds(co().update({ title: 'CO A renamed' }));
   });
   // Round 5 — direct client selection updates are field-restricted

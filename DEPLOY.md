@@ -123,7 +123,11 @@ Immediately after the deploy lands:
 8. **Legacy change orders**: pending COs created before PR #129 have no
    `origin` stamp, so homeowners cannot decide them (fail closed, round
    5). For each legitimate one, GC/admin either decides it or reissues
-   it (new COs are stamped `origin: 'gc'` / `'server'`).
+   it (new COs are stamped `origin: 'gc'` / `'server'`). Approved COs
+   from before round 7 have no `contractAmountApplied` marker, so
+   voiding one returns 409 (manual reconciliation) until someone
+   verifies whether its amount is inside `contractAmount` and stamps
+   the marker accordingly.
 
 Details: `docs/isolation-summary.md`, P0 rounds 4–5.
 

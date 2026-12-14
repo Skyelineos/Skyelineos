@@ -13,6 +13,11 @@
 //   - items shape (SelectionsBoard / ClientDecisions): no optionId —
 //     overage = Σ proposed items' totalCost (fallback: non-removed items)
 //     − allowanceAmount. Proposed items flip to 'approved'.
+// Round 7: a legacy options selection REQUIRES optionId. Without it the
+// route used to fall through to the items total (usually 0) and approve
+// with no overage CO. Server-minted COs also start with
+// contractAmountApplied:false; the CO decision route flips it true in the
+// same transaction that bumps contractAmount.
 //
 // Guarantees:
 //  1. WHO: owning client or GC/admin (requireRole + requireProjectAccess).
@@ -115,6 +120,19 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
             }
           }
 
+          // Legacy options shape must name the option being approved.
+          // (Defined by the round-6 state — pending_approval with no
+          // clientApprovalStatus — or structurally: options present and
+          // no items to price.) Fail before any write.
+          const hasOptions = Array.isArray(sel.options) && sel.options.length > 0;
+          const hasItems = Array.isArray(sel.items) && sel.items.length > 0;
+          const legacyOptions = ((sel.clientApprovalStatus === undefined || sel.clientApprovalStatus === null)
+              && sel.status === 'pending_approval')
+            || (hasOptions && !hasItems);
+          if (legacyOptions && !optionId) {
+            throw approveError(400, 'optionId is required to approve an options selection');
+          }
+
           // Price it from the STORED selection, never the body.
           let total: number;
           let option: any = null;
@@ -131,11 +149,35 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
           let changeOrderId: string | null = null;
           let coRef: any = null;
           let coExists = false;
+          let coAlreadyApproved = false;
           if (overage > 0) {
-            changeOrderId = selectionOverageCoId(projectId, selectionId, optionId || 'items');
-            coRef = db.collection('changeOrders').doc(changeOrderId);
-            const coSnap = await tx.get(coRef);
-            coExists = coSnap.exists;
+            // Deterministic id, revision-suffixed when a prior CO for this
+            // selection was voided/declined (round 7: voiding an approved
+            // overage CO returns the selection to GC review; re-approval
+            // must mint a fresh CO, never re-point at the voided one).
+            // A pending/approved CO at the same amount is reused as-is.
+            const baseId = selectionOverageCoId(projectId, selectionId, optionId || 'items');
+            for (let revision = 1; revision <= 100; revision++) {
+              const candidateId = revision === 1 ? baseId : `${baseId}-r${revision}`;
+              const candidateRef = db.collection('changeOrders').doc(candidateId);
+              const candidateSnap = await tx.get(candidateRef);
+              if (!candidateSnap.exists) {
+                changeOrderId = candidateId;
+                coRef = candidateRef;
+                coExists = false;
+                break;
+              }
+              const existing = candidateSnap.data() as any;
+              const sameAmount = Number(existing.totalAmount ?? existing.amount ?? NaN) === overage;
+              if (sameAmount && (existing.status === 'pending' || existing.status === 'approved')) {
+                changeOrderId = candidateId;
+                coRef = candidateRef;
+                coExists = true;
+                coAlreadyApproved = existing.status === 'approved';
+                break;
+              }
+            }
+            if (!changeOrderId) throw approveError(409, 'Too many prior change orders for this selection — ask the builder to reconcile');
           }
 
           if (coRef && !coExists) {
@@ -150,6 +192,7 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
               amount: overage,
               status: 'pending',
               origin: 'server',
+              contractAmountApplied: false,
               sourceSelectionId: selectionId,
               ...(optionId ? { sourceOptionId: optionId } : {}),
               initiatedBy: uid,
@@ -163,7 +206,7 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
             ...approver,
             approvedAt: admin.firestore.FieldValue.serverTimestamp(),
             clientApprovalStatus: 'Approved',
-            status: changeOrderId ? 'pending_change_order' : 'approved',
+            status: changeOrderId && !coAlreadyApproved ? 'pending_change_order' : 'approved',
             changeOrderId,
             approvedOverage: Math.max(0, overage),
             updatedAt: admin.firestore.FieldValue.serverTimestamp(),
