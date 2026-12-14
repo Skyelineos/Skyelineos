@@ -741,3 +741,24 @@ ignored, cross-project denied, create stamping, portal/rules source
 sweeps. Emulator rules block updated: client CO create denied in every
 shape; selection allowance/lock/approval direct writes denied,
 preference/needs-more-time still allowed.
+
+### Round 6 — ChatGPT P1s: fail-closed selection state + GC CO decisions
+
+- `selectionApproveRoute`: client approval FAILS CLOSED — items shape
+  requires `clientApprovalStatus` exactly `'Checking w/ Client'`; legacy
+  options shape (field absent/null) requires `status == 'pending_approval'`.
+  Missing/null/unexpected state → 409 (previously missing/null failed open).
+- GC `ChangeOrders.tsx` approve/reject/void no longer `updateDoc` directly:
+  all three call `PATCH /api/projects/:p/change-orders/:co/decision`
+  (canonical `approved`/`declined`/`voided`; legacy `rejected` display-only).
+  Endpoint: void is GC/admin-only, `pending → voided` has no contract
+  effect, `approved → voided` decrements `contractAmount` exactly once
+  (replay idempotent), audit `decidedBy/Name/Role/At` + `previousStatus`
+  from auth. `firestore.rules` forbids direct updates to
+  status/amount/totalAmount/projectId/origin/decided*/sourceSelectionId
+  even for GC/admin — the endpoint is the only decision path.
+- Tests: round-6 block in `p0Round5Routes.test.ts` (missing/null/unexpected
+  409 + no write, legacy approvable, GC approval exactly-once incl.
+  concurrent, canonical decline, client void 403, void-approved reversal
+  exactly once, source sweeps) + emulator rules test (GC direct
+  status/amount/origin update denied, title edit allowed).

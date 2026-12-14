@@ -1,9 +1,10 @@
 import { useState, useEffect, useMemo } from 'react';
 import {
-  collection, orderBy, onSnapshot, addDoc, updateDoc,
-  doc, serverTimestamp
+  collection, orderBy, onSnapshot, addDoc,
+  serverTimestamp
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { authFetch } from '@/lib/authFetch';
 import { listenScoped, tsMillis, type ProjectScope } from '@/lib/projectScope';
 import { useProjectScope, useScopedProjectList } from '@/hooks/useProjectScope';
 import { AppLayout } from '@/components/layout/AppLayout';
@@ -25,7 +26,9 @@ import {
   TrendingUp, Clock, DollarSign, Calendar
 } from 'lucide-react';
 
-type COStatus = 'pending' | 'approved' | 'rejected' | 'voided';
+// Canonical decision statuses are approved/declined/voided (server
+// decision endpoint); 'rejected' is legacy display-only.
+type COStatus = 'pending' | 'approved' | 'declined' | 'rejected' | 'voided';
 type COType = 'addition' | 'credit' | 'allowance';
 
 interface ChangeOrder {
@@ -83,6 +86,7 @@ function statusBadge(status: COStatus): string {
   switch (status) {
     case 'pending': return 'bg-amber-100 text-amber-700 border-amber-200';
     case 'approved': return 'bg-green-100 text-green-700 border-green-200';
+    case 'declined': return 'bg-red-100 text-red-700 border-red-200';
     case 'rejected': return 'bg-red-100 text-red-700 border-red-200';
     case 'voided': return 'bg-gray-100 text-gray-600 border-gray-200';
   }
@@ -250,12 +254,25 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
     }
   };
 
+  // P0 round 6: decisions go through the transactional server endpoint
+  // (canonical approved/declined/voided, contractAmount updated exactly
+  // once, decidedBy audit from auth). Direct updateDoc is denied in rules.
+  const decideCO = async (co: ChangeOrder, decision: 'approved' | 'declined' | 'voided') => {
+    if (!co.projectId) throw new Error('This change order has no project — assign one before deciding it');
+    const res = await authFetch(`/api/projects/${co.projectId}/change-orders/${co.id}/decision`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error || `Decision failed (${res.status})`);
+    }
+  };
+
   const handleApprove = async (co: ChangeOrder) => {
     try {
-      await updateDoc(doc(db, 'changeOrders', co.id), {
-        status: 'approved',
-        approvedAt: serverTimestamp()
-      });
+      await decideCO(co, 'approved');
       void logDecision({
         projectId: String(co.projectId || ''),
         kind: 'change_order',
@@ -284,14 +301,14 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
     });
     if (!ok) return;
     try {
-      await updateDoc(doc(db, 'changeOrders', co.id), { status: 'rejected' });
+      await decideCO(co, 'declined');
       void logDecision({
         projectId: String(co.projectId || ''),
         kind: 'change_order',
         title: `Change order rejected — ${co.title || 'Untitled CO'}`,
         summary: co.description ? String(co.description).slice(0, 300) : undefined,
         subjectRef: { collection: 'changeOrders', id: co.id, label: co.title },
-        context: { changeOrderId: co.id, amount: co.amount, previousStatus: co.status, newStatus: 'rejected' },
+        context: { changeOrderId: co.id, amount: co.amount, previousStatus: co.status, newStatus: 'declined' },
         visibility: 'client-visible',
       });
       toast({ title: 'Change order rejected' });
@@ -313,7 +330,7 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
     });
     if (!ok) return;
     try {
-      await updateDoc(doc(db, 'changeOrders', co.id), { status: 'voided' });
+      await decideCO(co, 'voided');
       toast({ title: 'Change order voided' });
     } catch (error: unknown) {
       toast({
@@ -451,7 +468,8 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
               <SelectItem value="all">All Statuses</SelectItem>
               <SelectItem value="pending">Pending</SelectItem>
               <SelectItem value="approved">Approved</SelectItem>
-              <SelectItem value="rejected">Rejected</SelectItem>
+              <SelectItem value="declined">Declined</SelectItem>
+              <SelectItem value="rejected">Rejected (legacy)</SelectItem>
               <SelectItem value="voided">Voided</SelectItem>
             </SelectContent>
           </Select>

@@ -21,7 +21,10 @@
 //     identity fields ignored.
 //  3. LOCK/STATE: a locked selection cannot be approved (403, checked
 //     server-side — Admin SDK bypasses rules). A client may only approve a
-//     selection awaiting them ('Checking w/ Client') when that field is set.
+//     selection awaiting them, FAIL-CLOSED (round 6): items shape requires
+//     clientApprovalStatus exactly 'Checking w/ Client'; legacy options
+//     shape (field absent) requires status exactly 'pending_approval'.
+//     Missing/null/unexpected state → 409, never an implicit yes.
 //  4. ATOMICITY: one transaction; deterministic CO id; same-option /
 //     already-approved replay is idempotent (no second CO); approving a
 //     different option after approval → 409.
@@ -98,11 +101,18 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
           // check, so enforce it here (after the idempotent-replay return).
           if (sel.locked === true) throw approveError(403, 'Selection is locked');
 
-          // A homeowner approves only what is awaiting them. GC/admin may
+          // A homeowner approves only what is awaiting them, fail-closed:
+          // exactly 'Checking w/ Client' (items shape), or — only when the
+          // field is absent/null — legacy status 'pending_approval'
+          // (options shape). Missing/null/unexpected → 409. GC/admin may
           // record an offline approval from any non-approved state.
-          if (role === 'client' && sel.clientApprovalStatus
-              && sel.clientApprovalStatus !== 'Checking w/ Client') {
-            throw approveError(409, 'Selection is not awaiting client approval');
+          if (role === 'client') {
+            const awaiting = sel.clientApprovalStatus === 'Checking w/ Client'
+              || ((sel.clientApprovalStatus === undefined || sel.clientApprovalStatus === null)
+                && sel.status === 'pending_approval');
+            if (!awaiting) {
+              throw approveError(409, 'Selection is not awaiting client approval');
+            }
           }
 
           // Price it from the STORED selection, never the body.

@@ -17,6 +17,15 @@
 //     Re-approving an approved CO is an idempotent no-op (no second
 //     contract bump); approved→declined / declined→approved → 409.
 //   - Amount must be a finite number before it can touch contractAmount.
+// Round 6 (ChatGPT P1): GC ChangeOrders.tsx approved/rejected/voided via
+// direct updateDoc — no contractAmount update, non-canonical 'rejected',
+// no audit. The page now calls this endpoint for all three; canonical
+// statuses are approved/declined/voided. Void is GC/admin-only:
+// pending→voided (no contract effect) and approved→voided (contractAmount
+// decremented exactly once, reversing the approval bump). Replay of the
+// same decision is an idempotent no-op. firestore.rules also forbids
+// direct status/amount/origin/decided* updates, so this route is the
+// only decision path for every role.
 
 import * as admin from 'firebase-admin';
 import { requireRole, requireFinance } from '../middleware/rbac';
@@ -77,11 +86,15 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
       try {
         const { projectId, coId } = req.params;
         const { decision, note } = req.body || {};
-        if (!['approved', 'declined'].includes(decision)) {
+        if (!['approved', 'declined', 'voided'].includes(decision)) {
           return res.status(400).json({ error: 'Invalid decision' });
         }
         const uid: string = req.user.uid;
         const role = String(req.userRole || req.userProfile?.role || '');
+        // Voiding is a builder action; homeowners approve/decline only.
+        if (decision === 'voided' && role === 'client') {
+          return res.status(403).json({ error: 'Only your builder can void a change order' });
+        }
         const coRef = db.collection('changeOrders').doc(coId);
         const projectRef = db.collection('projects').doc(projectId);
 
@@ -96,24 +109,33 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
             throw coError(403, 'This change order was not issued by your builder — ask them to reissue it');
           }
 
-          // Transition validation.
-          if (co.status === decision) {
+          // Transition validation. Canonical: pending → approved/declined/
+          // voided; approved → voided (GC/admin, reverses the contract
+          // bump). Legacy 'rejected' is terminal-declined. Same-decision
+          // replay is an idempotent no-op (exactly-once contract effect).
+          if (co.status === decision
+              || (decision === 'declined' && co.status === 'rejected')) {
             return { sourceSelectionId: co.sourceSelectionId || null, replay: true };
           }
-          if (co.status !== 'pending') {
+          const allowed = co.status === 'pending'
+            || (co.status === 'approved' && decision === 'voided');
+          if (!allowed) {
             throw coError(409, `Change order is already ${co.status || 'resolved'}`);
           }
 
           const delta = Number(co.totalAmount ?? co.amount ?? 0);
-          if (decision === 'approved' && !Number.isFinite(delta)) {
+          const contractDelta = decision === 'approved' ? delta
+            : (decision === 'voided' && co.status === 'approved') ? -delta
+            : 0;
+          if (contractDelta !== 0 && !Number.isFinite(delta)) {
             throw coError(400, 'Change order amount is invalid');
           }
-          const shouldBumpContract = decision === 'approved';
           let projSnap: any = null;
-          if (shouldBumpContract) projSnap = await tx.get(projectRef);
+          if (contractDelta !== 0) projSnap = await tx.get(projectRef);
 
           tx.update(coRef, {
             status: decision,
+            previousStatus: co.status,
             decidedBy: uid,
             decidedByName: String(req.userProfile?.name || req.user?.name || ''),
             decidedByRole: role,
@@ -122,11 +144,11 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
             updatedAt: admin.firestore.FieldValue.serverTimestamp(),
           });
 
-          if (shouldBumpContract && projSnap && projSnap.exists) {
+          if (contractDelta !== 0 && projSnap && projSnap.exists) {
             const proj = projSnap.data() as any;
             const base = Number(proj.contractAmount ?? proj.budget ?? 0) || 0;
             tx.update(projectRef, {
-              contractAmount: base + delta,
+              contractAmount: base + contractDelta,
               updatedAt: admin.firestore.FieldValue.serverTimestamp(),
             });
           }

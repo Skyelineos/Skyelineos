@@ -239,6 +239,18 @@ function seed() {
   s['changeOrders/coServer'] = { projectId: 'projA', title: 'Server CO', amount: 2000, status: 'pending', origin: 'server', sourceSelectionId: 'selItems' };
   s['changeOrders/coProjB'] = { projectId: 'projB', title: 'B CO', amount: 3000, status: 'pending', origin: 'gc' };
   s['changeOrders/coDeclined'] = { projectId: 'projA', title: 'Declined', amount: 100, status: 'declined', origin: 'gc' };
+  // Round 6: fail-closed clientApprovalStatus states
+  const itemsSel = (over: any) => ({
+    room: 'Kitchen', area: 'Floor', category: 'Tile', allowanceAmount: 100,
+    locked: false, items: [{ id: 'i1', status: 'proposed', totalCost: 5000 }], ...over,
+  });
+  s['projects/projA/selections/selMissing'] = itemsSel({});
+  s['projects/projA/selections/selNull'] = itemsSel({ clientApprovalStatus: null });
+  s['projects/projA/selections/selUnexpected'] = itemsSel({ clientApprovalStatus: 'Pending Options' });
+  s['projects/projA/selections/selLegacyOpt'] = {
+    category: 'Tile', allowanceAmount: 1000, status: 'pending_approval', locked: false,
+    options: [{ id: 'opt1', name: 'Marble', totalCost: 3000 }],
+  };
   return s;
 }
 let db: ReturnType<typeof makeFakeDb>;
@@ -385,5 +397,88 @@ describe('round 5: portal source sweeps (no direct writes remain)', () => {
     const index = read('functions/src/index.ts');
     expect(index).toMatch(/registerChangeOrderRoutes\(app, db\)/);
     expect(index).not.toMatch(/app\.patch\('\/api\/projects\/:projectId\/change-orders\/:coId\/decision'/);
+  });
+});
+
+describe('round 6 P1: selection approve fails closed on missing/null/unexpected state', () => {
+  const KEY = 'POST /api/projects/:projectId/selections/:selectionId/approve';
+  const app = makeApp();
+  beforeEach(() => { app.routes.clear(); registerSelectionApproveRoute(app, db as any); });
+  const approve = (who: Caller, selectionId: string, body: any = {}) =>
+    call(app, KEY, makeReq(who, { params: { projectId: 'projA', selectionId }, body }));
+
+  test.each(['selMissing', 'selNull', 'selUnexpected'])(
+    'client approve %s → 409, no write, no CO', async (selId) => {
+      const before = snapshot();
+      expect((await approve('clientA', selId)).status).toBe(409);
+      expect(snapshot()).toBe(before);
+    });
+
+  test('legacy pending_approval (no clientApprovalStatus) still client-approvable', async () => {
+    const out = await approve('clientA', 'selLegacyOpt', { optionId: 'opt1' });
+    expect(out.status).toBe(200);
+    expect(out.body.overage).toBe(2000);
+  });
+
+  test('GC can still record offline approval from missing-state selection', async () => {
+    expect((await approve('gc', 'selMissing')).status).toBe(200);
+  });
+});
+
+describe('round 6 P1: GC decisions via endpoint (canonical, exactly-once contract)', () => {
+  const KEY = 'PATCH /api/projects/:projectId/change-orders/:coId/decision';
+  const app = makeApp();
+  beforeEach(() => { app.routes.clear(); registerChangeOrderRoutes(app, db as any); });
+  const decide = (who: Caller, coId: string, decision: string) =>
+    call(app, KEY, makeReq(who, { params: { projectId: 'projA', coId }, body: { decision, decidedBy: 'u-spoofed' } }));
+  const contract = () => db.store.get('projects/projA').contractAmount;
+
+  test('GC approval updates contractAmount exactly once, audit from auth', async () => {
+    expect((await decide('gc', 'coGc', 'approved')).status).toBe(200);
+    expect(contract()).toBe(107000);
+    expect(db.store.get('changeOrders/coGc')).toMatchObject({
+      status: 'approved', previousStatus: 'pending', decidedBy: UID.gc, decidedByRole: 'gc',
+    });
+    const replay = await decide('gc', 'coGc', 'approved');
+    expect(replay.body.alreadyDecided).toBe(true);
+    expect(contract()).toBe(107000);
+    // concurrent double-approve on a fresh CO also bumps once
+    const both = await Promise.all([decide('admin', 'coServer', 'approved'), decide('gc', 'coServer', 'approved')]);
+    expect(both.map((r) => r.status)).toEqual([200, 200]);
+    expect(contract()).toBe(109000);
+  });
+
+  test('GC reject is canonical declined; client cannot void; GC void pending has no contract effect', async () => {
+    expect((await decide('gc', 'coGc', 'declined')).status).toBe(200);
+    expect(db.store.get('changeOrders/coGc').status).toBe('declined');
+    expect(contract()).toBe(100000);
+    expect((await decide('clientA', 'coServer', 'voided')).status).toBe(403);
+    expect((await decide('gc', 'coServer', 'voided')).status).toBe(200);
+    expect(db.store.get('changeOrders/coServer').status).toBe('voided');
+    expect(contract()).toBe(100000);
+    expect((await decide('gc', 'coServer', 'approved')).status).toBe(409);
+  });
+
+  test('GC void of approved CO reverses contractAmount exactly once', async () => {
+    await decide('gc', 'coGc', 'approved');
+    expect(contract()).toBe(107000);
+    expect((await decide('gc', 'coGc', 'voided')).status).toBe(200);
+    expect(contract()).toBe(100000);
+    expect(db.store.get('changeOrders/coGc')).toMatchObject({ status: 'voided', previousStatus: 'approved' });
+    const replay = await decide('gc', 'coGc', 'voided');
+    expect(replay.body.alreadyDecided).toBe(true);
+    expect(contract()).toBe(100000);
+  });
+
+  test('source sweep: ChangeOrders.tsx has no direct decision writes', () => {
+    const page = read('client/src/pages/ChangeOrders.tsx');
+    expect(page).not.toMatch(/updateDoc\(/);
+    expect(page).toMatch(/authFetch\(`\/api\/projects\/\$\{co\.projectId\}\/change-orders\/\$\{co\.id\}\/decision`/);
+    expect(page).toMatch(/decideCO\(co, 'declined'\)/);
+    expect(page).toMatch(/decideCO\(co, 'voided'\)/);
+    const rules = read('firestore.rules');
+    const coBlock = rules.slice(rules.indexOf('match /changeOrders/{orderId}'), rules.indexOf('// Safety forms'));
+    expect(coBlock).toMatch(/affectedKeys\(\)/);
+    expect(coBlock).toMatch(/'status', 'amount', 'totalAmount'/);
   });
 });

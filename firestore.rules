@@ -1365,12 +1365,21 @@ service cloud.firestore {
     // overage server-side and stamps origin:'server'; staff creates are
     // origin:'gc'. The decision route accepts client decisions only for
     // those origins. Create here is GC/admin only (isGCOnly()).
+    // Round 6 (ChatGPT P1): GC approve/reject/void in ChangeOrders.tsx was
+    // a direct updateDoc — no contractAmount effect, no audit. Decisions
+    // now go through PATCH .../change-orders/:coId/decision only; direct
+    // updates may not touch status/amount/project/origin/audit fields.
     match /changeOrders/{orderId} {
       allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
         || clientOwns(resource.data)
         || (isClient() && 'projectId' in resource.data && clientOwnsProject(resource.data.projectId));
       allow create: if isGCOnly();
-      allow update, delete: if isGCOnly();
+      allow update: if isGCOnly()
+        && !request.resource.data.diff(resource.data).affectedKeys()
+          .hasAny(['status', 'amount', 'totalAmount', 'projectId', 'origin',
+                   'decidedBy', 'decidedByName', 'decidedByRole', 'decidedAt',
+                   'previousStatus', 'sourceSelectionId']);
+      allow delete: if isGCOnly();
     }
 
     // Safety forms

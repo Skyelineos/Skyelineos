@@ -754,6 +754,18 @@ describe('P0 round 4', () => {
     await assertSucceeds(fs('gc').collection('changeOrders').add({ projectId: 'projB', title: 'GC CO', amount: 10, status: 'pending', origin: 'gc' }));
     await assertSucceeds(fs('admin').collection('changeOrders').add({ projectId: 'projA', title: 'Admin CO', amount: 10, status: 'pending', origin: 'gc' }));
   });
+  // Round 6 — GC decisions only via server endpoint; direct status/amount
+  // updates denied even for GC/admin, non-decision edits still allowed.
+  test('changeOrders: GC cannot direct-update status/amount/origin; title edit ok', async () => {
+    const co = () => fs('gc').doc('changeOrders/coA');
+    await assertFails(co().update({ status: 'approved' }));
+    await assertFails(co().update({ status: 'voided' }));
+    await assertFails(co().update({ amount: 1 }));
+    await assertFails(co().update({ origin: 'server' }));
+    await assertFails(co().update({ decidedBy: UID.gc }));
+    await assertFails(fs('admin').doc('changeOrders/coA').update({ status: 'declined' }));
+    await assertSucceeds(co().update({ title: 'CO A renamed' }));
+  });
   // Round 5 — direct client selection updates are field-restricted
   test('selections: client cannot approve / change allowance / lock / items directly', async () => {
     const sel = () => fs('clientA').doc('projects/projA/selections/selR5');
