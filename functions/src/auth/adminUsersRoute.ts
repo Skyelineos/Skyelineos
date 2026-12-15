@@ -31,9 +31,10 @@ export function registerAdminUsersRoutes(app: Express, db: admin.firestore.Fires
         return res.status(401).json({ error: 'Session expired — please sign in again' });
       }
       const caller = await resolveUserProfile(db, decoded);
-      // Per docs/decisions.md §D-001: projectManager is GC's delegate for project-operational work
-      // including sub management. Listing users (for assignment to projects, contracts, etc.) is operational.
-      if (caller.role !== 'admin' && caller.role !== 'gc' && caller.role !== 'projectManager') {
+      // Per docs/decisions.md §D-001: user management is GC/admin only;
+      // projectManager (superintendent) access is assigned-project only
+      // and must not enumerate the full users collection.
+      if (caller.role !== 'admin' && caller.role !== 'gc') {
         return res.status(403).json({ error: 'Forbidden' });
       }
       const snapshot = await db.collection('users').get();
