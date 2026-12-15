@@ -761,6 +761,25 @@ describe('GET /api/admin/users', () => {
     expect(Array.isArray(res._get().payload)).toBe(true);
     expect(res._get().payload.length).toBe(4);
   });
+
+  test('post-cutoff admin session is accepted (200, user list)', async () => {
+    setToken(POST_CUTOFF, 'admin-uid-1', 'admin@skyelinehomes.com');
+    const handler = getHandler();
+    const { req, res } = makeReqRes({}, 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    expect(Array.isArray(res._get().payload)).toBe(true);
+  });
+
+  test('projectManager is forbidden (403, no user list)', async () => {
+    setToken(POST_CUTOFF, 'pm-uid-1', 'pm@skyelinehomes.com');
+    const handler = getHandler();
+    const { req, res } = makeReqRes({}, 'Bearer tok');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(403);
+    expect(res._get().payload.error).toMatch(/Forbidden/);
+    expect(Array.isArray(res._get().payload)).toBe(false);
+  });
 });
 
 describe('PATCH /api/admin/users/:uid/role', () => {
