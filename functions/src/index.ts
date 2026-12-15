@@ -65,6 +65,7 @@ import { registerContactDirectoryRoutes, registerContactCreateRoute } from './co
 // P0 round 4 — selection approve (Blocker C) + portal-invite resolve (Blocker A).
 import { registerSelectionApproveRoute } from './projects/selectionApproveRoute';
 import { registerChangeOrderRoutes } from './projects/changeOrderRoutes';
+import { registerTradeBudgetRoutes } from './budget/tradeBudgetRoutes';
 import { registerPortalInviteResolveRoute } from './auth/portalInviteResolveRoute';
 import { registerInstagramRoutes } from './social/instagramRoutes';
 
@@ -1346,6 +1347,13 @@ registerSelectionApproveRoute(app, db);
 // P0 round 5: moved to projects/changeOrderRoutes.ts. Client decisions are
 // origin-gated (gc/server only), decidedBy from auth, transitions validated.
 registerChangeOrderRoutes(app, db);
+
+// ── Internal Budget Baseline (first slice) ─────────────────────────────
+// Staff-only per-trade placeholder slots (integer cents, never billable,
+// never a client allowance). PM see-not-edit on assigned projects;
+// designer/client/sub none; writes GC/admin only. See
+// budget/tradeBudgetRoutes.ts + docs/internal-budget-baseline.md.
+registerTradeBudgetRoutes(app, db);
 
 // ── AI Rendering ──────────────────────────────────────────────────────────────
 
