@@ -94,6 +94,7 @@ function shouldSendPush(user: UserDoc, kind: string): boolean {
 export const dispatchNotification = onDocumentCreated(
   {
     document: 'notifications/{notificationId}',
+    memory: '512MiB', // startup OOM at 256MiB on Dec15 launch deploy
     secrets: [RESEND_API_KEY, TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER, APP_BASE_URL],
   },
   async (event) => {

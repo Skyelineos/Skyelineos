@@ -113,7 +113,7 @@ async function createAccountAndInvite(email: string, name: string): Promise<stri
 }
 
 export const ensureContactAuthAccount = onDocumentWritten(
-  { document: 'contacts/{contactId}', secrets: [RESEND_API_KEY, APP_BASE_URL] },
+  { document: 'contacts/{contactId}', memory: '512MiB', secrets: [RESEND_API_KEY, APP_BASE_URL] },
   async (event) => {
     const after = event.data?.after?.data() as any;
     if (!after) return; // deleted
