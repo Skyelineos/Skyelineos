@@ -18,15 +18,22 @@
 // surfaces all bids the vendor is invited to, not just the one matching the
 // token.
 //
-// Authorized: gc / projectManager / admin.
+// Authorized: admin/gc on any project; projectManager only on
+// projects they are assigned to (assignedUserIds). Everyone else
+// (client, sub, designer, missing profile) is refused — see
+// staffProjectAccess in ./pmAssignment (SKY-003 round 14 follow-up;
+// previously any projectManager could dispatch on any project).
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { Resend } from 'resend';
 import twilio from 'twilio';
 import { randomBytes } from 'crypto';
 import { toE164, isSmsOptedOut } from '../notifications/sms';
 import { loadFlowFor, renderTemplate } from '../notifications/fireTrigger';
+import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
+import { staffProjectAccess } from './pmAssignment';
 
 interface DispatchPayload {
   projectId: string;
@@ -39,7 +46,12 @@ interface VendorEntry {
   vendorName: string;
   email?: string;
   phone?: string;
-  inviteToken: string;
+  // SKY-003 round 13 (Fix 6): stored vendors[] rows no longer carry
+  // an inviteToken (bearer capability — see sendBidRequestRoute).
+  // The field stays optional for rows written before the fix and for
+  // the in-memory minted token the dispatch route attaches while
+  // building the email link; it is never persisted back.
+  inviteToken?: string;
   bidStatus?: string;
 }
 
@@ -82,8 +94,6 @@ interface VendorBundle {
   primaryToken: string;            // any one of the vendor's tokens
   bidRequestIds: string[];
 }
-
-const STAFF_ROLES = new Set(['gc', 'admin', 'projectManager']);
 
 // base64url token (no +, /, =), matching sendBidRequestRoute.
 function generateInviteToken(): string {
@@ -300,17 +310,42 @@ export function registerBidPackageDispatchRoute(
         return res.status(401).json({ error: 'Sign in required' });
       }
       const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+      // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+      // inside this handler too — it verifies its own token, so it must
+      // not depend on the global /api middleware having run first. A
+      // pre-cutoff session is rejected with 401 before any role check
+      // or write.
+      if (!isSessionAfterCutoff(decoded)) {
+        return res.status(401).json({ error: 'Session expired — please sign in again' });
+      }
       const senderUid = decoded.uid;
 
-      const userSnap = await db.collection('users').doc(senderUid).get();
-      const role = userSnap.exists ? (userSnap.data() as any).role : null;
-      if (!role || !STAFF_ROLES.has(String(role))) {
-        return res.status(403).json({ error: 'Only staff can dispatch bid packages' });
+      // SKY-003 round 13 (Fix 4): production write suspension — see
+      // submitBidRoute.ts. 503 before any write while the flag is on.
+      if (await isBidsWriteSuspended(db)) {
+        return res.status(503).json({ error: BIDS_SUSPENDED_MESSAGE });
       }
 
       const data = (req.body || {}) as DispatchPayload;
       if (!data.projectId || !data.bidPackageId) {
         return res.status(400).json({ error: 'Missing projectId or bidPackageId' });
+      }
+
+      // SKY-003 round 14 follow-up (Claude round-14 verification):
+      // assignment-scope the staff gate, mirroring the send route
+      // (round 14 Fix 5). Previously any projectManager could
+      // dispatch invitations — mint bearer tokens and email/SMS
+      // vendors — on ANY project, assigned or not, while submit /
+      // record-manual / award / send all scope PMs to assigned
+      // projects. admin/gc anywhere; projectManager only when
+      // assignedUserIds contains their uid; everyone else (client,
+      // sub, designer — no designer flow calls dispatch — missing
+      // profile) is refused. Checked after payload validation
+      // (the projectId is needed) and before the package is loaded,
+      // any token minted, or any email/SMS sent.
+      const senderAccess = await staffProjectAccess(db, senderUid, data.projectId);
+      if (!senderAccess.allowed) {
+        return res.status(403).json({ error: 'Only staff assigned to this project can dispatch bid packages' });
       }
 
       // Load the bidPackage parent
@@ -334,9 +369,16 @@ export function registerBidPackageDispatchRoute(
       }
 
       // Group vendors across trades. Dedup by contactId (preferred) or email.
-      // The package's bidRequests are written client-side and don't always
-      // carry an inviteToken — without one the magic link is dead. Mint and
-      // persist a token (+ its public lookup doc) whenever it's missing.
+      // SKY-003 round 13 (Fix 6): invite tokens are bearer capabilities
+      // for the public magic-link endpoint and must NOT be stored on
+      // the bidRequest document — any invited sub reading the request
+      // would read every other vendor's token. Stored vendors[] rows
+      // no longer carry one, so a token is minted in memory whenever
+      // the row lacks one, its public lookup doc is written, and the
+      // token is used for the email link. It is NEVER written back
+      // onto the vendors[] array. A resend therefore mints a fresh
+      // token each time; earlier tokens stay valid via their lookup
+      // docs until expiry (90 days).
       const tokenExpiresAt = admin.firestore.Timestamp.fromDate(new Date(Date.now() + 90 * 86_400_000));
       const tokenWrites: Promise<any>[] = [];
       const bundles = new Map<string, VendorBundle>();
@@ -345,14 +387,11 @@ export function registerBidPackageDispatchRoute(
         const trade = String(br.trade || '').trim();
         if (!trade) continue;
         const vendors = (br.vendors as VendorEntry[]) || [];
-        let vendorsMutated = false;
         for (let i = 0; i < vendors.length; i++) {
           const v = vendors[i];
           let token = String(v.inviteToken || '').trim();
           if (!token) {
             token = generateInviteToken();
-            v.inviteToken = token;
-            vendorsMutated = true;
             tokenWrites.push(
               db.collection('bidInviteTokens').doc(token).set({
                 token,
@@ -415,8 +454,9 @@ export function registerBidPackageDispatchRoute(
           }
           if (!bundle.bidRequestIds.includes(doc.id)) bundle.bidRequestIds.push(doc.id);
         }
-        // Persist newly-minted tokens back onto the bidRequest's vendors array.
-        if (vendorsMutated) tokenWrites.push(doc.ref.update({ vendors }));
+        // SKY-003 round 13 (Fix 6): newly-minted tokens are written
+        // to the bidInviteTokens lookup docs ONLY — never back onto
+        // the bidRequest's vendors[] array (see the comment above).
       }
       // Tokens must be resolvable before we email their links.
       if (tokenWrites.length) {

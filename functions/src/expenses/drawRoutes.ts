@@ -23,7 +23,7 @@ import type { Express } from 'express';
 import * as admin from 'firebase-admin';
 import { Resend } from 'resend';
 import { pushDrawToQbo } from '../qbo/expenseSync';
-import { requireFinance } from '../middleware/rbac';
+import { requireFinance, requireProjectFinanceRead } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -407,9 +407,12 @@ export function registerDrawRoutes(
   db: admin.firestore.Firestore,
 ): void {
   // GET /api/projects/:projectId/draw-periods — list all periods, newest first
-  // Any project member can view (clients see their own draw statements).
+  // GC/admin + the project's homeowner (their own draw statements).
+  // Isolation round (Dec 14 2026): no longer any project member — subs,
+  // designers, and PMs are excluded (Firestore read-blocks PMs on draws).
   app.get(
     '/api/projects/:projectId/draw-periods',
+    requireProjectFinanceRead,
     requireProjectAccess,
     async (req: any, res: any) => {
       try {
@@ -438,6 +441,7 @@ export function registerDrawRoutes(
   // GET /api/projects/:projectId/draw-periods/current — current open period
   app.get(
     '/api/projects/:projectId/draw-periods/current',
+    requireProjectFinanceRead,
     requireProjectAccess,
     async (req: any, res: any) => {
       try {

@@ -21,7 +21,16 @@
     "test:e2e:cleanup": "node scripts/e2e/cleanup.mjs",
     "test:tour": "node scripts/page-tour.mjs",
     "prepare": "husky || true",
-    "test:e2e:critical": "node scripts/e2e/run.mjs --suite critical"
+    "test:e2e:critical": "node scripts/e2e/run.mjs --suite critical",
+    "test:listener-identity": "npx jest client/src/hooks/__tests__/listenerIdentity.test.tsx --runInBand",
+    "test:listener-lifecycle": "firebase emulators:exec --project demo-skyelineos-test --only firestore,auth,storage \"npx jest client/src/components/dashboard/__tests__/signoffQueueCard.listenerLifecycle.test.tsx --runInBand\"",
+    "test:bids-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore,auth,storage \"npx jest client/src/components/bidding/__tests__/bidsRules.test.tsx --runInBand\"",
+    "test:session-cutoff": "firebase emulators:exec --project demo-skyelineos-test --only firestore,auth,storage \"npx jest client/src/components/bidding/__tests__/sessionCutoff.test.tsx --runInBand\"",
+    "test:bids-security": "npx jest --config functions/jest.config.cjs --runInBand",
+    "test:isolation-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore,storage \"jest client/src/__tests__/isolationRules.test.tsx --runInBand\"",
+    "test:role-normalize": "jest client/src/lib/__tests__/roleNormalize.test.tsx --runInBand",
+    "verify:indexes": "node scripts/verify-firestore-indexes.mjs --project skyelineos",
+    "test:verify-indexes": "node --test scripts/verify-firestore-indexes.test.mjs"
   },
   "dependencies": {
     "@axe-core/react": "^4.10.2",
@@ -232,6 +241,7 @@
     "zustand": "^5.0.8"
   },
   "devDependencies": {
+    "@firebase/rules-unit-testing": "^5.0.2",
     "@replit/vite-plugin-cartographer": "^0.2.7",
     "@replit/vite-plugin-runtime-error-modal": "^0.0.3",
     "@tailwindcss/typography": "^0.5.15",

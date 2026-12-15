@@ -16,6 +16,8 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { isSessionAfterCutoff } from '../middleware/authMiddleware';
+import { roleFromContactRole } from './postSignupLinkRoute';
 
 type ResolverAction = 'link' | 'new_contact' | 'no_match';
 
@@ -47,6 +49,14 @@ export function registerLinkQueueResolveRoute(
         return res.status(401).json({ error: 'Sign in required' });
       }
       const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+      // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+      // inside this handler too — it verifies its own token, so it must
+      // not depend on the global /api middleware having run first. A
+      // pre-cutoff session is rejected with 401 before any role check
+      // or write.
+      if (!isSessionAfterCutoff(decoded)) {
+        return res.status(401).json({ error: 'Session expired — please sign in again' });
+      }
       const reviewerUid = decoded.uid;
 
       // Authz: caller must be staff
@@ -78,6 +88,27 @@ export function registerLinkQueueResolveRoute(
       const subUid: string = queue.userId;
       const now = admin.firestore.FieldValue.serverTimestamp();
 
+      // SKY-003 round 6 (P2d): staff approval also upgrades the user's
+      // role — the same rule as postSignupLinkRoute's linkContact: a user
+      // whose role is still 'client' becomes the approved contact's
+      // portal role (sub/designer). Before this, an approved
+      // different-email claimant stayed 'client' even though their
+      // contact was linked with trusted provenance, so they could not
+      // use the sub portal (and the rules' isSub() gate denied them).
+      // The upgrade applies ONLY from 'client' — an existing sub,
+      // designer, GC, or admin role is never changed here.
+      const userSnap = await db.collection('users').doc(subUid).get();
+      const currentRole = userSnap.exists ? (userSnap.data() as any)?.role : null;
+      let appliedRole: string | null = typeof currentRole === 'string' ? currentRole : null;
+      const maybeUpgradeRole = (contactRole: string | undefined) => {
+        const newRole = roleFromContactRole(contactRole);
+        if (newRole && newRole !== 'client' && currentRole === 'client') {
+          appliedRole = newRole;
+          return newRole;
+        }
+        return undefined;
+      };
+
       let resolvedContactId: string | null = null;
 
       if (payload.action === 'link') {
@@ -91,23 +122,27 @@ export function registerLinkQueueResolveRoute(
           return res.status(404).json({ error: 'Contact not found' });
         }
         // Bidirectional link (override any existing linkedUserId — audit captured below)
+        // SKY-003 round 5 (Finding 3): staff approval is a trusted
+        // provenance — stamp linkedVia 'staff_approved' so /api/bids/submit
+        // trusts this link when resolving a vendor row through it.
         await contactRef.set(
           {
             linkedUserId: subUid,
+            linkedVia: 'staff_approved',
             hasPortalAccess: true,
             updatedAt: now,
             linkUpdatedBy: reviewerUid,
           },
           { merge: true },
         );
-        await db.collection('users').doc(subUid).set(
-          {
-            linkedContactId: payload.contactId,
-            updatedAt: now,
-            linkUpdatedBy: reviewerUid,
-          },
-          { merge: true },
-        );
+        const userUpdate: Record<string, any> = {
+          linkedContactId: payload.contactId,
+          updatedAt: now,
+          linkUpdatedBy: reviewerUid,
+        };
+        const upgraded = maybeUpgradeRole((contactSnap.data() as any)?.role);
+        if (upgraded) userUpdate.role = upgraded;
+        await db.collection('users').doc(subUid).set(userUpdate, { merge: true });
         resolvedContactId = payload.contactId;
       } else if (payload.action === 'new_contact') {
         // Use the queue's stored user info as the seed; staff can pass overrides.
@@ -124,18 +159,19 @@ export function registerLinkQueueResolveRoute(
         const contactRef = await db.collection('contacts').add({
           ...newContactData,
           linkedUserId: subUid,
+          linkedVia: 'staff_approved',
           createdAt: now,
           updatedAt: now,
           createdBy: reviewerUid,
         });
-        await db.collection('users').doc(subUid).set(
-          {
-            linkedContactId: contactRef.id,
-            updatedAt: now,
-            linkUpdatedBy: reviewerUid,
-          },
-          { merge: true },
-        );
+        const userUpdate: Record<string, any> = {
+          linkedContactId: contactRef.id,
+          updatedAt: now,
+          linkUpdatedBy: reviewerUid,
+        };
+        const upgraded = maybeUpgradeRole(newContactData.role);
+        if (upgraded) userUpdate.role = upgraded;
+        await db.collection('users').doc(subUid).set(userUpdate, { merge: true });
         resolvedContactId = contactRef.id;
       } else if (payload.action === 'no_match') {
         // No-op on user/contact docs; just close out the queue entry.
@@ -160,6 +196,7 @@ export function registerLinkQueueResolveRoute(
         ok: true,
         action: payload.action,
         resolvedContactId,
+        role: appliedRole,
       });
     } catch (e: any) {
       console.error('link-queue resolve error:', e);

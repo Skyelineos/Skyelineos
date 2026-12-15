@@ -15,11 +15,50 @@
 #       locations/global/workloadIdentityPools/github-actions/attribute.repository/
 #       Skyelineos/Skyelineos  (with roles/iam.workloadIdentityUser)
 #
-# Safety:
-#   - Only triggers on push to main + manual dispatch. No pull_request trigger.
-#   - concurrency: cancels stale runs when a newer push lands.
-#   - Deploy step has an explicit `if:` guard as belt-and-suspenders.
-#   - Deploy lock check at the top aborts if a QA run is in progress.
+# Safety (SKY-003 round 14, Fix 4 — ChatGPT thirteenth review gate:
+# deployment certification). The pre-round-14 workflow had five defects,
+# each verified against the file before fixing:
+#   - Manual dispatch had no main-ref restriction: dispatching from any
+#     branch deployed that branch to production. The job now requires
+#     refs/heads/main for BOTH push and workflow_dispatch.
+#   - concurrency.cancel-in-progress let a newer push CANCEL an active
+#     deployment mid-flight (partial deploy, unknown component state).
+#     Deployments now queue instead of cancelling.
+#   - The deploy-lock read failed OPEN: a curl failure became "{}", a jq
+#     failure became "false", a locked doc with no/unparseable lockedAt
+#     was treated as stale — every read error meant "unlocked, proceed".
+#     Read/parse errors now FAIL the job. Only an explicit HTTP 404
+#     (no lock doc exists) or locked == false means clear; a lock older
+#     than the 30-minute TTL still proceeds with a warning (documented
+#     tradeoff, unchanged), but only when lockedAt actually parses.
+#   - The single deploy command piped through `tee` without pipefail,
+#     so a failed `firebase deploy` could still exit 0 (tee's status).
+#     Every step now runs under `bash -eo pipefail` (defaults below)
+#     and each deploy step sets it explicitly too.
+#   - There was no migration-completion check: merging migration-
+#     dependent rules ahead of the production migration would strand
+#     legitimate historical bids/invitations. The workflow now reads
+#     system/bidMigration (stamped by scripts/migrate-bid-ownership.mjs
+#     after a completed --apply run) and refuses to deploy unless its
+#     schemaVersion meets REQUIRED_MIGRATION_SCHEMA_VERSION below.
+#     Bump BOTH this constant and MIGRATION_SCHEMA_VERSION in the
+#     migration script whenever a deploy depends on a new migration.
+#   - firebase-tools was installed as @13 (unpinned major, and a major
+#     behind the repo lockfile). It is now pinned exactly to the
+#     lockfile version. NOTE: this is also a 13 -> 14 upgrade of the
+#     deploy CLI — observe the first staging deploy with it before
+#     trusting it in production (runbook).
+#   - The deploy was one combined command, so component ordering was
+#     decided inside firebase-tools and a halfway failure left unknown
+#     state. It is now explicitly sequenced (indexes -> functions ->
+#     rules -> storage -> hosting), each step its own log. If a step
+#     fails, the steps BEFORE it are live and the steps after it are
+#     not — see the rollout runbook's partial-deployment recovery
+#     section before re-running anything. (A failed functions step may
+#     itself have updated some functions; firebase-tools does not roll
+#     back.)
+#
+# No pull_request trigger.
 
 name: Deploy to Firebase
 on:
@@ -27,14 +66,29 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# SKY-003 round 14 (Fix 4): never cancel an active deployment. A newer
+# push queues behind the running deploy and deploys its own SHA after.
 concurrency:
-  group: deploy-${{ github.ref }}
-  cancel-in-progress: true
+  group: deploy-main
+  cancel-in-progress: false
+
+# SKY-003 round 14 (Fix 4): every run step gets pipefail, so a failed
+# command piped through tee fails the step instead of exiting 0.
+defaults:
+  run:
+    shell: bash
+
+env:
+  # Must match MIGRATION_SCHEMA_VERSION in scripts/migrate-bid-ownership.mjs.
+  REQUIRED_MIGRATION_SCHEMA_VERSION: '1'
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    # SKY-003 round 14 (Fix 4): main only, for push AND manual dispatch.
+    # Dispatching this workflow from a feature branch must not deploy
+    # that branch to production.
+    if: github.ref == 'refs/heads/main'
 
     # Required for Workload Identity Federation — the deploy job needs
     # permission to mint a GitHub OIDC token for google-github-actions/auth.
@@ -49,14 +103,35 @@ jobs:
       # abort so nothing ships mid-test and breaks the run. Reads the flag from
       # Firestore's public REST endpoint (the doc is world-readable by rule).
       # Re-run this job from the Actions tab once the QA run finishes.
+      # SKY-003 round 14 (Fix 4): FAIL CLOSED on any read/parse error.
+      # The only "clear" outcomes are an explicit 404 (no lock doc) and
+      # locked == false in a well-formed doc.
       - name: Check deploy lock
         run: |
+          set -euo pipefail
           URL="https://firestore.googleapis.com/v1/projects/skyelineos/databases/(default)/documents/system/deployLock"
-          RESP=$(curl -s "$URL" 2>/dev/null || echo "{}")
-          LOCKED=$(echo "$RESP" | jq -r '.fields.locked.booleanValue // false' 2>/dev/null || echo false)
-          LOCKED_AT=$(echo "$RESP" | jq -r '.fields.lockedAt.timestampValue // empty' 2>/dev/null || echo "")
-          LOCKED_BY=$(echo "$RESP" | jq -r '.fields.lockedBy.stringValue // empty' 2>/dev/null || echo "")
-          QA_RUN_ID=$(echo "$RESP" | jq -r '.fields.qaRunId.stringValue // empty' 2>/dev/null || echo "")
+          HTTP_CODE=$(curl -sS -o /tmp/deploy-lock.json -w '%{http_code}' "$URL") || {
+            echo "::error::Deploy blocked — could not read system/deployLock (curl failed). Failing closed; re-run when Firestore REST is reachable."
+            exit 1
+          }
+          if [ "$HTTP_CODE" = "404" ]; then
+            echo "No deploy lock doc exists — proceeding."
+            exit 0
+          fi
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "::error::Deploy blocked — reading system/deployLock returned HTTP $HTTP_CODE. Failing closed."
+            exit 1
+          fi
+          RESP=$(cat /tmp/deploy-lock.json)
+          # NOTE: not `jq -e` — it exits 1 when the value is false,
+          # which would misread a clear lock as malformed.
+          LOCKED=$(echo "$RESP" | jq -r 'if (.fields.locked.booleanValue | type) == "boolean" then .fields.locked.booleanValue else error("locked is not boolean") end') || {
+            echo "::error::Deploy blocked — system/deployLock is malformed (no boolean locked field). Failing closed; inspect the doc in the Firebase Console."
+            exit 1
+          }
+          LOCKED_AT=$(echo "$RESP" | jq -r '.fields.lockedAt.timestampValue // empty')
+          LOCKED_BY=$(echo "$RESP" | jq -r '.fields.lockedBy.stringValue // empty')
+          QA_RUN_ID=$(echo "$RESP" | jq -r '.fields.qaRunId.stringValue // empty')
           echo "deployLock.locked  = $LOCKED"
           echo "deployLock.lockedAt = $LOCKED_AT"
           echo "deployLock.lockedBy = $LOCKED_BY"
@@ -67,6 +142,18 @@ jobs:
             exit 0
           fi
 
+          # A held lock with no parseable timestamp is NOT assumed
+          # stale anymore (round 14): fail closed and let a human
+          # clear it deliberately.
+          if [ -z "$LOCKED_AT" ]; then
+            echo "::error::Deploy blocked — lock is set but lockedAt is missing. Failing closed; clear system/deployLock in the Firebase Console if no QA run is in flight."
+            exit 1
+          fi
+          LOCK_EPOCH=$(date -u -d "$LOCKED_AT" +%s) || {
+            echo "::error::Deploy blocked — lock lockedAt '$LOCKED_AT' does not parse. Failing closed; inspect system/deployLock in the Firebase Console."
+            exit 1
+          }
+
           # TTL safety net — if the lock has been held for > 30 minutes, treat
           # as stale and proceed with a warning. The QA workflow has an
           # if:always() release step now, so a stuck lock past this window
@@ -74,13 +161,6 @@ jobs:
           # never reached the runner (rare GitHub Actions failure) OR the
           # release POST itself broke. Either way, holding deploys indefinitely
           # is worse than risking a deploy mid-QA-run.
-          if [ -z "$LOCKED_AT" ]; then
-            echo "::warning::Lock is set but lockedAt is missing — pre-TTL lock format. Treating as stale; proceeding."
-            exit 0
-          fi
-
-          # Compute lock age in seconds. Firestore timestamps are ISO 8601 UTC.
-          LOCK_EPOCH=$(date -u -d "$LOCKED_AT" +%s 2>/dev/null || echo 0)
           NOW_EPOCH=$(date -u +%s)
           AGE=$(( NOW_EPOCH - LOCK_EPOCH ))
           TTL_SEC=$(( 30 * 60 ))
@@ -93,6 +173,72 @@ jobs:
 
           echo "::error::Deploy blocked — a QA run is in progress (held by '$LOCKED_BY', qa run '$QA_RUN_ID', age ${AGE}s). Re-run this job after the QA run finishes, or clear system/deployLock in the Firebase Console."
           exit 1
+
+      # SKY-003 round 14 (Fix 4): migration-completion gate. The rules
+      # in this deploy depend on migration-populated authorization
+      # fields (ownerDisputed: false on bids, trustedInvitedSubIds on
+      # bidRequests). scripts/migrate-bid-ownership.mjs stamps
+      # system/bidMigration after a completed --apply run; this step
+      # refuses to deploy unless that marker exists at the required
+      # schema version. FAIL CLOSED on any read/parse error or a
+      # missing marker. Recovery if this blocks a legitimate deploy:
+      # run the migration per the rollout runbook (suspend writes,
+      # apply, verify), then re-run this job — do NOT hand-write the
+      # marker to bypass the gate.
+      - name: Check migration-completion gate
+        run: |
+          set -euo pipefail
+          URL="https://firestore.googleapis.com/v1/projects/skyelineos/databases/(default)/documents/system/bidMigration"
+          HTTP_CODE=$(curl -sS -o /tmp/bid-migration.json -w '%{http_code}' "$URL") || {
+            echo "::error::Deploy blocked — could not read system/bidMigration (curl failed). Failing closed."
+            exit 1
+          }
+          if [ "$HTTP_CODE" = "404" ]; then
+            echo "::error::Deploy blocked — no system/bidMigration marker: the bid-ownership migration has not completed an --apply run against production. Run it per the rollout runbook, then re-run this job."
+            exit 1
+          fi
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "::error::Deploy blocked — reading system/bidMigration returned HTTP $HTTP_CODE. Failing closed."
+            exit 1
+          fi
+          RESP=$(cat /tmp/bid-migration.json)
+          SCHEMA_VERSION=$(echo "$RESP" | jq -r 'if (.fields.schemaVersion.integerValue | type) == "string" then .fields.schemaVersion.integerValue else error("schemaVersion is not an integerValue") end') || {
+            echo "::error::Deploy blocked — system/bidMigration is malformed (no integer schemaVersion). Failing closed; inspect the doc in the Firebase Console."
+            exit 1
+          }
+          RUN_ID=$(echo "$RESP" | jq -r '.fields.runId.stringValue // empty')
+          echo "bidMigration.schemaVersion = $SCHEMA_VERSION (required >= $REQUIRED_MIGRATION_SCHEMA_VERSION)"
+          echo "bidMigration.runId         = $RUN_ID"
+          if ! echo "$SCHEMA_VERSION" | grep -Eq '^[0-9]+$'; then
+            echo "::error::Deploy blocked — system/bidMigration schemaVersion '$SCHEMA_VERSION' is not a number. Failing closed."
+            exit 1
+          fi
+          if [ "$SCHEMA_VERSION" -lt "$REQUIRED_MIGRATION_SCHEMA_VERSION" ]; then
+            echo "::error::Deploy blocked — migration schemaVersion $SCHEMA_VERSION is below the required $REQUIRED_MIGRATION_SCHEMA_VERSION. Run the current migration per the rollout runbook, then re-run this job."
+            exit 1
+          fi
+          # P0 round 2 / P1: a run that left flagged items is NOT a
+          # completed migration. Require flagged == 0 (integer, present)
+          # and, when the newer status field exists, status == 'complete'.
+          # Legacy markers (written before status existed) carry only the
+          # flagged count — that count alone must be 0. FAIL CLOSED.
+          FLAGGED=$(echo "$RESP" | jq -r '.fields.flagged.integerValue // empty')
+          STATUS=$(echo "$RESP" | jq -r '.fields.status.stringValue // empty')
+          echo "bidMigration.flagged       = ${FLAGGED:-<missing>}"
+          echo "bidMigration.status        = ${STATUS:-<legacy: none>}"
+          if ! echo "$FLAGGED" | grep -Eq '^[0-9]+$'; then
+            echo "::error::Deploy blocked — system/bidMigration has no integer flagged count. Failing closed; re-run the migration (--apply) so it writes a current marker."
+            exit 1
+          fi
+          if [ "$FLAGGED" -ne 0 ]; then
+            echo "::error::Deploy blocked — the last migration run left $FLAGGED flagged item(s) (migrationRuns/$RUN_ID/flagged). Reconcile them, re-run the migration with --apply until it reports 0 flagged, then re-run this job."
+            exit 1
+          fi
+          if [ -n "$STATUS" ] && [ "$STATUS" != "complete" ]; then
+            echo "::error::Deploy blocked — system/bidMigration status is '$STATUS', not 'complete'. Failing closed."
+            exit 1
+          fi
+          echo "Migration gate satisfied — proceeding."
 
       # Authenticate to Google Cloud via Workload Identity Federation.
       # On success this exports GOOGLE_APPLICATION_CREDENTIALS pointing at a
@@ -131,21 +277,57 @@ jobs:
         env:
           VITE_FIREBASE_APP_CHECK_KEY: ${{ secrets.VITE_FIREBASE_APP_CHECK_KEY }}
 
-      - name: Install Firebase CLI
-        run: npm install -g firebase-tools@13
+      # SKY-003 round 14 (Fix 4): pinned EXACTLY to the repo lockfile
+      # version (package-lock.json node_modules/firebase-tools). The old
+      # `firebase-tools@13` floated within a major that was already a
+      # major behind the lockfile. Bump deliberately, with the lockfile.
+      - name: Install Firebase CLI (pinned)
+        run: npm install -g firebase-tools@14.27.0
 
-      # WIF-authenticated deploy. firebase-tools reads GOOGLE_APPLICATION_CREDENTIALS
-      # set by the auth step. No --token flag.
-      - name: Deploy
+      # SKY-003 round 14 (Fix 4): explicitly sequenced deploy steps
+      # instead of one combined command. Order: indexes first (builds
+      # are asynchronous — the runbook still requires console
+      # verification that both authorization indexes are BUILT before
+      # the merge), then functions (new API code, including write-
+      # suspension enforcement, lands before the rules that depend on
+      # migrated data), then Firestore rules, then storage, then
+      # hosting last (the new client only goes live after its backend).
+      # WIF-authenticated; firebase-tools reads
+      # GOOGLE_APPLICATION_CREDENTIALS set by the auth step.
+      # Partial failure: steps before the failed one are LIVE, steps
+      # after it are not. Do not blindly re-run — follow the rollout
+      # runbook's partial-deployment recovery section.
+      - name: Deploy Firestore indexes
+        run: |
+          set -euo pipefail
+          firebase deploy --only firestore:indexes --project skyelineos --force --non-interactive 2>&1 | tee deploy-indexes.log
+
+      - name: Deploy Functions
+        run: |
+          set -euo pipefail
+          firebase deploy --only functions --project skyelineos --force --non-interactive 2>&1 | tee deploy-functions.log
+
+      - name: Deploy Firestore rules
+        run: |
+          set -euo pipefail
+          firebase deploy --only firestore:rules --project skyelineos --force --non-interactive 2>&1 | tee deploy-rules.log
+
+      - name: Deploy Storage rules
+        run: |
+          set -euo pipefail
+          firebase deploy --only storage --project skyelineos --force --non-interactive 2>&1 | tee deploy-storage.log
+
+      - name: Deploy Hosting
         id: deploy
-        run: firebase deploy --only hosting,functions,firestore:rules,firestore:indexes,storage --project skyelineos --force --non-interactive 2>&1 | tee deploy.log
+        run: |
+          set -euo pipefail
+          firebase deploy --only hosting --project skyelineos --force --non-interactive 2>&1 | tee deploy-hosting.log
 
       # Tyler asked for an email on every push that triggers a deploy so he
       # can scan his inbox at a glance. Both steps below skip when the workflow
-      # is cancelled (the concurrency block kills stale runs - not worth an
-      # email). All complex logic lives in scripts/notify-deploy.sh so the YAML
-      # stays simple. Script falls back to a warning and exit 0 if any secret
-      # is missing, so notification failures never break the deploy.
+      # is cancelled. All complex logic lives in scripts/notify-deploy.sh so
+      # the YAML stays simple. Script falls back to a warning and exit 0 if any
+      # secret is missing, so notification failures never break the deploy.
       #
       # Operator setup: add DEPLOY_NOTIFY_TO_EMAIL to repo secrets via
       # Settings > Secrets and variables > Actions. Other two SendGrid secrets

@@ -55,5 +55,17 @@
   "firestore": {
     "rules": "firestore.rules",
     "indexes": "firestore.indexes.json"
+  },
+  "emulators": {
+    "//": "Pinned so emulator tests use fixed ports instead of firebase-tools defaults (the listener-lifecycle + bids-rules tests hardcode 8080/9099). Emulator config never ships to production.",
+    "firestore": {
+      "port": 8080
+    },
+    "auth": {
+      "port": 9099
+    },
+    "storage": {
+      "port": 9199
+    }
   }
 }

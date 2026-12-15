@@ -17,11 +17,20 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { Resend } from 'resend';
 import twilio from 'twilio';
 import crypto from 'crypto';
 import { toE164, isSmsOptedOut } from '../notifications/sms';
 import { loadFlowFor, renderTemplate } from '../notifications/fireTrigger';
+import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
+import { redactToken } from './bidTokenEndpoint';
+import { staffProjectAccess } from './pmAssignment';
+
+// SKY-003 round 11 (Fix 2): the trusted linkedVia values — the same set
+// submitBidRoute / awardBidRoute / the migration use. A contact's
+// linkedUserId stamp is proof of vendor identity ONLY with one of these.
+const TRUSTED_LINKED_VIA = new Set(['verified_email', 'invite', 'staff', 'staff_approved']);
 
 // ───────────────────────────────────────────────────────────────────────────
 // Types
@@ -493,7 +502,21 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
       }
       const idToken = authHeader.substring(7);
       const decoded = await admin.auth().verifyIdToken(idToken);
+      // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+      // inside this handler too — it verifies its own token, so it must
+      // not depend on the global /api middleware having run first. A
+      // pre-cutoff session is rejected with 401 before any role check
+      // or write.
+      if (!isSessionAfterCutoff(decoded)) {
+        return res.status(401).json({ error: 'Session expired — please sign in again' });
+      }
       const uid = decoded.uid;
+
+      // SKY-003 round 13 (Fix 4): production write suspension — see
+      // submitBidRoute.ts. 503 before any write while the flag is on.
+      if (await isBidsWriteSuspended(db)) {
+        return res.status(503).json({ error: BIDS_SUSPENDED_MESSAGE });
+      }
 
       const data = req.body as RequestPayload;
       const type: BidRequestType = data.type === 'general' ? 'general' : 'item';
@@ -513,6 +536,30 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
       }
       if (type === 'general' && !data.trade) {
         return res.status(400).json({ error: 'General bid request requires trade' });
+      }
+
+      // SKY-003 round 14 (Fix 5, ChatGPT thirteenth review gate:
+      // send authorization). This route previously had NO role gate
+      // of its own, and the global /api middleware only authenticates
+      // (token + session cutoff) — so ANY signed-in user, including
+      // a client or subcontractor, could send bid invitations, mint
+      // bearer tokens, and email/SMS arbitrary vendors on any
+      // project. The gate mirrors the Firestore bidRequests create
+      // rule plus the designer flow that legitimately uses this
+      // route (RequestBidUpdate.tsx): admin/gc anywhere;
+      // projectManager and designer only on projects they are
+      // assigned to (assignedUserIds — the same record the rules'
+      // pmAssignedTo/isOnProjectFs read); every other role (client,
+      // sub, pending_gc, missing profile) is refused. Checked after
+      // basic payload validation (the projectId is needed for the
+      // assignment check) and before any token is minted, any
+      // email/SMS is sent, or any document is written.
+      // Round 14 follow-up: the check itself now lives in the
+      // shared staffProjectAccess helper (pmAssignment.ts) so every
+      // bid staff route enforces the identical rule.
+      const senderAccess = await staffProjectAccess(db, uid, data.projectId, { allowDesigner: true });
+      if (!senderAccess.allowed) {
+        return res.status(403).json({ error: 'Only staff assigned to this project can send bid invitations' });
       }
 
       // Default stage if not specified
@@ -678,7 +725,55 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
         if (v.email) invitedSubIds.push(v.email.toLowerCase().trim());
       }
 
-      // Persist the bid request with augmented vendor entries (tokens included)
+      // SKY-003 round 11 (Fix 2, ChatGPT tenth review): the
+      // server-maintained trusted invitation set for the bid-request
+      // read rule's UID arm. invitedSubIds is a flat display/invite
+      // record — it can carry a uid inherited from a historical
+      // untrusted contact link (a legacy contact's linkedUserId
+      // copied onto the vendor at invite time). A uid enters the
+      // trusted set ONLY when the backing contact doc proves it
+      // (linkedUserId == the row uid AND linkedVia trusted). Rows
+      // with no contact, or an unproven link, contribute nothing —
+      // the sub still reads via the verified-email arm. The
+      // migration (phase 4b) computes the same set for historical
+      // requests, using the same proof.
+      const trustedInvitedSubIds: string[] = [];
+      for (const v of augmentedVendors) {
+        const linkedUid = typeof v.linkedUserId === 'string' ? v.linkedUserId : '';
+        const contactId = typeof v.contactId === 'string' ? v.contactId : '';
+        if (linkedUid === '' || contactId === '') continue;
+        try {
+          const contactSnap = await db.collection('contacts').doc(contactId).get();
+          const contactData = contactSnap.exists ? (contactSnap.data() as any) : null;
+          if (
+            contactData
+            && contactData.linkedUserId === linkedUid
+            && TRUSTED_LINKED_VIA.has(typeof contactData.linkedVia === 'string' ? contactData.linkedVia : '')
+            && !trustedInvitedSubIds.includes(linkedUid)
+          ) {
+            trustedInvitedSubIds.push(linkedUid);
+          }
+        } catch {
+          // Fail closed: an unreadable contact proves nothing.
+        }
+      }
+
+      // SKY-003 round 13 (Fix 6, ChatGPT twelfth review — potential
+      // P1, CONFIRMED): invite tokens are bearer capabilities for the
+      // public magic-link endpoint (GET /api/bid-requests/by-token/:token
+      // needs no auth — the token IS the auth). They must NOT be stored
+      // on the bidRequest document: Firestore rules are document-level,
+      // so any invited sub who can read the request would read every
+      // other vendor's token, resolve their invitation, and flip their
+      // bidStatus to 'viewed'. Tokens live only in the root-level
+      // bidInviteTokens lookup docs (Admin-SDK-only) and in memory for
+      // the response links below. The stored vendors[] keeps
+      // everything else — the sub portal reads it for its own row.
+      const persistedVendors = augmentedVendors.map(
+        ({ inviteToken: _inviteToken, inviteTokenExpiresAt: _inviteTokenExpiresAt, ...rest }) => rest,
+      );
+
+      // Persist the bid request with token-free vendor entries
       const docRef = await db
         .collection('projects')
         .doc(data.projectId)
@@ -686,14 +781,22 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
         .add({
           // New magic-link flow fields
           type,
-          trade: data.trade || null,
+          // SKY-003 round 13 (Fix 3): normalize the trade before
+          // persisting — a whitespace-only string is no trade at
+          // all, and the award gate reads the trimmed value. The
+          // 400 validation above already requires a trade for
+          // type='general' and for package-scope 'item' requests;
+          // selection-only 'item' requests (RequestBidUpdate) carry
+          // no trade by design and remain readable but unawardable
+          // until reconciled (the award 409 enforces that).
+          trade: typeof data.trade === 'string' ? data.trade.trim() || null : null,
           selectionId: data.selectionId || null,
           selectionTitle: data.selectionTitle || null,
           selectionSpecs: data.selectionSpecs || null,
           selectedOptionId: data.selectedOptionId || null,
           tierGuidance: type === 'general' ? (data.tierGuidance || DEFAULT_TIER_GUIDANCE) : null,
           stage,
-          vendors: augmentedVendors,
+          vendors: persistedVendors,
           customMessage: data.customMessage || null,
           dueByDate: admin.firestore.Timestamp.fromDate(replyByDate),
           requestedBy: uid,
@@ -714,6 +817,10 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
           dueDate: data.dueDate || replyByDate.toISOString().slice(0, 10),
           invitedSubIds,
           invitedSubContactIds,
+          // SKY-003 round 11 (Fix 2): server-maintained trusted UID
+          // set — the ONLY uid list the bid-request read rule trusts.
+          // invitedSubIds stays as the display/invite record.
+          trustedInvitedSubIds,
           invitedByUserId: uid,
           invitedByName: data.requesterName || null,
           status: 'open',
@@ -739,11 +846,16 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
       );
       try {
         await Promise.all(tokenWrites);
-        // Diagnostic: log tokens written so any future 404 can be cross-referenced
-        // against this log line. Tokens are the invitation key (not a user secret);
-        // function logs are project-staff-only.
+        // Diagnostic: log REDACTED fingerprints of the tokens written so
+        // any future 404 can be cross-referenced against this log line.
+        // Never log a full token: it is the auth for the public
+        // magic-link endpoint, and anyone with Firebase project log
+        // access could redeem it until it expires (90 days). The
+        // round-11 standard (redactToken, bidTokenEndpoint.ts) is to
+        // never write a full bearer token to logs — round-13 follow-up
+        // (F1): this line used to print every minted token in full.
         console.log(
-          `[sendBidRequest] bidRequestId=${docRef.id} wrote ${augmentedVendors.length} bidInviteTokens: ${augmentedVendors.map(v => v.inviteToken).join(', ')}`,
+          `[sendBidRequest] bidRequestId=${docRef.id} wrote ${augmentedVendors.length} bidInviteTokens: ${augmentedVendors.map(v => redactToken(v.inviteToken)).join(', ')}`,
         );
       } catch (tokenErr: any) {
         // If the token writes fail, the bidRequest exists but every link will

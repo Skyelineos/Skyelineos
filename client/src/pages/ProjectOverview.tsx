@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button';
 import { getStatusLabel, getStatusColor, LIFECYCLE_PHASES, nextPhase, getStatusBadgeClass, computeScheduleSlip } from '@/lib/projectUtils';
 import { collection, doc, getDocs, query as fsQuery, updateDoc, where, serverTimestamp } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { apiRequest } from '@/lib/queryClient';
 import { useToast } from '@/hooks/use-toast';
 import { ChevronRight, CheckCircle2, Wrench } from 'lucide-react';
 import { useOptimizedProject } from '@/hooks/useOptimizedProjects';
@@ -128,7 +129,18 @@ export default function ProjectOverview() {
             const d = snap.docs[0].data() as any;
             return { email: d.email || '', phone: d.phone || '' };
           }
-        } catch {}
+        } catch {
+          // Isolation round (Dec 14 2026): `clients` is GC/admin-only now,
+          // so an assigned PM's direct read is denied. Fall back to the
+          // minimum-data server lookup (requireProjectAccess-gated; returns
+          // only name/email/phone of THIS project's client).
+          try {
+            const summary: any = await apiRequest(`/api/projects/${encodeURIComponent(String(projectId))}/client-summary`);
+            if (summary && (summary.email || summary.phone)) {
+              return { email: summary.email || '', phone: summary.phone || '' };
+            }
+          } catch {}
+        }
       }
       return null;
     },

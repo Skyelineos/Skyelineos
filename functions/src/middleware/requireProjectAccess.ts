@@ -63,7 +63,7 @@ function parseIdList(raw: any): string[] {
  * firestore.rules `clientLinkedContactId()`, except we look up ALL contacts
  * that point back to this uid instead of a single one.
  */
-async function clientLinkedContactIds(
+export async function clientLinkedContactIds(
   db: admin.firestore.Firestore,
   uid: string,
 ): Promise<string[]> {
@@ -93,7 +93,7 @@ async function clientLinkedContactIds(
 }
 
 /** True if the client-side of the project matches this uid or a linked contact. */
-function clientOwnsProject(
+export function clientOwnsProject(
   projectData: any,
   uid: string,
   linkedContactIds: string[],
@@ -137,6 +137,38 @@ export function extractProjectId(req: any): string {
     q.projectId ||
     '';
   return String(raw || '').trim();
+}
+
+/**
+ * Pure-ish membership check shared by requireProjectAccess and the
+ * route-level scoping helpers (middleware/projectScope.ts). Same rules as
+ * the middleware below: admin/gc any project; PM/sub/designer only when on
+ * assignedUserIds (designer also via assignedDesignerId); client only when
+ * they own the project (uid or a linked contact id). Any other role: no.
+ * `linkedContactIds` may be passed in to avoid re-reading them per project.
+ */
+export async function callerCanAccessProject(
+  db: admin.firestore.Firestore,
+  uid: string,
+  rawRole: unknown,
+  projectData: any,
+  linkedContactIds?: string[],
+): Promise<boolean> {
+  const role = normalizeRole(rawRole);
+  if (!uid || !projectData) return false;
+  if (BYPASS_ROLES.has(role)) return true;
+  if (role === 'client') {
+    const ids = linkedContactIds ?? (await clientLinkedContactIds(db, uid));
+    return clientOwnsProject(projectData, uid, ids);
+  }
+  if (ASSIGNED_UID_ROLES.has(role)) {
+    const assigned = Array.isArray(projectData.assignedUserIds)
+      ? projectData.assignedUserIds.map(String)
+      : [];
+    if (assigned.includes(uid)) return true;
+    return role === 'designer' && projectData.assignedDesignerId === uid;
+  }
+  return false;
 }
 
 /**
@@ -287,4 +319,56 @@ export async function requireExpenseProjectAccess(
   if (!req.params) req.params = {};
   req.params.projectId = projectId;
   return requireProjectAccess(req, res, next);
+}
+
+/**
+ * P0-3 (isolation round 2): variant for routes keyed by a purchase order
+ * (`/api/purchase-orders/:poId/...`). The project is DERIVED from the PO doc
+ * — never trusted from body/query — so a caller with access to project A
+ * cannot act on a PO of project B by sending projectId=A. A body/query
+ * projectId that disagrees with the PO's own projectId is a 403. A PO
+ * without a projectId fails closed (403). On success, req.po = { id, data }
+ * plus everything requireProjectAccess sets.
+ */
+export async function requirePoProjectAccess(
+  req: any,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  if (!req.user || !req.user.uid) {
+    res.status(401).json({ error: 'Not authenticated' });
+    return;
+  }
+  const poId = String(req.params?.poId || '').trim();
+  if (!poId) {
+    res.status(400).json({ error: 'poId required' });
+    return;
+  }
+  try {
+    const snap = await admin.firestore().collection('purchaseOrders').doc(poId).get();
+    if (!snap.exists) {
+      res.status(404).json({ error: 'Purchase order not found' });
+      return;
+    }
+    const po = (snap.data() as any) || {};
+    const projectId = String(po.projectId || '').trim();
+    if (!projectId) {
+      res.status(403).json({ error: 'Purchase order is not linked to a project' });
+      return;
+    }
+    const hinted = String(req.body?.projectId || req.query?.projectId || '').trim();
+    if (hinted && hinted !== projectId) {
+      res.status(403).json({ error: 'Purchase order does not belong to this project' });
+      return;
+    }
+    req.po = { id: snap.id, data: po };
+    // Pin the derived id where extractProjectId looks FIRST (params.projectId)
+    // so a body/query value can never take precedence.
+    if (!req.params) req.params = {};
+    req.params.projectId = projectId;
+    return requireProjectAccess(req, res, next);
+  } catch (err: any) {
+    console.error('[requirePoProjectAccess] error:', err);
+    res.status(500).json({ error: 'Failed to verify purchase order access' });
+  }
 }

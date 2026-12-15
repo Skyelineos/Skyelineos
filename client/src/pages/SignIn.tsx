@@ -3,6 +3,7 @@ import { auth, db } from "@/lib/firebase";
 import {
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
+  sendEmailVerification,
   sendPasswordResetEmail,
   signOut,
 } from "firebase/auth";
@@ -65,9 +66,8 @@ export default function SignIn() {
 
   // Registration modal state
   const [registerOpen, setRegisterOpen] = useState(false);
-  // Set when arriving via ?invite=<token>; lets us mark the invite consumed
-  // once the visitor finishes signing up.
-  const [inviteDocId, setInviteDocId] = useState<string | null>(null);
+  // (P0 round 4: the invite is consumed server-side by
+  // /api/sub/post-signup-link — the client no longer tracks the invite doc.)
   const [resetOpen, setResetOpen] = useState(false);
   const [resetEmail, setResetEmail] = useState("");
   const [resetSending, setResetSending] = useState(false);
@@ -86,7 +86,7 @@ export default function SignIn() {
   const [regProjectCity, setRegProjectCity] = useState("");
   const [regSmsConsent, setRegSmsConsent] = useState(false);
 
-  const { user, isAuthenticated, loading, authLoading } = useAuth();
+  const { user, isAuthenticated, loading, authLoading, refreshUserData } = useAuth();
 
   useEffect(() => {
     if (!loading && !authLoading && isAuthenticated && user) {
@@ -121,14 +121,20 @@ export default function SignIn() {
     if (!token) return;
     (async () => {
       try {
-        const snap = await getDocs(query(
-          collection(db, 'portalInvites'),
-          where('token', '==', token),
-        ));
-        if (snap.empty) return;
-        const data = snap.docs[0].data() as any;
-        if (data.status !== 'pending') return;
-        setInviteDocId(snap.docs[0].id);
+        // P0 round 4 (Blocker A): portalInvites is no longer client-readable
+        // (it was world-readable, so every token could be listed). The
+        // server resolves the token and returns ONLY prefill fields for a
+        // pending, unexpired invite; anything else is a generic 404.
+        const resp = await fetch('/api/portal-invites/resolve', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token }),
+        });
+        if (!resp.ok) return;
+        const data = (await resp.json().catch(() => null)) as
+          | { email?: string; firstName?: string; phone?: string }
+          | null;
+        if (!data) return;
         setRegEmail(String(data.email || ''));
         setRegName(String(data.firstName || ''));
         // Phone-only invites (texted): prefill the phone so the contact links
@@ -242,8 +248,16 @@ export default function SignIn() {
     // warm welcome/preview when there's no project yet. They also enter the
     // Sales pipeline as a New Lead (see handleRegisterSubmit).
     if (type === 'prospect') return 'client';
-    if (type === 'sub') return 'sub';
-    if (type === 'designer') return 'designer';
+    // SKY-003 round 5 (Findings 1 + 2): subs and designers register as
+    // 'client' FIRST. The user is unverified at this point, and the
+    // users-create rule denies an unverified sub/designer self-create
+    // (a sub/designer role needs a verified-email link to a contact
+    // whose role matches, or a server-issued invitation). The server
+    // (/api/sub/post-signup-link, called below) upgrades the role once
+    // the verified-email match or the invite token proves it — the
+    // client doc is never the source of the sub/designer role.
+    if (type === 'sub') return 'client';
+    if (type === 'designer') return 'client';
     // Team members start pending — an admin (Tyler) approves them from
     // the dashboard before they get full admin access.
     if (type === 'team') return 'pending_team';
@@ -263,6 +277,20 @@ export default function SignIn() {
       const role = roleLabel(accountType);
       const isOtherTrade = accountType === 'sub' && regTrade === 'Other...';
       const finalTrade = isOtherTrade ? regOtherTrade.trim() : regTrade;
+
+      // SKY-003 round 5 (Finding 2): the account is unverified until
+      // the owner clicks the link in this email. Verification is what
+      // turns the registering email into proof of ownership — the
+      // server links the contact and upgrades a sub/designer role only
+      // after it. Best-effort: if the send fails, registration still
+      // completes (the AuthContext recovery retries the link on a later
+      // sign-in once the user verifies through a re-sent link).
+      try {
+        await sendEmailVerification(cred.user);
+      } catch (e: any) {
+        // eslint-disable-next-line no-console
+        console.warn('Verification email failed (non-blocking):', e?.code || e);
+      }
 
       // If sub selected "Other", create a pending trade request for Tyler to approve
       if (isOtherTrade && regOtherTrade.trim()) {
@@ -295,7 +323,10 @@ export default function SignIn() {
 
       // Contact linking: match an existing contact by email OR phone OR full
       // name (any one matches). If none match, create a new contact tagged
-      // with the role they chose. Either way the user record gets linked.
+      // with the role they chose. The user record is linked to the contact
+      // only when the contact's email matches the registering email (or to
+      // the contact just created, whose email is the registering email) —
+      // the user-create rule requires an email match for linkedContactId.
       const contactRoleFor = (t: AccountType): string => (
         (t === 'client' || t === 'prospect') ? 'client'
         : t === 'sub' ? 'subcontractor'
@@ -322,34 +353,71 @@ export default function SignIn() {
           return false;
         });
         if (matchingContact) {
-          // Found an existing contact — link this user to it. Only fill in
-          // fields that are blank so we don't overwrite GC-curated data.
+          // SKY-003 round 5 (Finding 2): only an EMAIL match may touch
+          // the contact. A phone-or-name-only match is an unproven
+          // association — stamping linkedUserId on someone else's contact
+          // because the names agree is exactly the false link the
+          // server-side fuzzy match + link review queue exist to
+          // adjudicate. For a phone/name match we leave the contact
+          // alone; the server resolves it after verification.
           const existing = matchingContact.data() as any;
-          const update: Record<string, any> = {
-            linkedUserId: uid,
-            hasPortalAccess: true,
-            updatedAt: serverTimestamp(),
-          };
-          if (!existing.role) update.role = contactRole;
-          if (!existing.name) update.name = regName;
-          if (!existing.email) update.email = regEmail;
-          if (!existing.phone && regPhone.trim()) update.phone = regPhone.trim();
-          if (accountType === 'sub' && finalTrade) {
-            const arr: string[] = Array.isArray(existing.trades) ? existing.trades : [];
-            const legacy = String(existing.trade || '').trim();
-            const merged = Array.from(new Set([
-              ...arr,
-              ...(legacy ? [legacy] : []),
-              finalTrade,
-            ].filter(Boolean)));
-            update.trades = merged;
-            update.trade = merged[0];
+          const contactEmailMatches =
+            String(existing.email || '').trim().toLowerCase() === emailLower;
+          if (!contactEmailMatches) {
+            // eslint-disable-next-line no-console
+            console.log('Contact matched by phone/name only — leaving it unlinked (server review will resolve it).');
+          } else {
+            // Found an existing contact — link this user to it. Only fill in
+            // fields that are blank so we don't overwrite GC-curated data.
+            const update: Record<string, any> = {
+              linkedUserId: uid,
+              hasPortalAccess: true,
+              updatedAt: serverTimestamp(),
+            };
+            if (!existing.role) update.role = contactRole;
+            if (!existing.name) update.name = regName;
+            if (!existing.email) update.email = regEmail;
+            if (!existing.phone && regPhone.trim()) update.phone = regPhone.trim();
+            if (accountType === 'sub' && finalTrade) {
+              const arr: string[] = Array.isArray(existing.trades) ? existing.trades : [];
+              const legacy = String(existing.trade || '').trim();
+              const merged = Array.from(new Set([
+                ...arr,
+                ...(legacy ? [legacy] : []),
+                finalTrade,
+              ].filter(Boolean)));
+              update.trades = merged;
+              update.trade = merged[0];
+            }
+            if (accountType === 'sub' && regCompany && !existing.company) {
+              update.company = regCompany;
+            }
+            await setDoc(doc(db, 'contacts', matchingContact.id), update, { merge: true });
+            // Link the user record to this contact ONLY when the contact's
+            // email matches the registering email. The user-create rule
+            // (SKY-003 round 4, P0-1) requires an email match for
+            // linkedContactId: a phone-or-name-only match would deny the
+            // user-doc write below and show "Registration failed" even
+            // though the Auth account was already created. The contact
+            // keeps linkedUserId (stamped above), so the association is
+            // preserved for staff and for the email-matched sign-in path —
+            // the user record just doesn't claim a contact whose email
+            // isn't theirs. The comparison mirrors the rule exactly: the
+            // rule lowercases the stored email but does NOT trim it, so a
+            // stored email with stray whitespace must not count as a match
+            // here (linking it would still deny the write below).
+            //
+            // SKY-003 round 5: the linkedContactId on the USER doc is
+            // NOT set here at all (it is forced to null in the user-doc
+            // write below) — the user is unverified at registration and
+            // the tightened rule requires a VERIFIED email for any link.
+            // The server (/api/sub/post-signup-link) sets it after
+            // verification or a valid invite token.
+            const contactEmail = String(existing.email || '').toLowerCase();
+            if (contactEmail && contactEmail === emailLower) {
+              linkedContactId = matchingContact.id;
+            }
           }
-          if (accountType === 'sub' && regCompany && !existing.company) {
-            update.company = regCompany;
-          }
-          await setDoc(doc(db, 'contacts', matchingContact.id), update, { merge: true });
-          linkedContactId = matchingContact.id;
         } else {
           // No direct contact match — but a CLIENT contact might have listed
           // this person as their spouse (inline spouseEmail). In that case,
@@ -447,13 +515,22 @@ export default function SignIn() {
         } catch { /* best-effort */ }
       }
 
-      // Write user profile to Firestore
+      // Write user profile to Firestore.
+      //
+      // SKY-003 round 5 (Findings 1 + 2): linkedContactId is ALWAYS null
+      // here. The user is unverified at registration, and the tightened
+      // users-create rule requires a VERIFIED email for any contact link
+      // — writing the matched contact id would deny the whole write and
+      // show "Registration failed" even though the Auth account already
+      // exists. The server (/api/sub/post-signup-link, below) sets the
+      // link after verification or a valid invite token; the AuthContext
+      // recovery does the same on a later sign-in once the user verifies.
       await setDoc(doc(db, 'users', uid), {
         email: regEmail,
         name: regName,
         role,
         company: regCompany || null,
-        linkedContactId,
+        linkedContactId: null,
         ...(accountType === 'sub' && finalTrade ? { trade: finalTrade, tradeIsCustom: isOtherTrade } : {}),
         ...(accountType === 'client' && regProjectAddress.trim() ? {
           projectAddress: regProjectAddress.trim(),
@@ -473,42 +550,54 @@ export default function SignIn() {
         createdAt: serverTimestamp(),
       });
 
-      // For sub registrations, ask the backend to attempt deeper contact
-      // linking (fuzzy match on name + phone + company) for cases the
-      // client-side matcher above couldn't resolve by exact match. The
-      // endpoint is idempotent — if linkedContactId is already set, no-op.
-      // Fuzzy candidates land in linkReviewQueue for staff review (D-012-h).
-      if (accountType === 'sub') {
+      // SKY-003 round 5 (Findings 1 + 2): the server is the ONLY path
+      // that links a new account to a contact and upgrades a sub/designer
+      // role — the user doc above was written as 'client' with no link,
+      // because the user is unverified at this point and the rules deny
+      // an unverified link. The server links on a verified-email match
+      // OR a valid portal-invite token, and upgrades the role from the
+      // contact/invite. Awaited (with a timeout) so a successful upgrade
+      // routes the user straight into their portal instead of landing
+      // them in the client portal until a refresh. Runs for subs and
+      // designers, and for any account type that arrived via an invite
+      // link. If the server cannot link yet (unverified, no invite),
+      // the AuthContext recovery retries after verification.
+      const inviteToken = typeof window !== 'undefined'
+        ? new URLSearchParams(window.location.search).get('invite')
+        : null;
+      if (accountType === 'sub' || accountType === 'designer' || inviteToken) {
         try {
           const idToken = await cred.user.getIdToken();
-          fetch('/api/sub/post-signup-link', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${idToken}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              vendorName: regName,
-              phone: regPhone,
-              company: regCompany,
+          const resp = await Promise.race([
+            fetch('/api/sub/post-signup-link', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${idToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                vendorName: regName,
+                phone: regPhone,
+                company: regCompany,
+                inviteToken: inviteToken || undefined,
+              }),
             }),
-          }).catch(() => { /* best-effort; portal still works without linkage */ });
-        } catch { /* best-effort */ }
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error('post-signup-link timeout')), 10000)),
+          ]);
+          if (resp.ok) {
+            const out = await resp.json().catch(() => ({}));
+            if (out?.outcome === 'email_match' || out?.outcome === 'invite_match') {
+              await refreshUserData();
+            }
+          }
+        } catch { /* best-effort; the AuthContext recovery retries after verification */ }
       }
 
-      // If they arrived via a portal invite link, mark that invite consumed so
-      // the one-time token can't be reused and staff can see it was claimed.
-      // Best-effort — a narrow Firestore rule lets the just-registered user
-      // flip only their own invite (matched by email) to 'used'.
-      if (inviteDocId) {
-        try {
-          await setDoc(doc(db, 'portalInvites', inviteDocId), {
-            status: 'used',
-            claimedAt: serverTimestamp(),
-            claimedByUid: uid,
-          }, { merge: true });
-        } catch { /* best-effort */ }
-      }
+      // (P0 round 4: the invite is consumed by /api/sub/post-signup-link
+      // above, inside its redemption transaction. The old client-side
+      // setDoc(status:'used') relied on an invitee self-update rule that
+      // has been removed.)
 
       setRegisterOpen(false);
 

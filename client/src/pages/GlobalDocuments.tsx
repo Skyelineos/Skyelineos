@@ -18,6 +18,8 @@ import {
 } from 'firebase/firestore';
 import { ref, uploadBytesResumable, getDownloadURL } from 'firebase/storage';
 import { db, storage } from '@/lib/firebase';
+import { listenScoped, tsMillis } from '@/lib/projectScope';
+import { useProjectScope, useScopedProjectList } from '@/hooks/useProjectScope';
 import { useAuth } from '@/hooks/use-auth';
 import {
   Plus, Search, Grid3X3, List, FileText, Image, File, Download,
@@ -364,19 +366,26 @@ export default function GlobalDocuments() {
   const [filterProject, setFilterProject] = useState('all');
   const [filterCategory, setFilterCategory] = useState<DocCategory | 'all'>('all');
 
-  useEffect(() => {
-    getDocs(collection(db, 'projects')).then(snap => {
-      setProjects(snap.docs.map(d => ({ id: d.id, name: (d.data() as { name?: string }).name ?? d.id })));
-    }).catch(console.error);
-  }, []);
+  // Isolation round (Dec 14 2026): projects + documents are read per
+  // assigned project for a PM (rules reject unfiltered PM lists).
+  const scopedProjects = useScopedProjectList();
+  useEffect(() => { setProjects(scopedProjects); }, [scopedProjects]);
 
+  const scope = useProjectScope();
   useEffect(() => {
-    const q = query(collection(db, 'documents'), orderBy('createdAt', 'desc'));
-    const unsub = onSnapshot(q, snap => {
-      setDocuments(snap.docs.map(d => ({ id: d.id, ...d.data() } as DocumentDoc)));
-    }, console.error);
-    return () => unsub();
-  }, []);
+    return listenScoped({
+      db,
+      collectionName: 'documents',
+      scope,
+      allModeConstraints: [orderBy('createdAt', 'desc')],
+      onData: docs => {
+        const rows = docs.map(d => ({ id: d.id, ...d.data } as DocumentDoc));
+        rows.sort((a: any, b: any) => tsMillis(b.createdAt) - tsMillis(a.createdAt));
+        setDocuments(rows);
+      },
+      onError: console.error,
+    });
+  }, [scope]);
 
   const filtered = documents.filter(d => {
     if (filterProject !== 'all' && d.projectId !== filterProject) return false;

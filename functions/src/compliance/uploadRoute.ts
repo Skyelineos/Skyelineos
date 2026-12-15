@@ -52,6 +52,66 @@ function isMimeAllowed(mime: string): boolean {
   return ALLOWED_MIME_PREFIXES.some(p => mime.startsWith(p));
 }
 
+// ── P0 round 2 / P1: server-side Storage object verification ─────────────
+// The route used to trust the client's storagePath/fileUrl/size/mime claims
+// and record compliance (and flip the D-016 award-gate flags) even when no
+// object existed. The object is now read back with the Admin SDK and the
+// RECORDED size/mime come from Storage, not the request body.
+
+/** Strict path shape: projects/{pid}/compliance/{cid}/{type}-{ts}.{ext},
+ *  exactly what uploadComplianceDoc.ts builds. No traversal, no extra
+ *  segments, ext is the client's sanitizeExt() output ([a-z0-9]+). */
+export function isValidCompliancePath(
+  storagePath: string,
+  projectId: string,
+  subContactId: string,
+  type: string,
+): boolean {
+  if (typeof storagePath !== 'string') return false;
+  if (storagePath.includes('..') || storagePath.includes('//') || storagePath.includes('\\')) return false;
+  if (projectId.includes('/') || subContactId.includes('/')) return false;
+  const prefix = `projects/${projectId}/compliance/${subContactId}/`;
+  if (!storagePath.startsWith(prefix)) return false;
+  const leaf = storagePath.slice(prefix.length);
+  return new RegExp(`^${type}-\\d+\\.[a-z0-9]+$`).test(leaf);
+}
+
+export interface StoredObjectMeta {
+  size?: string | number;
+  contentType?: string;
+  metadata?: Record<string, any> | null; // customMetadata
+}
+
+/** Compares the real Storage object against the caller + request.
+ *  Returns null when OK, else a short client-safe reason. */
+export function checkComplianceObject(
+  meta: StoredObjectMeta | null,
+  uid: string,
+  claimedSizeBytes: number,
+): string | null {
+  if (!meta) return 'Uploaded file not found in Storage';
+  const size = Number(meta.size);
+  if (!Number.isFinite(size) || size <= 0) return 'Uploaded file is empty';
+  if (size > MAX_BYTES) return `File too large — max ${MAX_BYTES / 1024 / 1024}MB`;
+  if (size !== claimedSizeBytes) return 'Uploaded file does not match the registration (size mismatch)';
+  if (!isMimeAllowed(String(meta.contentType || ''))) return 'File type not allowed — PDF or image only';
+  // storage.rules bind uploaderUid to request.auth.uid at write time, so
+  // this proves the CALLER uploaded the object (not another sub / staff).
+  if ((meta.metadata?.uploaderUid ?? '') !== uid) return 'Uploaded file does not belong to you';
+  return null;
+}
+
+/** fileUrl must be a download URL for THIS object (not an arbitrary link). */
+export function fileUrlMatchesPath(fileUrl: string, storagePath: string): boolean {
+  try {
+    const u = new URL(fileUrl);
+    if (u.protocol !== 'https:') return false;
+    return u.pathname.endsWith(`/o/${encodeURIComponent(storagePath)}`);
+  } catch {
+    return false;
+  }
+}
+
 export function registerComplianceUploadRoute(
   app: Express,
   db: admin.firestore.Firestore,
@@ -85,11 +145,13 @@ export function registerComplianceUploadRoute(
       }
       // Server-side enforce the path shape so a tampered client can't
       // register a file that landed outside the rule's project scope.
-      const expectedPrefix = `projects/${data.projectId}/compliance/${data.subContactId}/`;
-      if (!data.storagePath.startsWith(expectedPrefix)) {
+      if (!isValidCompliancePath(data.storagePath, String(data.projectId), String(data.subContactId), data.type)) {
         return res.status(400).json({
-          error: 'storagePath must live under projects/{projectId}/compliance/{subContactId}/',
+          error: 'storagePath must be projects/{projectId}/compliance/{subContactId}/{type}-{ts}.{ext}',
         });
+      }
+      if (!fileUrlMatchesPath(String(data.fileUrl), data.storagePath)) {
+        return res.status(400).json({ error: 'fileUrl does not point at storagePath' });
       }
 
       // Type-specific required fields
@@ -111,6 +173,26 @@ export function registerComplianceUploadRoute(
         // Don't leak whose contact this is.
         return res.status(403).json({ error: 'You can only upload compliance docs to your own contact record' });
       }
+
+      // ── Verify the actual Storage object (Admin SDK) ─────────────────
+      // Reject when the object is missing, is not the caller's upload, or
+      // does not match the claimed size / an allowed type.
+      let objMeta: StoredObjectMeta | null = null;
+      try {
+        const [m] = await admin.storage().bucket().file(data.storagePath).getMetadata();
+        objMeta = m as StoredObjectMeta;
+      } catch (e: any) {
+        if (e?.code !== 404) throw e;
+        objMeta = null;
+      }
+      const objProblem = checkComplianceObject(objMeta, uid, data.sizeBytes);
+      if (objProblem) {
+        const status = objMeta == null ? 404 : objProblem.includes('belong') ? 403 : 400;
+        return res.status(status).json({ error: objProblem });
+      }
+      // Record what Storage actually holds, not what the client claimed.
+      data.sizeBytes = Number(objMeta!.size);
+      data.mimeType = String(objMeta!.contentType);
 
       // ── Write to Firestore ────────────────────────────────────────────
       const now = admin.firestore.FieldValue.serverTimestamp();

@@ -5,7 +5,43 @@ on:
       - 'client/src/**'
       - 'functions/src/**'
       - '.github/workflows/production-fix-check.yml'
+      # SKY-003 (Dec 8, 2026): the verify job never ran on rules-only PRs —
+      # a PR touching only these files triggered NO check at all, so the
+      # highest-risk surface (Firestore/Storage rules + indexes) was the
+      # least gated. These files ship to production on merge via the deploy
+      # workflow, so they must trigger verification too.
+      - 'firestore.rules'
+      - 'storage.rules'
+      - 'firestore.indexes.json'
+      - '.firebaserc'
+      # SKY-003 fixes round: the same gap covered dependency/config files.
+      # A dependency-bump-only or config-only PR previously triggered no
+      # check, even though it can break the build. (firebase.json is
+      # deliberately NOT here: the verify job cannot validate deploy config
+      # — there is no firebase dry-run — so triggering it would check
+      # nothing about the changed file. It IS in the listener-lifecycle
+      # workflow's paths, whose tests depend on its emulators section.)
+      - 'package.json'
+      - 'package-lock.json'
+      - 'functions/package.json'
+      - 'functions/package-lock.json'
+      - 'functions/tsconfig.json'
+      - 'functions/tsconfig.jest.json'
+      - 'functions/jest.config.cjs'
+      - 'shared/**'
+      # SKY-003 round 12 (Fix 5 / item 7): the migration script and its
+      # test driver live in scripts/ — a scripts-only PR previously
+      # triggered NEITHER workflow, so the production migration (the
+      # rollout runbook depends on it) had no CI gate at all.
+      - 'scripts/**'
+      - 'tsconfig.json'
+      - 'tsconfig.jest.json'
+      - 'vite.config.ts'
+      - '.github/workflows/deploy-on-push.yml'
   workflow_dispatch:
+# NOTE: path-filtered workflows must NOT be made required checks in branch
+# protection — a PR that touches none of the paths above skips this job, and
+# a required check that never reports would block the PR forever.
 permissions:
   contents: read
 jobs:
@@ -29,6 +65,29 @@ jobs:
       - name: Compile Firebase Functions
         working-directory: functions
         run: npm run build
+      - name: Bid submission security tests
+        # functions/jest.config.cjs (node env, mocked firebase-admin). Runs
+        # here — not in the listener workflow — because it needs the
+        # functions dependencies installed above, not the emulators.
+        run: npm run test:bids-security
+      - name: Migration driver tests
+        # SKY-003 round 12 (item 7): the bid-ownership migration script
+        # is a production-critical artifact (the rollout runbook's
+        # staging + production migration steps run it), but its test
+        # driver never ran in CI — only locally. Runs here, after the
+        # root install, because the driver imports firebase-admin from
+        # the root node_modules. No emulator, no network, no live
+        # Firebase — in-memory fake Firestore + fake Auth.
+        run: node --test scripts/migrate-bid-ownership.test.mjs
+      - name: Maintenance-flag script tests
+        # SKY-003 round 13 (Fix 5): scripts/set-maintenance-flag.mjs is
+        # the toggle for the production write suspension — the flag the
+        # migration --apply guard and the rules/Functions layers all
+        # depend on. It lives in scripts/, so a scripts-only PR triggers
+        # this workflow, but its test driver ran NOWHERE until this step
+        # was added. Same no-emulator, no-network, fake-Firestore shape
+        # as the migration driver tests above.
+        run: node --test scripts/set-maintenance-flag.test.mjs
       - name: Realtime transport usage audit
         run: |
           echo "=== Event socket consumers ==="

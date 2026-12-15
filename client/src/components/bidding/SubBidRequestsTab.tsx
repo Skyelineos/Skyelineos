@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import {
-  collectionGroup, collection, query, where, onSnapshot, orderBy, doc, getDoc, getDocs, updateDoc, serverTimestamp,
+  collection, query, where, onSnapshot, orderBy, doc, getDoc, getDocs, updateDoc, serverTimestamp,
+  type Query,
 } from 'firebase/firestore';
 import { db, auth } from '@/lib/firebase';
 import { useAuth } from '@/hooks/use-auth';
@@ -12,6 +13,17 @@ import { FileText, Calendar, Hammer, Clock, AlertTriangle, CheckCircle2, Externa
 import { SubBidSubmissionForm } from './SubBidSubmissionForm';
 import { ClaimContactDialog } from './ClaimContactDialog';
 import type { BidRequest } from './types';
+
+// createdAt as epoch ms for sorting the merged per-project bid-request
+// lists (Firestore Timestamps, Dates, numbers, or ISO strings).
+function createdMs(v: any): number {
+  if (!v) return 0;
+  if (typeof v.toMillis === 'function') { try { return v.toMillis(); } catch { return 0; } }
+  if (typeof v === 'number') return v;
+  if (typeof v === 'string') { const t = Date.parse(v); return Number.isFinite(t) ? t : 0; }
+  if (v instanceof Date) return v.getTime();
+  return 0;
+}
 
 export function SubBidRequestsTab() {
   const { user } = useAuth();
@@ -30,15 +42,16 @@ export function SubBidRequestsTab() {
   // linkedUserId or email matches them) and let the bidRequest query do an
   // array-contains-any over the full set.
   const [subIds, setSubIds] = useState<string[]>([]);
-  // Rule-safe keys for the collection-group queries. Firestore evaluates
-  // security rules for collectionGroup LIST queries WITHOUT reliable get(), so
-  // role checks (isGC/isAdmin/isSub) can't authorize them — only the SIGNED-IN
-  // user's own request.auth.uid + lowercased email can. Querying bidRequests by
-  // contactIds the rule can't verify makes the WHOLE query fail with
-  // permission-denied (the bug behind "No open bid requests" + the retry loop).
-  // These are always the REAL authenticated user's keys: in admin "view as"
-  // they're the admin's (who isn't on any invite), so the query returns empty
-  // instead of looping — sign in as the sub to see their bids.
+  // Rule-safe keys for the bid-request queries. The invited branch of
+  // the bid-request read rule requires isSubOnly() (role exactly
+  // 'sub' — a get()-based role check), so the tab queries each project's bidRequests subcollection
+  // directly — get()-based rules work for regular collection queries,
+  // but NOT for collectionGroup LIST queries. Only the SIGNED-IN
+  // user's own request.auth.uid + lowercased email can authorize the
+  // invited branch. These are always the REAL authenticated user's keys:
+  // in admin "view as" they're the admin's (who isn't on any invite),
+  // so the query returns empty instead of looping — sign in as the sub
+  // to see their bids.
   const [selfUid, setSelfUid] = useState<string>('');
   const [selfEmail, setSelfEmail] = useState<string>('');
   useEffect(() => {
@@ -148,12 +161,19 @@ export function SubBidRequestsTab() {
       // trying to write a GC-owned contacts doc) we just log; the GC can
       // still link manually. Skip entirely when impersonating — the admin
       // shouldn't be stamping linkedUserId on contacts they don't own.
+      // SKY-003 round 5 (Finding 2): the tightened auto-link rule
+      // requires linkedVia: 'verified_email' — the stamp is the
+      // provenance /api/bids/submit trusts. The contacts here were
+      // matched by the caller's own (verified) auth email, so the stamp
+      // is accurate; an unverified caller is denied and the link waits
+      // for verification.
       if (!impersonatingSub && needsLink.length > 0 && uid) {
         for (const c of needsLink) {
           try {
             await updateDoc(doc(db, 'contacts', c.id), {
               linkedUserId: uid,
               linkedAt: serverTimestamp(),
+              linkedVia: 'verified_email',
             });
             console.log('[bidRequests] auto-linked contact', c.id, '→ user', uid);
           } catch (e) {
@@ -183,53 +203,140 @@ export function SubBidRequestsTab() {
   const [activeRequest, setActiveRequest] = useState<BidRequest | null>(null);
   const [claimOpen, setClaimOpen] = useState(false);
 
-  // Subscribe to bidRequests where any of the resolved IDs match. Firestore
-  // caps array-contains-any at 10 values per query, so we truncate (rare to
-  // hit in practice — a sub usually has 1–3 identifiers).
+  // Projects this sub is assigned to (the portal's own assignedUserIds
+  // query) — the base project set for the per-project bid-request
+  // subscriptions below. SKY-003 round 10 (e).
+  const [assignedProjectIds, setAssignedProjectIds] = useState<string[]>([]);
   useEffect(() => {
-    // Query ONLY by the signed-in user's own uid + lowercased email — the keys
-    // the security rule (request.auth.uid / request.auth.token.email.lower() in
-    // invitedSubIds) can authorize for a collection-group LIST. Searching the
-    // broader resolved set (contactIds, etc.) makes Firestore reject the whole
-    // query with permission-denied. The GC's send path writes linkedUserId +
-    // lowercased email into invitedSubIds, so a linked sub still resolves.
-    const search = Array.from(new Set([selfUid, selfEmail].filter(Boolean)));
-    if (search.length === 0) return;
-    const q = query(
-      collectionGroup(db, 'bidRequests'),
-      where('invitedSubIds', 'array-contains-any', search),
-      orderBy('createdAt', 'desc'),
-    );
+    if (impersonatingSub || !selfUid) { setAssignedProjectIds([]); return; }
+    const q = query(collection(db, 'projects'), where('assignedUserIds', 'array-contains', selfUid));
     const unsub = onSnapshot(q, snap => {
-      console.log(`[bidRequests] query returned ${snap.docs.length} doc(s)`);
-      setRequests(snap.docs.map(d => ({ id: d.id, ...d.data() } as BidRequest)));
+      setAssignedProjectIds(snap.docs.map(d => d.id));
     }, (err: any) => {
-      // Distinguish the two failure modes so this isn't a debugging goose chase:
-      // permission-denied = rules/query-key mismatch; failed-precondition = a
-      // genuinely missing composite index (its message carries a create link).
-      const code = err?.code || '(unknown)';
-      console.warn(`[bidRequests] query failed [${code}]:`, err?.message || err);
+      console.warn('[bidRequests] assigned-projects query failed', err?.code || err);
+      setAssignedProjectIds([]);
     });
     return () => unsub();
-  }, [selfUid, selfEmail]);
+  }, [selfUid, impersonatingSub]);
+
+  // Projects the sub has already bid on — a second source of project
+  // ids, so a re-invite on a project the sub is no longer assigned to
+  // still shows (their earlier bid proves the association). Set from
+  // the submitted-bids subscription below.
+  const [bidProjectIds, setBidProjectIds] = useState<string[]>([]);
+
+  // Subscribe to bidRequests per project — NOT a collectionGroup query.
+  // SKY-003 round 10 (e): the invited branch of the bid-request read
+  // rule now requires isSubOnly() (role exactly 'sub'), a get()-based
+  // role check Firestore cannot evaluate for collectionGroup LIST
+  // queries. So the tab loads the projects this sub is assigned to
+  // (plus projects they have already bid on) and subscribes to each
+  // project's bidRequests subcollection, where get()-based rules work.
+  // Results merge, dedupe by request id, and sort newest-first
+  // client-side.
+  // Skipped while impersonating: the admin's own isGCOnly() would
+  // return EVERY request on the project, not the viewed sub's — the
+  // banner below already explains to sign in as the sub.
+  // Known gap (follow-up, not a regression fix): a FIRST invite on a
+  // project the sub is neither assigned to nor has bid on will not
+  // appear until the GC adds them to the project — the old
+  // collectionGroup query could see it, but it cannot satisfy the
+  // role-restricted rule. The invite flow should assign invited subs
+  // to the project (or a server-side invite list is needed).
+  useEffect(() => {
+    if (impersonatingSub || !selfUid) { setRequests([]); return; }
+    const projectIds = Array.from(new Set([...assignedProjectIds, ...bidProjectIds].filter(Boolean)));
+    if (projectIds.length === 0) { setRequests([]); return; }
+    // Query ONLY by the signed-in user's own uid + lowercased email — the
+    // keys the security rule (request.auth.uid /
+    // request.auth.token.email.lower() in invitedSubIds) can authorize.
+    // Searching the broader resolved set (contactIds, etc.) makes
+    // Firestore reject the whole query with permission-denied. The GC's
+    // send path writes linkedUserId + lowercased email into
+    // invitedSubIds, so a linked sub still resolves.
+    // SKY-003 round 11 (Fix 2): TWO queries per project (UID + email),
+    // merged and deduped by request id. The UID arm of the read rule
+    // now trusts only the server-maintained trustedInvitedSubIds set
+    // — invitedSubIds can carry a uid inherited from an untrusted
+    // contact link, so a uid query against it would be denied. The
+    // verified-email arm still reads invitedSubIds (the address the
+    // invitation was sent to). Each query needs its own composite
+    // index (trustedInvitedSubIds CONTAINS + createdAt DESC;
+    // invitedSubIds CONTAINS + createdAt DESC) — both are pinned in
+    // scripts/validate-firebase-config.mjs.
+    if (!selfUid && !selfEmail) return;
+    const byQuery = new Map<string, BidRequest[]>();
+    const merge = () => {
+      const all = new Map<string, BidRequest>();
+      for (const list of byQuery.values()) for (const r of list) all.set(r.id, r);
+      const sorted = [...all.values()].sort((a, b) => createdMs(b.createdAt) - createdMs(a.createdAt));
+      setRequests(sorted);
+    };
+    const unsubs = projectIds.flatMap(pid => {
+      const queries: Array<{ key: string; q: Query }> = [];
+      if (selfUid) {
+        queries.push({
+          key: `${pid}|trusted`,
+          q: query(
+            collection(db, 'projects', pid, 'bidRequests'),
+            where('trustedInvitedSubIds', 'array-contains', selfUid),
+            orderBy('createdAt', 'desc'),
+          ),
+        });
+      }
+      if (selfEmail) {
+        queries.push({
+          key: `${pid}|email`,
+          q: query(
+            collection(db, 'projects', pid, 'bidRequests'),
+            where('invitedSubIds', 'array-contains', selfEmail),
+            orderBy('createdAt', 'desc'),
+          ),
+        });
+      }
+      return queries.map(({ key, q }) =>
+        onSnapshot(q, snap => {
+          byQuery.set(key, snap.docs.map(d => ({ id: d.id, ...d.data() } as BidRequest)));
+          merge();
+        }, (err: any) => {
+          // Distinguish the two failure modes so this isn't a debugging goose chase:
+          // permission-denied = rules/query-key mismatch; failed-precondition = a
+          // genuinely missing composite index (its message carries a create link).
+          const code = err?.code || '(unknown)';
+          console.warn(`[bidRequests] query failed [${code}] for project ${pid}:`, err?.message || err);
+          byQuery.set(key, []);
+          merge();
+        }),
+      );
+    });
+    return () => { unsubs.forEach(u => u()); };
+  }, [selfUid, selfEmail, assignedProjectIds, bidProjectIds, impersonatingSub]);
 
   // Subscribe to my own submitted bids (same union of identifiers).
   useEffect(() => {
-    // The bids rule only authorizes subContactId == request.auth.uid for a sub,
-    // so a collection-group list must query by the signed-in uid alone (anything
-    // broader is rejected wholesale, same as bidRequests above).
+    // SKY-003 round 10 (C2): the bids rule authorizes subs by
+    // `subUserId` — the old filter queried the legacy `subContactId`
+    // and matched nothing (the rule would deny it anyway). Same
+    // explicit-false model as the portal's My Bids query: only
+    // undisputed bids count as submitted for this sub.
     if (!selfUid) return;
     const q = query(
-      collectionGroup(db, 'bids'),
-      where('subContactId', 'in', [selfUid]),
+      collection(db, 'bids'),
+      where('subUserId', '==', selfUid),
+      where('ownerDisputed', '==', false),
     );
     const unsub = onSnapshot(q, snap => {
       const ids = new Set<string>();
+      const pids = new Set<string>();
       snap.docs.forEach(d => {
         const data = d.data();
         if (data.bidRequestId) ids.add(data.bidRequestId);
+        if (typeof data.projectId === 'string' && data.projectId) pids.add(data.projectId);
       });
       setSubmittedBidIds(ids);
+      // Projects the sub has bid on — feeds the per-project bid-request
+      // subscriptions above so re-invites on those projects still show.
+      setBidProjectIds(Array.from(pids));
     }, () => {});
     return () => unsub();
   }, [selfUid]);
@@ -295,7 +402,7 @@ export function SubBidRequestsTab() {
                   Auth uid: <code className="text-gray-700 break-all">{(user as any)?.firebaseUid || '(none)'}</code>
                 </p>
                 <p className="mt-2">
-                  If your bid invitation is missing, the GC may have entered your contact under a different email. Click <strong>Claim profile</strong> above to find and claim your card.
+                  If your bid invitation is missing, the GC may have entered your contact under a different email. Click <strong>Claim profile</strong> above to find and claim your card. Invitations on a project you aren't assigned to yet may also not appear — ask the GC to add you to the project.
                 </p>
               </div>
             </details>

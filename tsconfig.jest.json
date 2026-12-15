@@ -1,0 +1,18 @@
+{
+  // Extends the root tsconfig and overrides ONLY what the Jest transform
+  // needs. The root sets `"jsx": "preserve"`, which makes ts-jest emit JSX
+  // unchanged — Jest then dies with `SyntaxError: Unexpected token '<'`
+  // before any assertion runs (proven Dec 8, 2026, SKY-003 fixes round).
+  // `react-jsx` fixes the transform; the root tsconfig stays untouched so
+  // `npm run check` (tsc) and Vite behave exactly as before.
+  // `isolatedModules` lives here (not in the ts-jest transform options):
+  // ts-jest 29 deprecates the transform-level option.
+  // `allowJs` lets ts-jest transform ESM-only JS deps Jest must load
+  // (wouter 3.3.5 has no CJS build — see jest.config.cjs).
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "isolatedModules": true,
+    "allowJs": true
+  }
+}

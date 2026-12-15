@@ -6,25 +6,28 @@
 // leveling matrix alongside portal-submitted bids — same schema, audit-stamped
 // with `submissionMethod: 'manual'` so we can tell the source apart later.
 //
-// Save flow (intentionally split so partial-failure is honest):
-//   1. addDoc(bids) with status='pending_review' to get a bidId
+// Save flow (SKY-003 round 11, Fix 1 — server-side recording):
+//   1. POST /api/bids/record-manual — the server validates ownership
+//      provenance, creates the bid (status 'pending_review') and flips
+//      the vendor row in one batch, and returns the bidId + the
+//      computed ownerDisputed stamp. The old direct addDoc stamped
+//      ownerDisputed: false for any resolved row, which exposed a
+//      competitor's pricing when the row's linkedUserId was an
+//      unproven legacy stamp.
 //   2. uploadBidAttachment(projectId, bidId, file) — Storage write keyed off
 //      the new bidId so the filename is stable
 //   3. updateDoc(bid, { attachment, status: 'received' }) — promote to the
 //      same status portal-submitted bids land in
-//   4. updateDoc(bidRequest, { vendors }) — flip this vendor's bidStatus to
-//      'submitted' and stamp bidResponseId. Firestore can't update a nested
-//      array element by index, so we read-mutate-write the whole array.
 //
-// If step 2 (upload) fails after step 1 succeeded, we still flip the vendor
-// status + finalize the bid so the GC isn't blocked; the toast surfaces the
-// partial failure with actionable copy ("edit the bid later to attach").
+// If step 2 (upload) fails after step 1 succeeded, we still finalize the
+// bid so the GC isn't blocked; the toast surfaces the partial failure
+// with actionable copy ("edit the bid later to attach").
 
 import { useState, useRef } from 'react';
 import {
-  collection, addDoc, doc, updateDoc, getDoc, serverTimestamp,
+  doc, updateDoc,
 } from 'firebase/firestore';
-import { db } from '@/lib/firebase';
+import { db, auth } from '@/lib/firebase';
 import { useAuth } from '@/hooks/use-auth';
 import { useToast } from '@/hooks/use-toast';
 import { uploadBidAttachment } from '@/lib/bidSubmissions/uploadBidAttachment';
@@ -159,54 +162,54 @@ export function RecordManualBidModal({
 
     setSubmitting(true);
 
-    // Step 1 - create the bid doc first so we have a stable bidId for the
-    // attachment filename. Status is intentionally 'pending_review' until we
-    // finalize so a partial-failure leaves a clear audit trail.
+    // Step 1 - record the bid server-side (SKY-003 round 11, Fix 1).
+    // POST /api/bids/record-manual validates ownership provenance,
+    // creates the bid (status 'pending_review') and flips the vendor
+    // row in one batch. It returns the bidId — the stable key for the
+    // attachment filename — and the computed ownerDisputed stamp, so
+    // the modal can tell the GC when a bid was held as disputed.
     let bidId: string | null = null;
+    let ownerDisputed = false;
     try {
-      const bidPayload: Record<string, any> = {
-        bidRequestId,
-        projectId,
-        projectName: projectName || '',
-        trade: bidRequestTrade,
-        // Mirror the SubBidSubmissionForm shape so leveling/comparison views
-        // don't have to special-case manual bids.
-        subContactId: vendor.subContactId || '',
-        subUserId: vendor.linkedUserId || '',
-        subName: vendor.vendorName || 'Unknown',
-        subCompany: '',
-        subEmail: vendor.email || '',
-        subPhone: vendor.phone || '',
-        bidMode: 'pdfQuote',
-        lineItems: [],
-        subtotal: total,
-        totalAmount: total,
-        notes: notes.trim(),
-        inclusions: inclusions.trim(),
-        exclusions: exclusions.trim(),
-        insurance: {} as Record<string, string>,
-        contractorLicense: {} as Record<string, string>,
-        agreementAcknowledged: false,
-        // visibleToClient stays off - GC must opt in same as portal flow.
-        visibleToClient: false,
-        // Keep submittedViaPortal=true so the existing matrix subscription
-        // (which filters where submittedViaPortal == true) picks this up. The
-        // submissionMethod field is the canonical "did this come from the
-        // portal vs an email PDF" discriminator.
-        submittedViaPortal: true,
-        submissionMethod: 'manual',
-        submittedByUid: user.id?.toString() || '',
-        submittedByName: user.name || '',
-        recordedAt: serverTimestamp(),
-        submittedAt: serverTimestamp(),
-        status: 'pending_review',
-      };
-
-      const ref = await addDoc(collection(db, 'bids'), bidPayload);
-      bidId = ref.id;
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) {
+        toast({ title: 'Sign in required', variant: 'destructive' });
+        setSubmitting(false);
+        return;
+      }
+      const recordRes = await fetch('/api/bids/record-manual', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          bidRequestId,
+          projectId,
+          projectName: projectName || '',
+          trade: bidRequestTrade,
+          vendor: {
+            subContactId: vendor.subContactId || '',
+            linkedUserId: vendor.linkedUserId || '',
+            vendorName: vendor.vendorName || 'Unknown',
+            email: vendor.email || '',
+            phone: vendor.phone || '',
+          },
+          totalAmount: total,
+          notes: notes.trim(),
+          inclusions: inclusions.trim(),
+          exclusions: exclusions.trim(),
+        }),
+      });
+      const recordData = await recordRes.json().catch(() => ({} as any));
+      if (!recordRes.ok || !recordData?.ok || !recordData?.bidId) {
+        throw new Error(recordData?.error || 'Could not record bid');
+      }
+      bidId = recordData.bidId;
+      ownerDisputed = recordData.ownerDisputed === true;
       // From this point bidId is guaranteed non-null; capture it in a const
       // so TS narrowing survives across await points.
-      const newBidId: string = ref.id;
+      const newBidId: string = recordData.bidId;
 
       // Step 2 - upload file (if any). Failure here is recoverable: we still
       // promote the bid to 'received' and flip the vendor status; the GC can
@@ -244,52 +247,23 @@ export function RecordManualBidModal({
       }
       await updateDoc(doc(db, 'bids', newBidId), finalPatch);
 
-      // Step 4 - flip the vendor's bidStatus on the bidRequest. Read-modify-
-      // write because Firestore can't patch a nested array element by index.
-      try {
-        const bidRequestRef = doc(db, 'projects', projectId, 'bidRequests', bidRequestId);
-        const snap = await getDoc(bidRequestRef);
-        if (snap.exists()) {
-          const data = snap.data() as any;
-          const vendors: any[] = Array.isArray(data.vendors) ? [...data.vendors] : [];
-          // Match by contactId first (most stable), then email, then name.
-          const targetContactId = vendor.subContactId || null;
-          const targetEmail = (vendor.email || '').toLowerCase();
-          const targetName = (vendor.vendorName || '').toLowerCase();
-          let idx = -1;
-          if (targetContactId) {
-            idx = vendors.findIndex(v => v?.contactId === targetContactId);
-          }
-          if (idx < 0 && targetEmail) {
-            idx = vendors.findIndex(v => (v?.email || '').toLowerCase() === targetEmail);
-          }
-          if (idx < 0 && targetName) {
-            idx = vendors.findIndex(v => (v?.vendorName || '').toLowerCase() === targetName);
-          }
-          if (idx >= 0) {
-            vendors[idx] = {
-              ...vendors[idx],
-              bidStatus: 'submitted',
-              bidResponseId: newBidId,
-              respondedAt: new Date(),
-            };
-            await updateDoc(bidRequestRef, {
-              vendors,
-              updatedAt: serverTimestamp(),
-            });
-          }
-        }
-      } catch (e) {
-        // Non-fatal: the bid still saved, the matrix subscription will show it.
-        // eslint-disable-next-line no-console
-        console.error('[RecordManualBidModal] vendor status update failed', e);
-      }
+      // (Step 4 — the vendor-row flip — now happens server-side in
+      // /api/bids/record-manual, in the same batch as the bid create.)
 
       if (!uploadOk) {
         toast({
           title: 'Bid saved, file upload failed',
           description: `${vendor.vendorName}'s bid was recorded but the attachment didn't upload. You can edit the bid later to attach the file. (${uploadErr?.message || 'Unknown error'})`,
           variant: 'destructive',
+        });
+      } else if (ownerDisputed) {
+        // SKY-003 round 11 (Fix 1): the vendor's ownership could not
+        // be verified, so the server held the bid as staff-only. Say
+        // so plainly — the GC needs to reconcile it before it can be
+        // leveled or awarded.
+        toast({
+          title: 'Bid recorded — held for staff review',
+          description: `${vendor.vendorName} - $${total.toLocaleString()}${file ? ' - file attached' : ''} — the vendor's ownership couldn't be verified, so the bid is staff-only until reconciled.`,
         });
       } else {
         toast({

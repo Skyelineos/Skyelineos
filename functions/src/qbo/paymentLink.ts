@@ -22,6 +22,7 @@
 import type { Express, Request, Response } from 'express';
 import type { firestore as adminFirestore } from 'firebase-admin';
 import * as admin from 'firebase-admin';
+import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 
 const TOKEN_ENDPOINT = 'https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer';
 
@@ -188,6 +189,14 @@ export function registerQboPaymentLink(app: Express, db: adminFirestore.Firestor
       const authHeader = req.headers.authorization;
       if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
       const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+      // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+      // inside this handler too — it verifies its own token, so it must
+      // not depend on the global /api middleware having run first. A
+      // pre-cutoff session is rejected with 401 before any role check
+      // or write.
+      if (!isSessionAfterCutoff(decoded)) {
+        return res.status(401).json({ error: 'Session expired — please sign in again' });
+      }
 
       const { projectId, drawId } = req.body || {};
       if (!projectId || !drawId) return res.status(400).json({ error: 'projectId and drawId required' });

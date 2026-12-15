@@ -19,11 +19,16 @@ import * as admin from 'firebase-admin';
 import Anthropic from '@anthropic-ai/sdk';
 import { assignExpenseToDrawPeriod } from './drawRoutes';
 import { pushExpenseToQbo } from '../qbo/expenseSync';
-import { requireFinance } from '../middleware/rbac';
+import {
+  requireFinance,
+  requireProjectFinance,
+  requireProjectFinanceRead,
+} from '../middleware/rbac';
 import {
   requireProjectAccess,
   requireExpenseProjectAccess,
 } from '../middleware/requireProjectAccess';
+import { requireAuthorizedStoragePath } from '../middleware/projectScope';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -244,7 +249,19 @@ export function registerExpenseRoutes(
   //
   // Audit fix (2026-07-05): finance role (admin/gc/pm) AND project access.
   // Uses requireProjectAccess which reads req.body.projectId via extractProjectId.
-  app.post('/api/expenses/capture', requireFinance, requireProjectAccess, async (req: any, res: any) => {
+  // Isolation round (Dec 14 2026): PM capture stays allowed but ONLY on an
+  // assigned project (requireProjectAccess); global finance is GC-only.
+  //
+  // P0-5 (isolation round 2b): a pre-uploaded storagePath used to be read
+  // verbatim with the Admin SDK (and then handed back as a 7-day signed
+  // URL), so a PM assigned to project A could pull ANY bucket object —
+  // project B's files, bid packages, compliance docs — by passing
+  // projectId=A + an arbitrary path. requireAuthorizedStoragePath
+  // ('expenseReceipt') runs AFTER requireProjectAccess and requires the
+  // path to live under expenses/{projectId}/ or a non-sensitive
+  // projects/{projectId}/ folder of THAT (already access-checked) project.
+  // Optional: the inline-base64 capture path has no storagePath.
+  app.post('/api/expenses/capture', requireProjectFinance, requireProjectAccess, requireAuthorizedStoragePath('expenseReceipt', { optional: true }), async (req: any, res: any) => {
     try {
       const uid: string = req.user?.uid;
       if (!uid) {
@@ -272,7 +289,9 @@ export function registerExpenseRoutes(
       //   (a) a pre-uploaded Storage path (storagePath), or
       //   (b) an inline base64 image we upload to Storage ourselves.
       // Either way we run Claude vision on the bytes.
-      let receiptStoragePath: string | null = body.storagePath || null;
+      // Only the path vetted by requireAuthorizedStoragePath — never the
+      // raw body value.
+      let receiptStoragePath: string | null = req.authorizedStoragePath || null;
       let receiptImageUrl: string | null = null;
       let extraction: ReceiptExtraction | null = null;
 
@@ -465,8 +484,11 @@ export function registerExpenseRoutes(
   });
 
   // GET /api/projects/:projectId/expenses — list expenses for a project
-  // Any project member can read — expenses show up in the client's draw statement.
-  app.get('/api/projects/:projectId/expenses', requireProjectAccess, async (req: any, res: any) => {
+  // GC/admin + the project's homeowner (expenses show up in the client's
+  // draw statement). Isolation round (Dec 14 2026): subs, designers, and
+  // PMs are no longer admitted just for being on the project — matches the
+  // Firestore expenses read rule (GC-only) plus the client statement.
+  app.get('/api/projects/:projectId/expenses', requireProjectFinanceRead, requireProjectAccess, async (req: any, res: any) => {
     try {
       const projectId = String(req.params.projectId || '').trim();
       if (!projectId) {
@@ -498,7 +520,7 @@ export function registerExpenseRoutes(
   // Audit fix (2026-07-05): finance role AND resolved-project access. The
   // expense middleware handles the case where the client didn't hint the
   // projectId by looking it up via collectionGroup.
-  app.patch('/api/expenses/:expenseId', requireFinance, requireExpenseProjectAccess, async (req: any, res: any) => {
+  app.patch('/api/expenses/:expenseId', requireProjectFinance, requireExpenseProjectAccess, async (req: any, res: any) => {
     try {
       const uid: string = req.user?.uid;
       if (!uid) {

@@ -211,17 +211,53 @@ export default function SubcontractorPortal() {
       setTasks(snap.docs.map(d => ({ id: d.id, ...d.data() } as FSTask)));
     }, () => {}));
 
-    // Bids by subId
-    const qBids = query(collection(db, 'bids'), where('subId', '==', effectiveUid));
+    // Bids by subUserId — the ONE authoritative owner (SKY-003 round 4,
+    // P0-3; round 5, Finding 7). The old query used the legacy `subId`
+    // field, but the bids read rule authorizes by `subUserId` — so the
+    // listener was denied and My Bids came back empty, silently: the
+    // error callback was empty. The callback now logs and surfaces the
+    // failure instead of swallowing it. (Historical bids that lack
+    // subUserId are unreadable to their sub until the SKY-006 backfill
+    // stamps it — see the round-5 report.)
+    // SKY-003 round 10 (C2): the sub read rule also requires
+    // ownerDisputed != true, so the query must carry the explicit
+    // ownerDisputed == false filter — a query that cannot satisfy the
+    // rule is denied as a whole, and My Bids came back empty again.
+    // Disputed bids are staff-only until reconciled; they never
+    // appear in a sub's list.
+    const qBids = query(
+      collection(db, 'bids'),
+      where('subUserId', '==', effectiveUid),
+      where('ownerDisputed', '==', false),
+    );
     unsubs.push(onSnapshot(qBids, snap => {
       setBids(snap.docs.map(d => ({ id: d.id, ...d.data() } as FSBid)));
-    }, () => {}));
+    }, (err) => {
+      console.error('[sub-portal] My Bids listener failed:', err);
+      toast({
+        title: 'Could not load your bids',
+        description: 'Your bids did not load. Pull to refresh or sign out and back in — if it keeps happening, tell Tyler.',
+        variant: 'destructive',
+      });
+    }));
 
     // Invoices
+    // (SKY-003 round-5 follow-up: the invoices read rule never
+    // authorized subs, so this listener was denied and the tab showed
+    // "No invoices yet" forever, silently — same class as the Finding 7
+    // My Bids regression. The rule now has a sub branch; the callback
+    // logs and surfaces the failure like the bids tab does.)
     const qInvoices = query(collection(db, 'invoices'), where('subId', '==', effectiveUid));
     unsubs.push(onSnapshot(qInvoices, snap => {
       setInvoices(snap.docs.map(d => ({ id: d.id, ...d.data() } as FSInvoice)));
-    }, () => {}));
+    }, (err) => {
+      console.error('[sub-portal] Invoices listener failed:', err);
+      toast({
+        title: 'Could not load your invoices',
+        description: 'Your invoices did not load. Pull to refresh or sign out and back in — if it keeps happening, tell Tyler.',
+        variant: 'destructive',
+      });
+    }));
 
     // Purchase orders
     const qPOs = query(collection(db, 'purchaseOrders'), where('subId', '==', effectiveUid));

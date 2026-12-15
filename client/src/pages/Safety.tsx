@@ -17,6 +17,8 @@ import {
   doc, getDocs, Timestamp, orderBy,
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { listenScoped, tsMillis } from '@/lib/projectScope';
+import { useProjectScope, useScopedProjectList } from '@/hooks/useProjectScope';
 import { useAuth } from '@/hooks/use-auth';
 import {
   Plus, ShieldCheck, AlertTriangle, CheckCircle2, Clock, ChevronDown, ChevronUp,
@@ -401,19 +403,26 @@ export default function Safety() {
   const [filterType, setFilterType] = useState<FormType | 'all'>('all');
   const [filterStatus, setFilterStatus] = useState<FormStatus | 'all'>('all');
 
-  useEffect(() => {
-    getDocs(collection(db, 'projects')).then(snap => {
-      setProjects(snap.docs.map(d => ({ id: d.id, name: (d.data() as { name?: string }).name ?? d.id })));
-    }).catch(console.error);
-  }, []);
+  // Isolation round (Dec 14 2026): projects + safetyForms are read per
+  // assigned project for a PM (rules reject unfiltered PM lists).
+  const scopedProjects = useScopedProjectList();
+  useEffect(() => { setProjects(scopedProjects); }, [scopedProjects]);
 
+  const scope = useProjectScope();
   useEffect(() => {
-    const q = query(collection(db, 'safetyForms'), orderBy('createdAt', 'desc'));
-    const unsub = onSnapshot(q, snap => {
-      setForms(snap.docs.map(d => ({ id: d.id, ...d.data() } as SafetyForm)));
-    }, console.error);
-    return () => unsub();
-  }, []);
+    return listenScoped({
+      db,
+      collectionName: 'safetyForms',
+      scope,
+      allModeConstraints: [orderBy('createdAt', 'desc')],
+      onData: docs => {
+        const rows = docs.map(d => ({ id: d.id, ...d.data } as SafetyForm));
+        rows.sort((a: any, b: any) => tsMillis(b.createdAt) - tsMillis(a.createdAt));
+        setForms(rows);
+      },
+      onError: console.error,
+    });
+  }, [scope]);
 
   const filtered = forms.filter(f => {
     if (filterProject !== 'all' && f.projectId !== filterProject) return false;

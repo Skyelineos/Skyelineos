@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { collection, getDocs, orderBy, query as fsQuery } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { authFetch } from '@/lib/authFetch';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -24,7 +25,9 @@ interface SelectionsTabProps {
   clientId: string;
 }
 
-export default function SelectionsTab({ projectId, clientId }: SelectionsTabProps) {
+// (clientId stays on the props interface for callers; the approver identity
+// is now derived server-side from the auth token, so it is not sent.)
+export default function SelectionsTab({ projectId }: SelectionsTabProps) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -41,10 +44,13 @@ export default function SelectionsTab({ projectId, clientId }: SelectionsTabProp
 
   const approveMutation = useMutation({
     mutationFn: async ({ selectionId, optionId }: { selectionId: string; optionId: string }) => {
-      const res = await fetch(`/api/projects/${projectId}/selections/${selectionId}/approve`, {
+      // P0 round 4 (Blocker C): authFetch — the /api gate requires a bearer
+      // token (plain fetch was always 401). The approver is the signed-in
+      // user server-side; the body carries only the chosen option.
+      const res = await authFetch(`/api/projects/${projectId}/selections/${selectionId}/approve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ optionId, approvedBy: clientId }),
+        body: JSON.stringify({ optionId }),
       });
       if (!res.ok) throw new Error('Failed to approve');
       return res.json();

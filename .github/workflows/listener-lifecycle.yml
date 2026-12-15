@@ -1,0 +1,125 @@
+name: Listener Lifecycle Test
+
+# Runs the SKY-004 regression tests on pull requests touching the listener
+# surface (hooks, dashboard card, auth) or Firestore rules:
+#   - listenerIdentity.test.tsx — hook identity stability, no emulator
+#   - signoffQueueCard.listenerLifecycle.test.tsx — real card against the
+#     Firestore + Auth emulators, asserts <=100 docs delivered with exactly
+#     1 attach and every delivered doc awaiting_signoff
+#   - bidsRules.test.tsx — direct Firestore bid writes against the real
+#     firestore.rules in the emulator (visibleToClient guard)
+#
+# Config validation (SKY-003 round 2, ChatGPT review): adding rules/indexes
+# files to `paths` only made this workflow RUN on those changes — it did not
+# validate them. Now the "Validate Firebase config" step runs
+# scripts/validate-firebase-config.mjs (indexes JSON structure, referenced
+# files exist, rules files declare their service), and both emulator runs
+# boot `--only firestore,auth,storage`, so storage.rules must COMPILE or the
+# workflow fails. Documented gap: there is no firebase-tools command that
+# dry-run validates an indexes file against a live project without
+# deploying — server-side index validity is proven by the deploy itself.
+#
+# What these tests prove: the listener-lifecycle bound (delivery bound +
+# single attach) and the query filter — the loop-free signature. They count
+# documents delivered to the listener, NOT billable Firestore reads, and do
+# not claim the Dec 2026 incident (~142M reads) would have been caught;
+# that is plausible but not demonstrated.
+#
+# This is its own workflow (not part of the verify job) so a rules-only PR
+# still gets a check — the verify job's paths filter was widened for the
+# same reason (SKY-003), but build+typecheck cannot catch a resubscribe
+# loop; only these tests can.
+#
+# The emulators download their jars on first run (~100MB, cached after).
+# Java 21 is pinned via setup-java (the emulators need Java).
+on:
+  pull_request:
+    paths:
+      - 'client/src/hooks/**'
+      - 'client/src/components/dashboard/**'
+      - 'client/src/components/bidding/**'
+      - 'client/src/pages/SubcontractorPortal.tsx'
+      - 'client/src/auth/**'
+      - 'client/src/contexts/AdminViewContext.tsx'
+      - 'client/src/lib/firebase.ts'
+      - 'client/src/testUtils/**'
+      - 'client/src/__tests__/**'
+      - 'client/src/lib/**'
+      - 'firestore.rules'
+      - 'firebase.json'
+      - '.firebaserc'
+      - 'firestore.indexes.json'
+      - 'storage.rules'
+      - 'scripts/validate-firebase-config.mjs'
+      - 'jest.config.cjs'
+      - 'tsconfig.json'
+      - 'tsconfig.jest.json'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'shared/**'
+      - '.github/workflows/listener-lifecycle.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  listener-lifecycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Validate Firebase config (rules/indexes structure)
+        # No Java needed: pure node. Fails fast on a malformed
+        # firestore.indexes.json or a missing referenced rules file. Rules
+        # COMPILATION is proven by the emulator boots below (firestore +
+        # storage); see scripts/validate-firebase-config.mjs for the
+        # documented gap on server-side index validation.
+        run: node scripts/validate-firebase-config.mjs
+
+      - name: Setup Java 21 (Firestore emulator requirement)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Check Java
+        run: java -version
+
+      - name: Hook identity test (no emulator)
+        run: npm run test:listener-identity
+
+      - name: Listener-lifecycle test (Firestore + Auth emulators)
+        run: npm run test:listener-lifecycle
+
+      - name: Bid rules test (Firestore + Auth emulators)
+        run: npm run test:bids-rules
+
+      - name: Role normalizer parity test (no emulator)
+        # Isolation round (Dec 14 2026, P1): useRoleAccess / RoleGuard /
+        # roleRedirects share shared/roleNormalize.ts; this proves the
+        # 'projectManager' case and client↔server parity.
+        run: npm run test:role-normalize
+
+      - name: Isolation rules test (Firestore + Storage emulators)
+        # Isolation round (Dec 14 2026, P0): PM / client / designer / sub
+        # project isolation across two projects, Firestore + Storage, plus
+        # a pre-cutoff-token denial (session cutoff intact).
+        run: npm run test:isolation-rules
+
+      - name: Session cutoff test (Firestore + Auth emulators)
+        # SKY-003 round-5 follow-up: the test:session-cutoff script
+        # existed but no workflow step ran it, so the only proof the
+        # Finding 5 cutoff clauses work never executed in CI. The script
+        # boots its own emulators (firebase emulators:exec), like the
+        # suites above.
+        run: npm run test:session-cutoff

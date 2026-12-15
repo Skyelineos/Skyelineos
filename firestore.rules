@@ -69,14 +69,21 @@ service cloud.firestore {
     // pmInList() checks a project doc already in hand (e.g. resource.data on the
     // projects collection). Admin/GC bypass scoping via isGCOnly().
     //
-    // NOTE (intentional, documented): right now this scoping is applied only to
-    // the projects/{projectId} document itself — the "gateway" the app loads
-    // before showing any project. Project SUBcollections (rooms, selections,
-    // rfis, draws, takeoffs, walkthroughs, …) are NOT yet PM-scoped because
-    // their rules admit staff through isDesigner()/isSub(), which fall back to
-    // isStaff()→isGC()→includes PM. Closing those requires reworking the shared
-    // role predicates + per-collection client query changes, validated with the
-    // Firestore rules emulator. See docs/pm-project-isolation-plan.md.
+    // ISOLATION ROUND (Dec 14 2026): the old note here said project
+    // SUBcollections were NOT PM-scoped. That is now closed: isDesigner()/
+    // isSub() no longer fall back to PM, and every project-owned rule (the
+    // projects/{projectId}/** subcollections and the projectId-keyed
+    // top-level collections tasks, projectTasks, documents, changeOrders,
+    // siteLogs, safetyForms, purchaseOrders, permits, designSelections,
+    // pendingSubAssignments, schedules) uses isProjectScopedStaff(pid) /
+    // isAssignedDesigner(pid) / isAssignedSub(pid) defined below. Documented
+    // residual (staff-wide, not project-keyed): communications, actionItems,
+    // decisions, contacts, inspiration/style* (pre-project lead data). See
+    // docs/pm-project-isolation-plan.md.
+    // P0 round 2 / P1: PM WRITES on decisions / actionItems / projectReviews
+    // and PM access to others' timesheets are now project-scoped
+    // (staffWriteScoped / pmAssignedTo). Remaining read residuals + reasons
+    // are listed in docs/isolation-summary.md ("P0 round 2").
     function pmInList(projectData) {
       return isProjectManager()
         && 'assignedUserIds' in projectData
@@ -87,12 +94,96 @@ service cloud.firestore {
       return isSignedIn() && getUserRole() == 'client';
     }
 
+    // ISOLATION ROUND (Dec 14 2026 — PM backdoor removal): isDesigner() and
+    // isSub() used to fall back to isStaff() → isGC() → INCLUDING
+    // projectManager, so every rule written `isGC() || isDesigner()` (or
+    // `isGCOnly() || isDesigner()`, e.g. draws) admitted an UNASSIGNED PM
+    // through the designer/sub door. The fallback is now isGCOnly() (admin +
+    // gc): admin/GC keep every access they had, and a PM gets project data
+    // only through the explicit, assignment-scoped isProjectScopedStaff()
+    // below. Project-owned rules additionally scope real designers/subs to
+    // projects they are assigned to (isAssignedDesigner / isAssignedSub).
     function isDesigner() {
-      return isSignedIn() && (getUserRole() == 'designer' || isStaff());
+      return isSignedIn() && (getUserRole() == 'designer' || isGCOnly());
     }
 
     function isSub() {
-      return isSignedIn() && (getUserRole() == 'sub' || isStaff());
+      return isSignedIn() && (getUserRole() == 'sub' || isGCOnly());
+    }
+
+    // Strict designer role — no staff fallback.
+    function isDesignerOnly() {
+      return isSignedIn() && getUserRole() == 'designer';
+    }
+
+    // isSubOnly() — STRICT sub-only predicate. isSub() also admits
+    // staff (admin/GC/PM) via isStaff(), so it cannot gate a branch
+    // that must exclude unassigned PMs. SKY-003 round 10 (e): the
+    // bid-request invitation branch uses this — an unassigned PM whose
+    // uid/email is on invitedSubIds must be denied, and only a role
+    // of exactly 'sub' may use the invitation.
+    function isSubOnly() {
+      return isSignedIn() && getUserRole() == 'sub';
+    }
+
+    // SKY-003 round 13 (Fix 4): production write suspension.
+    //
+    // True when the system/maintenance doc says bid writes are
+    // suspended (bidsWriteSuspended == true). A MISSING doc means
+    // NOT suspended — normal operation must never depend on the doc
+    // existing. Every client-SDK write to `bids` and to
+    // `projects/{projectId}/bidRequests` is gated on !maintenanceOn()
+    // below; the Cloud Functions routes enforce the same flag
+    // server-side (the Admin SDK bypasses rules, so rules alone
+    // cannot stop API writers — see functions/src/lib/maintenance.ts).
+    // Only admins may write system/maintenance (see its match
+    // block); the flag is flipped in the Firebase console or with
+    // scripts/set-maintenance-flag.mjs during the migration window.
+    function maintenanceOn() {
+      return exists(/databases/$(database)/documents/system/maintenance)
+        && get(/databases/$(database)/documents/system/maintenance).data.get('bidsWriteSuspended', false) == true;
+    }
+
+    // SKY-003 round 5 (Findings 1 + 2): verified-email contact linkage.
+    //
+    // Anyone can register a Firebase account with someone else's
+    // unregistered email, so an email match proves ownership ONLY when
+    // the ID token says the email is verified. An unverified match is
+    // not a link — it is a claim the attacker has not proven.
+    function emailVerified() {
+      return request.auth.token.email_verified == true;
+    }
+
+    // True when `contactId` names a contact whose stored email matches
+    // the caller's VERIFIED auth email, and which is not already linked
+    // to a DIFFERENT user. (Re-linking the caller's own contact is
+    // idempotent.) Used by the users-create rule so a new account can
+    // only claim a contact it actually owns.
+    function verifiedContactLink(contactId) {
+      return contactId is string
+        && exists(/databases/$(database)/documents/contacts/$(contactId))
+        && emailVerified()
+        && request.auth.token.email is string
+        && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('email', '') is string
+        && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('email', '').lower() == request.auth.token.email.lower()
+        && (get(/databases/$(database)/documents/contacts/$(contactId)).data.get('linkedUserId', '') == ''
+            || get(/databases/$(database)/documents/contacts/$(contactId)).data.get('linkedUserId', '') == request.auth.uid);
+    }
+
+    // True when the contact's role is the named portal role
+    // (case-insensitive). The GC created the contact card, so its role
+    // is the trusted attestation for a self-registered designer/sub.
+    function contactRoleIs(contactId, role) {
+      return exists(/databases/$(database)/documents/contacts/$(contactId))
+        && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('role', '') is string
+        && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('role', '').lower() == role;
+    }
+
+    // True when the contact's role is a subcontractor-type role.
+    function contactRoleIsSub(contactId) {
+      return exists(/databases/$(database)/documents/contacts/$(contactId))
+        && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('role', '') is string
+        && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('role', '').lower() in ['sub', 'subcontractor', 'vendor', 'supplier'];
     }
 
     // ── Client ↔ project ownership ───────────────────────────────────────────
@@ -135,26 +226,199 @@ service cloud.firestore {
         && request.auth.uid in get(/databases/$(database)/documents/projects/$(pid)).data.assignedUserIds;
     }
 
-    // Users — each user reads/writes their own profile; admins can write any profile
+    // SKY-003 round 8 (ChatGPT seventh review, Issue 2: PM project
+    // isolation): a project manager is scoped to the projects they
+    // are assigned to. assignedUserIds lives on the project doc (the
+    // app's own portals query projects by assignedUserIds
+    // array-contains uid), so the rule reads it back with one get()
+    // plus one exists(). A missing project doc, a missing field, or
+    // a uid not on the list all fail closed. Callers pass
+    // resource.data.get('projectId', '') so a bid/request without a
+    // projectId fails the `pid != ''` check instead of erroring the
+    // evaluation. GC/admin do NOT go through this helper — they keep
+    // full access through isGCOnly().
+    function pmAssignedTo(pid) {
+      return isProjectManager()
+        && pid is string && pid != ''
+        && exists(/databases/$(database)/documents/projects/$(pid))
+        && request.auth.uid in get(/databases/$(database)/documents/projects/$(pid)).data.get('assignedUserIds', []);
+    }
+
+    // ── ISOLATION ROUND (Dec 14 2026): project-scoped predicates ────────────
+    // The single vocabulary every project-owned rule uses. `pid` is the
+    // project id — from the match path for projects/{projectId}/** rules, or
+    // resource.data.get('projectId', '') / request.resource.data.get(...)
+    // for top-level projectId-keyed collections. Each helper fails closed on
+    // a missing/empty pid, a missing project doc, or a missing
+    // assignedUserIds field.
+    //
+    //   isProjectScopedStaff(pid) — admin/GC anywhere; a PM only on a
+    //                               project whose assignedUserIds lists them
+    //   isAssignedDesigner(pid)   — role exactly 'designer' + assigned
+    //   isAssignedSub(pid)        — role exactly 'sub' + assigned
+    //   isAssignedMember(pid)     — any signed-in uid on assignedUserIds
+    //
+    // GC/admin short-circuit before any project get(), so their company-wide
+    // list queries stay get()-free and keep working unfiltered.
+    function projectAssigned(pid) {
+      return pid is string && pid != ''
+        && exists(/databases/$(database)/documents/projects/$(pid))
+        && request.auth.uid in get(/databases/$(database)/documents/projects/$(pid)).data.get('assignedUserIds', []);
+    }
+    function isProjectScopedStaff(pid) {
+      return isGCOnly() || pmAssignedTo(pid);
+    }
+    function isAssignedDesigner(pid) {
+      return isDesignerOnly() && projectAssigned(pid);
+    }
+    function isAssignedSub(pid) {
+      return isSubOnly() && projectAssigned(pid);
+    }
+    function isAssignedMember(pid) {
+      return isSignedIn() && projectAssigned(pid);
+    }
+    // Client ownership for a projectId that may be missing/empty (top-level
+    // collections) — fails closed instead of erroring on get(projects/'').
+    function clientOwnsProjectId(pid) {
+      return isClient() && pid is string && pid != ''
+        && exists(/databases/$(database)/documents/projects/$(pid))
+        && clientOwnsProject(pid);
+    }
+
+    // ── P0 round 2 / P1 → round 3: staff WRITE scope ──────────────────────
+    // Admin/GC: any doc. PM: ONLY a doc whose projectId names a project the
+    // PM is assigned to. P0 round 3 (Blocker 2): the round-2 version also
+    // let a PM write when projectId was null/empty/missing — an unscoped
+    // (lead/client-keyed) doc is now GC/admin only. Equivalent to
+    // isProjectScopedStaff(pid); kept as its own name for the write sites.
+    function staffWriteScoped(pid) {
+      return isGCOnly() || pmAssignedTo(pid);
+    }
+
+    // Users — field-level profile ownership (SKY-003 round 4, ChatGPT
+    // third review, Finding 1).
+    //
+    // The old rule let ANY signed-in user write ANY field on their own
+    // user doc (`allow write` with no field restriction) while
+    // getUserRole() reads `role` straight from that doc — a LIVE
+    // privilege-escalation hole on main: a client could promote
+    // themselves to gc/admin and every role check in this file (plus
+    // /api/bids/award, which reads role from the same doc) would trust
+    // it. Now:
+    //  * admins (isAdmin()) may create/update/delete any profile —
+    //    this covers UserManagement's cross-user writes (role, active,
+    //    status, navDisabled, archived, trade);
+    //  * a user CREATING their own profile (first sign-in /
+    //    registration — AuthContext, SignIn, firebase-auth signUp) may
+    //    only set ordinary signup fields, with `role` bounded to the
+    //    roles those flows can legitimately assign (client, designer,
+    //    sub, pending_team, pending_gc) and `linkedContactId` either
+    //    empty or a contact card whose email matches their auth email;
+    //  * a user UPDATING their own profile may only touch the
+    //    ordinary-profile allowlist (notification prefs + consent
+    //    stamps, FCM tokens, updatedAt). Role, compliance fields,
+    //    linkedContactId, and admin-managed flags change ONLY through
+    //    the Admin SDK (Cloud Functions) or an admin.
+    // Recorded side effect: the TeamAccessRequestsCard approve button
+    // (staff dashboard, visible to GC/PM) writes role='admin' on
+    // ANOTHER user's doc — that now fails for non-admins (loud toast,
+    // the card's existing error path). Approving a team member into
+    // admin is an admin-only act; the card UI should be gated to
+    // admins or the approval moved server-side (SKY-006).
+    //
+    // SKY-003 round 5 (Findings 1 + 2): role and contact link must
+    // AGREE, and ANY email-based link requires a VERIFIED email.
+    //  * client: ordinary self-registration — no link, or a
+    //    verified-email link to any contact;
+    //  * designer / sub: ONLY with a verified-email link to a contact
+    //    whose role is designer / a sub-type role (the GC created that
+    //    contact, so it is the trusted attestation). A server-issued
+    //    invitation is handled by /api/sub/post-signup-link instead,
+    //    which upgrades the role after verifying the invite token —
+    //    SignIn registers subs/designers as 'client' first, then the
+    //    server upgrades them;
+    //  * pending_team / pending_gc: the inert request states the admin
+    //    approval flow consumes — they NEVER carry a contact link, and
+    //    the grant roles (gc / admin / projectManager) are not
+    //    self-creatable at all.
     match /users/{userId} {
       allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
-      allow write: if isAdmin() || request.auth.uid == userId;
+      allow create, update, delete: if isAdmin();
+      allow create: if isSignedIn()
+        && request.auth.uid == userId
+        && request.resource.data.keys().hasOnly(['email', 'name', 'fullName', 'firstName', 'lastName', 'role', 'permissions', 'firebaseUid', 'linkedContactId', 'provider', 'active', 'status', 'isActive', 'createdAt', 'updatedAt', 'company', 'trade', 'tradeIsCustom', 'projectAddress', 'projectCity', 'linkedClientId', 'isProspect', 'requestedPermissions', 'smsOptIn', 'smsOptInAt', 'smsOptInMethod'])
+        && 'role' in request.resource.data
+        && request.resource.data.get('permissions', []) == []
+        && (request.auth.token.email == null
+            || !('email' in request.resource.data)
+            || request.resource.data.email.lower() == request.auth.token.email.lower())
+        && ((request.resource.data.role == 'client'
+              && (!('linkedContactId' in request.resource.data)
+                  || request.resource.data.linkedContactId == null
+                  || verifiedContactLink(request.resource.data.linkedContactId)))
+            || (request.resource.data.role == 'designer'
+              && ('linkedContactId' in request.resource.data)
+              && verifiedContactLink(request.resource.data.linkedContactId)
+              && contactRoleIs(request.resource.data.linkedContactId, 'designer'))
+            || (request.resource.data.role == 'sub'
+              && ('linkedContactId' in request.resource.data)
+              && verifiedContactLink(request.resource.data.linkedContactId)
+              && contactRoleIsSub(request.resource.data.linkedContactId))
+            || ((request.resource.data.role == 'pending_team'
+                || request.resource.data.role == 'pending_gc')
+              && (!('linkedContactId' in request.resource.data)
+                  || request.resource.data.linkedContactId == null)));
+      allow update: if isSignedIn()
+        && request.auth.uid == userId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['notificationPrefs', 'smsConsentAt', 'smsConsentSource', 'fcmTokens', 'pushUpdatedAt', 'updatedAt']);
     }
 
     // Projects — admin/GC do everything; a PM is scoped to assigned jobs;
     // clients see only their project; designers/subs see assigned.
     match /projects/{projectId} {
-      // A PM only reads a project they're in (assignedUserIds); the designer/sub
-      // clauses already require assignment, so there's no unscoped PM backdoor here.
+      // P0 round 3 (Blocker 1): NO direct PM read of the project root doc.
+      // Rules cannot field-restrict a read, and the root doc carries
+      // financials (estimatedBudget, actualCost, contractAmount, …), client
+      // contact info (clientEmail/Phone, client links) and membership /
+      // designer-of-record internals. An assigned PM reads the operational
+      // allowlist through the API instead (GET /api/projects[/:id],
+      // /api/dashboard, /api/search → functions/src/projects/projectDto.ts).
+      // isDesigner()/isSub() fall back to isGCOnly() (not PM), so neither
+      // clause readmits a PM. Project SUBcollections are unaffected — their
+      // rules use isProjectScopedStaff(), whose get() of the project doc is
+      // not subject to this read rule. The PM update allowlist below stays.
       allow read: if isGCOnly()
-        || pmInList(resource.data)
         || (clientOwns(resource.data))
         || (isDesigner() && request.auth.uid in resource.data.assignedUserIds)
         || (isSub() && request.auth.uid in resource.data.assignedUserIds);
       // Only admin/GC create new projects (D-001: PMs can't create/delete).
       allow create: if isGCOnly();
-      // A PM may edit only a project they're assigned to; admin/GC any.
-      allow update: if isGCOnly() || pmInList(resource.data);
+      // Admin/GC may edit any project field.
+      allow update: if isGCOnly();
+      // P0-1 (isolation round 2 — PM privilege escalation): the old rule was
+      // `isGCOnly() || pmInList(resource.data)` with NO field restriction, so
+      // an assigned PM could add themselves/others to assignedUserIds on ANY
+      // project field set, relink the client, swap the designer of record,
+      // or rewrite contract/budget numbers. A PM may now change ONLY the
+      // operational allowlist below — MUST match PM_PROJECT_UPDATE_FIELDS in
+      // functions/src/middleware/projectScope.ts (PATCH /api/projects/:id
+      // enforces the same list server-side). Membership (assignedUserIds,
+      // team, PM/designer assignment), client linkage, designer-of-record,
+      // financial and ownership fields are GC/admin only. diff() only lists
+      // CHANGED keys, so an unchanged echo of a GC-only field still passes.
+      allow update: if pmInList(resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'name', 'description', 'notes', 'status', 'projectType',
+          'address', 'city', 'state', 'zip', 'buildLocation', 'squareFootage',
+          'startDate', 'targetCompletion', 'progress', 'currentPhase',
+          'scopeStatement', 'specialConsiderations', 'plansDocIds',
+          'scheduleTemplateId', 'scheduleSignedOff', 'scheduleSignedOffAt',
+          'scheduleSignedOffBy', 'estimatedSchedule',
+          'estimatedScheduleStartDate', 'estimatedScheduleSource',
+          'estimatedSchedulePublishedAt', 'estimatedSchedulePublishedSignature',
+          'bidSetApproval', 'bidSetApprovedAt', 'designStatus', 'setupStep',
+          'updatedAt', 'updatedBy'
+        ]);
       // The homeowner may confirm or request a correction on their build
       // location — only the buildLocation key, and only the status/notes/
       // confirmation fields. They cannot move the pin or change the address.
@@ -168,47 +432,126 @@ service cloud.firestore {
 
       // Build-location audit trail. Any project participant can append events;
       // GC + the project's client/designer/subs can read the history.
+      // ISOLATION ROUND: PM read/update scoped to assigned projects (was
+      // isGC()), and create was `isSignedIn()` — ANY signed-in user could
+      // append events to ANY project. Create now requires the same
+      // relationship as read.
       match /locationEvents/{eventId} {
-        allow read: if isGC()
-          || (isSignedIn() && (
-                clientOwnsProject(projectId)
-                || request.auth.uid in get(/databases/$(database)/documents/projects/$(projectId)).data.assignedUserIds));
-        allow create: if isSignedIn();
-        allow update, delete: if isGC();
+        allow read, create: if isProjectScopedStaff(projectId)
+          || clientOwnsProject(projectId)
+          || isAssignedMember(projectId);
+        allow update, delete: if isProjectScopedStaff(projectId);
       }
     }
 
     // Contacts (subs, employees, vendors)
     match /contacts/{contactId} {
       allow read: if isGC();
+      // SKY-003 round 5 (Finding 10): first-sign-in role lookup. A new
+      // user has no users/{uid} doc yet, so AuthContext resolves their
+      // portal role from the contact card matching their email — but
+      // contacts were GC-read-only, so the query always failed and every
+      // first sign-in defaulted to 'client' (why the owner's account
+      // lands in the client portal). A signed-in user may now read a
+      // contact doc ONLY when that contact's stored email equals their
+      // VERIFIED auth email — exactly one doc (their own), never the
+      // directory. The AuthContext query is constrained to that email,
+      // so the engine can prove every returned doc satisfies the rule.
+      // An unverified email proves nothing (anyone can register with
+      // someone else's unregistered email), so unverified users get no
+      // carve-out at all.
+      allow read: if isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && resource.data.get('email', '') is string
+        && resource.data.get('email', '').lower() == request.auth.token.email.lower();
       allow create, update: if isGC();
       allow delete: if isAdmin();
       // Self-link (auto): signed-in user can stamp linkedUserId + linkedAt
       // on a contact whose email matches their auth email — covers the
       // happy-path auto-link on portal load.
-      allow update: if request.auth != null
+      //
+      // SKY-003 round 5 (Finding 2): the match now requires a VERIFIED
+      // email (an unverified registration with someone else's email must
+      // not link), the contact must not already be linked to a DIFFERENT
+      // user (no stealing a link by re-stamping it), and the write must
+      // stamp linkedVia: 'verified_email' — that stamp is the provenance
+      // /api/bids/submit trusts when it resolves a vendor row through a
+      // linked contact (Finding 3).
+      //
+      // SKY-003 round 5 (Finding 5, item 5): the emergency cutoff
+      // (isSignedIn()) applies here too — a pre-cutoff session cannot
+      // self-link, just as it cannot self-create or self-update a user
+      // profile. (Manual contact claiming is moot: its clause was
+      // removed in item 2.)
+      allow update: if isSignedIn()
+        && request.auth.token.email_verified == true
         && resource.data.email is string
         && request.auth.token.email is string
         && resource.data.email.lower() == request.auth.token.email.lower()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['linkedUserId', 'linkedAt'])
-        && request.resource.data.linkedUserId == request.auth.uid;
+        && (resource.data.get('linkedUserId', '') == ''
+            || resource.data.get('linkedUserId', '') == request.auth.uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['linkedUserId', 'linkedAt', 'linkedVia'])
+        && request.resource.data.linkedUserId == request.auth.uid
+        && request.resource.data.get('linkedVia', '') == 'verified_email';
 
-      // Self-link (manual claim): signed-in user can claim an UNLINKED
-      // contact doc (one with no linkedUserId yet) even if the email doesn't
-      // match. Same field constraints — only linkedUserId + linkedAt can be
-      // touched, and the linkedUserId must equal request.auth.uid. This
-      // handles the case where a sub signs up with a different email from
-      // what the GC put on their contact card.
-      allow update: if request.auth != null
-        && !('linkedUserId' in resource.data)
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['linkedUserId', 'linkedAt'])
-        && request.resource.data.linkedUserId == request.auth.uid;
+      // SKY-003 round 5 (Finding 3): the manual-claim clause is REMOVED.
+      // It let any authenticated user claim any UNLINKED contact by
+      // stamping linkedUserId — no email check, no verification, no
+      // approval — and /api/bids/submit treated that stamp as vendor
+      // identity, so sub A could claim sub B's contact and bid against
+      // B's invitation. A different-email claim now goes through the
+      // claim API (/api/contacts/claim): an immediate link only on a
+      // verified-email match, otherwise the link review queue for staff
+      // approval. The auto-link clause above (verified email only) is
+      // the only remaining self-service path.
     }
 
     // CRM pipeline — leads and clients
+    // SKY-003 round 7 (P4 — ChatGPT sixth review): the old rule let
+    // EVERY signed-in user read EVERY client document — names,
+    // addresses, emails, phones, budgets, contract amounts. Reads are
+    // now scoped to the linked homeowner and authorized staff. A
+    // homeowner reads their own doc two ways: the doc's linkedUserId
+    // is their uid (stamped when a match is found), or the doc's email
+    // equals their VERIFIED auth email — the same pattern as the
+    // contacts read carve-out (round 5, Finding 10). An unverified
+    // email proves nothing (anyone can register with someone else's
+    // unregistered address).
+    // KNOWN BEHAVIOR CHANGE: SignIn's registration address-match does
+    // a collection-wide clients read; a brand-new homeowner
+    // (unverified, unlinked) now reads nothing there, so the address
+    // match finds nothing and linkedClientId stays null. The contact
+    // link — the one that drives project ownership — is unaffected and
+    // retries after verification via AuthContext. (The client-doc
+    // linkedUserId stamp itself was already staff-only — create/update
+    // isGC() — so the registration stamp never landed for homeowners
+    // anyway.)
+    // ISOLATION ROUND (Dec 14 2026, P0 #1): verified against this branch —
+    // the read was already narrowed from isSignedIn() (round 7), but the
+    // staff branch was isGC() (any PM reads EVERY client: names, addresses,
+    // budgets, contract amounts) and the two self branches did not check
+    // the role (a designer/sub whose uid/email matched a client doc read
+    // it). Now:
+    //  * GC/admin: full read/write (isGCOnly());
+    //  * PM: NO direct access — client docs carry no reliable project
+    //    linkage (docs/pm-project-isolation-plan.md), so assignment scoping
+    //    is not expressible. Project screens get name/email/phone through
+    //    GET /api/projects/:projectId/client-summary (requireProjectAccess);
+    //  * client: only their own linked doc (linkedUserId == uid, or the
+    //    doc email == their VERIFIED auth email);
+    //  * designer / sub: none.
     match /clients/{clientId} {
-      allow read: if isGC() || isSignedIn(); // signed-in users can read for address matching on registration
-      allow create, update: if isGC();
+      allow read: if isGCOnly()
+        || (isClient() && resource.data.get('linkedUserId', '') == request.auth.uid)
+        // Verified-email self read has no role check: a brand-new homeowner
+        // has no users/{uid} role doc yet on first sign-in, and a verified
+        // email matching the doc proves it is their own record.
+        || (isSignedIn() && emailVerified()
+            && request.auth.token.email is string
+            && resource.data.get('email', '') is string
+            && resource.data.get('email', '').lower() == request.auth.token.email.lower());
+      allow create, update: if isGCOnly();
       allow delete: if isAdmin();
     }
 
@@ -270,10 +613,14 @@ service cloud.firestore {
       }
     }
 
-    // Invoices — financial. Read-blocked for PM (isGCOnly). Clients see their own.
+    // Invoices — financial. Read-blocked for PM (isGCOnly). Clients see
+    // their own; subs see their own (SKY-003 round-5 follow-up — the
+    // sub Invoices tab queries by subId, but the rule never authorized
+    // subs, so every sub silently saw "No invoices yet" forever).
     match /invoices/{invoiceId} {
       allow read: if isGCOnly()
-        || (clientOwns(resource.data));
+        || (clientOwns(resource.data))
+        || (isSub() && resource.data.subId == request.auth.uid);
       allow write: if isGCOnly();
       allow delete: if isAdmin();
     }
@@ -329,42 +676,364 @@ service cloud.firestore {
     // Bids — GC full access; subs can read+write their own portal-submitted bids;
     // public token bids still allowed for legacy flow
     match /bids/{bidId} {
-      allow read: if isGC()
-        || (isSub() && resource.data.subContactId == request.auth.uid);
+      // SKY-003 round 4 (P0-3): ONE authoritative owner — subUserId.
+      // The old read clause keyed on subContactId, while create keyed on
+      // subUserId: the two disagreed, so a bid whose identifiers named
+      // different subs was readable by the wrong one. Create, read, and
+      // update now all agree on subUserId == the caller's uid. (Bids
+      // created before subUserId was written — if any exist — become
+      // unreadable to their sub; GCs can still read them, and the
+      // API route can backfill subUserId from subId/submittedByUid.
+      // SKY-006 data fix if Tyler wants it.)
+      // SKY-003 round 8 (ChatGPT seventh review, Issue 2: PM project
+      // isolation): isGC() includes project managers, so a PM could
+      // previously read EVERY bid through the staff branch. PMs now
+      // read only bids on projects they are assigned to
+      // (assignedUserIds on the project doc); GC/admin keep full
+      // access through isGCOnly(). Subs still read only their own
+      // bids. A bid without a projectId is unreadable to a PM
+      // (pmAssignedTo fails closed on '').
+      // SKY-003 round-8 follow-up (Fix 1, Claude verification): a bid
+      // whose populated subUserId failed migration verification is
+      // stamped ownerDisputed: true, and the sub named in it cannot
+      // read or update it until staff reconciles the owner and a later
+      // migration run clears the marker. Detection alone is not
+      // prevention: until reconciliation, the wrong sub could read a
+      // competitor's pricing and rewrite its content through the rules.
+      // GC/admin (and PMs on assigned projects) can still read and fix
+      // a disputed bid — the marker gates only the sub branches.
+      allow read: if isGCOnly()
+        || (isProjectManager() && pmAssignedTo(resource.data.get('projectId', '')))
+        || (isSub() && resource.data.get('subUserId', '') == request.auth.uid
+            // SKY-003 round 11 (Fix 3): the dispute marker must be
+            // EXPLICITLY false — a missing, null, or malformed marker
+            // fails closed. The old default (get(..., false) != true)
+            // let a historical bid with no marker stay readable even
+            // though the portal never lists it (rules are not result
+            // filters). The migration stamps false explicitly on every
+            // verified bid; an unstamped bid is staff-only until the
+            // migration verifies its owner.
+            && resource.data.get('ownerDisputed', null) == false);
       // Must be signed in; cannot self-award at creation time. (Was `if true`,
       // which allowed unauthenticated writes to the bids collection.)
-      allow create: if isSignedIn()
-        && request.resource.data.status != 'awarded';
-      // Only admin/GC may set a bid to 'awarded'. A projectManager passes
-      // isGC(), so without this carve-out they could self-award via a direct
-      // Firestore write and bypass the approval queue. PMs may still update
-      // bids (notes, etc.) as long as they don't flip status to 'awarded';
-      // their awards go through /api/bids/award → pendingSubAssignments.
-      //
-      // D-016 tripwire (TASK-0001): even a true GC/admin direct browser write
-      // may only land status 'awarded' when it also carries
-      // `complianceVerifiedAt` — the stamp the /api/bids/award endpoint sets
-      // (Admin SDK, after checkSubCompliance) in the same write. This mirrors
-      // the compliance gate at the rule layer so a privileged user can't
-      // self-award around it from the client. Editing an already-awarded bid
-      // still passes: the merged request.resource.data keeps the existing
-      // `complianceVerifiedAt`, so status is unchanged-awarded with the stamp
-      // intact.
-      allow update: if (isGCOnly()
+      // SKY-003 (Dec 8, 2026): a direct write could also set
+      // visibleToClient: true and surface the bid (with raw sub pricing) in
+      // the client portal — the API route strips it, but direct Firestore
+      // writes bypass the API.
+      // CORRECTION (SKY-003 round 3, Dec 8): the round-2 wording here said
+      // "No direct write may set it: only the award flow may" — that is no
+      // longer true, and the restored comment contradicted the rules. The
+      // split is by operation: a direct CREATE may never set the flag (the
+      // create rule below requires the merged flag to be false, so a sub
+      // cannot publish their own bid by creating it); a direct UPDATE by a
+      // GC MAY set it, but only as a controlled publish — the bid must
+      // ALREADY be awarded + compliance-verified (resource.data) and the
+      // write may change ONLY the flag. The award itself runs server-side
+      // through /api/bids/award (Admin SDK, which bypasses rules) and
+      // cannot be fabricated in the same write. PMs and subs can never set
+      // the flag, on create or on update.
+      // On current main the exposure is LATENT, not live (no client read
+      // carve-out for bids, no client bids UI); it becomes live when PR
+      // #127's client Bids tab ships.
+      // CORRECTION (SKY-003 round 2, Dec 8): accessing a MISSING map field
+      // in rules is an ERROR, not null — the round-1 comment claiming
+      // "missing reads as null" was wrong, and ChatGPT caught it. Every
+      // guard below reads the flag with .get('visibleToClient', false):
+      // writes that omit the flag read as false and pass. RecordManualBidModal
+      // no longer writes bids directly at all (SKY-003 round 11: it records
+      // through /api/bids/record-manual); the portal (SubBidSubmissionForm)
+      // no longer writes bids directly at all (SKY-003 round 8: API-only
+      // submission).
+      // SKY-003 round 8 — API-ONLY SUBMISSION (ChatGPT seventh review,
+      // Issue 1: legacy invitation UID inheritance). The direct create
+      // path is now STAFF-ONLY. The narrowed sub branch from rounds 2–6
+      // is REMOVED, because it could still be satisfied by an inherited
+      // UID: a legacy contact for Sub B with an unproven linkedUserId
+      // pointing to Sub A lands Sub A's uid in the request's
+      // invitedSubIds, and the portal fallback shape (subContactId ==
+      // the caller's uid, subUserId == the caller's uid) then passed
+      // both the invitation check and the round-4 binding check — while
+      // the API route, which requires a TRUSTED contact association or
+      // a verified invitation, would have rejected the same caller.
+      // Worse, the fallback FIRED exactly when the API rejected the
+      // submission: apiRequest throws on any non-2xx response, so a 403
+      // from /api/bids/submit fell through to the direct write. The
+      // API validated identity correctly while the legacy Firestore
+      // path still allowed the weaker authorization — ChatGPT would
+      // not accept that architecture, and neither do we.
+      // SKY-003 round 11 (Fix 1): NO client direct writer remains —
+      // RecordManualBidModal now records through POST
+      // /api/bids/record-manual, which validates ownership provenance
+      // server-side. The create rule below stays as the backstop for
+      // any other staff direct write: it must still satisfy the shape
+      // + invitation checks below, and a populated subUserId now
+      // needs trusted provenance (see the pair clause).
+      // SubBidSubmissionForm no longer falls back to a direct write:
+      // when /api/bids/submit is unreachable or rejects, the form
+      // shows an error and stays open for retry. A sub who cannot
+      // reach the API cannot submit until it is back — that is the
+      // availability trade the API-only closure makes, and the bid
+      // request's vendors[] is the record the API maintains, so no
+      // submission is silently half-recorded anymore. The old
+      // round-2/round-3/round-4/round-6 narrowing comments below are
+      // kept as history for the staff branch, which still enforces
+      // them; the sub branch they described no longer exists.
+      //  * staff (isGC()) may create — the manual modal runs as the GC user
+      //    and stamps subUserId with the VENDOR's uid;
+      //  * the submission shape (bidRequestId, projectId, subContactId,
+      //    subUserId, totalAmount) with the right types, nonempty
+      //    identifiers, a POSITIVE totalAmount, a non-award status, and
+      //    no smuggled security metadata (complianceVerifiedAt,
+      //    awardedAt, awardedByUserId); a submittedByUid, if present,
+      //    must equal the writer. subUserId must be present (a string)
+      //    but may be '' on the staff branch: the manual modal stamps
+      //    the vendor's linkedUserId, which is '' for an unlinked
+      //    vendor — requiring it nonempty would break that live flow,
+      //    so the contact id still identifies the vendor;
+      //  * the bid request must exist at the path built from the payload's
+      //    own projectId + bidRequestId, and the writer must be on that
+      //    request's invitedSubIds (contact id or uid — the modal writes
+      //    the vendor's contact id). Rules cannot search the vendors[]
+      //    array of maps, so invitation membership is enforced through
+      //    invitedSubIds; the API route enforces vendor-row authorization
+      //    as the second layer. A request predating invitedSubIds fails
+      //    closed here — the API route still accepts those subs.
+      allow create: if request.resource.data.get('visibleToClient', false) != true
+        && request.resource.data.status in ['received', 'pending_review']
+        && !('complianceVerifiedAt' in request.resource.data)
+        && !('awardedAt' in request.resource.data)
+        && !('awardedByUserId' in request.resource.data)
+        && 'bidRequestId' in request.resource.data
+        && request.resource.data.bidRequestId is string
+        && request.resource.data.bidRequestId != ''
+        && 'projectId' in request.resource.data
+        && request.resource.data.projectId is string
+        && request.resource.data.projectId != ''
+        && 'subContactId' in request.resource.data
+        && request.resource.data.subContactId is string
+        && request.resource.data.subContactId != ''
+        && 'subUserId' in request.resource.data
+        && request.resource.data.subUserId is string
+        && 'totalAmount' in request.resource.data
+        && request.resource.data.totalAmount is number
+        && request.resource.data.totalAmount > 0
+        // SKY-003 round 8 (ChatGPT seventh review, Issue 4): the amount
+        // must also be FINITE and within a realistic business bound.
+        // `> 0` alone admits +Infinity: Firestore stores IEEE-754
+        // doubles, the client SDK serializes Infinity to
+        // {doubleValue: 'Infinity'}, and Infinity > 0 is true in
+        // rules — so a sub could create a bid with totalAmount:
+        // Infinity through the direct-write path (and a PM through
+        // their update path). $100,000,000 is far above any realistic
+        // bid on a ~$2.7M home and rejects Infinity. The award
+        // endpoint re-validates with Number.isFinite() independently.
+        && request.resource.data.totalAmount < 100000000
+        && (!('submittedByUid' in request.resource.data)
+            || request.resource.data.submittedByUid == request.auth.uid)
+        // SKY-003 round 3 (ChatGPT round-2 review, 04d6cf2): the bid
+        // request must EXIST at the path built from the payload's own
+        // projectId + bidRequestId — so the two belong together — and the
+        // writer must be on that request's invitedSubIds (the flat list
+        // sendBidRequestRoute / RequestBidsModal write: contact ids +
+        // linked uids + lowercased emails). Either identifier counts: the
+        // portal fallback writes subContactId = the caller's uid (and
+        // subUserId the same uid), while the manual modal writes
+        // subContactId = the vendor's contact id. A request that predates
+        // invitedSubIds fails closed here — the API route (which does not
+        // check invitedSubIds) still accepts those subs.
+        && exists(/databases/$(database)/documents/projects/$(request.resource.data.projectId)/bidRequests/$(request.resource.data.bidRequestId))
+        && (request.resource.data.subContactId in get(/databases/$(database)/documents/projects/$(request.resource.data.projectId)/bidRequests/$(request.resource.data.bidRequestId)).data.get('invitedSubIds', [])
+            || request.resource.data.subUserId in get(/databases/$(database)/documents/projects/$(request.resource.data.projectId)/bidRequests/$(request.resource.data.bidRequestId)).data.get('invitedSubIds', []))
+        // SKY-003 round 8 (API-only submission, ChatGPT seventh review,
+        // Issue 1): the non-staff branch is REMOVED. The round-3 isSub()
+        // gate, the round-4 same-sub binding, and the round-6 trusted-
+        // provenance check below used to live here; they are kept as
+        // history because the API route enforces the same checks
+        // server-side (submitBidRoute: role gate, trusted-contact
+        // resolution, vendor-row authorization). A direct create is
+        // staff-only now: the manual modal runs as the GC user and
+        // stamps the VENDOR's contact id + linked uid, not the writer's.
+        // SKY-003 round 9 (Issue 1, ChatGPT eighth review): isGC()
+        // includes project managers, so the staff branch above also
+        // admitted a PM recording a bid on an UNASSIGNED project
+        // through the manual modal. GC/admin keep company-wide access;
+        // a PM may create only on a project they are assigned to
+        // (pmAssignedTo on the payload's own projectId — the same
+        // field the invitation check above already uses, so a PM
+        // cannot claim another project in the payload).
+        // SKY-003 round 10 (ChatGPT ninth review, C1): the two
+        // ownership identifiers must name the SAME subcontractor. The
+        // invitation check above is OR-based, so a staff write could
+        // stamp subContactId for sub A and subUserId for sub B — and
+        // the sub read rule trusts subUserId, so B would see A's bid.
+        // SKY-003 round 11 (Fix 1, ChatGPT tenth review): pair
+        // consistency is NOT proof of ownership — a contact of sub A
+        // incorrectly linked to sub B (linkedVia missing/untrusted)
+        // passes the pair check, and the sub read rule trusts
+        // subUserId, so B would see A's pricing. A populated
+        // subUserId now needs TRUSTED provenance: either the write
+        // stamps ownerDisputed: true (staff-only until reconciled —
+        // the API route stamps it for unproven owners), or the
+        // contact doc named by subContactId exists AND links to that
+        // same uid AND carries a trusted linkedVia. The legacy
+        // subContactId == subUserId arm (the "contact" IS the uid,
+        // with no contact doc to prove it) is REMOVED: that shape
+        // must stamp ownerDisputed: true. subUserId == '' passes: no
+        // sub can read the bid (the read rule requires subUserId ==
+        // uid), so it is staff-only until reconciled — the manual
+        // modal stamps '' for an unlinked vendor, and the API route
+        // stamps ownerDisputed: true for the same shape.
+        && (request.resource.data.subUserId == ''
+            || request.resource.data.get('ownerDisputed', false) == true
+            || (exists(/databases/$(database)/documents/contacts/$(request.resource.data.subContactId))
+                && get(/databases/$(database)/documents/contacts/$(request.resource.data.subContactId)).data.get('linkedUserId', '') == request.resource.data.subUserId
+                && get(/databases/$(database)/documents/contacts/$(request.resource.data.subContactId)).data.get('linkedVia', '') in ['verified_email', 'invite', 'staff', 'staff_approved']))
+        && (isGCOnly() || (isProjectManager() && pmAssignedTo(request.resource.data.projectId)))
+        // SKY-003 round 13 (Fix 4): no direct bid creates while bid
+        // writes are suspended for the production migration.
+        && !maintenanceOn();
+      // SKY-003 round 3 — NO DIRECT TRANSITION INTO 'AWARDED'. A direct
+      // browser write may NEVER flip a bid to status 'awarded', even with
+      // a compliance stamp attached: a GC could fabricate status +
+      // complianceVerifiedAt + visibleToClient in ONE write and self-award
+      // AND publish, because the old rule only checked the MERGED document
+      // (ChatGPT round-2 review, 6fbfc1b). Only the server awards, via
+      // /api/bids/award (Admin SDK, after checkSubCompliance) — SKY-006
+      // makes the server-side award authoritative. This replaces the old
+      // D-016 tripwire (TASK-0001), which let a true GC land 'awarded'
+      // when the write also carried the stamp: the stamp is client-
+      // forgeable, so the tripwire did not hold. Editing an already-
+      // awarded bid still passes, as long as the stamp stays intact
+      // (merged complianceVerifiedAt != null — deleting it errors and the
+      // write is denied, fail-closed). PMs may still update bids (notes,
+      // etc.) as long as they don't flip status to 'awarded' — same as
+      // before; their awards go through /api/bids/award →
+      // pendingSubAssignments.
+      // SKY-003 round 13 (Fix 4): the whole update disjunction is
+      // gated on !maintenanceOn() — no direct bid update of any kind
+      // while bid writes are suspended for the production migration.
+      // The extra paren pair wraps the GC/PM/sub disjuncts below.
+      allow update: if !maintenanceOn()
+        && ((isGCOnly()
             && (request.resource.data.status != 'awarded'
-                || request.resource.data.complianceVerifiedAt != null))
-        || (isProjectManager() && request.resource.data.status != 'awarded')
-        || (isSub() && resource.data.subContactId == request.auth.uid
-            && request.resource.data.status != 'awarded'); // sub can revise but not self-award
-      allow delete: if isGC();
+                || (resource.data.status == 'awarded'
+                    && request.resource.data.complianceVerifiedAt != null))
+            // SKY-003 round 2: this clause covers every GC edit that does
+            // NOT publish the bid. A GC may only SET visibleToClient to
+            // true through the publish clause below (awarded + compliant).
+            && request.resource.data.get('visibleToClient', false) != true)
+        // GC PUBLISH (SKY-003 round 2, tightened round 3): the ONLY
+        // direct-write path that may set visibleToClient to true. The bid
+        // must ALREADY be awarded + compliance-verified in resource.data
+        // (the pre-update state) — the award cannot be fabricated in the
+        // same write. And the write may change ONLY the visibility flag
+        // (diff().affectedKeys().hasOnly(['visibleToClient'])): the merged
+        // status stays 'awarded' because nothing else changed. This
+        // mirrors PR #127's client-side award effect, which runs as the GC
+        // user AFTER /api/bids/award stamps status + compliance, and sets
+        // ONLY the flag — if that effect ever sets more fields, it must go
+        // through the API instead.
+        || (isGCOnly()
+            && resource.data.status == 'awarded'
+            && resource.data.complianceVerifiedAt != null
+            && request.resource.data.status == 'awarded'
+            && request.resource.data.get('visibleToClient', false) == true
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['visibleToClient']))
+        // SKY-003: PMs and subs may not surface a bid to the client via a
+        // direct write. Edge case: a sub cannot revise a bid that is
+        // already client-visible (merged visibleToClient == true fails the
+        // guard) — fail-closed; revisions then go through staff.
+        // SKY-003 round-7 follow-up (F1, Claude verification): the PM
+        // disjunct had NO lock list and NO amount check, so the exact
+        // P2 attack payload {status:'received', visibleToClient:false,
+        // totalAmount:-500} passed for a PM — the merged status merely
+        // changed (not TO 'awarded') and no amount check existed. The
+        // award endpoint re-validates the amount, so the money was safe,
+        // but bid/request state could be left inconsistent (bid
+        // 'received' while the request stays 'awarded' with a PO/estimate
+        // already synced) and a published bid could be hidden from the
+        // client. The PM disjunct now carries the same status/visibility
+        // lock list and finite-positive-totalAmount requirement as the
+        // sub disjunct below. PMs can still update notes etc. on a
+        // received bid; editing an awarded bid stays GC-only (the GC
+        // branch above).
+        || (isProjectManager() && pmAssignedTo(resource.data.get('projectId', ''))
+            && request.resource.data.status != 'awarded'
+            && request.resource.data.get('visibleToClient', false) != true
+            && 'totalAmount' in request.resource.data
+            && request.resource.data.totalAmount is number
+            && request.resource.data.totalAmount > 0
+            && request.resource.data.totalAmount < 100000000
+            // SKY-003 round 10 (C2): 'ownerDisputed' is locked for PMs
+            // and subs alike — only GC/admin clear the marker while
+            // reconciling a disputed bid (the GC branch above, or the
+            // migration). A PM must never clear it to regain access
+            // to a disputed bid.
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'visibleToClient', 'subUserId', 'subContactId', 'subId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId', 'ownerDisputed']))
+        // SKY-003 round 4 (P0-3): the sub update keys on subUserId, the
+        // one authoritative owner (see the read rule above) — and a sub
+        // may revise bid CONTENT only. Ownership, project association,
+        // invitation identity, and security metadata are write-locked:
+        // a sub cannot reassign their bid to another sub, move it to
+        // another project/request, or smuggle a compliance/award stamp
+        // through an update. 'subId' is locked too: it is the legacy
+        // owner field the award route consults after subUserId
+        // (round-4 follow-up).
+        // SKY-003 round 7 (P2 — ChatGPT sixth review, financial-integrity
+        // vulnerability): 'status' and 'visibleToClient' are now locked
+        // as well, and every sub update must retain a finite, positive
+        // totalAmount. The old rule only required the MERGED status not
+        // to be 'awarded' and the MERGED flag not to be true — so a sub
+        // could demote their AWARDED bid with {status:'received',
+        // visibleToClient:false, totalAmount:-500} and the write passed:
+        // status was merely changed (not TO 'awarded'), the flag was
+        // set false (not true), and no amount check existed on update.
+        // Now: status and visibility can only change through staff (the
+        // GC publish clause above; the server-side award), and the
+        // amount must stay a positive number on every update. NaN is a
+        // number but NaN > 0 is false, so it fails here. CORRECTION
+        // (SKY-003 round 8): the old comment claiming "Infinity cannot
+        // be stored in Firestore at all" was WRONG — the client SDK
+        // serializes Infinity to {doubleValue: 'Infinity'} and
+        // Infinity > 0 is true in rules, so Infinity passed this
+        // check. The `< 100000000` bound below (same as the create
+        // branch and the PM disjunct) is what rejects it. The award
+        // endpoint re-validates the amount independently before awarding.
+        // SKY-003 round-8 follow-up (Fix 1, Claude verification): the
+        // sub update is also denied on a disputed bid — see the read
+        // rule above. The marker gates only the sub disjunct; staff
+        // (GC publish/PM notes) can still edit a disputed bid while
+        // it is being reconciled.
+        || (isSub() && resource.data.get('subUserId', '') == request.auth.uid
+            // SKY-003 round 11 (Fix 3): same explicit-false model as
+            // the read rule above — a missing, null, or malformed
+            // marker fails closed for updates too.
+            && resource.data.get('ownerDisputed', null) == false
+            && request.resource.data.status != 'awarded'
+            && request.resource.data.get('visibleToClient', false) != true
+            && 'totalAmount' in request.resource.data
+            && request.resource.data.totalAmount is number
+            && request.resource.data.totalAmount > 0
+            && request.resource.data.totalAmount < 100000000
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'visibleToClient', 'subUserId', 'subContactId', 'subId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId', 'ownerDisputed']))); // sub can revise content only — status and visibility are staff-controlled, the amount must stay a positive finite number under $100M, and the dispute marker is staff-only (round 10, C2)
+      // SKY-003 round 8 (ChatGPT seventh review, Issue 2): the delete
+      // rule was `allow delete: if isGC();` and isGC() includes
+      // project managers — a PM could delete an AWARDED bid. Deletion
+      // is now GC/admin only (isGCOnly()). A PM who needs a bid
+      // removed asks the GC/admin; the award flow itself never deletes.
+      // SKY-003 round 13 (Fix 4): no direct bid deletes while bid
+      // writes are suspended for the production migration.
+      allow delete: if isGCOnly() && !maintenanceOn();
     }
 
     // Pending sub assignments — a Project Manager's bid-award request awaiting
     // admin approval. Cloud Functions (admin SDK) create + resolve these via
     // /api/bids/award and /api/pending-sub-assignments/*; staff read the queue.
     // No direct client writes.
+    // ISOLATION ROUND: PM read scoped to assigned projects (was isGC()).
+    // The only reader is the admin-only /users queue.
     match /pendingSubAssignments/{id} {
-      allow read: if isGC();
+      allow read: if isProjectScopedStaff(resource.data.get('projectId', ''));
       allow write: if false;
     }
 
@@ -379,11 +1048,20 @@ service cloud.firestore {
     // rules). The carve-out we DO need at the rule level is letting the
     // assigned sub flip in_progress → awaiting_signoff directly from the
     // browser (the sub portal action). Everything else stays GC-write.
+    // ISOLATION ROUND (Dec 14 2026, P0 #2): the read was isGC() (any PM,
+    // every project) || isDesigner() (ANY designer — and, through the old
+    // staff fallback, any PM — read EVERY task company-wide) || any client
+    // reading ANY project's visibleToClient task. Now project-scoped:
+    // GC/admin all; PM / designer only on assigned projects; client only on
+    // their own project; sub only their own assigned task. Company-wide
+    // screens run per-project queries for PM/designer
+    // (client/src/lib/projectScope.ts).
     match /tasks/{taskId} {
-      allow read: if isGC()
-        || isDesigner()
-        || (isClient() && resource.data.visibleToClient == true)
-        || (isSub() && resource.data.assignedSubId == request.auth.uid);
+      allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
+        || isAssignedDesigner(resource.data.get('projectId', ''))
+        || (isClient() && resource.data.get('visibleToClient', false) == true
+            && clientOwnsProjectId(resource.data.get('projectId', '')))
+        || (isSubOnly() && resource.data.get('assignedSubId', '') == request.auth.uid);
 
       // Assigned sub may flip the task to awaiting_signoff (submit for review)
       // ONLY when it's currently todo or in_progress, ONLY for their own task,
@@ -400,18 +1078,30 @@ service cloud.firestore {
         && !('signedOffAt' in request.resource.data.diff(resource.data).affectedKeys())
         && !('signoffNote' in request.resource.data.diff(resource.data).affectedKeys());
 
-      // GC / PM / admin retain full write access (legacy behavior).
-      allow write: if isGC();
+      // GC / admin retain full write access; a PM writes only tasks on
+      // assigned projects (ISOLATION ROUND — was isGC(), any project). A PM
+      // create must name an assigned project; a PM update must keep the
+      // task on an assigned project (cannot move it to another project).
+      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''));
+      allow update: if isProjectScopedStaff(resource.data.get('projectId', ''))
+        && isProjectScopedStaff(request.resource.data.get('projectId', ''));
+      allow delete: if isProjectScopedStaff(resource.data.get('projectId', ''));
     }
 
     // Sign-off events — append-only audit trail under each task.
     // Written exclusively by the Cloud Function (Admin SDK); the rule below
     // blocks all direct client writes. Reads follow the parent-task read
     // visibility (staff + assigned sub + client if the task is visibleToClient).
+    // ISOLATION ROUND: staff read scoped through the parent task's project.
+    function parentTask(taskId) {
+      return get(/databases/$(database)/documents/tasks/$(taskId)).data;
+    }
     match /tasks/{taskId}/signoffEvents/{eventId} {
-      allow read: if isGC()
-        || (isSub() && get(/databases/$(database)/documents/tasks/$(taskId)).data.assignedSubId == request.auth.uid)
-        || (isClient() && get(/databases/$(database)/documents/tasks/$(taskId)).data.visibleToClient == true);
+      allow read: if isGCOnly()
+        || pmAssignedTo(parentTask(taskId).get('projectId', ''))
+        || (isSubOnly() && parentTask(taskId).get('assignedSubId', '') == request.auth.uid)
+        || (isClient() && parentTask(taskId).get('visibleToClient', false) == true
+            && clientOwnsProjectId(parentTask(taskId).get('projectId', '')));
       allow write: if false;
     }
 
@@ -430,12 +1120,21 @@ service cloud.firestore {
     // simplified portal view); subs see only subcontractor-visible tasks. Most
     // writes go through the api (server-side validation: skip-reason required,
     // quality-gate acceptance), but direct staff writes are allowed for liveness.
+    // ISOLATION ROUND: every branch was flag-only — ANY client / sub /
+    // designer read every project's flagged projectTasks, and any PM read
+    // all of them. Each branch now also requires the caller's relationship
+    // to the task's project (every client query is `projectId ==`).
     match /projectTasks/{taskId} {
-      allow read: if isGC()
-        || (isClient() && resource.data.clientVisible == true)
-        || (isSub() && resource.data.subcontractorVisible == true)
-        || (isDesigner() && resource.data.designerVisible == true);
-      allow create, update: if isGC();
+      allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
+        || (isClient() && resource.data.get('clientVisible', false) == true
+            && clientOwnsProjectId(resource.data.get('projectId', '')))
+        || (resource.data.get('subcontractorVisible', false) == true
+            && isAssignedSub(resource.data.get('projectId', '')))
+        || (resource.data.get('designerVisible', false) == true
+            && isAssignedDesigner(resource.data.get('projectId', '')));
+      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''));
+      allow update: if isProjectScopedStaff(resource.data.get('projectId', ''))
+        && isProjectScopedStaff(request.resource.data.get('projectId', ''));
       allow delete: if isGCOnly();
     }
 
@@ -461,33 +1160,72 @@ service cloud.firestore {
     function commThread(threadId) {
       return get(/databases/$(database)/documents/communications/$(threadId)).data;
     }
+    // P0 round 3 (Blocker 2): the project a thread belongs to — an explicit
+    // projectId field, else subjectRef.id when subjectRef.type == 'project'
+    // (threads are keyed by subjectRef; lead/client threads have none → '').
+    // P0 round 4: when BOTH are present they must agree. A thread whose
+    // projectId names one project while subjectRef names another is
+    // treated as UNSCOPED ('') — fail closed: GC/admin only, never a PM
+    // assigned to either project. A present-but-non-string projectId is
+    // likewise unscoped (it can't be trusted to identify a project).
+    function commPidField(t) {
+      return t.get('projectId', '') is string ? t.get('projectId', '') : '';
+    }
+    function commRefPid(t) {
+      return t.get('subjectRef', {}).get('type', '') == 'project'
+          && t.get('subjectRef', {}).get('id', '') is string
+        ? t.get('subjectRef', {}).get('id', '')
+        : '';
+    }
+    function commProjectId(t) {
+      return (t.get('projectId', null) != null && !(t.get('projectId', null) is string))
+        ? ''
+        : (commPidField(t) == ''
+            ? commRefPid(t)
+            : ((commRefPid(t) == '' || commRefPid(t) == commPidField(t))
+                ? commPidField(t)
+                : ''));
+    }
+    // Staff access to a thread: admin/GC any thread; a PM only a thread of
+    // an assigned project. Unscoped (lead/client) threads are GC/admin only.
+    // (Was isGC() — every PM read/wrote every thread company-wide.)
+    function commStaff(t) {
+      return isGCOnly() || pmAssignedTo(commProjectId(t));
+    }
+    // Explicit thread membership (portal users: client/designer/sub). A PM
+    // never gets in through membership — PM access is project-scoped only,
+    // so an unscoped thread stays GC/admin-only even if a PM is listed.
     function commMember(t) {
-      return isSignedIn() && request.auth.uid in t.memberUids;
+      return isSignedIn() && !isProjectManager() && request.auth.uid in t.get('memberUids', []);
     }
     function commCanRead(t) {
-      return isGC()
+      return commStaff(t)
         || (commMember(t) && (t.visibility == 'client' || t.visibility == 'trade' || t.visibility == 'restricted'));
     }
 
     match /communications/{threadId} {
       allow read: if commCanRead(resource.data);
-      // Staff create any thread. Portal users (client/sub/designer) may start a
-      // client/trade-visible thread they are a member of — this is what powers
-      // the one-tap client messenger (get-or-create their project's General
-      // thread). They can never create internal/restricted threads.
+      // Staff create any thread (PM: only on an assigned project). Portal
+      // users (client/sub/designer) may start a client/trade-visible thread
+      // they are a member of — this is what powers the one-tap client
+      // messenger (get-or-create their project's General thread). They can
+      // never create internal/restricted threads.
       allow create: if request.resource.data.createdBy == request.auth.uid
         && (
-          isGC()
+          commStaff(request.resource.data)
           || (
             isSignedIn()
+            && !isProjectManager()
             && request.auth.uid in request.resource.data.memberUids
             && (request.resource.data.visibility == 'client'
                 || request.resource.data.visibility == 'trade')
           )
         );
-      // Staff edit freely; members may only post (last-message denormalization)
-      // or be added via @mention — never change title / category / visibility.
-      allow update: if isGC()
+      // Staff edit freely (PM: assigned-project threads, and cannot move a
+      // thread to another project); members may only post (last-message
+      // denormalization) or be added via @mention — never change title /
+      // category / visibility.
+      allow update: if (commStaff(resource.data) && commStaff(request.resource.data))
         || (commMember(resource.data)
             && request.resource.data.diff(resource.data).affectedKeys()
                  .hasOnly(['memberUids', 'lastMessageAt', 'lastMessageText']));
@@ -497,17 +1235,20 @@ service cloud.firestore {
         allow read: if commCanRead(commThread(threadId));
         allow create: if request.resource.data.authorUid == request.auth.uid
           && request.resource.data.source != 'ai'
-          && (isGC() || commMember(commThread(threadId)));
-        allow update, delete: if isGC()
-          || (isSignedIn() && resource.data.authorUid == request.auth.uid);
+          && (commStaff(commThread(threadId)) || commMember(commThread(threadId)));
+        // A PM edits/deletes only on threads of assigned projects (staff
+        // branch); portal authors keep editing their own messages.
+        allow update, delete: if commStaff(commThread(threadId))
+          || (isSignedIn() && !isProjectManager() && resource.data.authorUid == request.auth.uid);
       }
 
       // AI extractions: Internal-only, read by staff; writes are Cloud-Function
       // only. Staff may update just the disposition fields from the review UI.
+      // PM: only on threads of assigned projects.
       match /extractions/{extractionId} {
-        allow read: if isGC();
+        allow read: if commStaff(commThread(threadId));
         allow create, delete: if false;
-        allow update: if isGC()
+        allow update: if commStaff(commThread(threadId))
           && request.resource.data.diff(resource.data).affectedKeys()
                .hasOnly(['status', 'linkedRef', 'reviewedAt', 'reviewedByUid']);
       }
@@ -515,10 +1256,15 @@ service cloud.firestore {
 
     // Communication Center — Action Items (staff-internal). Manually created from
     // a conversation; the AI may create these in Phase 3 (still staff-only).
+    // P0 round 3 (Blocker 2): PM reads AND writes scoped to assigned
+    // projects; an item with no projectId (lead/client-keyed) is GC/admin
+    // only. (Read was isGC() — every PM read every action item.)
     match /actionItems/{itemId} {
-      allow read: if isGC();
-      allow create: if isGC() && request.resource.data.createdBy == request.auth.uid;
-      allow update: if isGC();
+      allow read: if isProjectScopedStaff(resource.data.get('projectId', ''));
+      allow create: if staffWriteScoped(request.resource.data.get('projectId', ''))
+        && request.resource.data.createdBy == request.auth.uid;
+      allow update: if staffWriteScoped(resource.data.get('projectId', ''))
+        && staffWriteScoped(request.resource.data.get('projectId', ''));
       allow delete: if isAdmin();
     }
 
@@ -526,8 +1272,11 @@ service cloud.firestore {
     // decision on a project. Staff always read. Client reads THEIR project's
     // decisions when visibility=='client-visible'; internal decisions stay
     // staff-only (mirrors the communications thread visibility model).
+    // P0 round 3 (Blocker 2): staff read is project-scoped (was isGC() —
+    // every PM read every decision); a decision with no projectId is
+    // GC/admin only. The client-visible branch below is unchanged.
     match /decisions/{decisionId} {
-      allow read: if isGC()
+      allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
         || (isSignedIn()
             && resource.data.visibility == 'client-visible'
             && 'projectId' in resource.data
@@ -545,8 +1294,12 @@ service cloud.firestore {
                  )
                )
            );
-      allow create: if isGC() && request.resource.data.createdBy == request.auth.uid;
-      allow update: if isGC();
+      // PM writes scoped to assigned projects (staffWriteScoped — round 3:
+      // no longer admits a PM on a doc with no projectId).
+      allow create: if staffWriteScoped(request.resource.data.get('projectId', ''))
+        && request.resource.data.createdBy == request.auth.uid;
+      allow update: if staffWriteScoped(resource.data.get('projectId', ''))
+        && staffWriteScoped(request.resource.data.get('projectId', ''));
       allow delete: if isAdmin();
     }
 
@@ -558,15 +1311,22 @@ service cloud.firestore {
     }
 
     // Documents and photos
+    // ISOLATION ROUND: PM read/write scoped to assigned projects (was
+    // isGC()); the client branch was flag-only (ANY client read EVERY
+    // project's client-visible documents) and is now scoped to their own
+    // project.
     match /documents/{docId} {
-      allow read: if isGC()
-        || (isClient() && resource.data.visibleToClient == true)
+      allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
+        || (isClient() && resource.data.get('visibleToClient', false) == true
+            && clientOwnsProjectId(resource.data.get('projectId', '')))
         // SSOT: a sub on the project may read a document only once it's been
         // promoted into the Single Source of Truth (inSsot == true). Sub-portal
         // queries MUST filter where inSsot == true or the read is denied.
-        || (isSub() && resource.data.get('inSsot', false) == true
-            && isOnProjectFs(resource.data.projectId));
-      allow write: if isGC();
+        || (resource.data.get('inSsot', false) == true
+            && isAssignedSub(resource.data.get('projectId', '')));
+      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''));
+      allow update: if isProjectScopedStaff(resource.data.get('projectId', ''))
+        && isProjectScopedStaff(request.resource.data.get('projectId', ''));
       allow delete: if isAdmin();
     }
 
@@ -588,51 +1348,117 @@ service cloud.firestore {
       // Reads kept open for one release cycle so the backfill script
       // (scripts/backfill-co-subcollection-to-toplevel.mjs) can copy
       // orphan docs to the top-level `changeOrders/` collection.
-      allow read: if isStaff() || (isClient() && clientOwnsProject(projectId));
+      // ISOLATION ROUND: isStaff() (any PM) → assignment-scoped.
+      allow read: if isProjectScopedStaff(projectId) || (isClient() && clientOwnsProject(projectId));
       // Writes denied — top-level `changeOrders/` is canonical. Delete
       // this block 30 days after backfill confirms (~2026-07-16).
       allow write: if false;
     }
 
+    // ISOLATION ROUND: PM read scoped to assigned projects (was isGC()).
+    // P0 round 5 (ChatGPT round-4 HOLD, blocker C): direct client CO
+    // creation is DENIED entirely. Round 4 allowed the selection-overage
+    // shape, but a homeowner could fabricate a pending CO at any amount
+    // and self-approve it via the decision endpoint, inflating
+    // contractAmount. SelectionsBoard/ClientDecisions now approve through
+    // POST /api/projects/:p/selections/:s/approve, which prices the
+    // overage server-side and stamps origin:'server'; staff creates are
+    // origin:'gc'. The decision route accepts client decisions only for
+    // those origins. Create here is GC/admin only (isGCOnly()).
+    // Round 6 (ChatGPT P1): GC approve/reject/void in ChangeOrders.tsx was
+    // a direct updateDoc — no contractAmount effect, no audit. Decisions
+    // now go through PATCH .../change-orders/:coId/decision only; direct
+    // updates may not touch status/amount/project/origin/audit fields.
     match /changeOrders/{orderId} {
-      allow read: if isGC()
+      allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
         || clientOwns(resource.data)
         || (isClient() && 'projectId' in resource.data && clientOwnsProject(resource.data.projectId));
-      allow create: if isGCOnly() || isClient(); // clients create COs when approving overages
-      allow update, delete: if isGCOnly();
+      // Round 7: contractAmountApplied is server-only proof that an
+      // approval bumped contractAmount. Direct creates may not claim it
+      // (or a server sourceSelectionId link); direct updates may not
+      // touch it. Legacy approved COs without the marker fail closed
+      // (409) on void in the decision route — manual reconciliation.
+      allow create: if isGCOnly()
+        && request.resource.data.get('contractAmountApplied', false) == false
+        && !('sourceSelectionId' in request.resource.data);
+      allow update: if isGCOnly()
+        && !request.resource.data.diff(resource.data).affectedKeys()
+          .hasAny(['status', 'amount', 'totalAmount', 'projectId', 'origin',
+                   'decidedBy', 'decidedByName', 'decidedByRole', 'decidedAt',
+                   'previousStatus', 'sourceSelectionId', 'sourceOptionId',
+                   'contractAmountApplied']);
+      allow delete: if isGCOnly();
     }
 
     // Safety forms
+    // ISOLATION ROUND: read was isGC() (any PM, every project) and write
+    // was isGC() || isSub() — ANY sub could create/overwrite ANY safety
+    // form on any project. Now: staff scoped to the form's project; a sub
+    // only on a project they are assigned to (and cannot move the form).
     match /safetyForms/{formId} {
-      allow read: if isGC();
-      allow write: if isGC() || isSub();
+      allow read: if isProjectScopedStaff(resource.data.get('projectId', ''));
+      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''))
+        || isAssignedSub(request.resource.data.get('projectId', ''));
+      allow update: if (isProjectScopedStaff(resource.data.get('projectId', ''))
+            && isProjectScopedStaff(request.resource.data.get('projectId', '')))
+        || (isAssignedSub(resource.data.get('projectId', ''))
+            && request.resource.data.get('projectId', '') == resource.data.get('projectId', ''));
       allow delete: if isAdmin();
     }
 
     // Timesheets
+    // (SKY-003 round-5 follow-up: the second disjunct used bare
+    // request.auth.uid with no isSignedIn(), so a pre-cutoff session
+    // could still read/update their own timesheet. isGC() already
+    // carries the cutoff; only the uid disjunct needed the guard.)
+    // P0 round 2 / P1: PM access to OTHER people's timesheets is scoped to
+    // assigned projects (was any timesheet company-wide). The team view
+    // (Timesheet.tsx unfiltered query) is admin/gc-only in the UI, and a
+    // PM's own-entries query (userId == uid) is proven by the own-doc
+    // branch, so no live query loses access. Every timesheet carries
+    // projectId (Timesheet.tsx save() requires it).
     match /timesheets/{sheetId} {
-      allow read: if isGC() || resource.data.userId == request.auth.uid;
-      allow create, update: if isGC() || resource.data.userId == request.auth.uid;
+      allow read: if isGCOnly()
+        || pmAssignedTo(resource.data.get('projectId', ''))
+        || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if staffWriteScoped(request.resource.data.get('projectId', ''))
+        || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow update: if (staffWriteScoped(resource.data.get('projectId', ''))
+            && staffWriteScoped(request.resource.data.get('projectId', '')))
+        || (isSignedIn() && resource.data.userId == request.auth.uid);
       allow delete: if isAdmin();
     }
 
+    // ── ISOLATION ROUND (Dec 14 2026): project sub-collections ──────────────
+    // Every rule below used isGC() (any PM, any project) and/or isDesigner()
+    // / isSub() (any designer / sub on ANY project — and, via the old staff
+    // fallback, any PM). The projectId comes from the match path, so each
+    // is now scoped with the shared predicates:
+    //   staff    → isProjectScopedStaff(projectId)   (admin/GC all; PM assigned)
+    //   designer → isAssignedDesigner(projectId)
+    //   sub      → isAssignedSub(projectId)
+    // Client branches already used clientOwnsProject(projectId).
+    // Policy is otherwise unchanged: whichever role could read/write a
+    // collection before still can — on the projects it belongs to.
+
     // Project sub-collections: rooms
     match /projects/{projectId}/rooms/{roomId} {
-      allow read: if isGC()
-        || isDesigner()
+      allow read: if isProjectScopedStaff(projectId)
+        || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
-      allow create, update: if isGC() || isDesigner();
-      allow delete: if isAdmin() || isGC();
+      allow create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Project sub-collections: selections, schedules
-    // Bid requests — audit log of outgoing bid requests to vendors
-    // (Cloud Function writes these; GC/designer read; nobody else)
-    match /projects/{projectId}/bidRequests/{requestId} {
-      allow read: if isGC() || isDesigner();
-      // Only Cloud Functions (admin SDK) write here; clients shouldn't.
-      allow write: if false;
-    }
+    // NOTE (SKY-003 round 8): a bidRequests match block used to live
+    // here (allow read: if isGC() || isDesigner(); allow write: if
+    // false). It is REMOVED, not moved: rules UNION across match
+    // blocks for the same path, so its unscoped designer read would
+    // have bypassed the project scoping on the single governing block
+    // below. The block below now governs bidRequests read + write
+    // alone (its write rule still lets GC create/update; the API
+    // route is the normal writer).
 
     // Bid invite tokens — root-level lookup table for magic-link bid responses.
     // Per docs/sub-portal-design.md Slice 1. The token IS the auth for
@@ -654,22 +1480,30 @@ service cloud.firestore {
     }
 
     match /projects/{projectId}/selections/{selectionId} {
-      allow read: if isGC()
-        || isDesigner()
+      allow read: if isProjectScopedStaff(projectId)
+        || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId))
         // SSOT: subs on the project may read selections promoted into the SSOT.
-        || (isSub() && resource.data.get('inSsot', false) == true
-            && isOnProjectFs(projectId));
-      // Client can approve their own project's selections when not locked
+        || (resource.data.get('inSsot', false) == true
+            && isAssignedSub(projectId));
+      // P0 round 5: clients may NOT approve selections (or touch money /
+      // lock / options / items) by direct write — approval is server-only
+      // (selectionApproveRoute). The remaining direct client writes are
+      // preference + needs-more-time, field-restricted via diff().
       allow update: if isClient()
         && clientOwnsProject(projectId)
         && resource.data.get('locked', false) == false
-        && request.resource.data.clientApprovalStatus == 'Approved';
-      // GC can always write (lock/unlock, order status, finalize)
-      allow create, update: if isGC();
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+             'clientPreference', 'lifecycle',
+             'clientNeedsMoreTime', 'clientNeedsMoreTimeAt', 'clientNeedsMoreTimeBy',
+             'updatedAt'])
+        && (!('lifecycle' in request.resource.data.diff(resource.data).affectedKeys())
+            || request.resource.data.lifecycle == 'Client-Reviewing');
+      // GC (and an assigned PM) can always write (lock/unlock, order status, finalize)
+      allow create, update: if isProjectScopedStaff(projectId);
       // Designer can write only when not locked
-      allow create, update: if isDesigner() && resource.data.get('locked', false) == false;
-      allow delete: if isAdmin() || isGC();
+      allow create, update: if isAssignedDesigner(projectId) && resource.data.get('locked', false) == false;
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Designer Portal — mood boards (one per room; items embedded as an array).
@@ -677,55 +1511,59 @@ service cloud.firestore {
     // revisions (an update). Matches the collaborative selectionRecommendations
     // pattern below.
     match /projects/{projectId}/moodBoards/{boardId} {
-      allow read: if isGC() || isDesigner() || (isClient() && clientOwnsProject(projectId))
+      allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId))
         // SSOT: subs may read a mood board only once it's client-approved AND
         // promoted into the SSOT (approved-only design entry, §2).
-        || (isSub() && isOnProjectFs(projectId)
+        || (isAssignedSub(projectId)
             && resource.data.get('inSsot', false) == true
             && resource.data.get('status', '') == 'Approved');
-      allow create, update: if isGC() || isDesigner() || (isClient() && clientOwnsProject(projectId));
-      allow delete: if isGC() || isDesigner();
+      allow create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId));
+      allow delete: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
     }
 
     // Designer Portal — design decisions (room-by-room). GC + designer raise +
     // resolve; the client approves / rejects / requests revisions.
     match /projects/{projectId}/designDecisions/{decisionId} {
-      allow read: if isGC() || isDesigner() || (isClient() && clientOwnsProject(projectId));
-      allow create, update: if isGC() || isDesigner() || (isClient() && clientOwnsProject(projectId));
-      allow delete: if isGC() || isDesigner();
+      allow read, create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId));
+      allow delete: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
     }
 
     // Designer Portal — file library metadata (the bytes live in Firebase
-    // Storage under projects/{projectId}/rfis/... which storage.rules already
-    // opens to authed users). Client may upload + read; GC/designer manage.
+    // Storage under projects/{projectId}/rfis/...). Client may upload + read;
+    // GC/designer manage.
     match /projects/{projectId}/designFiles/{fileId} {
-      allow read: if isGC() || isDesigner() || (isClient() && clientOwnsProject(projectId));
-      allow create, update: if isGC() || isDesigner() || (isClient() && clientOwnsProject(projectId));
-      allow delete: if isGC() || isDesigner();
+      allow read, create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId));
+      allow delete: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
     }
 
     // Style quiz answers — the homeowner's guided style preferences. The client
     // (project owner) reads/writes their own; GC + designer read to guide the
     // selections.
     match /projects/{projectId}/stylePreferences/{docId} {
-      allow read: if isGC() || isDesigner() || (isClient() && clientOwnsProject(projectId));
-      allow write: if isGC() || (isClient() && clientOwnsProject(projectId));
+      allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId));
+      allow write: if isProjectScopedStaff(projectId) || (isClient() && clientOwnsProject(projectId));
     }
 
     // Design Style Discovery — pairwise comparison results. Client (owner)
     // creates/reads their own; GC + designer read.
     match /projects/{projectId}/styleComparisons/{docId} {
-      allow read: if isGC() || isDesigner() || (isClient() && clientOwnsProject(projectId));
-      allow create, update: if isGC() || (isClient() && clientOwnsProject(projectId));
-      allow delete: if isGC();
+      allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId));
+      allow create, update: if isProjectScopedStaff(projectId) || (isClient() && clientOwnsProject(projectId));
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Design Style Discovery — Other / Upload Inspiration submissions. Client
     // (owner) creates/reads their own; GC + designer read (+ mark reviewed).
     match /projects/{projectId}/styleInspiration/{docId} {
-      allow read: if isGC() || isDesigner() || (isClient() && clientOwnsProject(projectId));
-      allow create, update: if isGC() || isDesigner() || (isClient() && clientOwnsProject(projectId));
-      allow delete: if isGC();
+      allow read, create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId));
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // "Recommended For You" — the bridge between Style Discovery and selections.
@@ -733,59 +1571,62 @@ service cloud.firestore {
     // GC + designer read + add/override. The recommendationTaskBridge Cloud
     // Function (admin SDK) creates/completes the linked client upload task.
     match /projects/{projectId}/selectionRecommendations/{docId} {
-      allow read: if isGC() || isDesigner() || (isClient() && clientOwnsProject(projectId));
-      allow create, update: if isGC() || isDesigner() || (isClient() && clientOwnsProject(projectId));
-      allow delete: if isGC() || isDesigner();
+      allow read, create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId));
+      allow delete: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
     }
 
     match /projects/{projectId}/schedules/{scheduleId} {
-      allow read: if isGC() || isDesigner()
+      allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
-      allow write: if isGC();
-      allow delete: if isAdmin() || isGC();
+      allow write: if isProjectScopedStaff(projectId);
     }
 
     // Project messaging (Slack-like). Visibility is by channel membership:
     // a signed-in user sees a channel + its messages only if their uid is in
-    // the channel's memberUids (GC/admin see everything). This keeps the
-    // client's channels centralized and subs limited to channels they're in.
+    // the channel's memberUids (GC/admin see everything; an assigned PM sees
+    // their projects' channels). This keeps the client's channels
+    // centralized and subs limited to channels they're in.
     match /projects/{projectId}/channels/{channelId} {
-      allow read:   if isGC() || (isSignedIn() && request.auth.uid in resource.data.memberUids);
-      allow create: if isGC() || (isSignedIn() && request.auth.uid in request.resource.data.memberUids);
-      allow update: if isGC() || (isSignedIn() && request.auth.uid in resource.data.memberUids);
-      allow delete: if isGC();
+      allow read:   if isProjectScopedStaff(projectId) || (isSignedIn() && request.auth.uid in resource.data.memberUids);
+      allow create: if isProjectScopedStaff(projectId) || (isSignedIn() && request.auth.uid in request.resource.data.memberUids);
+      allow update: if isProjectScopedStaff(projectId) || (isSignedIn() && request.auth.uid in resource.data.memberUids);
+      allow delete: if isProjectScopedStaff(projectId);
 
       match /messages/{messageId} {
         function channelMembers() {
           return get(/databases/$(database)/documents/projects/$(projectId)/channels/$(channelId)).data.memberUids;
         }
-        allow read:   if isGC() || (isSignedIn() && request.auth.uid in channelMembers());
-        allow create: if isGC() || (isSignedIn()
+        allow read:   if isProjectScopedStaff(projectId) || (isSignedIn() && request.auth.uid in channelMembers());
+        allow create: if isProjectScopedStaff(projectId) || (isSignedIn()
                           && request.auth.uid == request.resource.data.authorUid
                           && request.auth.uid in channelMembers());
-        allow update, delete: if isGC() || (isSignedIn() && resource.data.authorUid == request.auth.uid);
+        allow update, delete: if isProjectScopedStaff(projectId) || (isSignedIn() && resource.data.authorUid == request.auth.uid);
       }
     }
 
     // RFIs (Requests for Information) — cross-portal field questions/clarifications.
     // Subs/designers/GC raise them and read the log; GC + designers answer and
     // close. A creator may edit their own RFI. Internal to the build team — not
-    // exposed to clients. Role-based (not per-project-membership), matching the
-    // convention used by safetyForms/selections elsewhere in this file.
+    // exposed to clients.
+    // ISOLATION ROUND: was role-only (`isGC() || isDesigner() || isSub()`) —
+    // ANY sub or designer read and created RFIs on EVERY project. Now
+    // project-membership scoped like the rest of this section.
     match /projects/{projectId}/rfis/{rfiId} {
-      allow read: if isGC() || isDesigner() || isSub();
-      allow create: if isGC() || isDesigner() || isSub();
-      allow update: if isGC() || isDesigner()
-        || (isSub() && resource.data.createdByUid == request.auth.uid);
-      allow delete: if isAdmin() || isGC();
+      allow read, create: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || isAssignedSub(projectId);
+      allow update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isAssignedSub(projectId) && resource.data.get('createdByUid', '') == request.auth.uid);
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Expenses — project cost receipts captured by GC/subs. Financial data;
     // read-blocked for PM (isGCOnly). Stored as a subcollection under each project.
     // collectionGroup queries (Expenses.tsx) also require this rule.
+    // ISOLATION ROUND: create was isGC() (a PM on any project) → assigned only.
     match /projects/{projectId}/expenses/{expenseId} {
       allow read: if isGCOnly();
-      allow create: if isGC();
+      allow create: if isProjectScopedStaff(projectId);
       allow update: if isGCOnly();
       allow delete: if isAdmin() || isGCOnly();
     }
@@ -800,35 +1641,39 @@ service cloud.firestore {
     // Draws (payment milestones) — clients can read their project's draws; GC manages.
     // Draws — financial. Read-blocked for PM (isGCOnly). Designer + the
     // project's client keep read access.
+    // ISOLATION ROUND (P0 #2): verified the "PM reads draws" finding on this
+    // branch — the read was `isGCOnly() || isDesigner()` and isDesigner()
+    // fell back to isStaff() → isGC() → projectManager, so ANY PM read EVERY
+    // project's draws despite the D-001 comment above, and ANY designer read
+    // every project's draws. Now: GC/admin; a designer only on an assigned
+    // project; the owning client. PM: no read (D-001). Writes: GC/admin or a
+    // PM on an assigned project (was any PM).
     match /projects/{projectId}/draws/{drawId} {
-      allow read: if isGCOnly() || isDesigner()
+      allow read: if isGCOnly() || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
-      allow create, update: if isGC();
-      allow delete: if isAdmin() || isGC();
+      allow create, update, delete: if isProjectScopedStaff(projectId);
     }
 
     // Budget vs Actual items per project — financial. Read-blocked for PM.
+    // ISOLATION ROUND: writes were isGC() (any PM, any project) → assigned.
     match /projects/{projectId}/budgetItems/{itemId} {
       allow read: if isGCOnly()
         || (isClient() && clientOwnsProject(projectId));
-      allow create, update: if isGC();
-      allow delete: if isAdmin() || isGC();
+      allow create, update, delete: if isProjectScopedStaff(projectId);
     }
 
     // Takeoffs — plan measurements scoped to a project. Anyone who can create estimates
-    // (GC/admin via isGC, plus designers) can read/write. Clients have no access.
+    // (GC/admin, an assigned PM, plus the project's designers) can read/write.
+    // Clients have no access.
     match /projects/{projectId}/takeoffs/{takeoffId} {
-      allow read: if isGC() || isDesigner();
-      allow create, update: if isGC() || isDesigner();
-      allow delete: if isAdmin() || isGC();
+      allow read, create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Lumber takeoffs — semantic layer on top of measurements: which wall, which
-    // beam, materials math output. GC/admin only (designers don't need framing).
+    // beam, materials math output. GC/admin (+ assigned PM) only.
     match /projects/{projectId}/lumberTakeoffs/{lumberTakeoffId} {
-      allow read: if isGC();
-      allow create, update: if isGC();
-      allow delete: if isAdmin() || isGC();
+      allow read, create, update, delete: if isProjectScopedStaff(projectId);
     }
 
     // Saved description templates — reusable scope-of-work text shared across
@@ -867,29 +1712,101 @@ service cloud.firestore {
     // the invitedSubIds array — the GC writes the array with the recipient's
     // contact ID + linkedUserId + email so any of those keys resolves.
     //
-    // Note: we deliberately do NOT call isSub() here. Role lookups use a
-    // get() inside the rule, which Firestore restricts for collectionGroup
-    // queries — the rule can silently reject docs without surfacing an error,
-    // making "no bids show" debugging impossible. Being explicitly invited
-    // (by uid or auth email) is already a sufficient access gate.
+    // SKY-003 round 10 (e, ChatGPT ninth review): the invitation branch
+    // is restricted to the subcontractor role (isSubOnly() — role
+    // exactly 'sub'; isSub() also admits staff, so it cannot exclude
+    // an unassigned PM). The old note below deliberately skipped any
+    // role check because collectionGroup LIST queries cannot evaluate
+    // get()-based role checks — but without it, a client, designer,
+    // or unassigned PM whose uid or email happened to be on
+    // invitedSubIds could read the bid request. The client no longer
+    // uses a collectionGroup query for bid requests (per-project
+    // queries support get()-based rules), so the role check is safe
+    // here.
+    // Bid requests — audit log of outgoing bid requests to vendors.
+    // SKY-003 round 8 (ChatGPT seventh review, Issue 2/3): the old
+    // duplicate block (allow read: if isGC() || isDesigner()) is
+    // REMOVED — rules union across match blocks, so its unscoped
+    // designer read bypassed any scoping here. The single rule below
+    // now governs: GC/admin read everything; a PM reads only requests
+    // on projects they are assigned to; a designer reads only requests
+    // on projects they are assigned to (isOnProjectFs); an invited SUB
+    // reads by uid, or by email ONLY when their Auth email is verified
+    // — an unverified account using an invited vendor's email gets
+    // nothing. SKY-003 round 10 (e): the invited branch requires
+    // isSubOnly() (role exactly 'sub' — isSub() also admits staff),
+    // so a client, designer, or unassigned PM cannot slip through it
+    // via invitedSubIds — and the client queries bidRequests per
+    // project (not collectionGroup), where get()-based role checks work.
     match /projects/{projectId}/bidRequests/{requestId} {
-      allow read: if isGC() || isDesigner()
-        || (isSignedIn() && (
-              request.auth.uid in resource.data.invitedSubIds
-              || (request.auth.token.email != null
+      allow read: if isGCOnly()
+        || (isProjectManager() && pmAssignedTo(projectId))
+        || (isDesigner() && isOnProjectFs(projectId))
+        // SKY-003 round 10 (e, ChatGPT ninth review): the invitation
+        // branch is restricted to the subcontractor role — without
+        // the role check, a client, designer, or unassigned PM whose
+        // uid or email happened to be on invitedSubIds could read the
+        // bid request. isSubOnly(), not isSub(): isSub() also admits
+        // staff (admin/GC/PM), so it would not exclude an unassigned PM.
+        || (isSubOnly() && (
+              // SKY-003 round 11 (Fix 2, ChatGPT tenth review): the UID
+              // arm reads the SERVER-MAINTAINED trustedInvitedSubIds
+              // set, not invitedSubIds — the flat list can carry a uid
+              // inherited from a historical untrusted contact link
+              // (the br-stale fixture: sub2's uid is on invitedSubIds
+              // although sub2 was never invited). Only uids the send
+              // route or the migration proved (backing contact with
+              // trusted linkedVia) enter the trusted set. The
+              // verified-email arm stays on invitedSubIds: an email
+              // entry is the address the invitation was actually sent
+              // to, and the email must be verified.
+              request.auth.uid in resource.data.get('trustedInvitedSubIds', [])
+              || (emailVerified()
+                  && request.auth.token.email != null
                   && request.auth.token.email.lower() in resource.data.invitedSubIds)
             ));
-      allow create, update: if isGC();
-      allow delete: if isAdmin() || isGC();
+      // SKY-003 round-8 follow-up (Fix 2, Claude verification): round 8
+      // scoped bid-request READS only; create/update/delete were still
+      // isGC() / isAdmin() || isGC(), and isGC() includes PMs — a PM
+      // could create, update, or delete a bid request on a project
+      // they are not assigned to (e.g. rewrite invitedSubIds on an
+      // unassigned project's request). Writes are now scoped the same
+      // way as reads: GC/admin anywhere, PM only on assigned projects
+      // (projectId comes from the match path, so it governs creates
+      // too — a create cannot claim a different project). Delete is
+      // GC/admin only — a PM who needs a request removed asks the
+      // GC/admin (same precedent as the bids delete rule).
+      // SKY-003 round 11 (Fix 2): trustedInvitedSubIds is
+      // server-maintained (send route + migration, Admin SDK) — a
+      // client create must not stamp it, and a client update must not
+      // touch it, or a staff client could self-authorize a uid onto a
+      // request. The create/update rule is split so each half can
+      // carry its own lock.
+      // SKY-003 round 13 (Fix 4): no bid-request creates, updates, or
+      // deletes while bid writes are suspended for the production
+      // migration (same flag as the bids rules above).
+      allow create: if (isGCOnly() || (isProjectManager() && pmAssignedTo(projectId)))
+        && !('trustedInvitedSubIds' in request.resource.data)
+        && !maintenanceOn();
+      allow update: if (isGCOnly() || (isProjectManager() && pmAssignedTo(projectId)))
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['trustedInvitedSubIds'])
+        && !maintenanceOn();
+      allow delete: if (isAdmin() || isGCOnly()) && !maintenanceOn();
     }
 
     // Bid Packages — wrap multiple bidRequests (one per trade) under one
     // project-wide invite. GC manages; subs can read packages they have at
     // least one bidRequest invite to (resolved client-side from bidRequests).
+    // ISOLATION ROUND: read was `isGC() || isDesigner() || isSub()` — ANY
+    // sub read EVERY project's bid packages (scope + competitor lists). No
+    // client code reads bidPackages today (only SendBidPackageModal writes
+    // them), so the read is scoped to staff + the project's assigned
+    // designers/subs; invited-but-unassigned subs get package content
+    // through their bidRequest + the token endpoint (Admin SDK).
     match /projects/{projectId}/bidPackages/{packageId} {
-      allow read: if isGC() || isDesigner() || isSub();
-      allow create, update: if isGC();
-      allow delete: if isAdmin() || isGC();
+      allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || isAssignedSub(projectId);
+      allow create, update, delete: if isProjectScopedStaff(projectId);
     }
 
     // Addenda — deviations from the base plans (SSOT §5). GC/designer author +
@@ -898,12 +1815,13 @@ service cloud.firestore {
     // deviation list they must acknowledge before bidding. Drafts/pending stay
     // staff-side. Sub-portal queries MUST filter status == 'published'.
     match /projects/{projectId}/addenda/{addendumId} {
-      allow read: if isGC() || isDesigner() || (isClient() && clientOwnsProject(projectId))
-        || (isSub() && isOnProjectFs(projectId)
+      allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId))
+        || (isAssignedSub(projectId)
             && resource.data.get('status', '') == 'published');
-      allow create, update: if isGC() || isDesigner()
+      allow create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));   // client adds their quorum approval
-      allow delete: if isAdmin() || isGC();
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Dashboard reminders (e.g., "select a designer in 7 days"). Each is
@@ -917,11 +1835,16 @@ service cloud.firestore {
     // Project reviews — clients submit; GC reads + approves + can mark shared.
     // The submitting client owns the doc via clientUid.
     match /projectReviews/{reviewId} {
-      allow read: if isGC()
+      // P0 round 3 (Blocker 2): staff read project-scoped (was isGC()); a
+      // review with no projectId is GC/admin only. Submitting client keeps
+      // reading their own review.
+      allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
         || (isSignedIn() && resource.data.clientUid == request.auth.uid);
       allow create: if isSignedIn()
         && request.resource.data.clientUid == request.auth.uid;
-      allow update: if isGC();
+      // approve/share by a PM only on assigned projects (staffWriteScoped).
+      allow update: if staffWriteScoped(resource.data.get('projectId', ''))
+        && staffWriteScoped(request.resource.data.get('projectId', ''));
       allow delete: if isAdmin();
     }
 
@@ -942,9 +1865,15 @@ service cloud.firestore {
     // Top-level project schedule docs (Gantt module persistence). Each doc id
     // is a projectId. Clients/designers/subs need read access so they can see
     // the same Gantt the GC is editing; write stays GC-only.
+    // ISOLATION ROUND: read was isSignedIn() — ANY signed-in user (any
+    // homeowner, any sub) could read ANY project's Gantt by id. Now the
+    // project's staff, assigned members (designers/subs/PM), and owning
+    // client. Writes: GC/admin or an assigned PM (was any PM).
     match /schedules/{projectId} {
-      allow read: if isSignedIn();
-      allow write: if isGC();
+      allow read: if isProjectScopedStaff(projectId)
+        || isAssignedMember(projectId)
+        || clientOwnsProjectId(projectId);
+      allow write: if isProjectScopedStaff(projectId);
     }
 
     // Reusable schedule templates that the GC saves from the Gantt editor.
@@ -953,23 +1882,23 @@ service cloud.firestore {
       allow write: if isGC();
     }
 
-    // Portal invites — tokens created by a GC that anonymous visitors can
-    // resolve on the sign-in page to pre-fill email + auto-link to a contact
-    // after they register. Read is open by design (a token is itself the
-    // capability); write is GC-only.
+    // Portal invites — one-time tokens a GC issues so an invitee can register
+    // and auto-link to their contact.
+    // P0 round 4 (Blocker A): read was `if true`, so ANYONE (anonymous
+    // included) could LIST the collection and dump every outstanding token +
+    // invitee email — the token is the capability, so that was a full
+    // invitation takeover. Now:
+    //   * read: GC/admin only (PortalActivityPanel). The sign-in page resolves
+    //     a token through POST /api/portal-invites/resolve (Admin SDK; returns
+    //     minimal prefill fields for a valid pending token, generic 404
+    //     otherwise — never the doc, never a list).
+    //   * the invitee self-update branch (flip own invite to 'used') is
+    //     REMOVED: POST /api/sub/post-signup-link consumes the invite inside
+    //     its redemption transaction (Admin SDK), so no client needs it.
+    //   * create/update/delete unchanged for staff (isGC()).
     match /portalInvites/{inviteId} {
-      allow read: if true;
-      allow create, delete: if isGC();
-      // GC can edit freely. Otherwise, the just-registered invitee may flip
-      // ONLY their own invite (matched by email) to 'used' — nothing else —
-      // so the one-time token is consumed at signup.
-      allow update: if isGC() || (
-        isSignedIn()
-        && request.resource.data.diff(resource.data).affectedKeys()
-             .hasOnly(['status', 'claimedAt', 'claimedByUid'])
-        && request.resource.data.status == 'used'
-        && resource.data.email == request.auth.token.email
-      );
+      allow read: if isGCOnly();
+      allow create, update, delete: if isGC();
     }
 
     // Portal-invite email templates — staff-managed library of selectable
@@ -986,8 +1915,10 @@ service cloud.firestore {
     // records their own events (the event's uid must equal their own); only
     // staff read them (internal engagement view on the project overview).
     // No edits/deletes except admin cleanup.
+    // P0 round 3 (Blocker 2): staff read project-scoped (was isGC()). Events
+    // carry no projectId today, so in practice this is GC/admin only.
     match /clientActivity/{eventId} {
-      allow read: if isGC();
+      allow read: if isProjectScopedStaff(resource.data.get('projectId', ''));
       allow create: if isSignedIn() && request.resource.data.uid == request.auth.uid;
       allow update, delete: if isAdmin();
     }
@@ -995,27 +1926,34 @@ service cloud.firestore {
     // Walkthroughs — site media (photos/videos) captured on-site by GC, assigned to subs.
     // GC sees all; subs see only items assigned to them; designers can view (often related to selections).
     match /projects/{projectId}/walkthroughs/{walkthroughId} {
-      allow read: if isGC() || isDesigner()
-        || (isSub() && resource.data.assignedToContactId == request.auth.uid);
-      allow create: if isGC();
-      allow update: if isGC()
-        || (isSub() && resource.data.assignedToContactId == request.auth.uid
+      allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isSubOnly() && resource.data.get('assignedToContactId', '') == request.auth.uid);
+      allow create: if isProjectScopedStaff(projectId);
+      allow update: if isProjectScopedStaff(projectId)
+        || (isSubOnly() && resource.data.get('assignedToContactId', '') == request.auth.uid
             && request.resource.data.assignedToContactId == resource.data.assignedToContactId);
-      allow delete: if isAdmin() || isGC();
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Permits & inspections — GC/admin manage; subs see read-only.
+    // ISOLATION ROUND: read was `isGC() || isSub()` — ANY sub (and any PM)
+    // read EVERY project's permits. Now scoped to the permit's project.
     match /permits/{permitId} {
-      allow read: if isGC() || isSub();
-      allow create, update: if isGC();
-      allow delete: if isAdmin() || isGC();
+      allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
+        || isAssignedSub(resource.data.get('projectId', ''));
+      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''));
+      allow update: if isProjectScopedStaff(resource.data.get('projectId', ''))
+        && isProjectScopedStaff(request.resource.data.get('projectId', ''));
+      allow delete: if isProjectScopedStaff(resource.data.get('projectId', ''));
     }
 
     // Lot / land inventory — GC/admin only (sensitive financial data).
+    // P0 round 3 (Blocker 2): the rule now matches the comment — was isGC(),
+    // which includes projectManager.
     match /lots/{lotId} {
-      allow read: if isGC();
-      allow create, update: if isGC();
-      allow delete: if isAdmin() || isGC();
+      allow read: if isGCOnly();
+      allow create, update: if isGCOnly();
+      allow delete: if isGCOnly();
     }
 
     // Subscriptions — paid services tracker. Contains API keys → admin-only access.
@@ -1047,27 +1985,56 @@ service cloud.firestore {
     }
 
     // Site observation logs — GC/admin see all; clients create and read their own
+    // ISOLATION ROUND: read/update were isGC() (any PM, every project);
+    // create was isSignedIn() — ANY signed-in user (any sub, any other
+    // homeowner) could create a log against ANY project, and entries the
+    // same. Now: staff scoped to the log's project; the project's client
+    // creates logs on their own project and reads their own (ClientSiteLog
+    // queries projectId == + createdBy == uid).
+    function siteLogDoc(logId) {
+      return get(/databases/$(database)/documents/siteLogs/$(logId)).data;
+    }
     match /siteLogs/{logId} {
-      allow read: if isGC();
-      allow create: if isSignedIn();  // clients and team can create
-      allow update: if isGC();        // GC marks resolved
+      allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
+        || (isClient() && resource.data.get('createdBy', '') == request.auth.uid
+            && clientOwnsProjectId(resource.data.get('projectId', '')));
+      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''))
+        || (clientOwnsProjectId(request.resource.data.get('projectId', ''))
+            && request.resource.data.get('createdBy', '') == request.auth.uid);
+      allow update: if isProjectScopedStaff(resource.data.get('projectId', ''))
+        && isProjectScopedStaff(request.resource.data.get('projectId', ''));   // GC marks resolved
       allow delete: if isAdmin();
 
       match /entries/{entryId} {
-        allow read: if isGC()
-          || (isClient() && get(/databases/$(database)/documents/siteLogs/$(logId)).data.createdBy == request.auth.uid);
-        allow create: if isSignedIn();
-        allow update, delete: if isGC();
+        allow read: if isProjectScopedStaff(siteLogDoc(logId).get('projectId', ''))
+          || (isClient() && siteLogDoc(logId).get('createdBy', '') == request.auth.uid);
+        allow create: if isProjectScopedStaff(siteLogDoc(logId).get('projectId', ''))
+          || (isClient() && siteLogDoc(logId).get('createdBy', '') == request.auth.uid);
+        allow update, delete: if isProjectScopedStaff(siteLogDoc(logId).get('projectId', ''));
       }
     }
 
     // Design board selections
+    // ISOLATION ROUND: read/write were isGC() || isDesigner() — ANY
+    // designer (and any PM) read/wrote EVERY project's selections. Now:
+    // staff scoped to the doc's project; a designer on their own docs
+    // (designerId == uid — the DesignerTodayFeed query) or on an assigned
+    // project; the owning client reads.
     match /designSelections/{selectionId} {
-      allow read: if isGC()
-        || isDesigner()
+      allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
+        || (isDesignerOnly() && resource.data.get('designerId', '') == request.auth.uid)
+        || isAssignedDesigner(resource.data.get('projectId', ''))
         || (clientOwns(resource.data));
-      allow write: if isGC() || isDesigner();
-      allow delete: if isAdmin();
+      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''))
+        || isAssignedDesigner(request.resource.data.get('projectId', ''));
+      allow update: if isGCOnly()
+        || ((pmAssignedTo(resource.data.get('projectId', ''))
+            || isAssignedDesigner(resource.data.get('projectId', ''))
+            || (isDesignerOnly() && resource.data.get('designerId', '') == request.auth.uid))
+          && request.resource.data.get('projectId', '') == resource.data.get('projectId', ''));
+      // (`allow write` used to grant delete to any GC/PM/designer too.)
+      allow delete: if isProjectScopedStaff(resource.data.get('projectId', ''))
+        || isAssignedDesigner(resource.data.get('projectId', ''));
     }
 
     // Material catalog items
@@ -1107,18 +2074,25 @@ service cloud.firestore {
     }
 
     // Purchase orders
+    // ISOLATION ROUND: staff read scoped to the PO's project (was isGC()).
     match /purchaseOrders/{poId} {
-      allow read: if isGC()
-        || (isSub() && resource.data.subId == request.auth.uid);
+      allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
+        || (isSubOnly() && resource.data.get('subId', '') == request.auth.uid);
       allow create, update: if isGCOnly();
       allow delete: if isAdmin() || isGCOnly();
     }
 
     // Communications log
+    // P0 round 3 (Blocker 2): was isGC() for everything (every PM read and
+    // wrote the whole log). Now admin/GC anywhere; a PM only on entries of
+    // an assigned project (and cannot move one); an entry with no
+    // projectId is GC/admin only.
     match /commsLog/{logId} {
-      allow read: if isGC();
-      allow create, update: if isGC();
-      allow delete: if isAdmin() || isGC();
+      allow read: if isProjectScopedStaff(resource.data.get('projectId', ''));
+      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''));
+      allow update: if isProjectScopedStaff(resource.data.get('projectId', ''))
+        && isProjectScopedStaff(request.resource.data.get('projectId', ''));
+      allow delete: if isProjectScopedStaff(resource.data.get('projectId', ''));
     }
 
     // Contracts — legal/financial spine. Each party can read their own.
@@ -1135,10 +2109,9 @@ service cloud.firestore {
 
     // Move-in binder docs — owned by the project.
     match /projects/{projectId}/moveInBinder/{itemId} {
-      allow read: if isGC()
+      allow read: if isProjectScopedStaff(projectId)
         || (isClient() && clientOwnsProject(projectId));
-      allow create, update: if isGC();
-      allow delete: if isAdmin() || isGC();
+      allow create, update, delete: if isProjectScopedStaff(projectId);
     }
 
     // QuickBooks Online connection — single global doc holding access token,
@@ -1235,9 +2208,41 @@ service cloud.firestore {
     // QA run is in flight; deploy-on-push.yml reads it (publicly, via Firestore
     // REST) and aborts deploys while locked. Not sensitive (just a boolean +
     // reason), so world-readable; only the Cloud Function (Admin SDK) writes it.
+    // SKY-003 round 13 (Fix 4): production write suspension flag.
+    // system/maintenance carries bidsWriteSuspended (boolean). While
+    // true, no client-SDK write to `bids` or to
+    // `projects/{projectId}/bidRequests` is allowed (see
+    // maintenanceOn() above) and the Functions routes 503 (see
+    // functions/src/lib/maintenance.ts). Reads stay open. Only an
+    // admin may flip the flag — in the Firebase console or with
+    // scripts/set-maintenance-flag.mjs. The migration script itself
+    // uses the Admin SDK (bypasses rules) and is the protected
+    // writer; its --apply path refuses to run unless the flag is on.
+    match /system/maintenance {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+
     match /system/deployLock {
       allow read: if true;
       allow write: if false; // Cloud Function only
+    }
+
+    // SKY-003 round 14 (Fix 4, deployment certification): migration-
+    // completion marker. scripts/migrate-bid-ownership.mjs stamps
+    // system/bidMigration (Admin SDK) after a completed --apply run;
+    // .github/workflows/deploy-on-push.yml reads it over the public
+    // Firestore REST endpoint and REFUSES to deploy unless
+    // schemaVersion meets the workflow's required version — the new
+    // rules depend on migration-populated authorization fields
+    // (ownerDisputed: false, trustedInvitedSubIds), so deploying
+    // ahead of the migration would strand legitimate historical
+    // bids/invitations. Not sensitive (a version number, a run id, a
+    // timestamp, a flag count), so world-readable like deployLock;
+    // only the migration (Admin SDK) writes it.
+    match /system/bidMigration {
+      allow read: if true;
+      allow write: if false; // migration script (Admin SDK) only
     }
 
     // QA run records — status + per-check results streamed in by the workflow.

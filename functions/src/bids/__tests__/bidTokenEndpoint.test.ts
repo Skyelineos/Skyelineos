@@ -1,0 +1,273 @@
+/**
+ * Bid-token endpoint security regression tests (SKY-003 round 10, F1).
+ *
+ * Tests GET /api/bid-requests/by-token/:token
+ * (functions/src/bids/bidTokenEndpoint.ts) with a fake Express app and
+ * an in-memory fake Firestore — no emulator, no network, no live
+ * Firebase. firebase-admin is mocked; Timestamp.now() is pinned to a
+ * fixed instant (2026-12-10) so expiry assertions are deterministic.
+ *
+ * What is pinned here (each test fails if the guard regresses):
+ *  1. A token with a valid FUTURE expiry resolves (tokenExpired false)
+ *     and marks the vendor 'viewed'.
+ *  2. A token with a valid PAST expiry still resolves with
+ *     tokenExpired: true (existing behavior — BidRespond renders the
+ *     "invitation has expired" card).
+ *  3. A token with NO expiresAt does NOT resolve — 410 Gone (the old
+ *     check treated a missing expiry as live, so legacy no-expiry
+ *     tokens were non-expiring invitations).
+ *  4. A token with a MALFORMED expiresAt does NOT resolve — 410 Gone
+ *     (the old check threw on a non-Timestamp expiry and became a 500).
+ *  5. A token with a NUMERIC (epoch-millis) expiry resolves — the
+ *     shared parser evaluates every stored form, not just Timestamps.
+ *  6. An unknown token is 404; a malformed (short) token is 400.
+ */
+import { describe, test, expect, jest, beforeEach } from '@jest/globals';
+import { registerBidTokenEndpoint } from '../bidTokenEndpoint';
+
+// Fixed "now" for deterministic expiry assertions: 2026-12-10 12:00 UTC.
+const NOW_MS = Date.parse('2026-12-10T12:00:00Z');
+
+jest.mock('firebase-admin', () => {
+  return {
+    auth: () => ({ verifyIdToken: jest.fn() }),
+    firestore: {
+      FieldValue: { serverTimestamp: () => 'SERVER_TIMESTAMP' },
+      Timestamp: {
+        now: () => ({ toMillis: () => NOW_MS }),
+        fromDate: (d: Date) => ({ toMillis: () => d.getTime() }),
+      },
+    },
+    storage: () => ({
+      bucket: () => ({
+        file: () => ({
+          getSignedUrl: async () => ['https://signed.example/plan.pdf'],
+        }),
+      }),
+    }),
+  };
+});
+
+type Handler = (req: any, res: any) => Promise<any>;
+
+function makeApp() {
+  const routes = new Map<string, Handler>();
+  return {
+    routes,
+    get: (path: string, handler: Handler) => {
+      routes.set(path, handler);
+    },
+  };
+}
+
+function makeReqRes(params: any) {
+  const req: any = { params, headers: {}, body: {} };
+  let statusCode = 200;
+  let payload: any;
+  const res: any = {
+    status: (code: number) => {
+      statusCode = code;
+      return res;
+    },
+    json: (data: any) => {
+      payload = data;
+      return res;
+    },
+    _get: () => ({ statusCode, payload }),
+  };
+  return { req, res };
+}
+
+/** In-memory fake Firestore: path-keyed store + doc/collection chaining. */
+function makeDb(seedDocs: Record<string, any> = {}) {
+  const store = new Map<string, any>();
+  for (const [path, data] of Object.entries(seedDocs)) store.set(path, data);
+  const docRef = (path: string) => ({
+    id: path.split('/').pop() as string,
+    path,
+    get: async () => {
+      const data = store.get(path);
+      return {
+        id: path.split('/').pop() as string,
+        exists: data !== undefined,
+        data: () => data,
+        ref: docRef(path),
+      };
+    },
+    set: async (data: any, _opts?: any) => {
+      store.set(path, { ...(store.get(path) || {}), ...data });
+    },
+    update: async (data: any) => {
+      store.set(path, { ...(store.get(path) || {}), ...data });
+    },
+    collection: (name: string) => collectionRef(`${path}/${name}`),
+  });
+  const collectionRef = (path: string) => ({
+    doc: (id?: string) => docRef(id ? `${path}/${id}` : `${path}/new-doc-id`),
+  });
+  return {
+    store,
+    collection: (name: string) => collectionRef(name),
+  };
+}
+
+const tokenDoc = (expiresAt: any) => ({
+  projectId: 'proj-1',
+  bidRequestId: 'br-1',
+  vendorIndex: 0,
+  ...(expiresAt === undefined ? {} : { expiresAt }),
+});
+
+const bidRequestDoc = {
+  trade: 'Electrical',
+  type: 'general',
+  stage: 'bidding',
+  scope: 'Wire the house',
+  dueByDate: { toDate: () => new Date('2026-12-20T00:00:00Z') },
+  plans: [],
+  attachedSelectionIds: [],
+  vendors: [
+    {
+      vendorName: 'Sub One',
+      email: 'sub@test.local',
+      contactId: 'contact-1',
+      bidStatus: 'pending',
+    },
+  ],
+};
+
+const defaultSeedDocs: Record<string, any> = {
+  'bidInviteTokens/token-future-1234567890': tokenDoc({ toMillis: () => Date.parse('2027-06-01T00:00:00Z') }),
+  'bidInviteTokens/token-expired-123456789': tokenDoc({ toMillis: () => Date.parse('2026-01-01T00:00:00Z') }),
+  'bidInviteTokens/token-no-expiry-12345678': tokenDoc(undefined),
+  'bidInviteTokens/token-malformed-1234567': tokenDoc('not-a-date'),
+  'bidInviteTokens/token-number-1234567890': tokenDoc(Date.parse('2027-06-01T00:00:00Z')),
+  'projects/proj-1/bidRequests/br-1': bidRequestDoc,
+  'projects/proj-1': { name: 'Test Project' },
+};
+
+function setup(seedDocs: Record<string, any> = defaultSeedDocs) {
+  const app = makeApp();
+  const db = makeDb(seedDocs);
+  registerBidTokenEndpoint(app as any, db as any);
+  const handler = app.routes.get('/api/bid-requests/by-token/:token') as Handler;
+  return { db, handler };
+}
+
+describe('GET /api/bid-requests/by-token/:token', () => {
+  test('valid future expiry resolves with tokenExpired false (SKY-003 round 10, F1)', async () => {
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes({ token: 'token-future-1234567890' });
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.tokenExpired).toBe(false);
+    expect(out.payload.bidRequestId).toBe('br-1');
+    expect(out.payload.vendor.vendorName).toBe('Sub One');
+    // First view marks the vendor 'viewed'.
+    const br = db.store.get('projects/proj-1/bidRequests/br-1');
+    expect(br.vendors[0].bidStatus).toBe('viewed');
+  });
+
+  test('valid past expiry resolves with tokenExpired true (SKY-003 round 10, F1)', async () => {
+    // Existing behavior preserved: the context carries tokenExpired
+    // and BidRespond renders the "invitation has expired" card.
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes({ token: 'token-expired-123456789' });
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.tokenExpired).toBe(true);
+    expect(out.payload.bidRequestId).toBe('br-1');
+    // An expired token does NOT mark the vendor viewed.
+    const br = db.store.get('projects/proj-1/bidRequests/br-1');
+    expect(br.vendors[0].bidStatus).toBe('pending');
+  });
+
+  test('token with NO expiresAt is 410 Gone (SKY-003 round 10, F1)', async () => {
+    const { handler } = setup();
+    const { req, res } = makeReqRes({ token: 'token-no-expiry-12345678' });
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(410);
+    expect(out.payload.error).toMatch(/no valid expiry/i);
+  });
+
+  test('token with a MALFORMED expiresAt is 410 Gone, not 500 (SKY-003 round 10, F1)', async () => {
+    const { handler } = setup();
+    const { req, res } = makeReqRes({ token: 'token-malformed-1234567' });
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(410);
+    expect(out.payload.error).toMatch(/no valid expiry/i);
+  });
+
+  test('token with a NUMERIC expiry resolves (SKY-003 round 10, F1)', async () => {
+    const { handler } = setup();
+    const { req, res } = makeReqRes({ token: 'token-number-1234567890' });
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.tokenExpired).toBe(false);
+  });
+
+  test('unknown token is 404', async () => {
+    const { handler } = setup();
+    const { req, res } = makeReqRes({ token: 'token-unknown-123456789' });
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(404);
+  });
+
+  test('malformed (short) token is 400', async () => {
+    const { handler } = setup();
+    const { req, res } = makeReqRes({ token: 'short' });
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(400);
+  });
+
+  test('while bid writes are suspended the invitation still serves but the viewed flip is skipped (SKY-003 round 13, Fix 4)', async () => {
+    // The viewed flip is a WRITE to the bid request's vendors[] — during
+    // the migration window it could be lost when the migration rebuilds
+    // vendors[]. The GET itself is a read, so it still serves the
+    // invitation (200, tokenExpired false); only the flip is skipped.
+    // A skipped flip is harmless — the next unsuspended view flips it.
+    const { db, handler } = setup({
+      ...defaultSeedDocs,
+      'system/maintenance': { bidsWriteSuspended: true },
+    });
+    const { req, res } = makeReqRes({ token: 'token-future-1234567890' });
+    await handler(req, res);
+    const out = res._get();
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.tokenExpired).toBe(false);
+    const br = db.store.get('projects/proj-1/bidRequests/br-1');
+    expect(br.vendors[0].bidStatus).toBe('pending');
+  });
+
+  test('the 404 and 410 warnings never log the full bearer token (SKY-003 round 11, small item)', async () => {
+    // The token IS the auth for this view — printing it would write a
+    // bearer capability into Cloud Function logs. Both warns must log
+    // only the redacted fingerprint (first/last 4 chars + length).
+    const warns: string[] = [];
+    const spy = jest.spyOn(console, 'warn').mockImplementation((...args: any[]) => {
+      warns.push(args.map(String).join(' '));
+    });
+    try {
+      const { handler } = setup();
+      const unknownToken = 'token-unknown-123456789';
+      const r1 = makeReqRes({ token: unknownToken });
+      await handler(r1.req, r1.res);
+      expect(r1.res._get().statusCode).toBe(404);
+      const noExpiryToken = 'token-no-expiry-12345678';
+      const r2 = makeReqRes({ token: noExpiryToken });
+      await handler(r2.req, r2.res);
+      expect(r2.res._get().statusCode).toBe(410);
+      expect(warns.some(w => w.includes(unknownToken))).toBe(false);
+      expect(warns.some(w => w.includes(noExpiryToken))).toBe(false);
+      // The fingerprint IS logged (diagnosability preserved).
+      expect(warns.some(w => w.includes('toke') && w.includes('…'))).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});

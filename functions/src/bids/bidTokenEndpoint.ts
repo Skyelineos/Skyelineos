@@ -15,6 +15,8 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { parseExpiryMs } from '../lib/expiry';
+import { isBidsWriteSuspended } from '../lib/maintenance';
 
 interface PublicBidPlan {
   name: string;
@@ -23,6 +25,17 @@ interface PublicBidPlan {
                         // when the plan predates storagePath capture.
   storagePath?: string;
   size?: number;
+}
+
+// Redact a bearer token for logging: first/last 4 chars + length. The
+// middle — the entropy that makes the token a capability — is never
+// written to logs. (SKY-003 round 11, small item.) Exported so other
+// routes that mint invite tokens (sendBidRequestRoute) redact the same
+// way instead of growing a second copy — round-13 follow-up (F1).
+export function redactToken(token: string): string {
+  if (typeof token !== 'string' || token.length === 0) return '(empty)';
+  if (token.length <= 8) return '…' + token.length + ' chars';
+  return token.slice(0, 4) + '…' + token.slice(-4) + ' (len=' + token.length + ')';
 }
 
 // Mint a short-lived (1 hour) signed read URL for a plan so a leaked link
@@ -102,12 +115,14 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
         return res.status(400).json({ error: 'Invalid token format' });
       }
 
-      // O(1) token lookup. Log enough to diagnose if a real link 404s — print
-      // the full token to Cloud Function logs (only visible to project staff)
-      // so we can cross-reference against bidInviteTokens directly.
+      // O(1) token lookup. Log only a REDACTED fingerprint — never the
+      // full token: the token IS the auth for this view, so printing it
+      // would write a bearer capability into Cloud Function logs. The
+      // first/last 4 chars + length are enough to cross-reference a
+      // 404/410 against bidInviteTokens with staff help.
       const tokenSnap = await db.collection('bidInviteTokens').doc(token).get();
       if (!tokenSnap.exists) {
-        console.warn('[bidToken] No bidInviteTokens entry for token=' + token);
+        console.warn('[bidToken] No bidInviteTokens entry for token=' + redactToken(token));
         return res.status(404).json({
           error: 'This bid invitation is no longer valid. It may have been withdrawn by Skyeline Homes, sent before our portal was live, or the link is from a different project. Contact Skyeline if you believe this is wrong.',
         });
@@ -115,8 +130,29 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
       const tokenData = tokenSnap.data()!;
       const { projectId, bidRequestId, vendorIndex, expiresAt } = tokenData;
 
+      // SKY-003 round 10 (F1): a token doc WITHOUT a valid expiry
+      // cannot be redeemed — the old check (`expiresAt &&
+      // expiresAt.toMillis() < now`) treated a missing expiry as live,
+      // so legacy no-expiry tokens were non-expiring invitations, and
+      // a non-Timestamp expiry threw and became a 500. A missing,
+      // empty, or unparseable expiry now fails closed with 410 Gone:
+      // the link is dead, not merely expired — staff reissue the
+      // invitation. A present, parseable expiry in the past keeps the
+      // existing behavior (the context below carries tokenExpired:
+      // true, which BidRespond renders as the "invitation has expired"
+      // card).
+      const expiryMs = parseExpiryMs(expiresAt);
+      if (expiryMs === null) {
+        // SKY-003 round 11 (small item, ChatGPT tenth review): the old
+        // warn printed the full token — a bearer capability — into the
+        // logs. Log the redacted fingerprint only.
+        console.warn('[bidToken] Token has no valid expiry — refusing to redeem: token=' + redactToken(token));
+        return res.status(410).json({
+          error: 'This bid invitation has no valid expiry and can no longer be used. Contact Skyeline Homes to have the invitation reissued.',
+        });
+      }
       const now = admin.firestore.Timestamp.now();
-      const tokenExpired = expiresAt && expiresAt.toMillis() < now.toMillis();
+      const tokenExpired = expiryMs < now.toMillis();
 
       // Load the bid request
       const bidRequestRef = db
@@ -154,7 +190,16 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
       // element — Firestore rejects the whole update if you try. Since we're
       // already inside a Cloud Function (Google's clock), Timestamp.now() is
       // the correct workaround and has the same semantic for our audit needs.
-      if (vendor.bidStatus === 'pending' && !tokenExpired) {
+      //
+      // SKY-003 round 13 (Fix 4): production write suspension. The
+      // viewed flip is a WRITE to the bid request's vendors[] — during
+      // the migration window it could be lost when the migration
+      // rebuilds vendors[], so it is skipped while the flag is on.
+      // The GET itself still serves the invitation (a read); only the
+      // flip is suspended. A skipped flip is harmless — the vendor
+      // still sees 'pending' and the next unsuspended view flips it.
+      const suspended = await isBidsWriteSuspended(db);
+      if (vendor.bidStatus === 'pending' && !tokenExpired && !suspended) {
         const vendorsArr = [...(br.vendors as any[])];
         vendorsArr[vendorIndex] = {
           ...vendor,

@@ -29,6 +29,15 @@ import * as admin from 'firebase-admin';
 import type { firestore as adminFirestore } from 'firebase-admin';
 import * as crypto from 'crypto';
 import { qboRequest } from './qboClient';
+// SKY-003 round 7 (P3 — ChatGPT sixth review): the staff routes in this
+// module sit ahead of the global /api auth middleware (so the public
+// Intuit webhook can land), so they verify the Firebase ID token
+// locally — and that local verification must ALSO enforce the emergency
+// session cutoff, via the shared isSessionAfterCutoff() helper. Before
+// this, a pre-cutoff session could still execute the two write
+// operations (sync-customers, import-customers) even though the
+// middleware now rejects pre-cutoff tokens everywhere else.
+import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import {
   syncQboCustomersToProjects,
   upsertQboCustomerAsProject,
@@ -271,7 +280,10 @@ export function registerQboWebhookRoutes(
   //
   // This route sits in front of the global /api auth middleware (we're
   // mounted with the public routes so the webhook can land), so we verify
-  // the caller's Firebase ID token ourselves here.
+  // the caller's Firebase ID token ourselves here — including the
+  // emergency session cutoff (SKY-003 round 7, P3): a pre-cutoff token
+  // is rejected with 401 before any staff check or sync runs, exactly
+  // as the global middleware does for every other /api route.
   app.get('/api/qbo/sync-customers', async (req: any, res: Response) => {
     try {
       const authHeader = String(req.headers.authorization || '');
@@ -282,6 +294,10 @@ export function registerQboWebhookRoutes(
       let uid: string;
       try {
         const decoded = await admin.auth().verifyIdToken(authHeader.slice(7));
+        if (!isSessionAfterCutoff(decoded)) {
+          res.status(401).json({ error: 'Session expired — please sign in again' });
+          return;
+        }
         uid = decoded.uid;
       } catch {
         res.status(401).json({ error: 'Invalid token' });
@@ -306,6 +322,9 @@ export function registerQboWebhookRoutes(
   // Shared staff-token guard for the new selection-UI endpoints. We can't
   // lean on the global /api auth middleware because this whole module is
   // mounted ahead of it (so the Intuit webhook can hit /api/qbo/webhook).
+  // The guard verifies the token AND the emergency session cutoff
+  // (SKY-003 round 7, P3) — a pre-cutoff token is rejected before the
+  // staff check, exactly as the global middleware does.
   async function requireStaff(req: any, res: Response): Promise<boolean> {
     const authHeader = String(req.headers.authorization || '');
     if (!authHeader.startsWith('Bearer ')) {
@@ -315,6 +334,10 @@ export function registerQboWebhookRoutes(
     let uid: string;
     try {
       const decoded = await admin.auth().verifyIdToken(authHeader.slice(7));
+      if (!isSessionAfterCutoff(decoded)) {
+        res.status(401).json({ error: 'Session expired — please sign in again' });
+        return false;
+      }
       uid = decoded.uid;
     } catch {
       res.status(401).json({ error: 'Invalid token' });

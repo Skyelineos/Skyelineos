@@ -10,6 +10,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { TRIGGER_CATALOG, AUDIENCES, defaultFlow, getTrigger, Audience } from './triggerCatalog';
 import { fireTrigger } from './fireTrigger';
 
@@ -21,6 +22,16 @@ async function requireAdmin(req: any, res: any): Promise<string | null> {
   }
   try {
     const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+    // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+    // here too — this helper verifies its own token, so it must not
+    // depend on the global /api middleware having run first. A
+    // pre-cutoff session is rejected with 401 here (not just a null
+    // return — the callers return silently on null, so a bare null
+    // would leave the request hanging with no response).
+    if (!isSessionAfterCutoff(decoded)) {
+      res.status(401).json({ error: 'Session expired — please sign in again' });
+      return null;
+    }
     const snap = await admin.firestore().collection('users').doc(decoded.uid).get();
     const role = snap.exists ? (snap.data() as any)?.role : null;
     if (role !== 'admin' && role !== 'gc') {
