@@ -9,10 +9,10 @@
 # Dec 14, 2026). GitHub-hosted runners upload from outside that network path.
 #
 # Auth: same Workload Identity Federation as deploy-on-push.yml
-# (github-actions-deployer@skyelineos.iam.gserviceaccount.com, repo-bound
-# principal). PREREQUISITE: that service account must be granted
-# roles/firebasehosting.admin (or equivalent) on the skyelineos-staging
-# project — it only has production rights by default.
+# dedicated staging SA github-staging-hosting@skyelineos-staging
+# (firebasehosting.admin on staging only, WIF subject restricted to
+# repo Skyelineos/Skyelineos environment:staging). No prod SA reuse
+# (ChatGPT + Claude review Dec 15).
 #
 # Staging web config: client/.env.staging.local is gitignored and absent in
 # CI, so the VITE_FIREBASE_* values must come from repo secrets:
@@ -66,7 +66,7 @@ jobs:
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: projects/1062333414392/locations/global/workloadIdentityPools/github-actions/providers/github
-          service_account: github-actions-deployer@skyelineos.iam.gserviceaccount.com
+          service_account: github-staging-hosting@skyelineos-staging.iam.gserviceaccount.com
 
       - uses: actions/setup-node@v4
         with:
