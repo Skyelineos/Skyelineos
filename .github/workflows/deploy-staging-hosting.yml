@@ -1,4 +1,8 @@
-# Manual staging HOSTING deploy (workflow_dispatch only — never runs on push).
+# Staging HOSTING deploy — push to staging-deploy branch only.
+# Claude review Dec 15: do NOT land this on main to get workflow_dispatch;
+# deploy-on-push.yml has no paths filter, so any main push deploys
+# production. Push triggers run the workflow file on the pushed branch,
+# so staging-deploy gives Actions hosting deploy with zero main contact.
 #
 # Why: local `firebase deploy --only hosting` from the Muse VM repeatedly
 # times out uploading to upload-firebasehosting.googleapis.com (5 attempts,
@@ -19,9 +23,10 @@
 # bundle does not point at skyelineos-staging — a staging deploy must never
 # silently ship a production-config bundle (firebase.ts defaults to prod).
 
-name: Deploy staging hosting (manual)
+name: Deploy staging hosting
 on:
-  workflow_dispatch:
+  push:
+    branches: [staging-deploy]
 
 concurrency:
   group: deploy-staging-hosting
@@ -34,8 +39,9 @@ defaults:
 jobs:
   deploy-staging-hosting:
     runs-on: ubuntu-latest
-    # Staging only, and never from main (main is production's branch).
-    if: github.ref != 'refs/heads/main'
+    # Staging only, only from the dedicated staging-deploy branch.
+    if: github.ref == 'refs/heads/staging-deploy'
+    environment: staging
     permissions:
       contents: read
       id-token: write
