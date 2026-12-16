@@ -31,6 +31,7 @@ import { db, auth } from '@/lib/firebase';
 import { useAuth } from '@/hooks/use-auth';
 import { useToast } from '@/hooks/use-toast';
 import { uploadBidAttachment } from '@/lib/bidSubmissions/uploadBidAttachment';
+import { uploadBidAttachment as uploadForScan } from '@/lib/bidCompare/uploadBidAttachment';
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
 } from '@/components/ui/dialog';
@@ -38,7 +39,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
-import { FileUp, Loader2, Paperclip, X, AlertCircle, CheckCircle2 } from 'lucide-react';
+import { FileUp, Loader2, Paperclip, X, AlertCircle, CheckCircle2, ScanLine, Plus, Trash2 } from 'lucide-react';
 
 interface RecordManualBidVendor {
   vendorName: string;
@@ -81,6 +82,16 @@ export function RecordManualBidModal({
   const [exclusions, setExclusions] = useState('');
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  // PDF-import (Dec 16, 2026): AI-extracted fields, staff-reviewed before save.
+  const [companyName, setCompanyName] = useState('');
+  const [companyAddress, setCompanyAddress] = useState('');
+  const [contactEmail, setContactEmail] = useState('');
+  const [contactPhone, setContactPhone] = useState('');
+  const [scopeSummary, setScopeSummary] = useState('');
+  const [lineItems, setLineItems] = useState<Array<{ description: string; totalStr: string }>>([]);
+  const [scanning, setScanning] = useState(false);
+  const [scanMeta, setScanMeta] = useState<{ confidence?: string; fileName: string } | null>(null);
+  const [scannedUpload, setScannedUpload] = useState<{ file: File; name: string; url: string; storagePath: string; sizeBytes: number; mimeType: string } | null>(null);
 
   // Hard guard - if the portal beat us to it, refuse to open. We still render
   // the Dialog shell so the user gets clear feedback rather than a silent
@@ -95,6 +106,15 @@ export function RecordManualBidModal({
     setExclusions('');
     setNotes('');
     setSubmitting(false);
+    setCompanyName('');
+    setCompanyAddress('');
+    setContactEmail('');
+    setContactPhone('');
+    setScopeSummary('');
+    setLineItems([]);
+    setScanning(false);
+    setScanMeta(null);
+    setScannedUpload(null);
   };
 
   const handleClose = () => {
@@ -149,6 +169,80 @@ export function RecordManualBidModal({
     return n;
   };
 
+  const lineItemsSum = lineItems.reduce((sum, li) => sum + (parseAmount(li.totalStr) ?? 0), 0);
+  const parsedTotal = parseAmount(totalAmountStr);
+  const totalMismatch =
+    lineItems.length > 0 && parsedTotal != null &&
+    Math.abs(lineItemsSum - parsedTotal) > Math.max(1, parsedTotal * 0.005);
+
+  // Upload the quote to the project's bid-compare folder and run the
+  // existing AI extraction route, then prefill the form for staff
+  // review. Any failure (including AI not configured server-side)
+  // falls back to plain manual entry — the file stays attached.
+  const handleScan = async () => {
+    if (!file || scanning) return;
+    setScanning(true);
+    try {
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) throw new Error('Sign in required');
+      const uploaded = await uploadForScan(projectId, file, 'bid');
+      setScannedUpload({
+        file,
+        name: uploaded.fileName,
+        url: uploaded.url,
+        storagePath: uploaded.storagePath,
+        sizeBytes: uploaded.sizeBytes,
+        mimeType: uploaded.mimeType,
+      });
+      const res = await fetch('/api/bid-compare/extract-bid', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
+        body: JSON.stringify({ projectId, storagePath: uploaded.storagePath, mimeType: uploaded.mimeType }),
+      });
+      const data = await res.json().catch(() => ({} as any));
+      if (!res.ok || !data?.bid) throw new Error(data?.error || 'AI scan failed');
+      const bid = data.bid;
+      if (bid.vendor_name) setCompanyName(bid.vendor_name);
+      if (bid.vendor_address) setCompanyAddress(bid.vendor_address);
+      if (bid.vendor_email) setContactEmail(bid.vendor_email);
+      if (bid.vendor_phone) setContactPhone(bid.vendor_phone);
+      if (bid.scope_summary) setScopeSummary(bid.scope_summary);
+      if (typeof bid.base_bid_total === 'number' && bid.base_bid_total > 0) {
+        setTotalAmountStr(String(bid.base_bid_total));
+      }
+      if (Array.isArray(bid.inclusions) && bid.inclusions.length) {
+        setInclusions(bid.inclusions.join('\n'));
+      }
+      if (Array.isArray(bid.exclusions) && bid.exclusions.length) {
+        setExclusions(bid.exclusions.join('\n'));
+      }
+      if (Array.isArray(bid.line_items) && bid.line_items.length) {
+        setLineItems(bid.line_items.map((li: any) => ({
+          description: li.description || '',
+          totalStr: li.total != null ? String(li.total) : '',
+        })));
+      }
+      const extraNotes = [bid.bid_validity ? `Bid validity: ${bid.bid_validity}` : '',
+        bid.payment_terms ? `Payment terms: ${bid.payment_terms}` : '',
+        bid.lead_time ? `Lead time: ${bid.lead_time}` : '',
+        bid.notes || ''].filter(Boolean).join('\n');
+      if (extraNotes) setNotes(extraNotes);
+      setScanMeta({ confidence: bid.confidence, fileName: file.name });
+      toast({
+        title: 'PDF scanned — review the fields',
+        description: `Extracted ${bid.vendor_name || 'bid'}${bid.base_bid_total ? ` at $${Number(bid.base_bid_total).toLocaleString()}` : ''}. Correct anything wrong before saving.`,
+      });
+    } catch (e: any) {
+      toast({
+        title: 'AI scan unavailable — enter manually',
+        description: `${e?.message || 'Scan failed'}. The file is still attached; fill the fields by hand.`,
+        variant: 'destructive',
+      });
+    } finally {
+      setScanning(false);
+    }
+  };
+
   const handleSubmit = async () => {
     if (!user) {
       toast({ title: 'Sign in required', variant: 'destructive' });
@@ -192,9 +286,22 @@ export function RecordManualBidModal({
             subContactId: vendor.subContactId || '',
             linkedUserId: vendor.linkedUserId || '',
             vendorName: vendor.vendorName || 'Unknown',
-            email: vendor.email || '',
-            phone: vendor.phone || '',
+            email: contactEmail.trim() || vendor.email || '',
+            phone: contactPhone.trim() || vendor.phone || '',
           },
+          companyName: companyName.trim(),
+          companyAddress: companyAddress.trim(),
+          scopeSummary: scopeSummary.trim(),
+          lineItems: lineItems
+            .filter(li => li.description.trim())
+            .map(li => ({
+              description: li.description.trim(),
+              qty: 1,
+              unit: 'lump sum',
+              unitCost: parseAmount(li.totalStr) ?? 0,
+              total: parseAmount(li.totalStr) ?? 0,
+            })),
+          ...(scanMeta ? { extraction: { source: 'pdf_ai', confidence: scanMeta.confidence, fileName: scanMeta.fileName } } : {}),
           totalAmount: total,
           notes: notes.trim(),
           inclusions: inclusions.trim(),
@@ -217,7 +324,15 @@ export function RecordManualBidModal({
       let uploadOk = true;
       let uploadErr: any = null;
       let attachment: Record<string, any> | null = null;
-      if (file) {
+      if (file && scannedUpload && scannedUpload.file === file) {
+        attachment = {
+          name: scannedUpload.name,
+          url: scannedUpload.url,
+          storagePath: scannedUpload.storagePath,
+          sizeBytes: scannedUpload.sizeBytes,
+          mimeType: scannedUpload.mimeType,
+        };
+      } else if (file) {
         try {
           const meta = await uploadBidAttachment(projectId, newBidId, file);
           attachment = {
@@ -285,7 +400,7 @@ export function RecordManualBidModal({
 
   return (
     <Dialog open={open} onOpenChange={o => { if (!o) handleClose(); }}>
-      <DialogContent className="max-w-lg">
+      <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <FileUp className="w-5 h-5 text-[#C9A96E]" />
@@ -360,6 +475,26 @@ export function RecordManualBidModal({
               />
             </div>
 
+
+            {/* AI scan */}
+            {file && (
+              <Button
+                type="button"
+                variant="outline"
+                onClick={handleScan}
+                disabled={scanning || submitting}
+                className="w-full gap-1.5"
+              >
+                {scanning ? <Loader2 className="w-4 h-4 animate-spin" /> : <ScanLine className="w-4 h-4" />}
+                {scanning ? 'Scanning PDF…' : scanMeta ? 'Re-scan PDF with AI' : 'Scan PDF with AI — auto-fill fields'}
+              </Button>
+            )}
+            {scanMeta && (
+              <p className="text-xs text-green-700">
+                Scanned {scanMeta.fileName}{scanMeta.confidence ? ` (confidence: ${scanMeta.confidence})` : ''} — review and correct below before saving.
+              </p>
+            )}
+
             {/* Total amount */}
             <div>
               <Label htmlFor="manual-bid-total" className="text-sm">
@@ -377,6 +512,89 @@ export function RecordManualBidModal({
                   className="pl-7"
                 />
               </div>
+            </div>
+
+
+            {/* Company / contact (from PDF scan or typed) */}
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <Label htmlFor="manual-bid-company" className="text-sm">Company</Label>
+                <Input id="manual-bid-company" value={companyName} onChange={e => setCompanyName(e.target.value)} placeholder="Company on the quote" className="mt-1.5" />
+              </div>
+              <div>
+                <Label htmlFor="manual-bid-company-address" className="text-sm">Company address</Label>
+                <Input id="manual-bid-company-address" value={companyAddress} onChange={e => setCompanyAddress(e.target.value)} placeholder="Address on letterhead" className="mt-1.5" />
+              </div>
+              <div>
+                <Label htmlFor="manual-bid-contact-email" className="text-sm">Contact email</Label>
+                <Input id="manual-bid-contact-email" value={contactEmail} onChange={e => setContactEmail(e.target.value)} placeholder={vendor.email || 'email'} className="mt-1.5" />
+              </div>
+              <div>
+                <Label htmlFor="manual-bid-contact-phone" className="text-sm">Contact phone</Label>
+                <Input id="manual-bid-contact-phone" value={contactPhone} onChange={e => setContactPhone(e.target.value)} placeholder={vendor.phone || 'phone'} className="mt-1.5" />
+              </div>
+            </div>
+
+            {/* Scope summary */}
+            <div>
+              <Label htmlFor="manual-bid-scope" className="text-sm">Scope summary</Label>
+              <Textarea
+                id="manual-bid-scope"
+                placeholder="What this bid covers, in a sentence or two"
+                value={scopeSummary}
+                onChange={e => setScopeSummary(e.target.value)}
+                rows={2}
+                className="mt-1.5"
+              />
+            </div>
+
+            {/* Line items for apples-to-apples leveling */}
+            <div>
+              <div className="flex items-center justify-between">
+                <Label className="text-sm">Line items (for side-by-side comparison)</Label>
+                <Button type="button" variant="ghost" size="sm" className="gap-1 h-7"
+                  onClick={() => setLineItems([...lineItems, { description: '', totalStr: '' }])}>
+                  <Plus className="w-3.5 h-3.5" /> Add line
+                </Button>
+              </div>
+              {lineItems.length === 0 && (
+                <p className="text-xs text-gray-400 mt-1">No line items — scan the PDF or add lines so this bid levels against the others.</p>
+              )}
+              <div className="space-y-2 mt-1.5">
+                {lineItems.map((li, i) => (
+                  <div key={i} className="flex gap-2">
+                    <Input
+                      value={li.description}
+                      placeholder="Description"
+                      onChange={e => setLineItems(lineItems.map((x, j) => j === i ? { ...x, description: e.target.value } : x))}
+                      className="flex-1"
+                    />
+                    <div className="relative w-36">
+                      <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-500 text-sm">$</span>
+                      <Input
+                        value={li.totalStr}
+                        inputMode="decimal"
+                        placeholder="0"
+                        onChange={e => setLineItems(lineItems.map((x, j) => j === i ? { ...x, totalStr: e.target.value } : x))}
+                        className="pl-6"
+                      />
+                    </div>
+                    <button type="button" aria-label="Remove line"
+                      onClick={() => setLineItems(lineItems.filter((_, j) => j !== i))}
+                      className="text-gray-400 hover:text-red-600">
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+              {lineItems.length > 0 && (
+                <p className={`text-xs mt-1.5 ${totalMismatch ? 'text-red-600 font-medium' : 'text-gray-500'}`}>
+                  Line items add up to ${lineItemsSum.toLocaleString()}
+                  {parsedTotal != null && totalMismatch
+                    ? ` — that does NOT match the $${parsedTotal.toLocaleString()} total. Check for a missed line, tax, or a misread number before saving.`
+                    : parsedTotal != null ? ' — matches the total.' : '.'}
+                </p>
+              )}
             </div>
 
             {/* Inclusions */}

@@ -390,9 +390,13 @@ function strArray(v: any): string[] {
 }
 
 // ── Normalizers ─────────────────────────────────────────────────────────────
-function normalizeBid(parsed: any): any {
+export function normalizeBid(parsed: any): any {
   const fallback = {
     vendor_name: null,
+    vendor_address: null,
+    vendor_email: null,
+    vendor_phone: null,
+    scope_summary: null,
     trade: null,
     base_bid_total: null,
     line_items: [],
@@ -441,6 +445,10 @@ function normalizeBid(parsed: any): any {
   const conf = strOrNull(parsed.confidence);
   return {
     vendor_name: strOrNull(parsed.vendor_name),
+    vendor_address: strOrNull(parsed.vendor_address),
+    vendor_email: strOrNull(parsed.vendor_email),
+    vendor_phone: strOrNull(parsed.vendor_phone),
+    scope_summary: strOrNull(parsed.scope_summary),
     trade: strOrNull(parsed.trade),
     base_bid_total: numOrNull(parsed.base_bid_total),
     line_items,
@@ -544,6 +552,9 @@ const BID_SYSTEM_PROMPT = `You are an expert construction estimator extracting a
 Rules:
 - Return JSON matching the schema EXACTLY. Numbers only in number fields (no $, no commas, no units).
 - vendor_name: the subcontractor/company issuing the bid, or null.
+- vendor_address: the company's mailing/street address as printed on the bid (letterhead), or null. Do not use the jobsite address.
+- vendor_email / vendor_phone: the company's contact email/phone as printed, or null.
+- scope_summary: 1-3 sentences summarizing the scope of work being bid, in plain language.
 - trade: the primary trade of this bid (e.g. "Electrical", "Plumbing", "Framing", "HVAC", "Concrete", "Roofing", "Drywall", "Painting", "Flooring", "Cabinetry", "Tile", "Excavation", "Landscaping"). Null if unclear.
 - base_bid_total: the headline lump-sum / total bid price as a number. Null if not stated.
 - line_items: ONLY real scope rows. Skip subtotal, tax, and total rows. Each: description (required), qty, unit, unit_cost, total, category.
@@ -562,6 +573,10 @@ Rules:
 
 const BID_SCHEMA_HINT = `{
   "vendor_name": "string or null",
+  "vendor_address": "string or null",
+  "vendor_email": "string or null",
+  "vendor_phone": "string or null",
+  "scope_summary": "string or null",
   "trade": "string or null",
   "base_bid_total": "number or null",
   "line_items": [{"description":"string","qty":"number or null","unit":"string or null","unit_cost":"number or null","total":"number or null","category":"string or null"}],

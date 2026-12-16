@@ -344,9 +344,16 @@ function Router() {
       </Route>
 
       <Route path="/tools/bid-compare">
-        <Suspense fallback={<MinimalSpinner title="Loading Bid Leveling" />}>
-          <BidCompareTool />
-        </Suspense>
+        <ProtectedRoute>
+          <RoleGuard
+            allowedRoles={['admin', 'gc', 'projectManager']}
+            showNotAuthorized
+          >
+            <Suspense fallback={<MinimalSpinner title="Loading Bid Leveling" />}>
+              <BidCompareTool />
+            </Suspense>
+          </RoleGuard>
+        </ProtectedRoute>
       </Route>
       <Route path="/tools/lumber">
         <ProtectedRoute>
