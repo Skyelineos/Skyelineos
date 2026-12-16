@@ -194,7 +194,8 @@ export function validateUpdateTradeBudget(
   const nextStatus = body.status === undefined ? currentStatus : body.status;
 
   if (body.status !== undefined
-      && !(TRADE_BUDGET_STATUSES as readonly string[]).includes(String(body.status))) {
+      && (typeof body.status !== 'string'
+        || !(TRADE_BUDGET_STATUSES as readonly string[]).includes(body.status))) {
     return fail(`status must be one of: ${TRADE_BUDGET_STATUSES.join(', ')}`);
   }
 

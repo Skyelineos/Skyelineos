@@ -205,6 +205,13 @@ describe('validateUpdateTradeBudget / append-only award', () => {
     expect(validateUpdateTradeBudget({ status: 'billed' }, placeholder).ok).toBe(false);
     expect(validateUpdateTradeBudget({}, placeholder).ok).toBe(false);
   });
+
+  test('non-string status is rejected (no String() coercion bypass)', () => {
+    expect(validateUpdateTradeBudget({ status: ['awarded'] }, placeholder).ok).toBe(false);
+    expect(validateUpdateTradeBudget({ status: { toString: () => 'awarded' } }, placeholder).ok).toBe(false);
+    expect(validateUpdateTradeBudget({ status: 1 }, placeholder).ok).toBe(false);
+    expect(validateUpdateTradeBudget({ status: null }, placeholder).ok).toBe(false);
+  });
 });
 
 describe('summarizeTradeBudgets', () => {
