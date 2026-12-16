@@ -2104,6 +2104,11 @@ registerVoiceAgentRoutes(app, admin.firestore());
 // removed Dec 16, 2026 along with the dead Financials tabs that called
 // them. Unknowns are null, never zero.
 
+// Math lives in financial/enhancedSummary.ts (unit-tested): contract
+// value covers contracted projects only, costs cover all projects, so
+// contractValueMinusRecordedCosts is null while any project is missing
+// a contract amount — the two sides must cover the same projects.
+import { computeEnhancedSummary } from './financial/enhancedSummary';
 app.get('/api/financial/enhanced-summary', requireFinance, async (req: any, res: any) => {
   try {
     const [projectsSnap, expensesSnap, purchaseOrdersSnap] = await Promise.all([
@@ -2112,51 +2117,11 @@ app.get('/api/financial/enhanced-summary', requireFinance, async (req: any, res:
       db.collectionGroup('expenses').get(),
       db.collection('purchaseOrders').get(),
     ]);
-
-    const projects = projectsSnap.docs.map(d => d.data());
-
-    // Contract value = only a recorded contract amount. Budget/estimate
-    // figures are NOT contract value and are never substituted in;
-    // projects without one are counted and excluded.
-    let totalContractValue = 0;
-    let projectsWithContract = 0;
-    for (const proj of projects) {
-      const v = typeof proj.contractAmount === 'number' && Number.isFinite(proj.contractAmount)
-        ? proj.contractAmount
-        : typeof proj.contractValue === 'number' && Number.isFinite(proj.contractValue)
-          ? proj.contractValue
-          : null;
-      if (v !== null) { totalContractValue += v; projectsWithContract++; }
-    }
-
-    // Recorded costs = expenses entered + approved/issued PO value.
-    const totalExpenses = expensesSnap.docs.reduce((sum: number, d: any) => {
-      const data = d.data();
-      return sum + (typeof data.amount === 'number' && Number.isFinite(data.amount) ? data.amount : 0);
-    }, 0);
-    const totalPOs = purchaseOrdersSnap.docs.reduce((sum: number, d: any) => {
-      const data = d.data();
-      if (!['approved', 'issued', 'received', 'paid'].includes(data.status)) return sum;
-      const v = typeof data.totalAmount === 'number' && Number.isFinite(data.totalAmount)
-        ? data.totalAmount
-        : typeof data.amount === 'number' && Number.isFinite(data.amount) ? data.amount : 0;
-      return sum + v;
-    }, 0);
-    const totalCosts = totalExpenses + totalPOs;
-    const hasCostData = expensesSnap.size > 0 || purchaseOrdersSnap.size > 0;
-
-    res.json({
-      totalContractValue: projectsWithContract > 0 ? totalContractValue : null,
-      projectsMissingContract: projects.length - projectsWithContract,
-      totalCosts: hasCostData ? totalCosts : null,
-      hasCostData,
-      // Contract minus recorded costs — not profit; null unless both known.
-      grossProfit: projectsWithContract > 0 && hasCostData
-        ? totalContractValue - totalCosts
-        : null,
-      activeProjects: projects.filter((proj: any) => proj.status === 'active' || proj.status === 'in_progress').length,
-      completedProjects: projects.filter((proj: any) => proj.status === 'completed').length,
-    });
+    res.json(computeEnhancedSummary(
+      projectsSnap.docs.map(d => d.data()),
+      expensesSnap.docs.map(d => d.data()),
+      purchaseOrdersSnap.docs.map(d => d.data()),
+    ));
   } catch (e) { res.status(500).json({ error: 'Failed to load financial summary' }); }
 });
 

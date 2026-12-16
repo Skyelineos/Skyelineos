@@ -630,9 +630,44 @@ describe('contractAmount guard: missing contract amount fails closed (Dec 16, 20
     expect(db.store.get('projects/projC').contractAmount).toBeUndefined();
   });
 
-  test('numeric budget is accepted as the base', async () => {
-    db.store.set('projects/projC', { name: 'Budget Base', budget: 80000, assignedUserIds: [], clientIds: [] });
+  // Claude NO-GO (Dec 16, 2026): budget is an estimate, not the
+  // contract — no budget fallback, and a present-but-invalid
+  // contractAmount must 409 rather than fall through to anything.
+  test('numeric budget alone is NOT a base → 409, no writes', async () => {
+    db.store.set('projects/projC', { name: 'Budget Only', budget: 80000, assignedUserIds: [], clientIds: [] });
+    const before = snapshot();
+    const out = await decide('coNoContract', 'approved');
+    expect(out.status).toBe(409);
+    expect(out.body.error).toMatch(/no contract amount recorded/);
+    expect(snapshot()).toBe(before);
+    expect(db.store.get('projects/projC').contractAmount).toBeUndefined();
+  });
+
+  test.each([
+    ['string', '850000'],
+    ['NaN', NaN],
+    ['Infinity', Infinity],
+    ['boolean', true],
+    ['object', { amount: 850000 }],
+  ])('present-but-invalid contractAmount (%s) + numeric budget → 409, never falls through', async (_label, contractAmount) => {
+    db.store.set('projects/projC', { name: 'Corrupt', contractAmount, budget: 80000, assignedUserIds: [], clientIds: [] });
+    const before = snapshot();
+    const out = await decide('coNoContract', 'approved');
+    expect(out.status).toBe(409);
+    expect(out.body.error).toMatch(/not a valid number/);
+    expect(snapshot()).toBe(before);
+  });
+
+  test('present-but-invalid contractAmount also blocks voiding an applied CO', async () => {
+    db.store.set('projects/projC', { name: 'Corrupt', contractAmount: '850000', budget: 80000, assignedUserIds: [], clientIds: [] });
+    const before = snapshot();
+    expect((await decide('coNoContractApplied', 'voided')).status).toBe(409);
+    expect(snapshot()).toBe(before);
+  });
+
+  test('finite numeric contractAmount is the base (budget ignored)', async () => {
+    db.store.set('projects/projC', { name: 'Real Contract', contractAmount: 100000, budget: 80000, assignedUserIds: [], clientIds: [] });
     expect((await decide('coNoContract', 'approved')).status).toBe(200);
-    expect(db.store.get('projects/projC').contractAmount).toBe(85000);
+    expect(db.store.get('projects/projC').contractAmount).toBe(105000);
   });
 });

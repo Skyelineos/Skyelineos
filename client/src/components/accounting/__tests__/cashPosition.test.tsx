@@ -1,5 +1,5 @@
 import { describe, test, expect } from '@jest/globals';
-import { computeCashPosition, invoicePaidAmount } from '../cashPosition';
+import { computeCashPosition, invoicePaidAmount, COMMITTED_PO_STATUSES } from '../cashPosition';
 
 describe('computeCashPosition — recorded records only, unknowns never zero', () => {
   test('empty sources are unknown (null), not $0', () => {
@@ -36,6 +36,23 @@ describe('computeCashPosition — recorded records only, unknowns never zero', (
     const cp = computeCashPosition([{ amount: 1000 }], [], []);
     expect(cp.collectedFromClients).toBe(1000);
     expect(cp.netRecorded).toBeNull();
+  });
+
+  // Must stay identical to the backend set in
+  // functions/src/financial/enhancedSummary.ts (pinned there too).
+  test('committed PO definition matches backend enhanced-summary', () => {
+    expect([...COMMITTED_PO_STATUSES].sort()).toEqual(
+      ['active', 'approved', 'issued', 'paid', 'received', 'signed'],
+    );
+    const cp = computeCashPosition([], [], [
+      ...[...COMMITTED_PO_STATUSES].map((status) => ({ totalAmount: 1000, status })),
+      { totalAmount: 1000, status: 'Approved' },
+      { totalAmount: 9999, status: 'draft' },
+      { totalAmount: 9999, status: 'sent' },
+      { totalAmount: 9999, status: 'void' },
+    ]);
+    expect(cp.committedPos).toBe(7000);
+    expect(cp.committedPoCount).toBe(7);
   });
 
   test('invoicePaidAmount: no payment info is null, not zero', () => {

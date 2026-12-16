@@ -1,9 +1,10 @@
 import { useQuery } from '@tanstack/react-query';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { computeCashPosition } from './cashPosition';
+import { formatCurrency } from '@/lib/utils';
 
-const money = (v: number | null) =>
-  v === null ? 'Unknown' : `$${v.toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
+// formatCurrency puts the sign before the $ (-$1,234.50, not $-1,234.50).
+const money = (v: number | null) => (v === null ? 'Unknown' : formatCurrency(v));
 
 /**
  * Cash position from records already in SkyelineOS only: client payments
@@ -44,7 +45,7 @@ export function CashPositionTab() {
     { label: 'Paid to subs (recorded)', value: cp.paidToSubs, note: `${cp.paidInvoiceCount} invoice(s) with payments` },
     { label: 'Net recorded (collected − paid)', value: cp.netRecorded, note: 'Only when both sides have records' },
     { label: 'Open sub invoices still owed', value: cp.outstandingInvoices, note: `${cp.outstandingCount} open invoice(s)` },
-    { label: 'Committed purchase orders', value: cp.committedPos, note: `${cp.committedPoCount} approved/issued PO(s), full PO value` },
+    { label: 'Committed purchase orders', value: cp.committedPos, note: `${cp.committedPoCount} committed PO(s), full PO value` },
   ];
 
   const byProject = projectList.map((project: any) => {

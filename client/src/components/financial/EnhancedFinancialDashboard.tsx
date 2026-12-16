@@ -1,14 +1,46 @@
 import { useQuery } from '@tanstack/react-query';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Skeleton } from '@/components/ui/skeleton';
+import { formatCurrency } from '@/lib/utils';
+
+/** Shape of GET /api/financial/enhanced-summary (functions/src/financial/enhancedSummary.ts). */
+export interface EnhancedSummary {
+  totalContractValue: number | null;
+  projectsMissingContract: number;
+  totalCosts: number | null;
+  hasCostData: boolean;
+  contractValueMinusRecordedCosts: number | null;
+  activeProjects: number;
+  completedProjects: number;
+}
+
+const isMoneyOrNull = (v: unknown) =>
+  v === null || (typeof v === 'number' && Number.isFinite(v));
+const isCount = (v: unknown) =>
+  typeof v === 'number' && Number.isFinite(v) && v >= 0;
+
+/** Anything that isn't exactly the summary shape (500 body, mock [], …) is unknown. */
+export function isEnhancedSummary(data: unknown): data is EnhancedSummary {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  const d = data as Record<string, unknown>;
+  return isMoneyOrNull(d.totalContractValue)
+    && isCount(d.projectsMissingContract)
+    && isMoneyOrNull(d.totalCosts)
+    && typeof d.hasCostData === 'boolean'
+    && isMoneyOrNull(d.contractValueMinusRecordedCosts)
+    && isCount(d.activeProjects)
+    && isCount(d.completedProjects);
+}
 
 /**
  * Financial overview from /api/financial/enhanced-summary only.
  * Every number is a sum of records already in SkyelineOS. There is no
  * trend, forecast, or bank balance here — unknowns read "Unknown".
+ * A failed load (500 etc.) throws in the default fetcher → isError →
+ * the unknown card; a malformed body fails isEnhancedSummary the same way.
  */
 export default function EnhancedFinancialDashboard() {
-  const { data, isLoading, isError } = useQuery<any>({
+  const { data, isLoading, isError } = useQuery<unknown>({
     queryKey: ['/api/financial/enhanced-summary'],
   });
 
@@ -21,7 +53,7 @@ export default function EnhancedFinancialDashboard() {
       </div>
     );
   }
-  if (isError || !data || typeof data !== 'object' || Object.keys(data).length === 0) {
+  if (isError || !isEnhancedSummary(data)) {
     return (
       <Card className="bg-gray-50">
         <CardContent className="p-6 text-gray-700">
@@ -31,10 +63,7 @@ export default function EnhancedFinancialDashboard() {
     );
   }
 
-  const money = (v: unknown) =>
-    typeof v === 'number' && Number.isFinite(v)
-      ? `$${v.toLocaleString(undefined, { maximumFractionDigits: 2 })}`
-      : 'Unknown';
+  const money = (v: number | null) => (v === null ? 'Unknown' : formatCurrency(v));
 
   const cards = [
     {
@@ -48,22 +77,26 @@ export default function EnhancedFinancialDashboard() {
       label: 'Recorded costs (expenses + committed POs)',
       value: data.hasCostData ? money(data.totalCosts) : 'Unknown',
       note: data.hasCostData
-        ? 'Expenses entered in the app plus approved/issued PO value'
-        : 'No expense or PO records yet',
+        ? 'Expenses entered in the app plus committed PO value, all projects'
+        : 'No expense or committed PO records yet',
     },
     {
       label: 'Contract value minus recorded costs',
-      value: money(data.grossProfit),
-      note: 'Not profit — costs are only what has been entered so far',
+      value: money(data.contractValueMinusRecordedCosts),
+      note: data.projectsMissingContract > 0
+        ? `Unknown — ${data.projectsMissingContract} project(s) have no contract amount, so contract value and costs would cover different projects`
+        : data.hasCostData
+          ? 'Not profit — costs are only what has been entered so far'
+          : 'Unknown — no recorded costs yet',
     },
     {
       label: 'Active projects',
-      value: typeof data.activeProjects === 'number' ? String(data.activeProjects) : 'Unknown',
+      value: String(data.activeProjects),
       note: 'Projects marked active or in progress',
     },
     {
       label: 'Completed projects',
-      value: typeof data.completedProjects === 'number' ? String(data.completedProjects) : 'Unknown',
+      value: String(data.completedProjects),
       note: 'Projects marked completed',
     },
     {

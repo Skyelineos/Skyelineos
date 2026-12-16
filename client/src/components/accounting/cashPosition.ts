@@ -34,7 +34,15 @@ export function invoicePaidAmount(inv: any): number | null {
 }
 
 const CLOSED_INVOICE = new Set(['paid', 'void', 'voided', 'declined', 'rejected', 'cancelled', 'canceled']);
-const COMMITTED_PO = new Set(['approved', 'issued', 'signed', 'active', 'received']);
+/**
+ * PO statuses that count as committed value. MUST stay identical to
+ * COMMITTED_PO_STATUSES in functions/src/financial/enhancedSummary.ts
+ * (separate client/functions builds can't share the constant; tests on
+ * both sides pin the set).
+ */
+export const COMMITTED_PO_STATUSES = new Set([
+  'approved', 'issued', 'signed', 'active', 'received', 'paid',
+]);
 
 export function computeCashPosition(
   clientPayments: any[],
@@ -69,7 +77,7 @@ export function computeCashPosition(
   let committed = 0;
   let committedPoCount = 0;
   for (const po of purchaseOrders || []) {
-    if (!COMMITTED_PO.has(String(po?.status || '').toLowerCase())) continue;
+    if (!COMMITTED_PO_STATUSES.has(String(po?.status || '').toLowerCase())) continue;
     const amt = finite(po?.totalAmount) ?? finite(po?.amount);
     if (amt === null) { excluded++; continue; }
     committed += amt; committedPoCount++;
