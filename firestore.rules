@@ -1662,6 +1662,20 @@ service cloud.firestore {
       allow create, update, delete: if isProjectScopedStaff(projectId);
     }
 
+    // Internal Budget Baseline slots — staff-only placeholder numbers
+    // (integer cents) that hold each trade's slot until bids arrive.
+    // NEVER billable and NEVER a client allowance: no client, sub, or
+    // designer read, ever. PM see-not-edit: an assigned PM may read
+    // (isProjectScopedStaff), nobody writes directly — create/update
+    // go through the Cloud Function (budget/tradeBudgetRoutes.ts),
+    // which enforces GC/admin-only writes + integer-cent validation +
+    // append-only award. No collectionGroup wildcard on purpose:
+    // cross-project tradeBudgets queries are denied by default.
+    match /projects/{projectId}/tradeBudgets/{slotId} {
+      allow read: if isProjectScopedStaff(projectId);
+      allow create, update, delete: if false;
+    }
+
     // Takeoffs — plan measurements scoped to a project. Anyone who can create estimates
     // (GC/admin, an assigned PM, plus the project's designers) can read/write.
     // Clients have no access.
