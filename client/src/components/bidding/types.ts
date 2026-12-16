@@ -28,8 +28,10 @@ export interface BidRequest {
   invitedSubIds: string[];   // contact IDs of subs invited
   invitedByUserId: string;
   invitedByName?: string;
-  status: 'open' | 'closed' | 'awarded';
+  status: 'open' | 'closed' | 'awarded' | 'selected_pending_paperwork';
   awardedBidId?: string;
+  selectedBidId?: string;
+  paperworkMissingItems?: string[];
   createdAt?: any;
   updatedAt?: any;
 }
@@ -110,7 +112,8 @@ export interface PortalBid {
   agreementAcknowledged: boolean;
   agreementAcknowledgedAt?: any;
   // Lifecycle
-  status: 'received' | 'awarded' | 'declined' | 'expired';
+  status: 'received' | 'awarded' | 'declined' | 'expired' | 'selected_pending_paperwork';
+  paperworkMissingItems?: string[];
   submittedViaPortal: true;
   submittedAt: any;
   awardedAt?: any;
