@@ -1893,7 +1893,7 @@ describe('POST /api/pending-sub-assignments/:id/approve and /deny (SKY-003 round
     expect(out.payload.missingItems).toEqual(
       expect.arrayContaining(['W-9 tax form', 'Signed Subcontractor Agreement']),
     );
-    expect(db.store.get('pendingSubAssignments/req-bad').status).toBe('approved');
+    expect(db.store.get('pendingSubAssignments/req-bad').status).toBe('pending');
     expect(db.store.get('bids/bid-paper-bad').status).toBe('selected_pending_paperwork');
   });
 

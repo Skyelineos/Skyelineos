@@ -146,7 +146,7 @@ export function AwardBidModal({ open, bid, onClose }: Props) {
       if (result.pendingPaperwork) {
         toast({
           title: 'Selected — pending paperwork',
-          description: `${bid.subName} was asked for: ${(result.missingItems || []).join(', ')}. Award finalizes once verified — no estimate, PO, start, or payment before that.`,
+          description: `${result.paperworkEmailSent ? `${bid.subName} was emailed for` : `Email did NOT send — contact ${bid.subName} for`}: ${(result.missingItems || []).join(', ')}. Award finalizes once verified — no estimate, PO, start, or payment before that.`,
         });
         onClose();
         return;
@@ -184,7 +184,7 @@ export function AwardBidModal({ open, bid, onClose }: Props) {
   // flip to 'awarded'. For a PM caller it instead queues a pending approval and
   // returns { pendingApproval: true }. Missing compliance items come back as a
   // 400 with { error, missingItems } which we surface verbatim.
-  const submitAward = async (): Promise<{ ok?: boolean; pendingApproval?: boolean; pendingPaperwork?: boolean; missingItems?: string[] }> => {
+  const submitAward = async (): Promise<{ ok?: boolean; pendingApproval?: boolean; pendingPaperwork?: boolean; paperworkEmailSent?: boolean; missingItems?: string[] }> => {
     const idToken = await auth.currentUser?.getIdToken();
     if (!idToken) throw new Error('Not signed in');
     const res = await fetch('/api/bids/award', {

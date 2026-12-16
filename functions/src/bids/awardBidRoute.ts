@@ -753,6 +753,14 @@ async function executeAward(
           if ((txBid.totalAmount ?? txBid.amount) !== awardAmount) {
             throw Object.assign(new Error('Bid amount changed — re-check and select again.'), { status: 409 });
           }
+          if (txBid.ownerDisputed !== false) throw Object.assign(new Error('Bid ownership is disputed — reconcile before selecting.'), { status: 400 });
+          const txCheck = await checkSubCompliance(db, txBid, effectiveProjectId, effectiveBidRequestId, {
+            reader: txReader(tx), verifiedAuthEmail: check.verifiedAuthEmail ?? '',
+          });
+          if (txCheck.ok) throw Object.assign(new Error('Paperwork is now complete — award again to finalize.'), { status: 409 });
+          if (!isPaperworkOnlyMissing(txCheck.missingItems) || txCheck.resolvedUid !== check.resolvedUid) {
+            throw Object.assign(new Error(`Selection blocked — ${(txCheck.missingItems || []).join(', ')}`), { status: 400, missingItems: txCheck.missingItems });
+          }
           const txReqSnap = await tx.get(selReqRef);
           if (!txReqSnap.exists) throw Object.assign(new Error('Bid request not found'), { status: 404 });
           const txReq = txReqSnap.data() as any;
@@ -793,12 +801,13 @@ async function executeAward(
           to = String((cSnap.data() as any)?.email || '');
           if (!projectName || projectName === 'this project') { /* keep bid projectName */ }
         }
-        if (!to) to = String(bid.subEmail || '');
         const projSnap = await db.collection('projects').doc(effectiveProjectId).get();
         const pName = (projSnap.data() as any)?.name || (projSnap.data() as any)?.projectName;
         if (pName) projectName = String(pName);
         const apiKey = process.env.RESEND_API_KEY;
-        if (to && apiKey) {
+        const alreadyEmailed = !!bid.paperworkEmailSentAt && JSON.stringify(bid.paperworkMissingItems || []) === JSON.stringify(check.missingItems);
+        if (alreadyEmailed) emailSent = true;
+        if (to && apiKey && !alreadyEmailed) {
           const firstName = String(bid.subName || 'there').trim().split(/\s+/)[0] || 'there';
           const { subject, html } = paperworkRequestEmail({
             firstName, trade, projectName, amount: awardAmount, missingItems: check.missingItems,
@@ -1224,6 +1233,9 @@ export function registerAwardBidRoute(
         return res.status(result.status || 500).json({ error: result.error, missingItems: result.missingItems });
       }
 
+      if (result.pendingPaperwork) {
+        return res.json({ ok: true, pendingPaperwork: true, paperworkEmailSent: !!result.paperworkEmailSent, missingItems: result.missingItems, awardedSubUid: result.awardedSubUid });
+      }
       await reqRef.update({
         status: 'approved',
         resolvedByUid: approverUid,
