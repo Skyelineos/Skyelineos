@@ -87,6 +87,9 @@ export interface PortalBid {
   subUserId?: string;
   subName: string;
   subCompany?: string;
+  subCompanyAddress?: string;
+  scopeSummary?: string;
+  extraction?: { source: string; confidence?: string; fileName?: string };
   subEmail?: string;
   subPhone?: string;
   // Bid contents
