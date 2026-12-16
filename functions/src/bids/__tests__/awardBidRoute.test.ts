@@ -736,11 +736,12 @@ describe('POST /api/bids/award', () => {
     const { req, res } = makeReqRes(awardBody('bid-paper-bad'), 'Bearer x');
     await handler(req, res);
     const out = res._get();
-    expect(out.statusCode).toBe(400);
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.pendingPaperwork).toBe(true);
     expect(out.payload.missingItems).toEqual(
       expect.arrayContaining(['W-9 tax form', 'Signed Subcontractor Agreement']),
     );
-    expect(db.store.get('bids/bid-paper-bad').status).toBe('pending_review');
+    expect(db.store.get('bids/bid-paper-bad').status).toBe('selected_pending_paperwork');
   });
 
   test('GC-recorded paper bid with a compliant vendor awards (legitimate staff-recorded bid)', async () => {
@@ -763,9 +764,10 @@ describe('POST /api/bids/award', () => {
     const { req, res } = makeReqRes(awardBody('bid-fabricated'), 'Bearer x');
     await handler(req, res);
     const out = res._get();
-    expect(out.statusCode).toBe(400);
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.pendingPaperwork).toBe(true);
     expect(out.payload.missingItems).toEqual(expect.arrayContaining(['W-9 tax form']));
-    expect(db.store.get('bids/bid-fabricated').status).toBe('received');
+    expect(db.store.get('bids/bid-fabricated').status).toBe('selected_pending_paperwork');
   });
 
   test('client, designer, and sub cannot award (403)', async () => {
@@ -1318,9 +1320,10 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     const { req, res } = makeReqRes(awardBody('bid-contact-only'), 'Bearer x');
     await handler(req, res);
     const out = res._get();
-    expect(out.statusCode).toBe(400);
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.pendingPaperwork).toBe(true);
     expect(out.payload.missingItems).toEqual(expect.arrayContaining(['W-9 tax form']));
-    expect(db.store.get('bids/bid-contact-only').status).toBe('pending_review');
+    expect(db.store.get('bids/bid-contact-only').status).toBe('selected_pending_paperwork');
   });
 
   test('conflicting ownership fields fail closed: compliant A vs non-compliant B is NOT awarded (SKY-003 round 5, Finding 8)', async () => {
@@ -1885,12 +1888,13 @@ describe('POST /api/pending-sub-assignments/:id/approve and /deny (SKY-003 round
     req.params = { id: 'req-bad' };
     await approveHandler(req, res);
     const out = res._get();
-    expect(out.statusCode).toBe(400);
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.pendingPaperwork).toBe(true);
     expect(out.payload.missingItems).toEqual(
       expect.arrayContaining(['W-9 tax form', 'Signed Subcontractor Agreement']),
     );
-    expect(db.store.get('pendingSubAssignments/req-bad').status).toBe('pending');
-    expect(db.store.get('bids/bid-paper-bad').status).toBe('pending_review');
+    expect(db.store.get('pendingSubAssignments/req-bad').status).toBe('approved');
+    expect(db.store.get('bids/bid-paper-bad').status).toBe('selected_pending_paperwork');
   });
 
   test('approve fails for a bid that became disputed after queuing and leaves the request pending (SKY-003 round 10, D2)', async () => {
