@@ -60,6 +60,7 @@ import { callerCanAccessProject as callerCanAccessProjectP0 } from './middleware
 import { loadProjectContacts } from './contacts/projectContacts';
 // P0 round 3 — PM project DTO, contact scoping, social publish routes.
 import { sanitizeProjectForRole } from './projects/projectDto';
+import { sanitizeSelectionForRole } from './projects/selectionDto';
 import { searchContactsForCaller } from './contacts/contactScope';
 import { registerContactDirectoryRoutes, registerContactCreateRoute } from './contacts/contactRoutes';
 // P0 round 4 — selection approve (Blocker C) + portal-invite resolve (Blocker A).
@@ -1293,6 +1294,9 @@ registerAdminUsersRoutes(app, db);
 // Selections — any project member can read (client sees their own to pick).
 // P0-2: rows filtered like the selections read rule — an assigned sub sees
 // only selections promoted into the SSOT (inSsot == true).
+// Hotfix Dec 16 2026: rows are also FIELD-stripped per role — a sub gets
+// spec only (no allowance/cost/bids), a client gets spec + client-facing
+// money (no bids/actualCost/internal links). See projects/selectionDto.ts.
 app.get('/api/projects/:projectId/selections', requireProjectAccess, async (req: any, res: any) => {
   try {
     const { projectId } = req.params;
@@ -1300,7 +1304,7 @@ app.get('/api/projects/:projectId/selections', requireProjectAccess, async (req:
     const rows = filterSelectionsForRole(
       req.projectRole,
       snap.docs.map((d: any) => ({ id: d.id, ...d.data() })),
-    );
+    ).map((r: any) => sanitizeSelectionForRole(req.projectRole, r));
     res.json(rows.map((r: any) => ({ ...r, createdAt: r.createdAt?.toDate?.()?.toISOString() || null })));
   } catch (e) { res.status(500).json({ error: 'Failed to fetch selections' }); }
 });

@@ -39,6 +39,7 @@
 import * as admin from 'firebase-admin';
 import { requireRole } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
+import { sanitizeSelectionForRole } from './selectionDto';
 
 /** Who may approve: the owning client, or GC/admin on their behalf. */
 export const requireSelectionApprover = requireRole('admin', 'gc', 'client');
@@ -221,9 +222,10 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
         });
 
         const updated = await selRef.get();
+        // Field-strip for the client (bids/actualCost/internal links stay
+        // server-side); GC/admin approving on their behalf get the full doc.
         return res.json({
-          id: updated.id,
-          ...updated.data(),
+          ...sanitizeSelectionForRole(role, { id: updated.id, ...(updated.data() || {}) }),
           changeOrderId: outcome.changeOrderId,
           overage: outcome.overage,
           alreadyApproved: outcome.replay,
