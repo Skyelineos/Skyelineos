@@ -545,24 +545,24 @@ export default function Settings() {
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div className="space-y-2">
                     <Label htmlFor="companyPhone">Phone</Label>
-                    <Input id="companyPhone" defaultValue="(555) 123-4567" />
+                    <Input id="companyPhone" placeholder="Not set" />
                   </div>
                   <div className="space-y-2">
                     <Label htmlFor="companyEmail">Email</Label>
-                    <Input id="companyEmail" defaultValue="info@skyeline.com" />
+                    <Input id="companyEmail" placeholder="Not set" />
                   </div>
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="companyAddress">Address</Label>
-                  <Input id="companyAddress" defaultValue="123 Construction Ave, Builder City, BC 12345" />
+                  <Input id="companyAddress" placeholder="Not set" />
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="website">Website</Label>
-                  <Input id="website" defaultValue="https://skyeline.com" />
+                  <Input id="website" placeholder="Not set" />
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="license">License Number</Label>
-                  <Input id="license" defaultValue="GC-2024-001234" />
+                  <Input id="license" placeholder="Not set" />
                 </div>
                 <Separator />
                 <Button>

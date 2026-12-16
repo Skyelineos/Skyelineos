@@ -595,3 +595,79 @@ describe('round 7: legacy options require optionId; contractAmountApplied marker
       .toMatchObject({ clientApprovalStatus: 'Approved', status: 'pending_change_order', changeOrderId: coId });
   });
 });
+
+describe('contractAmount guard: missing contract amount fails closed (Dec 16, 2026)', () => {
+  const KEY = 'PATCH /api/projects/:projectId/change-orders/:coId/decision';
+  const app = makeApp();
+  beforeEach(() => {
+    app.routes.clear(); registerChangeOrderRoutes(app, db as any);
+    db.store.set('projects/projC', { name: 'No Contract', assignedUserIds: [], clientIds: [] });
+    db.store.set('changeOrders/coNoContract', { projectId: 'projC', title: 'CO', amount: 5000, status: 'pending', origin: 'gc', contractAmountApplied: false });
+    db.store.set('changeOrders/coNoContractApplied', { projectId: 'projC', title: 'Applied', amount: 5000, status: 'approved', origin: 'gc', contractAmountApplied: true });
+    db.store.set('changeOrders/coZero', { projectId: 'projC', title: 'Zero', amount: 0, status: 'pending', origin: 'gc', contractAmountApplied: false });
+  });
+  const decide = (coId: string, decision: string) =>
+    call(app, KEY, makeReq('gc', { params: { projectId: 'projC', coId }, body: { decision } }));
+
+  test('approving a CO that changes the contract → 409, no writes', async () => {
+    const before = snapshot();
+    const out = await decide('coNoContract', 'approved');
+    expect(out.status).toBe(409);
+    expect(out.body.error).toMatch(/no contract amount recorded/);
+    expect(snapshot()).toBe(before);
+    expect(db.store.get('projects/projC').contractAmount).toBeUndefined();
+  });
+
+  test('voiding an applied CO with no contract amount → 409, no writes', async () => {
+    const before = snapshot();
+    expect((await decide('coNoContractApplied', 'voided')).status).toBe(409);
+    expect(snapshot()).toBe(before);
+  });
+
+  test('declining, and approving a $0 CO, still work without a contract amount', async () => {
+    expect((await decide('coNoContract', 'declined')).status).toBe(200);
+    expect((await decide('coZero', 'approved')).status).toBe(200);
+    expect(db.store.get('projects/projC').contractAmount).toBeUndefined();
+  });
+
+  // Claude NO-GO (Dec 16, 2026): budget is an estimate, not the
+  // contract — no budget fallback, and a present-but-invalid
+  // contractAmount must 409 rather than fall through to anything.
+  test('numeric budget alone is NOT a base → 409, no writes', async () => {
+    db.store.set('projects/projC', { name: 'Budget Only', budget: 80000, assignedUserIds: [], clientIds: [] });
+    const before = snapshot();
+    const out = await decide('coNoContract', 'approved');
+    expect(out.status).toBe(409);
+    expect(out.body.error).toMatch(/no contract amount recorded/);
+    expect(snapshot()).toBe(before);
+    expect(db.store.get('projects/projC').contractAmount).toBeUndefined();
+  });
+
+  test.each([
+    ['string', '850000'],
+    ['NaN', NaN],
+    ['Infinity', Infinity],
+    ['boolean', true],
+    ['object', { amount: 850000 }],
+  ])('present-but-invalid contractAmount (%s) + numeric budget → 409, never falls through', async (_label, contractAmount) => {
+    db.store.set('projects/projC', { name: 'Corrupt', contractAmount, budget: 80000, assignedUserIds: [], clientIds: [] });
+    const before = snapshot();
+    const out = await decide('coNoContract', 'approved');
+    expect(out.status).toBe(409);
+    expect(out.body.error).toMatch(/not a valid number/);
+    expect(snapshot()).toBe(before);
+  });
+
+  test('present-but-invalid contractAmount also blocks voiding an applied CO', async () => {
+    db.store.set('projects/projC', { name: 'Corrupt', contractAmount: '850000', budget: 80000, assignedUserIds: [], clientIds: [] });
+    const before = snapshot();
+    expect((await decide('coNoContractApplied', 'voided')).status).toBe(409);
+    expect(snapshot()).toBe(before);
+  });
+
+  test('finite numeric contractAmount is the base (budget ignored)', async () => {
+    db.store.set('projects/projC', { name: 'Real Contract', contractAmount: 100000, budget: 80000, assignedUserIds: [], clientIds: [] });
+    expect((await decide('coNoContract', 'approved')).status).toBe(200);
+    expect(db.store.get('projects/projC').contractAmount).toBe(105000);
+  });
+});

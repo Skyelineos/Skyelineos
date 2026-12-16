@@ -167,10 +167,31 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
 
           // All reads before writes (Firestore transaction rule).
           let projSnap: any = null;
+          let contractBase: number | null = null;
           if (decision === 'approved' || contractDelta !== 0) {
             projSnap = await tx.get(projectRef);
             if (!projSnap.exists) {
               throw coError(409, 'Project not found — contract amount cannot be updated');
+            }
+            if (contractDelta !== 0) {
+              // Guard (Dec 16, 2026): 10 of 11 projects had no numeric
+              // contractAmount. Defaulting the base to 0 would make the
+              // first approved CO overwrite the contract with just the
+              // CO amount. Fail closed until a real contract amount is
+              // recorded on the project — before any write. There is NO
+              // budget fallback (Claude NO-GO): budget is an estimate,
+              // not the contract, and a present-but-invalid
+              // contractAmount (imported string, NaN, …) is corrupt
+              // data that must be fixed, never silently routed around.
+              const proj = projSnap.data() as any;
+              const present = proj.contractAmount !== undefined && proj.contractAmount !== null;
+              if (present && !(typeof proj.contractAmount === 'number' && Number.isFinite(proj.contractAmount))) {
+                throw coError(409, 'Project contract amount is not a valid number — fix the contract amount on the project before approving or voiding a change order that changes it');
+              }
+              contractBase = present ? proj.contractAmount : null;
+              if (contractBase === null) {
+                throw coError(409, 'Project has no contract amount recorded — set the contract amount on the project before approving or voiding a change order that changes it');
+              }
             }
           }
           const selectionRef = typeof co.sourceSelectionId === 'string' && co.sourceSelectionId
@@ -192,11 +213,9 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
             updatedAt: admin.firestore.FieldValue.serverTimestamp(),
           });
 
-          if (projSnap && projSnap.exists && contractDelta !== 0) {
-            const proj = projSnap.data() as any;
-            const base = Number(proj.contractAmount ?? proj.budget ?? 0) || 0;
+          if (projSnap && projSnap.exists && contractDelta !== 0 && contractBase !== null) {
             tx.update(projectRef, {
-              contractAmount: base + contractDelta,
+              contractAmount: contractBase + contractDelta,
               updatedAt: admin.firestore.FieldValue.serverTimestamp(),
             });
           }

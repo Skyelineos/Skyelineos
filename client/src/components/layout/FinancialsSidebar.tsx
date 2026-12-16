@@ -4,26 +4,21 @@ import { cn } from '@/lib/utils';
 import {
   ArrowLeft,
   BarChart3,
-  Receipt,
   CreditCard,
   TrendingUp,
-  PieChart,
   Calculator,
-  FileText,
   Settings,
   X,
 } from 'lucide-react';
 
+// Only tabs backed by real records. Dead/fake tabs (Budget Analysis,
+// Invoices, Purchase Orders, Reports) were removed Dec 16, 2026.
 const financialTabs = [
-  { label: 'Overview',         path: '',                icon: BarChart3 },
-  { label: 'Cash Flow',        path: 'cash-flow',       icon: TrendingUp },
-  { label: 'Budget Analysis',  path: 'budget-analysis', icon: PieChart },
-  { label: 'Invoices',         path: 'invoices',        icon: Receipt },
-  { label: 'Payments',         path: 'payments',        icon: CreditCard },
-  { label: 'Purchase Orders',  path: 'purchase-orders', icon: FileText },
-  { label: 'Cost Tracking',    path: 'cost-tracking',   icon: Calculator },
-  { label: 'Reports',          path: 'reports',         icon: FileText },
-  { label: 'Settings',         path: 'settings',        icon: Settings },
+  { label: 'Overview',      path: '',              icon: BarChart3 },
+  { label: 'Cash Position', path: 'cash-flow',     icon: TrendingUp },
+  { label: 'Payments',      path: 'payments',      icon: CreditCard },
+  { label: 'Cost Tracking', path: 'cost-tracking', icon: Calculator },
+  { label: 'Settings',      path: 'settings',      icon: Settings },
 ];
 
 interface FinancialsSidebarProps {

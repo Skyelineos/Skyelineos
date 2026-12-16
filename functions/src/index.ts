@@ -2097,118 +2097,32 @@ registerSmsStaffRoutes(app, admin.firestore());
 import { registerVoiceAgentRoutes } from './voice/voiceAgentRoute';
 registerVoiceAgentRoutes(app, admin.firestore());
 
-// ── Financial API routes (P1 stubs — return Firestore data or empty arrays) ─
-// These routes are called by CompanyFinancialDashboard, CashFlowForecastTab,
-// SubcontractorPaymentsTab, PerProjectAccountingTab, EnhancedFinancialDashboard, etc.
-// Full implementations can be layered in later; stubs stop the 404 cascade.
+// ── Financial API routes ────────────────────────────────────────────────────
+// Honest sums of records already in Firestore only. The old stub routes
+// (profitability-trends, cash-flow-analysis, cash-flow-forecasts,
+// company-summary, budget-variances) returned empty/fake data and were
+// removed Dec 16, 2026 along with the dead Financials tabs that called
+// them. Unknowns are null, never zero.
 
+// Math lives in financial/enhancedSummary.ts (unit-tested): contract
+// value covers contracted projects only, costs cover all projects, so
+// contractValueMinusRecordedCosts is null while any project is missing
+// a contract amount — the two sides must cover the same projects.
+import { computeEnhancedSummary } from './financial/enhancedSummary';
 app.get('/api/financial/enhanced-summary', requireFinance, async (req: any, res: any) => {
   try {
-    const [projectsSnap, estimatesSnap, expensesSnap, purchaseOrdersSnap] = await Promise.all([
+    const [projectsSnap, expensesSnap, purchaseOrdersSnap] = await Promise.all([
       db.collection('projects').get(),
-      db.collection('estimates').get(),
       // expenses live as subcollections: projects/{projectId}/expenses/{id}
       db.collectionGroup('expenses').get(),
       db.collection('purchaseOrders').get(),
     ]);
-
-    const projects = projectsSnap.docs.map(d => d.data());
-    const estimates = estimatesSnap.docs.map(d => d.data());
-
-    // Revenue = sum of project contract values (actualCost takes precedence over estimate)
-    const totalRevenue = projects.reduce((s: number, p: any) => s + (p.contractValue || p.actualCost || p.estimatedBudget || 0), 0);
-
-    // Costs = sum of actual recorded expenses + approved purchase orders
-    const totalExpenses = expensesSnap.docs.reduce((s: number, d: any) => {
-      const data = d.data();
-      return s + (typeof data.amount === 'number' ? data.amount : 0);
-    }, 0);
-
-    const totalPOs = purchaseOrdersSnap.docs.reduce((s: number, d: any) => {
-      const data = d.data();
-      // Only count approved/issued POs as committed costs
-      if (!['approved', 'issued', 'received', 'paid'].includes(data.status)) return s;
-      return s + (typeof data.totalAmount === 'number' ? data.totalAmount :
-                  typeof data.amount === 'number' ? data.amount : 0);
-    }, 0);
-
-    const totalCosts = totalExpenses + totalPOs;
-    // True only if at least one expense or PO record was found
-    const hasCostData = expensesSnap.size > 0 || purchaseOrdersSnap.size > 0;
-
-    // Derived metrics — only meaningful when we have cost data
-    const grossProfit = hasCostData ? totalRevenue - totalCosts : null;
-    const profitMargin = (hasCostData && totalRevenue > 0)
-      ? ((totalRevenue - totalCosts) / totalRevenue)
-      : null;
-    // Cash flow: revenue collected minus costs paid out (best approximation without a proper A/R ledger)
-    const cashFlow = hasCostData ? grossProfit : null;
-
-    res.json({
-      totalRevenue,
-      totalCosts,
-      grossProfit,
-      profitMargin,       // decimal (e.g. 0.22 = 22%) or null when no cost data
-      cashFlow,           // null when no cost data
-      hasCostData,        // boolean — frontend uses this to show "No cost data" vs a computed value
-      activeProjects: projects.filter((p: any) => p.status === 'active' || p.status === 'in_progress').length,
-      completedProjects: projects.filter((p: any) => p.status === 'completed').length,
-      totalEstimatesValue: estimates.reduce((s: number, e: any) => s + (e.totalCost || e.totalAmount || 0), 0),
-      cashPosition: 0,  // reserved for future bank-balance integration
-    });
-  } catch (e) { res.json({}); }
-});
-
-app.get('/api/financial/budget-variances', requireFinance, async (req: any, res: any) => {
-  try {
-    const snap = await db.collection('projects').get();
-    const variances = snap.docs.map(d => {
-      const p = d.data();
-      return {
-        projectId: d.id,
-        projectName: p.name || 'Unknown',
-        budgeted: p.estimatedBudget || 0,
-        actual: p.actualCost || 0,
-        variance: (p.estimatedBudget || 0) - (p.actualCost || 0),
-      };
-    });
-    res.json(variances);
-  } catch (e) { res.json([]); }
-});
-
-app.get('/api/financial/profitability-trends', requireFinance, async (_req: any, res: any) => {
-  // Return empty array — frontend expects an array and calls .map() on this response
-  res.json([]);
-});
-
-app.get('/api/financial/cash-flow-analysis/:projectId', requireFinance, async (req: any, res: any) => {
-  res.json({ inflows: [], outflows: [], netCashFlow: 0, projectId: req.params.projectId });
-});
-
-app.get('/api/financial/cash-flow-analysis', requireFinance, async (_req: any, res: any) => {
-  // Return empty array — frontend expects an array and calls .map() on this response
-  res.json([]);
-});
-
-app.post('/api/financial/cash-flow-forecasts', requireFinance, async (_req: any, res: any) => {
-  res.status(201).json({ id: 'stub', message: 'Cash flow forecast saved' });
-});
-
-app.get('/api/financial/cash-flow-forecasts/:projectId', requireFinance, async (req: any, res: any) => {
-  res.json([]);
-});
-
-app.get('/api/financial/company-summary', requireFinance, async (_req: any, res: any) => {
-  try {
-    const snap = await db.collection('projects').get();
-    const projects = snap.docs.map(d => d.data());
-    res.json({
-      totalRevenue: projects.reduce((s: number, p: any) => s + (p.actualCost || p.estimatedBudget || 0), 0),
-      activeProjects: projects.filter((p: any) => p.status === 'active' || p.status === 'in_progress').length,
-      pendingPayments: 0,
-      overdueInvoices: 0,
-    });
-  } catch (e) { res.json({}); }
+    res.json(computeEnhancedSummary(
+      projectsSnap.docs.map(d => d.data()),
+      expensesSnap.docs.map(d => d.data()),
+      purchaseOrdersSnap.docs.map(d => d.data()),
+    ));
+  } catch (e) { res.status(500).json({ error: 'Failed to load financial summary' }); }
 });
 
 // ── Invoices (sub-contractor invoice stub) ───────────────────────────────────
