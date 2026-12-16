@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { Fragment, useState, useEffect, useMemo } from 'react';
 import {
   collection,
   query,
@@ -81,18 +81,49 @@ import {
 interface Contact {
   id: string;
   name: string;
+  firstName?: string;
+  lastName?: string;
   email: string;
   phone?: string;
   company?: string;
   role: string;
   trade?: string;
+  trades?: string[];
   isActive: boolean;
   associatedProjects?: string[];
   createdAt?: string;
   notes?: string;
   rating?: number;
   tags?: string[];
+  // License / insurance (legacy flat fields + compliance uploads).
+  insuranceProvider?: string;
+  insurancePolicyNumber?: string;
+  insuranceExpirationDate?: string;
+  insuranceFileUrl?: string;
+  w9FileUrl?: string;
+  contractorLicenseNumber?: string;
+  licenseNumber?: string;
+  compliance?: Record<string, unknown>;
 }
+
+// All trade labels on a contact (`trades[]` is source of truth, `trade` legacy).
+const contactTrades = (contact: Contact): string[] => {
+  const arr = Array.isArray(contact.trades)
+    ? contact.trades
+        .filter((t) => typeof t === 'string' && t.trim())
+        .map((t) => t.trim())
+    : [];
+  if (arr.length > 0) return arr;
+  return contact.trade && contact.trade.trim() ? [contact.trade.trim()] : [];
+};
+
+// Primary trade used for sorting/grouping. Contacts with no trade (clients,
+// team, uncategorized subs) group last under "No Trade".
+const NO_TRADE_LABEL = 'No Trade / Uncategorized';
+const primaryTrade = (contact: Contact): string =>
+  contactTrades(contact)[0] || NO_TRADE_LABEL;
+
+type ContactSort = 'name' | 'company' | 'trade';
 
 interface Trade {
   id: string;
@@ -129,6 +160,8 @@ export default function Contacts() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [roleFilter, setRoleFilter] = useState<string>('all');
   const [companyFilter, setCompanyFilter] = useState<string>('all');
+  const [tradeFilter, setTradeFilter] = useState<string>('all');
+  const [sortBy, setSortBy] = useState<ContactSort>('name');
   const [selectedContact, setSelectedContact] = useState<Contact | null>(null);
   const [showContactDetail, setShowContactDetail] = useState(false);
   const [editingContact, setEditingContact] = useState<Contact | null>(null);
@@ -670,21 +703,65 @@ export default function Contacts() {
                 : contact.role?.toLowerCase() === roleFilter.toLowerCase();
           const matchesCompany =
             companyFilter === 'all' || contact.company === companyFilter;
-          return matchesSearch && matchesRole && matchesCompany;
+          const matchesTrade =
+            tradeFilter === 'all' ||
+            contactTrades(contact).some(
+              (t) => t.toLowerCase() === tradeFilter.toLowerCase()
+            );
+          return matchesSearch && matchesRole && matchesCompany && matchesTrade;
         })
         .sort((a, b) => {
-          // Alphabetical by name — primary sort. Fall back to email if name is empty.
-          const aKey = String(a.name || a.email || '').toLowerCase();
-          const bKey = String(b.name || b.email || '').toLowerCase();
-          return aKey.localeCompare(bKey);
+          const byName = String(a.name || a.email || '')
+            .toLowerCase()
+            .localeCompare(String(b.name || b.email || '').toLowerCase());
+          if (sortBy === 'company') {
+            const cmp = String(a.company || '')
+              .toLowerCase()
+              .localeCompare(String(b.company || '').toLowerCase());
+            // Contacts with no company sort last.
+            if (!a.company && b.company) return 1;
+            if (a.company && !b.company) return -1;
+            return cmp !== 0 ? cmp : byName;
+          }
+          if (sortBy === 'trade') {
+            const aTrade = primaryTrade(a);
+            const bTrade = primaryTrade(b);
+            // "No Trade" group always last.
+            if (aTrade === NO_TRADE_LABEL && bTrade !== NO_TRADE_LABEL)
+              return 1;
+            if (bTrade === NO_TRADE_LABEL && aTrade !== NO_TRADE_LABEL)
+              return -1;
+            const cmp = aTrade
+              .toLowerCase()
+              .localeCompare(bTrade.toLowerCase());
+            if (cmp !== 0) return cmp;
+            const companyCmp = String(a.company || a.name || '')
+              .toLowerCase()
+              .localeCompare(String(b.company || b.name || '').toLowerCase());
+            return companyCmp !== 0 ? companyCmp : byName;
+          }
+          return byName;
         }),
-    [contacts, searchTerm, roleFilter, companyFilter]
+    [contacts, searchTerm, roleFilter, companyFilter, tradeFilter, sortBy]
   );
+
+  // Trade group sizes for the grouped (sort-by-trade) section headers.
+  const tradeGroupCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const contact of filteredContacts) {
+      const trade = primaryTrade(contact);
+      counts.set(trade, (counts.get(trade) || 0) + 1);
+    }
+    return counts;
+  }, [filteredContacts]);
 
   const uniqueRoles = Array.from(new Set(contacts.map((c) => c.role))).sort();
   const uniqueCompanies = Array.from(
     new Set(contacts.map((c) => c.company).filter(Boolean))
   ).sort();
+  const uniqueContactTrades = Array.from(
+    new Set(contacts.flatMap((c) => contactTrades(c)))
+  ).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
 
   const summaryStats = {
     total: contacts.length,
@@ -992,6 +1069,34 @@ export default function Contacts() {
                   ))}
                 </SelectContent>
               </Select>
+              <Select value={tradeFilter} onValueChange={setTradeFilter}>
+                <SelectTrigger className="w-44">
+                  <SelectValue placeholder="Filter by trade" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All Trades</SelectItem>
+                  {uniqueContactTrades.map((trade) => (
+                    <SelectItem key={trade} value={trade}>
+                      {trade}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <Select
+                value={sortBy}
+                onValueChange={(value) => setSortBy(value as ContactSort)}
+              >
+                <SelectTrigger className="w-48">
+                  <SelectValue placeholder="Sort contacts" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="name">Sort: Name</SelectItem>
+                  <SelectItem value="company">Sort: Company</SelectItem>
+                  <SelectItem value="trade">
+                    Sort: Trade (grouped)
+                  </SelectItem>
+                </SelectContent>
+              </Select>
             </div>
 
             {/* Contacts List */}
@@ -1033,11 +1138,24 @@ export default function Contacts() {
                   </CardContent>
                 </Card>
               ) : (
-                filteredContacts.map((contact) => (
-                  <Card
-                    key={contact.id}
-                    className="hover:shadow-md transition-shadow cursor-pointer"
-                  >
+                filteredContacts.map((contact, index) => (
+                  <Fragment key={contact.id}>
+                    {sortBy === 'trade' &&
+                      (index === 0 ||
+                        primaryTrade(filteredContacts[index - 1]) !==
+                          primaryTrade(contact)) && (
+                        <div className="flex items-center gap-3 pt-4 first:pt-0">
+                          <Wrench className="h-4 w-4 text-[#C9A96E]" />
+                          <h3 className="font-semibold text-base">
+                            {primaryTrade(contact)}
+                          </h3>
+                          <Badge variant="secondary" className="text-xs">
+                            {tradeGroupCounts.get(primaryTrade(contact)) || 0}
+                          </Badge>
+                          <div className="flex-1 border-t border-gray-200" />
+                        </div>
+                      )}
+                    <Card className="hover:shadow-md transition-shadow cursor-pointer">
                     <CardContent className="p-4">
                       <div className="flex items-center justify-between">
                         <div
@@ -1100,6 +1218,56 @@ export default function Contacts() {
                               })()}
                               <span>{contact.email}</span>
                               {contact.phone && <span>{contact.phone}</span>}
+                              {(() => {
+                                const license =
+                                  contact.contractorLicenseNumber ||
+                                  contact.licenseNumber ||
+                                  (contact.compliance?.contractorLicense
+                                    ? 'on file'
+                                    : '');
+                                const insurance =
+                                  contact.insuranceExpirationDate ||
+                                  contact.insuranceProvider ||
+                                  contact.insuranceFileUrl ||
+                                  (contact.compliance?.coi ? 'on file' : '');
+                                if (!license && !insurance) return null;
+                                return (
+                                  <>
+                                    {license && (
+                                      <Badge
+                                        variant="outline"
+                                        className="text-xs border-green-300 text-green-800"
+                                        title={`Contractor license: ${license}`}
+                                      >
+                                        License {license}
+                                      </Badge>
+                                    )}
+                                    {insurance && (
+                                      <Badge
+                                        variant="outline"
+                                        className={`text-xs ${
+                                          contact.insuranceExpirationDate &&
+                                          new Date(
+                                            contact.insuranceExpirationDate
+                                          ).getTime() < Date.now()
+                                            ? 'border-red-300 text-red-800'
+                                            : 'border-blue-300 text-blue-800'
+                                        }`}
+                                        title={
+                                          contact.insuranceExpirationDate
+                                            ? `Insurance expires ${contact.insuranceExpirationDate}`
+                                            : 'Insurance on file'
+                                        }
+                                      >
+                                        Insurance
+                                        {contact.insuranceExpirationDate
+                                          ? ` exp. ${contact.insuranceExpirationDate}`
+                                          : ' on file'}
+                                      </Badge>
+                                    )}
+                                  </>
+                                );
+                              })()}
                             </div>
                           </div>
                         </div>
@@ -1214,8 +1382,9 @@ export default function Contacts() {
                           </DropdownMenu>
                         </div>
                       </div>
-                    </CardContent>
-                  </Card>
+                      </CardContent>
+                    </Card>
+                  </Fragment>
                 ))
               )}
             </div>
