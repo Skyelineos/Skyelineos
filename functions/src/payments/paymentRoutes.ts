@@ -2,6 +2,9 @@
 //
 // Authenticated (registered AFTER the /api authMiddleware gate in index.ts):
 //   GET  /api/projects/:projectId/client-invoices
+//   GET  /api/projects/:projectId/client-invoices/ach/config
+//        (probe for the portal pay button: { achEnabled, publishableKey }.
+//         Never returns secret material or missing-config names.)
 //   GET  /api/projects/:projectId/client-invoices/:invoiceId
 //   POST /api/projects/:projectId/client-invoices/:invoiceId/record-payment  (finance)
 //   POST /api/projects/:projectId/client-invoices/:invoiceId/mark-sent       (finance)
@@ -24,9 +27,11 @@ import { requireProjectAccess } from '../middleware/requireProjectAccess';
 import {
   centsToDollars,
   clientInvoiceRef,
+  clientVisibleInvoice,
   markClientInvoiceSent,
   recordInvoicePayment,
   serializeClientInvoice,
+  serializeClientInvoiceForClient,
   setInvoiceAchState,
   voidClientInvoice,
   type ClientInvoice,
@@ -43,6 +48,21 @@ function params(req: any): { projectId: string; invoiceId: string } {
     projectId: String(req.params.projectId || '').trim(),
     invoiceId: String(req.params.invoiceId || '').trim(),
   };
+}
+
+/**
+ * True when the caller is the homeowner (client role). requireRole stashes
+ * the normalized role on req.userRole; fall back to the raw profile role so
+ * the check still holds if middleware order ever changes. Homeowners get the
+ * allowlist DTO and never see draft/void invoices; GC/admin keep the full
+ * record. Project scoping itself is requireProjectAccess's job — a client
+ * only ever reaches handlers for a project they own.
+ */
+function isHomeowner(req: any): boolean {
+  const role = String(req.userRole || req.userProfile?.role || '')
+    .toLowerCase()
+    .replace(/_/g, '');
+  return role === 'client';
 }
 
 /**
@@ -94,11 +114,38 @@ export function registerPaymentRoutes(
           .collection('clientInvoices')
           .orderBy('drawNumber', 'desc')
           .get();
+        if (isHomeowner(req)) {
+          res.json(
+            snap.docs
+              .filter((d) => clientVisibleInvoice(d.data()))
+              .map((d) => serializeClientInvoiceForClient(d.id, d.data())),
+          );
+          return;
+        }
         res.json(snap.docs.map((d) => serializeClientInvoice(d.id, d.data())));
       } catch (err: any) {
         console.error('[client-invoices/list] error:', err);
         res.status(500).json({ error: err.message || 'Failed to list client invoices' });
       }
+    },
+  );
+
+  // GET ach/config — probe so the portal can render the pay button honestly
+  // (disabled "bank pay coming soon" while ACH is unconfigured) without
+  // creating a PaymentIntent just to find out. Same gate as the invoice
+  // list: GC/admin + the owning homeowner, scoped to this project. Returns
+  // only whether ACH is on and, when it is, the publishable key (public by
+  // design). Missing-config names and secrets never leave the server here.
+  app.get(
+    '/api/projects/:projectId/client-invoices/ach/config',
+    requireProjectFinanceRead,
+    requireProjectAccess,
+    async (_req: any, res: any) => {
+      const config = getStripeAchConfig();
+      res.json({
+        achEnabled: config.enabled,
+        publishableKey: config.enabled ? config.publishableKey : null,
+      });
     },
   );
 
@@ -113,6 +160,16 @@ export function registerPaymentRoutes(
         const snap = await clientInvoiceRef(db, projectId, invoiceId).get();
         if (!snap.exists) {
           res.status(404).json({ error: 'Client invoice not found' });
+          return;
+        }
+        if (isHomeowner(req)) {
+          // Draft/void are staff-only; answer 404 so their existence (and
+          // amount) is not confirmed to the homeowner.
+          if (!clientVisibleInvoice(snap.data())) {
+            res.status(404).json({ error: 'Client invoice not found' });
+            return;
+          }
+          res.json(serializeClientInvoiceForClient(snap.id, snap.data()));
           return;
         }
         res.json(serializeClientInvoice(snap.id, snap.data()));
@@ -218,12 +275,16 @@ export function registerPaymentRoutes(
         const { projectId, invoiceId } = params(req);
         const config = getStripeAchConfig();
         if (!config.enabled) {
+          // Staff get the missing config NAMES (never values) so they can
+          // finish setup; the homeowner only learns bank pay isn't on yet.
+          const homeowner = isHomeowner(req);
           res.status(503).json({
-            error:
-              'Stripe ACH payments are not configured yet. ' +
-              `Missing: ${config.missing.join(', ')}.`,
+            error: homeowner
+              ? 'Bank payments are not turned on yet.'
+              : 'Stripe ACH payments are not configured yet. ' +
+                `Missing: ${config.missing.join(', ')}.`,
             code: 'stripe_ach_not_configured',
-            missing: config.missing,
+            ...(homeowner ? {} : { missing: config.missing }),
           });
           return;
         }
@@ -266,10 +327,13 @@ export function registerPaymentRoutes(
         });
       } catch (err: any) {
         if (err?.code === 'stripe_ach_not_configured') {
+          const homeowner = isHomeowner(req);
           res.status(503).json({
-            error: 'Stripe ACH payments are not configured yet.',
+            error: homeowner
+              ? 'Bank payments are not turned on yet.'
+              : 'Stripe ACH payments are not configured yet.',
             code: err.code,
-            missing: err.missing || [],
+            ...(homeowner ? {} : { missing: err.missing || [] }),
           });
           return;
         }

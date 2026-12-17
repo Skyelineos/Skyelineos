@@ -175,6 +175,58 @@ export function serializeClientInvoice(
   };
 }
 
+/**
+ * Homeowner-facing invoice DTO — an ALLOWLIST, never a spread of the stored
+ * doc. The stored record carries staff/internal fields (Stripe payment
+ * intent id, last payment error, ACH attempt counter, QBO invoice id, draw
+ * period id) that must not reach the client portal. Only what the homeowner
+ * needs to understand what they owe is copied across: which draw, status,
+ * amounts (cents + dollars), due date, and whether a bank debit is already
+ * processing. Unknown/missing money stays null — never a fabricated $0.
+ */
+export function serializeClientInvoiceForClient(
+  id: string,
+  data: any,
+  today: string = todayYmd(),
+): any {
+  if (!data) return { id };
+  const ts = (v: any) => v?.toDate?.()?.toISOString?.() ?? v ?? null;
+  const cents = (v: any) =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : null;
+  const amountDueCents = cents(data.amountDueCents);
+  const amountPaidCents = cents(data.amountPaidCents);
+  const balanceCents = cents(data.balanceCents);
+  const inv = { ...data, id } as ClientInvoice;
+  return {
+    id,
+    projectId: data.projectId ?? null,
+    drawNumber: typeof data.drawNumber === 'number' ? data.drawNumber : null,
+    periodLabel: data.periodLabel || '',
+    status: data.status,
+    effectiveStatus: deriveEffectiveStatus(inv, today),
+    currency: data.currency || 'usd',
+    amountDueCents,
+    amountPaidCents,
+    balanceCents,
+    amountDue: amountDueCents === null ? null : centsToDollars(amountDueCents),
+    amountPaid: amountPaidCents === null ? null : centsToDollars(amountPaidCents),
+    balance: balanceCents === null ? null : centsToDollars(balanceCents),
+    dueDate: data.dueDate ?? null,
+    sentAt: ts(data.sentAt),
+    paidAt: ts(data.paidAt),
+    achStatus: data.achStatus || 'none',
+  };
+}
+
+/**
+ * Invoices a homeowner may see. A draft has not been billed to them yet and
+ * a void invoice was cancelled before any money landed — showing either as
+ * an amount owed would be wrong, so both are staff-only.
+ */
+export function clientVisibleInvoice(data: any): boolean {
+  return !!data && data.status !== 'draft' && data.status !== 'void';
+}
+
 // ── Firestore access ────────────────────────────────────────────────────────
 
 export function clientInvoiceRef(
