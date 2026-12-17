@@ -9,7 +9,7 @@
  */
 import { describe, test, expect, jest, beforeEach } from '@jest/globals';
 import { registerChangeOrderRoutes, signedChangeOrderDelta, budgetTradeFor } from '../changeOrderRoutes';
-import { registerDrawRoutes, periodInfoForDate, buildTradeLineItems } from '../../expenses/drawRoutes';
+import { registerDrawRoutes, periodInfoForDate, buildTradeLineItems, assignChangeOrderToDrawPeriod } from '../../expenses/drawRoutes';
 
 jest.mock('firebase-admin', () => {
   const firestoreFn: any = () => (globalThis as any).__fakeDb;
@@ -529,6 +529,28 @@ describe('Claude-check blockers', () => {
       .filter(([k, v]) => k.includes('/drawPeriods/') && (v.changeOrderIds || []).includes('co1'));
     expect(periodsWithCo).toHaveLength(1);
     expect(db.store.get(periodPath(pid)).totalDraw).toBe(7000);
+  });
+
+test('B1b: assigning in a later period finds the submitted period instead', async () => {
+    db.store.set('changeOrders/co1', {
+      projectId: 'projA', title: 'Extra framing', amount: 7000, type: 'addition',
+      tradeCategory: 'Framing', status: 'pending', origin: 'gc',
+      contractAmountApplied: false, budgetApplied: false,
+    });
+    await decide(GC, 'co1', 'approved');
+    const pid = currentPeriodId();
+    db.store.set(periodPath(pid), { ...db.store.get(periodPath(pid)), status: 'submitted' });
+
+    // Replay a month later: candidate period is a fresh open one.
+    const later = new Date();
+    later.setMonth(later.getMonth() + 1);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const laterYmd = `${later.getFullYear()}-${pad(later.getMonth() + 1)}-${pad(later.getDate())}`;
+    const out = await assignChangeOrderToDrawPeriod(db as any, 'projA', 'co1', laterYmd, 7000);
+    expect(out).toMatchObject({ periodId: pid, alreadyAssigned: true });
+    const periodsWithCo = [...db.store.entries()]
+      .filter(([k, v]) => k.includes('/drawPeriods/') && (v.changeOrderIds || []).includes('co1'));
+    expect(periodsWithCo).toHaveLength(1);
   });
 
   test('B3: credit CO with missing draw stamp still subtracts on submit', async () => {
