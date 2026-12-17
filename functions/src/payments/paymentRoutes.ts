@@ -307,7 +307,13 @@ export function registerPaymentRoutes(
           return;
         }
         if (invoice.status === 'void') {
-          res.status(409).json({ error: 'Invoice is void', code: 'void' });
+          // Same hidden-invoice rule as draft: homeowners get 404, not a
+          // confirmation that a void invoice exists at a guessed id.
+          if (isHomeowner(req)) {
+            res.status(404).json({ error: 'Client invoice not found' });
+          } else {
+            res.status(409).json({ error: 'Invoice is void', code: 'void' });
+          }
           return;
         }
         if (invoice.balanceCents <= 0 || invoice.status === 'paid') {

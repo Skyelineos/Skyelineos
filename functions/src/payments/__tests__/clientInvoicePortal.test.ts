@@ -234,9 +234,13 @@ describe('homeowner invoice list', () => {
     expect(JSON.stringify(one.body)).not.toContain('balanceCents');
   });
 
-  test('PM, sub, and designer are refused', async () => {
+  test('PM, sub, designer, and unexpected roles are refused', async () => {
     const routes = makeApp(seedDb());
-    for (const role of ['projectManager', 'sub', 'designer']) {
+    // Unexpected/empty roles never reach the handler (403 at the role
+    // gate); isHomeowner's fail-closed DTO is the second layer if the
+    // gate ever changes. requireRole normalizes staff to exactly
+    // 'admin'/'gc', so fail-closed cannot demote real staff.
+    for (const role of ['projectManager', 'sub', 'designer', 'vendor', '']) {
       const res = await dispatch(
         routes, 'GET', '/api/projects/p1/client-invoices', { uid: 'x-1', role },
       );
@@ -337,6 +341,18 @@ describe('ach/payment-intent while unconfigured', () => {
     );
     expect(gc.statusCode).toBe(409);
     expect(gc.body.code).toBe('draft');
+    // Void is hidden the same way.
+    const voidOwner = await dispatch(
+      routes, 'POST',
+      '/api/projects/p1/client-invoices/inv-void/ach/payment-intent', OWNER,
+    );
+    expect(voidOwner.statusCode).toBe(404);
+    const voidGc = await dispatch(
+      routes, 'POST',
+      '/api/projects/p1/client-invoices/inv-void/ach/payment-intent', GC,
+    );
+    expect(voidGc.statusCode).toBe(409);
+    expect(voidGc.body.code).toBe('void');
   });
 
   test('other project homeowner cannot start an intent', async () => {
