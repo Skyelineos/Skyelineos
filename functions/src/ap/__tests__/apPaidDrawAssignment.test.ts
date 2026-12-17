@@ -29,7 +29,6 @@ jest.mock('firebase-admin', () => ({
 }));
 jest.mock('../invoiceEmailScanner', () => ({ scanInvoices: jest.fn() }));
 jest.mock('../pdfExtractor', () => ({ extractInvoiceFromStoragePath: jest.fn() }));
-jest.mock('../telegramCallbackHandler', () => ({ handleTelegramCallback: jest.fn() }));
 jest.mock('resend', () => ({ Resend: class {} }));
 jest.mock('../../qbo/expenseSync', () => ({ pushDrawToQbo: jest.fn() }));
 

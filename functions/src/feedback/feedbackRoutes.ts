@@ -5,7 +5,7 @@
 //   Saves a record to Firestore `feedback_queue`.
 //   If a screenshot is provided, uploads it to Firebase Storage at
 //   feedback/{docId}/{filename} and stores the signed URL.
-//   Sends an immediate Telegram notification to Tyler.
+//   Sends an immediate email notification to Tyler (Resend).
 //
 // POST /api/feedback/guest  (no auth required)
 //   Same as above but for subcontractors / guests who aren't signed in.
@@ -24,51 +24,25 @@
 import type { Express, Request, Response } from 'express';
 import * as admin from 'firebase-admin';
 import multer from 'multer';
+import { sendAdminEmail } from '../notifications/adminEmail';
 
-// ── Telegram helper ──────────────────────────────────────────────────────────
+// ── Email notification ───────────────────────────────────────────────────────
 
-async function sendTelegramNotification(
+async function sendFeedbackEmailNotification(
   category: string,
   description: string,
   submitterName: string,
   submitterRole: string,
 ): Promise<void> {
-  const token = process.env.TELEGRAM_BOT_TOKEN;
-  const chatId = process.env.TELEGRAM_CHAT_ID;
-
-  if (!token || !chatId) {
-    console.warn('[feedback] TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set — skipping Telegram notification');
-    return;
-  }
-
   const categoryLabel =
-    category === 'bug'     ? '🐛 Bug'             :
-    category === 'feature' ? '💡 Feature Idea'    :
-    category === 'design'  ? '🎨 Design Feedback' :
+    category === 'bug'     ? 'Bug'             :
+    category === 'feature' ? 'Feature Idea'    :
+    category === 'design'  ? 'Design Feedback' :
     category;
-
-  const text =
-    `🔔 *New Feedback — ${categoryLabel}*\n` +
-    `From: ${submitterName} (${submitterRole})\n\n` +
-    `${description.slice(0, 3800)}`; // Telegram cap ~4096 chars
-
-  try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text,
-        parse_mode: 'Markdown',
-      }),
-    });
-    if (!res.ok) {
-      const body = await res.text();
-      console.error('[feedback] Telegram API error:', res.status, body);
-    }
-  } catch (err) {
-    console.error('[feedback] Failed to send Telegram notification:', err);
-  }
+  await sendAdminEmail(
+    `New SkyelineOS feedback — ${categoryLabel} from ${submitterName}`,
+    `From: ${submitterName} (${submitterRole})\n\n${description.slice(0, 8000)}`,
+  );
 }
 
 // ── Multer — memory storage so we can pipe bytes to Firebase Storage ─────────
@@ -165,8 +139,8 @@ export function registerFeedbackRoutes(app: Express): void {
           reviewedAt: null,
         });
 
-        // Telegram notification (non-blocking, fire-and-forget)
-        sendTelegramNotification(
+        // Email notification (non-blocking, fire-and-forget)
+        sendFeedbackEmailNotification(
           normalizedCategory,
           description.trim(),
           submittedBy.name,
@@ -232,8 +206,8 @@ export function registerGuestFeedbackRoute(app: Express): void {
         reviewedAt: null,
       });
 
-      // Telegram notification (fire-and-forget)
-      sendTelegramNotification(
+      // Email notification (fire-and-forget)
+      sendFeedbackEmailNotification(
         normalizedCategory,
         description.trim(),
         submittedBy.name,
