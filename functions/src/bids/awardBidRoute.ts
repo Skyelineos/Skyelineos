@@ -81,6 +81,16 @@ interface AwardResult {
   // happens until finalize, so no start/payment before paperwork.
   pendingPaperwork?: boolean;
   paperworkEmailSent?: boolean;
+  // PO outcome on a finalized award. The award transaction commits
+  // before PO generation, so a PO failure cannot roll the award back —
+  // it is reported (poError) and stamped on the bid instead of being
+  // silently swallowed, so staff can see "awarded, PO missing".
+  poId?: string | null;
+  poNumber?: string | null;
+  poExisting?: boolean;
+  poBudgetStatus?: string | null;
+  poBudgetSlotId?: string | null;
+  poError?: string | null;
 }
 
 export const SELECTED_PENDING_PAPERWORK = 'selected_pending_paperwork';
@@ -1073,19 +1083,52 @@ async function executeAward(
 
   // --- FIX 2: Generate Purchase Order ---
   // SKY-003 round 12 (Fix 3): the PO carries the CANONICAL trade
-  // from the bid request, not the bid's own trade field.
+  // from the bid request, not the bid's own trade field. generatePo is
+  // idempotent per bid and ties the PO to its budget-baseline slot when
+  // one exists (budgetCheck/budgetSlotId; unknown stays unknown).
+  let po: Awaited<ReturnType<typeof generatePo>> | null = null;
+  let poError: string | null = null;
   try {
-    await generatePo(db, {
+    po = await generatePo(db, {
       projectId: effectiveProjectId,
       bidId: data.bidId,
       bid: { ...committedBid, trade: canonicalTrade },
       awardedSubUid: check.resolvedUid || null,
+      awardedByUid: reviewerUid,
     });
-  } catch (poErr) {
-    console.warn('[awardBid] PO generation failed (non-blocking):', poErr);
+  } catch (poErr: any) {
+    poError = poErr?.message || 'PO generation failed';
+    console.warn('[awardBid] PO generation failed (award stands, reported):', poErr);
+  }
+  // Audit stamp on the bid: which PO this award produced (or that PO
+  // generation failed and needs staff follow-up). Best-effort — the
+  // award result already carries the same facts to the caller.
+  try {
+    await bidRef.update(po ? {
+      purchaseOrderId: po.poId,
+      purchaseOrderNumber: po.poNumber,
+      poBudgetStatus: po.budgetStatus,
+      poBudgetSlotId: po.budgetSlotId,
+      poGenerationError: null,
+      poStampedAt: admin.firestore.FieldValue.serverTimestamp(),
+    } : {
+      poGenerationError: poError,
+      poStampedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+  } catch (stampErr) {
+    console.warn('[awardBid] PO audit stamp failed (non-blocking):', stampErr);
   }
 
-  return { ok: true, awardedSubUid: check.resolvedUid || null };
+  return {
+    ok: true,
+    awardedSubUid: check.resolvedUid || null,
+    poId: po?.poId ?? null,
+    poNumber: po?.poNumber ?? null,
+    poExisting: po?.existing ?? false,
+    poBudgetStatus: po?.budgetStatus ?? null,
+    poBudgetSlotId: po?.budgetSlotId ?? null,
+    poError,
+  };
 }
 
 export function registerAwardBidRoute(
@@ -1194,7 +1237,7 @@ export function registerAwardBidRoute(
       if (!result.ok) {
         return res.status(result.status || 500).json({ error: result.error, missingItems: result.missingItems });
       }
-      return res.json({ ok: true, bidId: data.bidId, awardedSubUid: result.awardedSubUid, pendingPaperwork: !!result.pendingPaperwork, paperworkEmailSent: !!result.paperworkEmailSent, missingItems: result.missingItems });
+      return res.json({ ok: true, bidId: data.bidId, awardedSubUid: result.awardedSubUid, pendingPaperwork: !!result.pendingPaperwork, paperworkEmailSent: !!result.paperworkEmailSent, missingItems: result.missingItems, poId: result.poId ?? null, poNumber: result.poNumber ?? null, poExisting: !!result.poExisting, poBudgetStatus: result.poBudgetStatus ?? null, poError: result.poError ?? null });
     } catch (e: any) {
       console.error('award bid error:', e);
       return res.status(500).json({ error: e?.message || 'Internal error' });
@@ -1254,7 +1297,7 @@ export function registerAwardBidRoute(
         awardedSubUid: result.awardedSubUid,
         pendingPaperwork: !!result.pendingPaperwork,
       });
-      return res.json({ ok: true, awardedSubUid: result.awardedSubUid, pendingPaperwork: !!result.pendingPaperwork, paperworkEmailSent: !!result.paperworkEmailSent, missingItems: result.missingItems });
+      return res.json({ ok: true, awardedSubUid: result.awardedSubUid, pendingPaperwork: !!result.pendingPaperwork, paperworkEmailSent: !!result.paperworkEmailSent, missingItems: result.missingItems, poId: result.poId ?? null, poNumber: result.poNumber ?? null, poExisting: !!result.poExisting, poBudgetStatus: result.poBudgetStatus ?? null, poError: result.poError ?? null });
     } catch (e: any) {
       console.error('approve sub assignment error:', e);
       return res.status(500).json({ error: e?.message || 'Internal error' });

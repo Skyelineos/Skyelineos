@@ -279,17 +279,69 @@ describe('generatePo budget stamp', () => {
       },
     });
     (globalThis as any).__fakeDb = db;
-    const poId = await generatePo(db as any, {
-      projectId: 'p1', bidId: 'bid-1', awardedSubUid: 'sub-1',
+    const result = await generatePo(db as any, {
+      projectId: 'p1', bidId: 'bid-1', awardedSubUid: 'sub-1', awardedByUid: 'gc-1',
       bid: { trade: 'Framing', totalAmount: 20000, subName: 'Acme', subEmail: 'a@test.local' },
     });
-    const po = db.store.get(`projects/p1/purchaseOrders/${poId}`);
+    expect(result.existing).toBe(false);
+    expect(result.budgetStatus).toBe('over');
+    expect(result.budgetSlotId).toBe('slot-framing');
+    const po = db.store.get(`projects/p1/purchaseOrders/${result.poId}`);
+    expect(po.poNumber).toBe(result.poNumber);
+    // Audit stamps: PO exists because this bid was awarded, by gc-1.
+    expect(po.source).toBe('bid_award');
+    expect(po.createdByUid).toBe('gc-1');
+    expect(po.awardedSubUid).toBe('sub-1');
+    expect(po.bidId).toBe('bid-1');
     expect(po.amountCents).toBe(2000000);
     expect(po.budgetSlotId).toBe('slot-framing');
     expect(po.budgetCheck.status).toBe('over'); // 90k committed + 20k > 100k
     expect(po.budgetCheck.overByCents).toBe(1000000);
     expect(po.remainingCommitmentCents).toBe(2000000);
     expect(po.invoicedCents).toBe(0);
+  });
+
+  test('idempotent per bid: second generatePo reuses the live PO, no duplicate', async () => {
+    const db = seedProject();
+    (globalThis as any).__fakeDb = db;
+    const input = {
+      projectId: 'p1', bidId: 'bid-9', awardedSubUid: 'sub-1', awardedByUid: 'gc-1',
+      bid: { trade: 'Framing', totalAmount: 50000, subName: 'Acme', subEmail: 'a@test.local' },
+    };
+    const first = await generatePo(db as any, input);
+    const second = await generatePo(db as any, input);
+    expect(second.existing).toBe(true);
+    expect(second.poId).toBe(first.poId);
+    expect(second.poNumber).toBe(first.poNumber);
+    const pos = [...db.store.keys()].filter((k) => k.startsWith('projects/p1/purchaseOrders/'));
+    expect(pos).toHaveLength(1);
+  });
+
+  test('voided PO (deselect) does not block a fresh PO on re-award', async () => {
+    const db = seedProject({
+      'projects/p1/purchaseOrders/po-void': {
+        trade: 'Framing', status: 'void', amount: 50000, bidId: 'bid-9', poNumber: 'PO-OLD',
+      },
+    });
+    (globalThis as any).__fakeDb = db;
+    const result = await generatePo(db as any, {
+      projectId: 'p1', bidId: 'bid-9', awardedSubUid: 'sub-1', awardedByUid: 'gc-1',
+      bid: { trade: 'Framing', totalAmount: 50000, subName: 'Acme', subEmail: 'a@test.local' },
+    });
+    expect(result.existing).toBe(false);
+    expect(result.poId).not.toBe('po-void');
+    expect(result.budgetStatus).toBe('within');
+  });
+
+  test('no budget line: budgetStatus is no_budget_line, never within/$0', async () => {
+    const db = seedProject();
+    (globalThis as any).__fakeDb = db;
+    const result = await generatePo(db as any, {
+      projectId: 'p1', bidId: 'bid-10', awardedSubUid: 'sub-1',
+      bid: { trade: 'Landscaping', totalAmount: 12000, subName: 'Acme', subEmail: 'a@test.local' },
+    });
+    expect(result.budgetStatus).toBe('no_budget_line');
+    expect(result.budgetSlotId).toBeNull();
   });
 });
 

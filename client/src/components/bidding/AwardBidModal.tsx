@@ -15,6 +15,7 @@ import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Award, Calculator, Percent, Plus, FilePlus2, AlertCircle } from 'lucide-react';
 import type { PortalBid } from './types';
+import { poBudgetLabel } from './awardFlow';
 
 interface Props {
   open: boolean;
@@ -60,6 +61,7 @@ export function AwardBidModal({ open, bid, onClose }: Props) {
   const isPM = ['projectmanager', 'project_manager'].includes((user?.role || '').toLowerCase());
 
   const [estimates, setEstimates] = useState<EstimateDoc[]>([]);
+  const [estimatesLoaded, setEstimatesLoaded] = useState(false);
   const [estimateId, setEstimateId] = useState<string>('');
   const [lineId, setLineId] = useState<string>('');
   const [priceMode, setPriceMode] = useState<PriceMode>('keep');
@@ -69,11 +71,12 @@ export function AwardBidModal({ open, bid, onClose }: Props) {
   // Live list of estimates for this project. Drives the "which estimate?"
   // picker. If none exist, we fall back to the "create new estimate" path.
   useEffect(() => {
-    if (!open || !bid?.projectId) { setEstimates([]); return; }
+    if (!open || !bid?.projectId) { setEstimates([]); setEstimatesLoaded(false); return; }
+    setEstimatesLoaded(false);
     const q = query(collection(db, 'estimates'), where('projectId', '==', bid.projectId));
     const unsub = onSnapshot(q,
-      snap => setEstimates(snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<EstimateDoc, 'id'>) }))),
-      () => setEstimates([]),
+      snap => { setEstimates(snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<EstimateDoc, 'id'>) }))); setEstimatesLoaded(true); },
+      () => { setEstimates([]); setEstimatesLoaded(true); },
     );
     return () => unsub();
   }, [open, bid?.projectId]);
@@ -90,8 +93,10 @@ export function AwardBidModal({ open, bid, onClose }: Props) {
   // Auto-pick the first estimate as soon as the list loads (if there's only
   // one, we just go with it; the user can change it).
   useEffect(() => {
-    if (!estimateId && estimates.length === 1) setEstimateId(estimates[0].id);
-  }, [estimates, estimateId]);
+    if (!estimatesLoaded || estimateId) return;
+    if (estimates.length === 1) setEstimateId(estimates[0].id);
+    else if (estimates.length === 0) setEstimateId(NEW_ESTIMATE);
+  }, [estimates, estimateId, estimatesLoaded]);
 
   if (!bid) return null;
 
@@ -135,7 +140,7 @@ export function AwardBidModal({ open, bid, onClose }: Props) {
     // admin's job and happens after approval.
     if (!isPM) {
       if (!estimateId) { toast({ title: 'Pick an estimate', variant: 'destructive' }); return; }
-      if (!lineId) { toast({ title: 'Pick a line — or add as a new line', variant: 'destructive' }); return; }
+      if (estimateId !== NEW_ESTIMATE && !lineId) { toast({ title: 'Pick a line — or add as a new line', variant: 'destructive' }); return; }
     }
     setWorking(true);
     try {
@@ -165,12 +170,22 @@ export function AwardBidModal({ open, bid, onClose }: Props) {
       } else if (estimateId) {
         await applyToEstimateLine();
       }
-      toast({
-        title: 'Bid awarded',
-        description: estimateId === NEW_ESTIMATE
-          ? 'New estimate created from the bid.'
-          : (lineId === NEW_LINE ? 'Added as a new line on the estimate.' : 'Estimate line updated with bid cost.'),
-      });
+      const estimateNote = estimateId === NEW_ESTIMATE
+        ? 'New estimate created from the bid.'
+        : (lineId === NEW_LINE ? 'Added as a new line on the estimate.' : 'Estimate line updated with bid cost.');
+      if (result.poError) {
+        // Award stands, PO missing — say so loudly; never imply a PO exists.
+        toast({
+          title: 'Bid awarded — PO NOT created',
+          description: `${estimateNote} Purchase order generation failed (${result.poError}). Create the PO manually before work starts.`,
+          variant: 'destructive',
+        });
+      } else {
+        toast({
+          title: 'Bid awarded',
+          description: `${estimateNote} ${result.poNumber ? `PO ${result.poNumber} created (draft) — ${poBudgetLabel(result.poBudgetStatus)}.` : 'PO created (draft).'}`,
+        });
+      }
       onClose();
     } catch (e: any) {
       toast({ title: isPM ? 'Request failed' : 'Award failed', description: e?.message || String(e), variant: 'destructive' });
@@ -184,7 +199,7 @@ export function AwardBidModal({ open, bid, onClose }: Props) {
   // flip to 'awarded'. For a PM caller it instead queues a pending approval and
   // returns { pendingApproval: true }. Missing compliance items come back as a
   // 400 with { error, missingItems } which we surface verbatim.
-  const submitAward = async (): Promise<{ ok?: boolean; pendingApproval?: boolean; pendingPaperwork?: boolean; paperworkEmailSent?: boolean; missingItems?: string[] }> => {
+  const submitAward = async (): Promise<{ ok?: boolean; pendingApproval?: boolean; pendingPaperwork?: boolean; paperworkEmailSent?: boolean; missingItems?: string[]; poId?: string | null; poNumber?: string | null; poBudgetStatus?: string | null; poError?: string | null }> => {
     const idToken = await auth.currentUser?.getIdToken();
     if (!idToken) throw new Error('Not signed in');
     const res = await fetch('/api/bids/award', {
@@ -225,6 +240,8 @@ export function AwardBidModal({ open, bid, onClose }: Props) {
         unitCost: preview.newUnitCost,
         total: preview.newUnitCost,
         awardedBidId: bid.id,
+        awardedAt: new Date().toISOString(),
+        awardedByUserId: user?.id?.toString() || user?.email || 'unknown',
         assignedSubIds: subId ? [subId] : [],
         lineStatus: 'inc',
         kind: 'subcontractor',
@@ -243,6 +260,8 @@ export function AwardBidModal({ open, bid, onClose }: Props) {
           unitCost: preview.newUnitCost,
           total: qty * preview.newUnitCost,
           awardedBidId: bid.id,
+          awardedAt: new Date().toISOString(),
+          awardedByUserId: user?.id?.toString() || user?.email || 'unknown',
           assignedSubIds: mergedSubs,
         };
       });
@@ -265,6 +284,8 @@ export function AwardBidModal({ open, bid, onClose }: Props) {
       unitCost: priceMode === 'keep' ? subtotal : (priceMode === 'passthrough' ? subtotal : subtotal * (1 + markupPct / 100)),
       total: priceMode === 'keep' ? subtotal : (priceMode === 'passthrough' ? subtotal : subtotal * (1 + markupPct / 100)),
       awardedBidId: bid.id,
+      awardedAt: new Date().toISOString(),
+      awardedByUserId: user?.id?.toString() || user?.email || 'unknown',
       assignedSubIds: bid.subContactId ? [bid.subContactId] : [],
       lineStatus: 'inc',
       kind: 'subcontractor',
@@ -292,7 +313,7 @@ export function AwardBidModal({ open, bid, onClose }: Props) {
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Award className="w-5 h-5 text-[#C9A96E]" />
-            Award bid
+            {bid.status === 'selected_pending_paperwork' ? 'Finalize award' : 'Award bid'}
           </DialogTitle>
           <DialogDescription>
             Apply <strong>{bid.subName}</strong>'s bid for <strong>{bid.trade}</strong> ({fmt(subtotal)}) to an estimate line, then decide what to charge the client.
@@ -469,7 +490,7 @@ export function AwardBidModal({ open, bid, onClose }: Props) {
             style={{ backgroundColor: '#C9A96E' }}
           >
             <Award className="w-4 h-4" />
-            {isPM ? (working ? 'Sending…' : 'Request approval') : (working ? 'Awarding…' : 'Award bid')}
+            {isPM ? (working ? 'Sending…' : 'Request approval') : (working ? 'Awarding…' : bid.status === 'selected_pending_paperwork' ? 'Finalize award' : 'Award bid')}
           </Button>
         </DialogFooter>
       </DialogContent>

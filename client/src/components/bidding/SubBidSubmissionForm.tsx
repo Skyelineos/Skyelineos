@@ -572,11 +572,9 @@ export function SubBidSubmissionForm({
     }
     if (!daysToComplete || daysToComplete <= 0)
       return 'Enter estimated business days to complete';
-    if (!insurance.carrier.trim()) return 'Insurance carrier is required';
-    if (!insurance.policyNumber.trim())
-      return 'Insurance policy number is required';
-    if (!insurance.expiration) return 'Insurance expiration date is required';
-    if (!license.number.trim()) return 'Contractor license number is required';
+    // Insurance / license / W-9 are NOT required to submit a bid — they are
+    // requested only from the selected winner after award (Dec 16 rule).
+    // Partial entries are fine to save; the award gate verifies the rest.
     if (!agreementAcknowledged)
       return 'You must acknowledge the subcontractor agreement requirement';
     if (addenda.length > 0 && !addendaAcknowledged) {
@@ -1566,14 +1564,15 @@ export function SubBidSubmissionForm({
             Insurance
           </CardTitle>
           <CardDescription className="text-xs">
-            Required for all submitted bids.
+            Optional now — only the awarded sub is asked for insurance, W-9,
+            and license paperwork, before work begins.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
           <div className="grid grid-cols-2 gap-3">
             <div>
               <Label htmlFor="ins-carrier">
-                Carrier <span className="text-red-500 font-bold">*</span>
+                Carrier
               </Label>
               <Input
                 id="ins-carrier"
@@ -1585,7 +1584,7 @@ export function SubBidSubmissionForm({
             </div>
             <div>
               <Label htmlFor="ins-policy">
-                Policy # <span className="text-red-500 font-bold">*</span>
+                Policy #
               </Label>
               <Input
                 id="ins-policy"
@@ -1597,7 +1596,7 @@ export function SubBidSubmissionForm({
             </div>
             <div>
               <Label htmlFor="ins-exp">
-                Expiration <span className="text-red-500 font-bold">*</span>
+                Expiration
               </Label>
               <Input
                 id="ins-exp"
@@ -1658,12 +1657,15 @@ export function SubBidSubmissionForm({
             <Building2 className="w-4 h-4 text-purple-500" />
             Contractor License
           </CardTitle>
+          <CardDescription className="text-xs">
+            Optional now — required only if your bid is awarded.
+          </CardDescription>
         </CardHeader>
         <CardContent>
           <div className="grid grid-cols-3 gap-3">
             <div className="col-span-1">
               <Label htmlFor="lic-num">
-                License # <span className="text-red-500 font-bold">*</span>
+                License #
               </Label>
               <Input
                 id="lic-num"
@@ -1675,7 +1677,7 @@ export function SubBidSubmissionForm({
             </div>
             <div className="col-span-1">
               <Label htmlFor="lic-state">
-                State <span className="text-red-500 font-bold">*</span>
+                State
               </Label>
               <Input
                 id="lic-state"
