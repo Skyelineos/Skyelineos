@@ -54,14 +54,16 @@
 // of silently unbilling a sent draw; voiding one in an open draw
 // removes it and reverses contract + budget exactly once. Draw
 // assign/remove run outside the decision transaction (house pattern,
-// cf. expense void): both are idempotent by coId and a same-decision
-// replay reconciles a crash between the two steps.
+// cf. expense void): both are idempotent by coId, void removal runs
+// post-commit, and a same-decision replay reconciles a crash between
+// the steps.
 
 import * as admin from 'firebase-admin';
 import { requireRole, requireFinance } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
 import {
   assignChangeOrderToDrawPeriod,
+  findChangeOrderDrawPeriods,
   removeChangeOrderFromAnyOpenDrawPeriod,
 } from '../expenses/drawRoutes';
 
@@ -243,13 +245,15 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
         const coRef = db.collection('changeOrders').doc(coId);
         const projectRef = db.collection('projects').doc(projectId);
 
-        // Round 8 void pre-step: unbill from the open draw BEFORE the
-        // decision transaction. If the CO already rode a submitted/paid
-        // draw, voiding would silently unbill a sent draw — fail closed
-        // with no writes (issue a credit CO instead). If removal succeeds
-        // but the transaction then rejects (e.g. legacy marker), the CO
-        // stays approved and an approve replay re-assigns it idempotently.
+        // Round 8 void pre-check (read-only): if the CO already rode a
+        // submitted/paid draw, voiding would silently unbill a sent
+        // draw — fail closed with no writes (issue a credit CO instead).
+        // The actual unbilling removal runs AFTER the decision
+        // transaction commits (below), so a rejected void can never
+        // leave an approved CO unbilled, and a void racing an approval
+        // still removes whatever the approval assigned.
         let drawSync: Array<{ periodId: string; result: string }> | null = null;
+        let voidBilledAmount = 0;
         if (decision === 'voided') {
           const preSnap = await coRef.get();
           const pre = preSnap.exists ? (preSnap.data() as any) : null;
@@ -258,29 +262,15 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
               && typeof pre.contractAmountApplied === 'boolean') {
             const billed = Number(pre.drawBilledAmount ?? pre.contractDeltaApplied
               ?? signedChangeOrderDelta(pre));
-            // Don't unbill if the decision transaction is going to
-            // reject anyway (missing/corrupt budget line, unusable
-            // contract amount): the CO would stay approved but unbilled.
-            let txWouldReject = false;
-            if (pre.status === 'approved' && pre.budgetApplied === true && billed !== 0) {
-              const biSnap = await projectRef.collection('budgetItems')
-                .doc(budgetTradeFor(pre)).get();
-              const biAmt = biSnap.exists ? (biSnap.data() as any).changeOrderAmount : undefined;
-              if (!biSnap.exists || typeof biAmt !== 'number' || !Number.isFinite(biAmt)) {
-                txWouldReject = true;
-              }
-            }
-            if (pre.status === 'approved' && billed !== 0 && !txWouldReject) {
-              const projSnap = await projectRef.get();
-              const ca = projSnap.exists ? (projSnap.data() as any).contractAmount : undefined;
-              if (!(typeof ca === 'number' && Number.isFinite(ca))) txWouldReject = true;
-            }
-            if (!txWouldReject && Number.isFinite(billed) && billed !== 0) {
-              drawSync = await removeChangeOrderFromAnyOpenDrawPeriod(db, projectId, coId, billed);
-              if (pre.status === 'approved' && drawSync.some((d) => d.result === 'not-open')) {
-                return res.status(409).json({
-                  error: 'This change order was already billed in a submitted draw — it cannot be voided. Issue a credit change order to reverse it in the next draw.',
-                });
+            if (Number.isFinite(billed) && billed !== 0) {
+              voidBilledAmount = billed;
+              if (pre.status === 'approved') {
+                const periods = await findChangeOrderDrawPeriods(db, projectId, coId);
+                if (periods.some((d) => d.status !== 'open')) {
+                  return res.status(409).json({
+                    error: 'This change order was already billed in a submitted draw — it cannot be voided. Issue a credit change order to reverse it in the next draw.',
+                  });
+                }
               }
             }
           }
@@ -546,6 +536,19 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
         // nothing and are not assigned.
         let drawPeriodId: string | null = null;
         let drawPeriodLabel: string | null = null;
+        let drawWarning: string | null = null;
+        if (decision === 'voided' && voidBilledAmount !== 0) {
+          drawSync = await removeChangeOrderFromAnyOpenDrawPeriod(
+            db, projectId, coId, voidBilledAmount,
+          );
+          if (drawSync.some((d) => d.result === 'not-open')) {
+            // Raced a draw submit between pre-check and commit: the CO
+            // is voided and contract/budget reversed, but the sent draw
+            // still bills it — surface loudly for a credit CO.
+            console.error(`CO ${coId} voided but billed in a submitted draw — credit CO required`);
+            drawWarning = 'Change order voided, but it was already billed in a submitted draw — issue a credit change order to reverse the billing.';
+          }
+        }
         if (decision === 'approved' && result.assignDraw && result.delta !== 0) {
           try {
             // A void may have raced this approval; never bill (or stamp)
@@ -553,25 +556,34 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
             const freshSnap = await coRef.get();
             if (!freshSnap.exists || (freshSnap.data() as any).status !== 'approved') {
               await removeChangeOrderFromAnyOpenDrawPeriod(db, projectId, coId, result.delta);
-              return res.status(409).json({ error: 'Change order is no longer approved — draw billing skipped.' });
+              drawWarning = 'Change order is no longer approved — draw billing skipped.';
+            } else {
+              const assignment = await assignChangeOrderToDrawPeriod(
+                db, projectId, coId, todayYmd(), result.delta, result.projectName || undefined,
+              );
+              // Stamp only if still approved (conditional, in a
+              // transaction); a racing void removes the assignment
+              // post-commit, and this cleanup covers the reverse order.
+              const stamped = await db.runTransaction(async (tx: any) => {
+                const snap = await tx.get(coRef);
+                if (!snap.exists || (snap.data() as any).status !== 'approved') return false;
+                tx.update(coRef, {
+                  drawPeriodId: assignment.periodId,
+                  drawPeriodLabel: assignment.periodLabel,
+                  drawBilledAmount: result.delta,
+                  drawAssignedAt: admin.firestore.FieldValue.serverTimestamp(),
+                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                });
+                return true;
+              });
+              if (stamped) {
+                drawPeriodId = assignment.periodId;
+                drawPeriodLabel = assignment.periodLabel;
+              } else {
+                await removeChangeOrderFromAnyOpenDrawPeriod(db, projectId, coId, result.delta);
+                drawWarning = 'Change order is no longer approved — draw billing removed.';
+              }
             }
-            const assignment = await assignChangeOrderToDrawPeriod(
-              db, projectId, coId, todayYmd(), result.delta, result.projectName || undefined,
-            );
-            drawPeriodId = assignment.periodId;
-            drawPeriodLabel = assignment.periodLabel;
-            const stampSnap = await coRef.get();
-            if (!stampSnap.exists || (stampSnap.data() as any).status !== 'approved') {
-              await removeChangeOrderFromAnyOpenDrawPeriod(db, projectId, coId, result.delta);
-              return res.status(409).json({ error: 'Change order is no longer approved — draw billing removed.' });
-            }
-            await coRef.update({
-              drawPeriodId,
-              drawPeriodLabel,
-              drawBilledAmount: result.delta,
-              drawAssignedAt: admin.firestore.FieldValue.serverTimestamp(),
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-            });
           } catch (e: any) {
             // Decision + contract + budget already committed; surface the
             // draw failure so the caller retries the same decision
@@ -594,6 +606,7 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
           drawPeriodId,
           drawPeriodLabel,
           ...(drawSync ? { drawSync } : {}),
+          ...(drawWarning ? { drawWarning } : {}),
         });
       } catch (e: any) {
         if (e && typeof e.httpStatus === 'number') return res.status(e.httpStatus).json({ error: e.message });

@@ -416,7 +416,6 @@ type DrawBucket = {
 const EXPENSE_BUCKET: DrawBucket = { idsField: 'expenseIds', totalField: 'totalExpenses' };
 const CHANGE_ORDER_BUCKET: DrawBucket = { idsField: 'changeOrderIds', totalField: 'totalChangeOrders' };
 
-/** totalDraw is always expenses + invoices + change orders. */
 /** Signed amount a CO bills: stamped delta first, else credit-aware sign. */
 export function changeOrderDrawAmount(co: any): number {
   const stamped = co?.drawBilledAmount ?? co?.contractDeltaApplied;
@@ -425,6 +424,7 @@ export function changeOrderDrawAmount(co: any): number {
   return co?.type === 'credit' ? -Math.abs(raw) : raw;
 }
 
+/** totalDraw is always expenses + invoices + change orders. */
 function drawTotal(data: Partial<DrawPeriod>): number {
   return Number(data.totalExpenses || 0)
     + Number(data.totalInvoices || 0)
@@ -656,6 +656,23 @@ export async function removeExpenseFromAnyOpenDrawPeriod(
   return removeFromAnyOpenDrawPeriod(db, projectId, EXPENSE_BUCKET, expenseId, expenseAmount);
 }
 
+/** Periods currently containing a CO (read-only; void pre-check). */
+export async function findChangeOrderDrawPeriods(
+  db: admin.firestore.Firestore,
+  projectId: string,
+  changeOrderId: string,
+): Promise<Array<{ periodId: string; status: string }>> {
+  const snap = await db
+    .collection('projects').doc(projectId)
+    .collection('drawPeriods')
+    .where('changeOrderIds', 'array-contains', changeOrderId)
+    .get();
+  return snap.docs.map((d) => ({
+    periodId: d.id,
+    status: String((d.data() as any)?.status || 'open'),
+  }));
+}
+
 /** CO void path: unbill from the open period; closed = 'not-open'. */
 export async function removeChangeOrderFromAnyOpenDrawPeriod(
   db: admin.firestore.Firestore,
@@ -785,7 +802,7 @@ export function registerDrawRoutes(
             // already approved. No internal cost or audit fields.
             changeOrders.push({
               id: cd.id,
-              title: co.title || 'Change order',
+              title: String(co.title || 'Change order'),
               amount: amt,
               tradeCategory: co.budgetTrade || co.tradeCategory || co.trade || 'Change Orders',
               status: co.status,
@@ -967,7 +984,7 @@ export function registerDrawRoutes(
             const co = d.data() as any;
             return {
               id: d.id,
-              title: co.title || 'Change order',
+              title: String(co.title || 'Change order'),
               tradeCategory: co.budgetTrade || co.tradeCategory || co.trade || 'Change Orders',
               amount: changeOrderDrawAmount(co),
             };
@@ -1155,10 +1172,20 @@ export function registerDrawRoutes(
         // in a transaction that re-reads the period. Anything assigned
         // concurrently after this point sees a closed period and rolls
         // to the next open one instead of being lost under this submit.
+        const sameIds = (a: any, b: string[]) =>
+          Array.isArray(a) && a.length === b.length && b.every((x) => a.includes(x));
         const claimed = await db.runTransaction(async (tx) => {
           const snap2 = await tx.get(ref);
           const cur = (snap2.data() || {}) as any;
           if (cur.status !== 'open') return false;
+          // Contents changed since totals were computed (a CO/expense
+          // assigned concurrently): abort so the caller retries with
+          // fresh totals instead of overwriting the new item out.
+          if (!sameIds(cur.expenseIds || [], expenseIds)
+              || !sameIds(cur.changeOrderIds || [], changeOrderIds)
+              || Number(cur.totalInvoices || 0) !== totalInvoices) {
+            return false;
+          }
           tx.update(ref, {
             status: 'submitted',
             submittedAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -1173,7 +1200,7 @@ export function registerDrawRoutes(
           return true;
         });
         if (!claimed) {
-          res.status(409).json({ error: 'Draw period is no longer open — refresh and retry.' });
+          res.status(409).json({ error: 'Draw period changed or is no longer open — refresh and retry.' });
           return;
         }
 
