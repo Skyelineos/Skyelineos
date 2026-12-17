@@ -2,14 +2,17 @@
 // Items are promoted into the Single Source of Truth via an `inSsot` flag rather
 // than copied, so there's one Storage object per file (design §3).
 //
-// IMPORTANT (rules): subcontractor reads are gated on inSsot == true (+ Approved
-// for mood boards), so the queries below MUST include those filters or Firestore
-// denies the whole read. See firestore.rules + docs/single-source-of-truth-design.md §8.
+// IMPORTANT (rules): subcontractor document/board reads are gated on
+// inSsot == true (+ Approved for mood boards), so those queries MUST include
+// the filters or Firestore denies the whole read. Selections are the
+// exception since the Dec 16 2026 internal split: subs have no direct
+// selection read and get spec-only inSsot rows from the API instead.
 
 import {
   collection, query, where, getDocs, doc, updateDoc, serverTimestamp,
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { authFetch } from '@/lib/authFetch';
 import type { SsotItem, SsotCategory, SsotItemSource } from './types';
 
 const DOC_CATEGORY_TO_SSOT: Record<string, SsotCategory> = {
@@ -85,22 +88,30 @@ export async function listSsotItems(projectId: string): Promise<SsotItem[]> {
     });
   });
 
-  // Promoted selections.
-  const selSnap = await getDocs(query(
-    collection(db, 'projects', projectId, 'selections'),
-    where('inSsot', '==', true),
-  ));
-  selSnap.docs.forEach(d => {
-    const data = d.data() as any;
-    items.push({
-      id: d.id,
-      source: 'selection',
-      category: 'Selections',
-      title: data.title || data.category || 'Selection',
-      fileUrl: data.imageUrl,
-      updatedAt: data.ssotUpdatedAt,
-    });
-  });
+  // Promoted selections — via the API, NOT a direct Firestore read.
+  // Internal split (Dec 16 2026): subs have no direct selection read;
+  // the API returns spec-only rows for a sub (inSsot-filtered server-side)
+  // and full rows for staff, whom we filter to inSsot here.
+  try {
+    const res = await authFetch(`/api/projects/${projectId}/selections`);
+    if (res.ok) {
+      const rows = (await res.json()) as any[];
+      rows
+        .filter((data) => data?.inSsot === true)
+        .forEach((data) => {
+          items.push({
+            id: data.id,
+            source: 'selection',
+            category: 'Selections',
+            title: data.title || data.category || 'Selection',
+            fileUrl: data.imageUrl,
+            updatedAt: data.ssotUpdatedAt,
+          });
+        });
+    }
+  } catch {
+    // Selections are one SSOT category; documents/boards still list.
+  }
 
   return items;
 }

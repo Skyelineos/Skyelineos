@@ -468,7 +468,11 @@ describe('Blocker C: POST /api/projects/:projectId/selections/:selectionId/appro
     const coId = selectionOverageCoId('projA', 'selOver', 'opt1');
     expect(out.body.changeOrderId).toBe(coId);
     const sel = db.store.get('projects/projA/selections/selOver');
-    expect(sel).toMatchObject({ approvedBy: UID.clientA, approvedByEmail: EMAIL.clientA, selectedOptionId: 'opt1', status: 'pending_change_order', changeOrderId: coId });
+    expect(sel).toMatchObject({ approvedBy: UID.clientA, selectedOptionId: 'opt1', status: 'pending_change_order', changeOrderId: coId });
+    // approvedByEmail is internal — never on the client-readable main doc.
+    expect(sel).not.toHaveProperty('approvedByEmail');
+    expect(db.store.get('projects/projA/selections/selOver/internal/data'))
+      .toMatchObject({ approvedByEmail: EMAIL.clientA });
     const co = db.store.get(`changeOrders/${coId}`);
     expect(co).toMatchObject({ projectId: 'projA', amount: 2000, status: 'pending', sourceSelectionId: 'selOver', initiatedBy: UID.clientA });
     expect(JSON.stringify([sel, co])).not.toContain('u-spoofed');

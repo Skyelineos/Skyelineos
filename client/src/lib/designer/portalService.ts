@@ -21,6 +21,7 @@ import {
   orderBy,
   query,
   serverTimestamp,
+  setDoc,
   updateDoc,
   where,
   writeBatch,
@@ -328,7 +329,23 @@ export function listenSelections(
 ) {
   return onSnapshot(
     selectionsCol(pid),
-    (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }))),
+    (snap) => {
+      const rows = snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+      // Internal split: estimate links live in internal/data (designer-
+      // readable) — merge so the tracker panel sees linkedEstimateId.
+      Promise.all(rows.map(async (row) => {
+        try {
+          const internalSnap = await getDoc(
+            doc(db, 'projects', pid, 'selections', row.id, 'internal', 'data'),
+          );
+          return internalSnap.exists()
+            ? { ...row, ...(internalSnap.data() as any) }
+            : row;
+        } catch {
+          return row;
+        }
+      })).then((merged) => cb(merged as DesignSelection[]));
+    },
     onErr
   );
 }
@@ -365,8 +382,8 @@ export async function createSelection(
     requiredBeforeTrade: input.requiredBeforeTrade ?? null,
     linkedScheduleMilestone: input.linkedScheduleMilestone ?? null,
     linkedScheduleTaskId: input.linkedScheduleTaskId ?? null,
-    linkedEstimateId: input.linkedEstimateId ?? null,
-    linkedEstimateLineId: input.linkedEstimateLineId ?? null,
+    // linkedEstimateId/LineId are internal fields — written to
+    // selections/{id}/internal/data below, never the main doc.
     notes: input.notes ?? null,
     // legacy fields the existing SelectionsManager expects
     items: [],
@@ -374,6 +391,16 @@ export async function createSelection(
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
+  if (input.linkedEstimateId || input.linkedEstimateLineId) {
+    await setDoc(
+      doc(db, 'projects', pid, 'selections', ref.id, 'internal', 'data'),
+      {
+        linkedEstimateId: input.linkedEstimateId ?? null,
+        linkedEstimateLineId: input.linkedEstimateLineId ?? null,
+      },
+      { merge: true },
+    );
+  }
   return ref.id;
 }
 
@@ -383,8 +410,20 @@ export async function updateSelection(
   patch: Partial<DesignSelection>
 ): Promise<void> {
   const next: any = { ...patch, updatedAt: serverTimestamp() };
+  // Internal fields never land on the main doc.
+  const internal: any = {};
+  for (const f of ['linkedEstimateId', 'linkedEstimateLineId'] as const) {
+    if (f in next) { internal[f] = next[f]; delete next[f]; }
+  }
   if ('selectedAmount' in patch || 'allowanceAmount' in patch) {
     next.varianceAmount = computeVariance(patch);
+  }
+  if (Object.keys(internal).length > 0) {
+    await setDoc(
+      doc(db, 'projects', pid, 'selections', selId, 'internal', 'data'),
+      internal,
+      { merge: true },
+    );
   }
   await updateDoc(doc(db, 'projects', pid, 'selections', selId), next);
 }

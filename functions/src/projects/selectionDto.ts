@@ -30,11 +30,10 @@
 //            projectDto.ts for the PM project-doc strip).
 //   anything else — fail closed to the sub (spec-only) shape.
 //
-// NOTE: this strips API payloads only. firestore.rules still lets the
-// owning client — and an assigned sub for inSsot rows — read the full
-// selection doc directly, and rules cannot field-restrict a read. Closing
-// that needs the internal fields moved off the doc (server-only
-// subcollection), which is a bigger change than this hotfix.
+// NOTE: direct-read residual CLOSED Dec 16 2026 (overnight build):
+// internal/vendor fields moved to selections/{id}/internal/data
+// (staff/designer only in rules; see selectionInternal.ts), and subs lost
+// direct selection reads entirely — this DTO is now their only path.
 
 import { normalizeRole } from '../middleware/rbac';
 

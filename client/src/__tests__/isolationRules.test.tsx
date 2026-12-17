@@ -20,7 +20,7 @@
  *   (firebase emulators:exec --only firestore,storage …). Do NOT run plain
  *   jest on this file — without the emulators every call fails.
  */
-import { describe, test, beforeAll, afterAll, jest } from '@jest/globals';
+import { describe, test, beforeAll, afterAll, jest, expect } from '@jest/globals';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
@@ -698,6 +698,22 @@ describe('P0 round 4', () => {
         allowanceAmount: 1000, locked: false, clientApprovalStatus: 'Checking w/ Client',
         items: [{ id: 'i1', status: 'proposed', totalCost: 2500 }],
       });
+      // Internal split (Dec 16 2026): vendor money in internal/data only;
+      // the main doc is inSsot (a sub used to read it whole).
+      await db.doc('projects/projA/selections/selInternal').set({
+        room: 'Bath', category: 'Vanity', allowanceAmount: 3000,
+        locked: false, inSsot: true,
+      });
+      await db.doc('projects/projA/selections/selInternal/internal/data').set({
+        bids: [{ vendorName: 'VendorCo', vendorEmail: 'v@example.com', amount: 4200 }],
+        actualCost: 4200, costSignoff: { by: UID.gc },
+      });
+      await db.doc('projects/projA/selections/selLocked').set({
+        room: 'Kitchen', category: 'Cabinets', locked: true,
+      });
+      await db.doc('projects/projA/selections/selLocked/internal/data').set({
+        bids: [], costSignoff: { by: UID.gc },
+      });
       for (const t of ['r4Match', 'r4Mismatch', 'r4BadPid']) {
         await db.doc(`communications/${t}/messages/m1`).set({ authorUid: UID.gc, text: 'hi', source: 'human' });
       }
@@ -790,6 +806,39 @@ describe('P0 round 4', () => {
       .update({ clientNeedsMoreTime: true }));
     await assertFails(fs('clientB').doc('projects/projA/selections/selR5')
       .update({ clientNeedsMoreTime: true }));
+  });
+  // Internal split: vendor money is staff/designer-only; subs lose direct reads
+  test('selections internal: client + sub cannot read/write internal/data; staff + assigned designer can', async () => {
+    const internal = (who: Who) =>
+      fs(who).doc('projects/projA/selections/selInternal/internal/data');
+    for (const who of ['clientA', 'clientB', 'subA', 'subB', 'pmB'] as Who[]) {
+      await assertFails(internal(who).get());
+      await assertFails(internal(who).set({ bids: [] }, { merge: true }));
+    }
+    for (const who of ['admin', 'gc', 'pmA', 'designerA'] as Who[]) {
+      await assertSucceeds(internal(who).get());
+    }
+    await assertSucceeds(internal('gc').set({ actualCost: 4300 }, { merge: true }));
+    // Designer: bid-request fields on unlocked selection OK; sign-off
+    // integrity fields never; nothing on a locked selection.
+    await assertSucceeds(internal('designerA').set(
+      { bids: [{ vendorName: 'NewCo', amount: 0 }] }, { merge: true }));
+    await assertFails(internal('designerA').set(
+      { costSignoff: { by: UID.designerA } }, { merge: true }));
+    await assertFails(internal('designerA').set(
+      { acceptedBidId: 'b1' }, { merge: true }));
+    await assertFails(fs('designerA')
+      .doc('projects/projA/selections/selLocked/internal/data')
+      .set({ bids: [{ vendorName: 'LateCo', amount: 0 }] }, { merge: true }));
+  });
+  test('selections: assigned sub has NO direct read even for inSsot rows; owning client reads main doc only', async () => {
+    await assertFails(fs('subA').doc('projects/projA/selections/selInternal').get());
+    await assertFails(fs('subA').collection('projects/projA/selections')
+      .where('inSsot', '==', true).get());
+    const snap = await fs('clientA').doc('projects/projA/selections/selInternal').get();
+    expect(snap.exists).toBe(true);
+    expect(snap.data()).not.toHaveProperty('bids');
+    expect(snap.data()).not.toHaveProperty('actualCost');
   });
 
   // commProjectId — projectId and subjectRef.id must agree

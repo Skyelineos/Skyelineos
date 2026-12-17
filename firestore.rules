@@ -1480,12 +1480,18 @@ service cloud.firestore {
     }
 
     match /projects/{projectId}/selections/{selectionId} {
+      // INTERNAL SPLIT (Dec 16 2026): vendor/internal fields (bids[],
+      // actualCost, costSignoff, gcApproved*, preferredVendorIds,
+      // acceptedBidId, linkedEstimate*, seededBy, approvedByEmail) live in
+      // the internal/data subdoc below — staff/designer only. The main doc
+      // carries spec + client-facing money only, so the owning client's
+      // direct read can no longer reach vendor money. Subs get NO direct
+      // selection read at all (was: inSsot rows, full doc incl. allowance
+      // + item costs); they read spec-only rows via
+      // GET /api/projects/:id/selections (selectionDto.ts).
       allow read: if isProjectScopedStaff(projectId)
         || isAssignedDesigner(projectId)
-        || (isClient() && clientOwnsProject(projectId))
-        // SSOT: subs on the project may read selections promoted into the SSOT.
-        || (resource.data.get('inSsot', false) == true
-            && isAssignedSub(projectId));
+        || (isClient() && clientOwnsProject(projectId));
       // P0 round 5: clients may NOT approve selections (or touch money /
       // lock / options / items) by direct write — approval is server-only
       // (selectionApproveRoute). The remaining direct client writes are
@@ -1504,6 +1510,30 @@ service cloud.firestore {
       // Designer can write only when not locked
       allow create, update: if isAssignedDesigner(projectId) && resource.data.get('locked', false) == false;
       allow delete: if isProjectScopedStaff(projectId);
+
+      // Internal/vendor fields for this selection (see INTERNAL SPLIT note
+      // above). Client and sub are denied even on their own project. The
+      // selectionInternalGuard trigger (Admin SDK, bypasses rules) moves
+      // stray internal fields here. Staff write freely; an assigned
+      // designer may only touch bid-request/estimate-link fields on an
+      // UNLOCKED selection — cost sign-off / gcApproved* / acceptedBidId
+      // are staff-only integrity fields (Claude check, Dec 16).
+      match /internal/{docId} {
+        allow read: if isProjectScopedStaff(projectId)
+          || isAssignedDesigner(projectId);
+        allow create, update: if isProjectScopedStaff(projectId);
+        allow create: if isAssignedDesigner(projectId)
+          && get(/databases/$(database)/documents/projects/$(projectId)/selections/$(selectionId)).data.get('locked', false) == false
+          && request.resource.data.keys().hasOnly([
+               'bids', 'preferredVendorIds',
+               'linkedEstimateId', 'linkedEstimateLineId', 'seededBy']);
+        allow update: if isAssignedDesigner(projectId)
+          && get(/databases/$(database)/documents/projects/$(projectId)/selections/$(selectionId)).data.get('locked', false) == false
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+               'bids', 'preferredVendorIds',
+               'linkedEstimateId', 'linkedEstimateLineId', 'seededBy']);
+        allow delete: if isProjectScopedStaff(projectId);
+      }
     }
 
     // Designer Portal — mood boards (one per room; items embedded as an array).

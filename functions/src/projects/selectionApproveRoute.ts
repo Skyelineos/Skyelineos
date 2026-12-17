@@ -40,6 +40,7 @@ import * as admin from 'firebase-admin';
 import { requireRole } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
 import { sanitizeSelectionForRole } from './selectionDto';
+import { selectionInternalRef } from './selectionInternal';
 
 /** Who may approve: the owning client, or GC/admin on their behalf. */
 export const requireSelectionApprover = requireRole('admin', 'gc', 'client');
@@ -203,8 +204,16 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
             });
           }
 
+          // approvedByEmail is an internal field — it goes to
+          // selections/{id}/internal/data, never the client-readable doc.
+          const { approvedByEmail, ...approverMain } = approver;
+          tx.set(
+            selectionInternalRef(db, projectId, selectionId),
+            { approvedByEmail },
+            { merge: true },
+          );
           const update: Record<string, any> = {
-            ...approver,
+            ...approverMain,
             approvedAt: admin.firestore.FieldValue.serverTimestamp(),
             clientApprovalStatus: 'Approved',
             status: changeOrderId && !coAlreadyApproved ? 'pending_change_order' : 'approved',
