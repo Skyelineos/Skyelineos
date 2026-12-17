@@ -61,6 +61,9 @@ import { loadProjectContacts } from './contacts/projectContacts';
 // P0 round 3 — PM project DTO, contact scoping, social publish routes.
 import { sanitizeProjectForRole } from './projects/projectDto';
 import { sanitizeSelectionForRole } from './projects/selectionDto';
+import {
+  splitSelectionInternal, mergeSelectionInternal, selectionInternalRef,
+} from './projects/selectionInternal';
 import { searchContactsForCaller } from './contacts/contactScope';
 import { registerContactDirectoryRoutes, registerContactCreateRoute } from './contacts/contactRoutes';
 // P0 round 4 — selection approve (Blocker C) + portal-invite resolve (Blocker A).
@@ -1301,10 +1304,21 @@ app.get('/api/projects/:projectId/selections', requireProjectAccess, async (req:
   try {
     const { projectId } = req.params;
     const snap = await db.collection('projects').doc(projectId).collection('selections').orderBy('createdAt', 'asc').get();
-    const rows = filterSelectionsForRole(
-      req.projectRole,
-      snap.docs.map((d: any) => ({ id: d.id, ...d.data() })),
-    ).map((r: any) => sanitizeSelectionForRole(req.projectRole, r));
+    let docs = snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
+    // Internal split (Dec 16 overnight): vendor/internal fields live in
+    // selections/{id}/internal/data. Only staff/designer get them merged
+    // back; client/sub payloads never touch the internal doc (and the DTO
+    // below strips regardless — defense in depth).
+    const role = normalizeRoleP0(req.projectRole);
+    if (['admin', 'gc', 'projectManager', 'designer'].includes(role) && docs.length > 0) {
+      const internalSnaps = await db.getAll(
+        ...docs.map((d: any) => selectionInternalRef(db, projectId, d.id)),
+      );
+      docs = docs.map((d: any, i: number) =>
+        mergeSelectionInternal(d, internalSnaps[i].exists ? internalSnaps[i].data() : null));
+    }
+    const rows = filterSelectionsForRole(req.projectRole, docs)
+      .map((r: any) => sanitizeSelectionForRole(req.projectRole, r));
     res.json(rows.map((r: any) => ({ ...r, createdAt: r.createdAt?.toDate?.()?.toISOString() || null })));
   } catch (e) { res.status(500).json({ error: 'Failed to fetch selections' }); }
 });
@@ -1313,8 +1327,10 @@ app.get('/api/projects/:projectId/selections', requireProjectAccess, async (req:
 app.post('/api/projects/:projectId/selections', requireStaff, requireProjectAccess, async (req: any, res: any) => {
   try {
     const { projectId } = req.params;
+    // Internal fields in the body go to internal/data, never the main doc.
+    const { main, internal } = splitSelectionInternal(req.body || {});
     const ref = await db.collection('projects').doc(projectId).collection('selections').add({
-      ...req.body,
+      ...main,
       options: req.body.options || [],
       selectedOptionId: null,
       approvedBy: null,
@@ -1324,8 +1340,11 @@ app.post('/api/projects/:projectId/selections', requireStaff, requireProjectAcce
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     });
+    if (Object.keys(internal).length > 0) {
+      await selectionInternalRef(db, projectId, ref.id).set(internal, { merge: true });
+    }
     const doc = await ref.get();
-    res.status(201).json({ id: doc.id, ...doc.data() });
+    res.status(201).json(mergeSelectionInternal({ id: doc.id, ...doc.data() }, internal));
   } catch (e) { res.status(500).json({ error: 'Failed to create selection' }); }
 });
 
@@ -1334,9 +1353,18 @@ app.patch('/api/projects/:projectId/selections/:selectionId', requireStaff, requ
   try {
     const { projectId, selectionId } = req.params;
     const ref = db.collection('projects').doc(projectId).collection('selections').doc(selectionId);
-    await ref.update({ ...req.body, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
-    const doc = await ref.get();
-    res.json({ id: doc.id, ...doc.data() });
+    const { main, internal } = splitSelectionInternal(req.body || {});
+    await ref.update({ ...main, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+    if (Object.keys(internal).length > 0) {
+      await selectionInternalRef(db, projectId, selectionId).set(internal, { merge: true });
+    }
+    const [doc, internalSnap] = await Promise.all([
+      ref.get(), selectionInternalRef(db, projectId, selectionId).get(),
+    ]);
+    res.json(mergeSelectionInternal(
+      { id: doc.id, ...doc.data() },
+      internalSnap.exists ? internalSnap.data() : null,
+    ));
   } catch (e) { res.status(500).json({ error: 'Failed to update selection' }); }
 });
 
@@ -2480,6 +2508,10 @@ export { oneShotPhaseMigration } from './projects/phaseMigration';
 //    create a client "upload a photo" task; complete it when they upload; notify
 //    the designers throughout. (Clients can't write projectTasks directly.)
 export { recommendationTaskBridge } from './projects/recommendationTaskBridge';
+
+// ── Selection internal-field guard: moves vendor/internal fields off the
+//    client-readable main selection doc into selections/{id}/internal/data.
+export { selectionInternalGuard } from './projects/selectionInternalGuard';
 
 // ── AP Invoice Scanner: scheduled every 30 minutes ────────────────────────────
 // Scans Gmail for invoice emails, classifies with Claude Haiku, stores in

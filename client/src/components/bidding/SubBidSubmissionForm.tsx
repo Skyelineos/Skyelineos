@@ -340,12 +340,17 @@ export function SubBidSubmissionForm({
     }
     (async () => {
       try {
+        // Internal split (Dec 16 2026): subs have no direct selection
+        // read — fetch spec-only rows from the API and pick the attached
+        // ids. (A sub only receives inSsot rows; unpromoted attached
+        // selections simply don't display, same soft-fail as before.)
+        const { authFetch } = await import('@/lib/authFetch');
+        const res = await authFetch(`/api/projects/${request.projectId}/selections`);
+        const rows: any[] = res.ok ? await res.json() : [];
+        const byId = new Map(rows.map((r) => [r.id, r]));
         const fetches = ids.map(async (id) => {
-          const snap = await getDoc(
-            doc(db, 'projects', request.projectId, 'selections', id)
-          );
-          if (!snap.exists()) return null;
-          const d = snap.data() as any;
+          const d = byId.get(id);
+          if (!d) return null;
           const items: any[] = Array.isArray(d.items) ? d.items : [];
           const firstItem =
             items.find((i) => i && i.status !== 'removed') || items[0] || {};
