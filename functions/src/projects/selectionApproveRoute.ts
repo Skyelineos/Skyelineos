@@ -65,6 +65,52 @@ export function selectionItemsTotal(sel: any): number {
   return counted.reduce((sum: number, i: any) => sum + (Number(i?.totalCost) || 0), 0);
 }
 
+/**
+ * Approval audit stamp (Slice D): versioned, append-only history plus the
+ * canonical pipeline status. Approval is NOT purchase authorization — this
+ * explicitly resets purchaseAuthorization to 'not_authorized'; ordering
+ * requires the separate staff authorization action.
+ */
+export function buildApprovalAudit(
+  sel: any,
+  approver: { approvedBy: string; approvedByName: string },
+  nowIso: string,
+): Record<string, any> {
+  const history = Array.isArray(sel?.approvalHistory) ? [...sel.approvalHistory] : [];
+  const version =
+    Math.max(Number(sel?.approvalVersion) || 0, ...history.map((h: any) => Number(h?.version) || 0)) + 1;
+  const num = (v: any) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const str = (v: any) => (v ? String(v) : null);
+  history.push({
+    version,
+    approvedBy: approver.approvedBy,
+    approvedByName: approver.approvedByName,
+    approvedAt: nowIso,
+    snapshot: {
+      itemName: str(sel?.itemName),
+      room: str(sel?.room),
+      category: str(sel?.category),
+      vendor: str(sel?.vendor),
+      sku: str(sel?.sku),
+      manufacturer: str(sel?.manufacturer),
+      unitPrice: num(sel?.unitPrice),
+      quantity: num(sel?.quantity),
+      selectedAmount: num(sel?.selectedAmount),
+      leadTimeDays: num(sel?.leadTimeDays),
+    },
+  });
+  return {
+    pipelineStatus: 'approved',
+    designStatus: 'approved',
+    approvalVersion: version,
+    approvalHistory: history,
+    purchaseAuthorization: 'not_authorized',
+    purchaseAuthorizedBy: null,
+    purchaseAuthorizedAt: null,
+    approvedAtIso: nowIso,
+  };
+}
+
 export function registerSelectionApproveRoute(app: any, db: admin.firestore.Firestore): void {
   app.post(
     '/api/projects/:projectId/selections/:selectionId/approve',
@@ -217,6 +263,7 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
           );
           const update: Record<string, any> = {
             ...approverMain,
+            ...buildApprovalAudit(sel, approverMain, new Date().toISOString()),
             approvedAt: admin.firestore.FieldValue.serverTimestamp(),
             clientApprovalStatus: 'Approved',
             status: changeOrderId && !coAlreadyApproved ? 'pending_change_order' : 'approved',
@@ -347,6 +394,13 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
           const ts = admin.firestore.FieldValue.serverTimestamp();
           tx.update(selRef, {
             status: 'pending_approval',
+            // Pipeline reopens to proposed; approval history is kept for
+            // audit, purchase authorization is cleared.
+            pipelineStatus: 'proposed',
+            designStatus: 'inReview',
+            purchaseAuthorization: 'not_authorized',
+            purchaseAuthorizedBy: null,
+            purchaseAuthorizedAt: null,
             clientApprovalStatus: 'Checking w/ Builder',
             previousSelectedOptionId: sel.selectedOptionId ?? null,
             selectedOptionId: null,

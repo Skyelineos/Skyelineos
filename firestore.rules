@@ -1523,8 +1523,17 @@ service cloud.firestore {
             || request.resource.data.lifecycle == 'Client-Reviewing');
       // GC (and an assigned PM) can always write (lock/unlock, order status, finalize)
       allow create, update: if isProjectScopedStaff(projectId);
-      // Designer can write only when not locked
-      allow create, update: if isAssignedDesigner(projectId) && resource.data.get('locked', false) == false;
+      // Designer can write only when not locked. Approval != purchase
+      // authorization (Slice D): a designer may propose/approve and may
+      // clear purchase authorization, but may never SET it to 'authorized'
+      // — that is a staff-only action, enforced here, not just in the UI.
+      allow create: if isAssignedDesigner(projectId)
+        && request.resource.data.get('purchaseAuthorization', 'not_authorized') != 'authorized';
+      allow update: if isAssignedDesigner(projectId)
+        && resource.data.get('locked', false) == false
+        && (request.resource.data.get('purchaseAuthorization', 'not_authorized') == 'not_authorized'
+            || request.resource.data.get('purchaseAuthorization', 'not_authorized')
+               == resource.data.get('purchaseAuthorization', 'not_authorized'));
       allow delete: if isProjectScopedStaff(projectId);
 
       // Internal/vendor fields for this selection (see INTERNAL SPLIT note

@@ -8,6 +8,13 @@
 // (the new spec fields are additive/optional so the client portal keeps working).
 
 import type { Timestamp } from 'firebase/firestore';
+import type {
+  ApprovalRecord,
+  PurchaseAuthorization,
+  SelectionPipelineStatus,
+} from '@/lib/selections/pipeline';
+
+export type { ApprovalRecord, PurchaseAuthorization, SelectionPipelineStatus };
 
 // ── Project-level design status ──────────────────────────────────────────────
 export const DESIGN_STATUSES = [
@@ -168,6 +175,30 @@ export interface DesignSelection {
   category?: string;
   itemName?: string;
   vendor?: string;
+  sku?: string;
+  manufacturer?: string;
+  /** Per-unit price; selectedAmount remains the line total. */
+  unitPrice?: number;
+  quantity?: number;
+  leadTimeDays?: number;
+  /** Canonical pipeline: proposed→approved→ordered→delivered→installed.
+   *  designStatus below is a legacy mirror only. */
+  pipelineStatus?: SelectionPipelineStatus;
+  /** Approval versioning: each approval appends an immutable snapshot. */
+  approvalVersion?: number;
+  approvalHistory?: ApprovalRecord[];
+  /** Approval != purchase authorization; separate staff action flips this. */
+  purchaseAuthorization?: PurchaseAuthorization;
+  purchaseAuthorizedBy?: string;
+  purchaseAuthorizedByName?: string;
+  purchaseAuthorizedAt?: string;
+  approvedByName?: string;
+  approvedAtIso?: string;
+  orderedAtIso?: string;
+  deliveredAtIso?: string;
+  installedAtIso?: string;
+  /** Provenance, e.g. 'materio-csv'. */
+  source?: string;
   productUrl?: string;
   vendorUrl?: string;
   specSheetUrl?: string;
