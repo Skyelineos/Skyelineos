@@ -296,6 +296,11 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
               budgetApplied: co.budgetApplied === true,
               budgetTrade: budgetTradeFor(co),
               delta: Number.isFinite(replayDelta) ? replayDelta : 0,
+              // Only a round-8 approval (budgetApplied) reconciles draw
+              // billing on replay. A legacy approved CO was never billed
+              // through a draw; re-approving it must not surprise-bill
+              // the client in the next draw.
+              assignDraw: decision === 'approved' && co.budgetApplied === true,
               projectName: co.projectName || '',
             };
           }
@@ -506,6 +511,7 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
             budgetApplied: nextBudgetMarker,
             budgetTrade,
             delta: decision === 'approved' ? contractDelta : 0,
+            assignDraw: decision === 'approved',
             projectName: co.projectName || '',
           };
         });
@@ -517,7 +523,7 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
         // nothing and are not assigned.
         let drawPeriodId: string | null = null;
         let drawPeriodLabel: string | null = null;
-        if (decision === 'approved' && result.delta !== 0) {
+        if (decision === 'approved' && result.assignDraw && result.delta !== 0) {
           try {
             const assignment = await assignChangeOrderToDrawPeriod(
               db, projectId, coId, todayYmd(), result.delta, result.projectName || undefined,

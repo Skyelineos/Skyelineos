@@ -56,8 +56,10 @@ interface DrawPeriod {
   status: DrawStatus;
   totalExpenses: number;
   totalInvoices: number;
+  totalChangeOrders?: number;
   totalDraw: number;
   expenseIds: string[];
+  changeOrderIds?: string[];
   invoiceIds: string[];
   tradeLineItems: DrawTradeItem[];
   submittedAt: string | null;
@@ -71,8 +73,17 @@ interface DrawPeriod {
   updatedAt: string | null;
 }
 
+interface DrawChangeOrder {
+  id: string;
+  title: string;
+  amount: number;
+  tradeCategory?: string;
+  status: string;
+}
+
 interface CurrentDrawPeriod extends DrawPeriod {
   expenses: DrawExpense[];
+  changeOrders?: DrawChangeOrder[];
 }
 
 // Client invoice derived from a submitted draw (payments/clientInvoice.ts).
@@ -304,6 +315,7 @@ function CurrentDrawCard({
   const expenses = (period.expenses || []).slice().sort((a, b) =>
     (b.date || '').localeCompare(a.date || ''),
   );
+  const changeOrders = period.changeOrders || [];
   return (
     <Card className="border-0 shadow-sm overflow-hidden">
       {/* Header: DRAW #N · period · due */}
@@ -353,7 +365,7 @@ function CurrentDrawCard({
           {period.status === 'open' && (
             <Button
               onClick={onSubmit}
-              disabled={submitting || (period.expenses?.length || 0) === 0}
+              disabled={submitting || ((period.expenses?.length || 0) === 0 && changeOrders.length === 0)}
               className="font-medium font-sans"
               style={{ backgroundColor: GOLD, color: DARK }}
               onMouseEnter={(e) => {
@@ -479,6 +491,40 @@ function CurrentDrawCard({
             </div>
           )}
         </div>
+
+        {/* ── Approved change orders billing in this draw ─────────────── */}
+        {changeOrders.length > 0 && (
+          <div className="mt-6">
+            <h4
+              className="text-[10px] uppercase tracking-wider text-gray-500 font-medium font-sans mb-2 flex items-center gap-2"
+            >
+              <Receipt className="w-3 h-3" style={{ color: GOLD }} />
+              Approved Change Orders ({changeOrders.length} item{changeOrders.length === 1 ? '' : 's'})
+              {' · '}{fmtCurrency(period.totalChangeOrders || 0)}
+            </h4>
+            <div
+              className="rounded-lg border overflow-hidden divide-y"
+              style={{ borderColor: '#E5E7EB' }}
+            >
+              {changeOrders.map((co) => (
+                <div
+                  key={co.id}
+                  className="grid grid-cols-12 gap-2 px-4 py-2.5 items-center text-sm font-sans hover:bg-gray-50"
+                >
+                  <div className="col-span-9 min-w-0">
+                    <p className="font-medium truncate" style={{ color: DARK }}>{co.title}</p>
+                    {co.tradeCategory && (
+                      <p className="text-[11px] text-gray-500 truncate">{co.tradeCategory}</p>
+                    )}
+                  </div>
+                  <div className="col-span-3 text-right tabular-nums font-medium" style={{ color: DARK }}>
+                    {fmtCurrency(co.amount)}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </CardContent>
     </Card>
   );

@@ -469,3 +469,44 @@ describe('draw submit + trade lines include COs', () => {
     ]);
   });
 });
+
+describe('legacy + submitted-draw guards', () => {
+  test('re-approving a legacy approved CO does not surprise-bill it', async () => {
+    db.store.set('changeOrders/coLegacy', {
+      projectId: 'projA', title: 'Old CO', amount: 4000, status: 'approved',
+      origin: 'gc', contractAmountApplied: true,
+    });
+    const out = await decide(GC, 'coLegacy', 'approved');
+    expect(out.status).toBe(200);
+    expect(out.body.alreadyDecided).toBe(true);
+    expect(out.body.drawPeriodId).toBeNull();
+    expect(db.store.has(periodPath(currentPeriodId()))).toBe(false);
+  });
+
+  test('current-period read returns COs and never mutates a submitted period', async () => {
+    db.store.set('changeOrders/co1', {
+      projectId: 'projA', title: 'Extra framing', amount: 7000, type: 'addition',
+      tradeCategory: 'Framing', status: 'pending', origin: 'gc',
+      contractAmountApplied: false, budgetApplied: false,
+    });
+    await decide(GC, 'co1', 'approved');
+    const pid = currentPeriodId();
+
+    const open = await call(app, 'GET /api/projects/:projectId/draw-periods/current',
+      req(GC, { params: { projectId: 'projA' } }));
+    expect(open.status).toBe(200);
+    expect(open.body.changeOrders).toEqual([
+      expect.objectContaining({ id: 'co1', title: 'Extra framing', amount: 7000, tradeCategory: 'Framing' }),
+    ]);
+    expect(open.body.totalDraw).toBe(7000);
+
+    // Submitted with a stale total: the read must not "fix" a sent draw.
+    db.store.set(periodPath(pid), {
+      ...db.store.get(periodPath(pid)), status: 'submitted', totalChangeOrders: 1, totalDraw: 1,
+    });
+    const submitted = await call(app, 'GET /api/projects/:projectId/draw-periods/current',
+      req(GC, { params: { projectId: 'projA' } }));
+    expect(submitted.status).toBe(200);
+    expect(db.store.get(periodPath(pid))).toMatchObject({ totalChangeOrders: 1, totalDraw: 1 });
+  });
+});

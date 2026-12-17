@@ -44,6 +44,11 @@ interface ChangeOrder {
   status: COStatus;
   type: COType;
   reason?: string;
+  // Round 8 budget/draw link: tradeCategory is chosen at create;
+  // budgetTrade/drawPeriodLabel are stamped server-side at approval.
+  tradeCategory?: string;
+  budgetTrade?: string;
+  drawPeriodLabel?: string | null;
   createdAt?: string | Date | { toDate: () => Date };
   approvedAt?: unknown;
   approvedBy?: string;
@@ -69,6 +74,7 @@ type COFormData = {
   amount: string;
   type: COType;
   reason: string;
+  tradeCategory: string;
 };
 
 const defaultForm = (): COFormData => ({
@@ -80,7 +86,8 @@ const defaultForm = (): COFormData => ({
   clientName: '',
   amount: '',
   type: 'addition',
-  reason: ''
+  reason: '',
+  tradeCategory: ''
 });
 
 function statusBadge(status: COStatus): string {
@@ -320,6 +327,12 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
         amount,
         type: formData.type,
         reason: formData.reason,
+        // Budget line this CO moves when approved (server stamps
+        // budgetTrade + draw billing at approval). Omitted = the
+        // catch-all 'Change Orders' line.
+        ...(formData.tradeCategory.trim()
+          ? { tradeCategory: formData.tradeCategory.trim() }
+          : {}),
         status: 'pending' as COStatus,
         origin: 'gc', // P0 round 5: builder-issued marker (direct create is GC/admin-only in rules)
         contractAmountApplied: false, // round 7: server flips true when approval bumps contractAmount
@@ -650,6 +663,16 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
                         {co.clientName && (
                           <span>{co.clientName}</span>
                         )}
+                        {(co.budgetTrade || co.tradeCategory) && (
+                          <span>Budget: {co.budgetTrade || co.tradeCategory}</span>
+                        )}
+                        {co.status === 'approved' && (
+                          <span>
+                            {co.drawPeriodLabel
+                              ? `Bills in ${co.drawPeriodLabel} draw`
+                              : 'Bills in next open draw'}
+                          </span>
+                        )}
                         {co.createdAt && (
                           <span className="flex items-center gap-1">
                             <Calendar className="h-3 w-3" />
@@ -813,6 +836,20 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
                     required
                   />
                 </div>
+              </div>
+              <div>
+                <Label htmlFor="co-trade">Trade / budget line (optional)</Label>
+                <Input
+                  id="co-trade"
+                  value={formData.tradeCategory}
+                  onChange={e => setFormData(prev => ({ ...prev, tradeCategory: e.target.value }))}
+                  placeholder="e.g. Framing — blank uses the Change Orders line"
+                />
+                <p className="text-xs text-gray-500 mt-1">
+                  When approved, this change order updates the contract and that
+                  budget line, and bills in the next open draw. Don&apos;t also
+                  record the same work as a draw expense.
+                </p>
               </div>
               <div>
                 <Label htmlFor="co-reason">Reason</Label>

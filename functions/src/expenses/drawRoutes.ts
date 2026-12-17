@@ -782,18 +782,22 @@ export function registerDrawRoutes(
           || Math.abs(recomputedChangeOrders - Number(data.totalChangeOrders || 0)) > 0.005
           || keptChangeOrderIds.length !== changeOrderIds.length;
         const totalInvoicesNum = Number(data.totalInvoices || 0);
-        await ref.update({
-          ...(totalDrifted
-            ? {
-              totalExpenses: recomputedExpenses,
-              totalChangeOrders: recomputedChangeOrders,
-              changeOrderIds: keptChangeOrderIds,
-              totalDraw: recomputedExpenses + totalInvoicesNum + recomputedChangeOrders,
-            }
-            : {}),
-          tradeLineItems,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        });
+        // A submitted/paid period was already sent — never mutate it
+        // from a read, even to fix drift (cf. assign/remove invariants).
+        if (!data.status || data.status === 'open') {
+          await ref.update({
+            ...(totalDrifted
+              ? {
+                totalExpenses: recomputedExpenses,
+                totalChangeOrders: recomputedChangeOrders,
+                changeOrderIds: keptChangeOrderIds,
+                totalDraw: recomputedExpenses + totalInvoicesNum + recomputedChangeOrders,
+              }
+              : {}),
+            tradeLineItems,
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          });
+        }
 
         const fresh = await ref.get();
         res.json({
