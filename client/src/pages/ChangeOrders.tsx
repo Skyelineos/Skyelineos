@@ -1,9 +1,10 @@
 import { useState, useEffect, useMemo } from 'react';
 import {
-  collection, orderBy, onSnapshot, addDoc,
+  collection, orderBy, onSnapshot, addDoc, doc, getDoc, updateDoc,
   serverTimestamp
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { checkContractForChangeOrder } from '@/lib/changeOrders/contractGuard';
 import { authFetch } from '@/lib/authFetch';
 import { listenScoped, tsMillis, type ProjectScope } from '@/lib/projectScope';
 import { useProjectScope, useScopedProjectList } from '@/hooks/useProjectScope';
@@ -155,6 +156,66 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
   };
   const [formData, setFormData] = useState<COFormData>(defaultForm());
   const [isSaving, setIsSaving] = useState(false);
+  // QA wave 2C: contract total of the project picked in the New CO
+  // dialog, so a missing/invalid contract total warns before submit.
+  // The submit handler re-fetches fresh — this is display only.
+  const [dialogContract, setDialogContract] = useState<
+    { projectId: string; contractAmount: unknown } | 'loading' | 'error' | null
+  >(null);
+  useEffect(() => {
+    if (!dialogOpen || !formData.projectId) { setDialogContract(null); return; }
+    let cancelled = false;
+    setDialogContract('loading');
+    getDoc(doc(db, 'projects', formData.projectId))
+      .then(snap => {
+        if (cancelled) return;
+        setDialogContract(snap.exists()
+          ? { projectId: formData.projectId, contractAmount: (snap.data() as any).contractAmount }
+          : 'error');
+      })
+      .catch(() => { if (!cancelled) setDialogContract('error'); });
+    return () => { cancelled = true; };
+  }, [dialogOpen, formData.projectId]);
+  const contractWarning = (() => {
+    if (!dialogOpen) return null;
+    if (dialogContract === 'error') {
+      return 'Could not verify this project\'s contract total. A non-zero change order will not be created until it can be verified.';
+    }
+    if (dialogContract && dialogContract !== 'loading' && dialogContract.projectId === formData.projectId) {
+      const probe = checkContractForChangeOrder({ contractAmount: dialogContract.contractAmount }, 1);
+      return probe.ok ? null : probe.message;
+    }
+    return null;
+  })();
+  // No other UI sets project.contractAmount (why 10/11 projects lack
+  // one) — let the builder record it right here instead of dead-ending
+  // the first change order (Claude check, Dec 17 2026).
+  const [contractTotalInput, setContractTotalInput] = useState('');
+  const [isSavingContract, setIsSavingContract] = useState(false);
+  const canSetContractTotal = !!contractWarning && dialogContract !== 'error'
+    && dialogContract !== 'loading' && !!formData.projectId;
+  const handleSetContractTotal = async () => {
+    const value = parseFloat(contractTotalInput.replace(/[$,\s]/g, ''));
+    if (!formData.projectId || !Number.isFinite(value) || value <= 0) {
+      toast({ title: 'Enter the contract total', description: 'The contract total must be a number greater than $0.', variant: 'destructive' });
+      return;
+    }
+    setIsSavingContract(true);
+    try {
+      await updateDoc(doc(db, 'projects', formData.projectId), { contractAmount: value });
+      setDialogContract({ projectId: formData.projectId, contractAmount: value });
+      setContractTotalInput('');
+      toast({ title: 'Contract total recorded', description: 'You can create the change order now.' });
+    } catch (error: unknown) {
+      toast({
+        title: 'Could not record contract total',
+        description: error instanceof Error ? error.message : 'Try again, or ask an admin to record it.',
+        variant: 'destructive',
+      });
+    } finally {
+      setIsSavingContract(false);
+    }
+  };
 
   // Subscribe to changeOrders
   // Isolation round (Dec 14 2026): changeOrders reads are project-scoped
@@ -211,6 +272,39 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
     if (!formData.title.trim()) return;
     setIsSaving(true);
     try {
+      // QA wave 2C contract-total guard: block creation (not just the
+      // later server-side approval) when the project has no recorded
+      // contract total. Unknown is not $0; fail closed if the project
+      // cannot be read to verify.
+      const amount = parseFloat(formData.amount);
+      let projectForGuard: { contractAmount?: unknown } | null = null;
+      if (formData.projectId) {
+        let snap;
+        try {
+          snap = await getDoc(doc(db, 'projects', formData.projectId));
+        } catch {
+          toast({
+            title: 'Change order not created',
+            description: 'Could not verify this project\'s contract total, so the change order was not created. Try again, or record the contract total on the project first.',
+            variant: 'destructive',
+          });
+          return;
+        }
+        if (!snap.exists()) {
+          toast({
+            title: 'Change order not created',
+            description: 'The selected project could not be found, so its contract total cannot be verified.',
+            variant: 'destructive',
+          });
+          return;
+        }
+        projectForGuard = { contractAmount: (snap.data() as any).contractAmount };
+      }
+      const guard = checkContractForChangeOrder(projectForGuard, amount);
+      if (!guard.ok) {
+        toast({ title: 'Change order not created', description: guard.message, variant: 'destructive' });
+        return;
+      }
       const coRef = await addDoc(collection(db, 'changeOrders'), {
         title: formData.title,
         description: formData.description,
@@ -218,7 +312,7 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
         projectName: formData.projectName,
         clientId: formData.clientId,
         clientName: formData.clientName,
-        amount: parseFloat(formData.amount) || 0,
+        amount,
         type: formData.type,
         reason: formData.reason,
         status: 'pending' as COStatus,
@@ -234,7 +328,7 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
           projectId: formData.projectId,
           payload: {
             title: formData.title,
-            amount: (parseFloat(formData.amount) || 0).toLocaleString(),
+            amount: amount.toLocaleString(),
             projectName: formData.projectName || '',
             link: '/portal?tab=change-orders',
             changeOrderId: coRef.id,
@@ -614,6 +708,28 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
               <DialogDescription>Create a new change order for a project</DialogDescription>
             </DialogHeader>
             <form onSubmit={handleSubmit} className="space-y-4">
+              {contractWarning && (
+                <div role="alert" className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 space-y-2">
+                  <p>{contractWarning}</p>
+                  {canSetContractTotal && (
+                    <div className="flex gap-2">
+                      <Input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        placeholder="Contract total ($)"
+                        aria-label="Contract total in dollars"
+                        value={contractTotalInput}
+                        onChange={e => setContractTotalInput(e.target.value)}
+                        className="bg-white"
+                      />
+                      <Button type="button" variant="outline" disabled={isSavingContract} onClick={handleSetContractTotal}>
+                        {isSavingContract ? 'Saving...' : 'Record contract total'}
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )}
               <div>
                 <Label htmlFor="co-title">Title *</Label>
                 <Input

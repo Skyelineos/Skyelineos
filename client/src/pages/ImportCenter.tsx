@@ -263,7 +263,9 @@ const TEMPLATES: ImportTemplate[] = [
       clientName: col(row,'clientname','client','homeowner'),
       address: col(row,'address','jobaddress','siteaddress','location'),
       status: col(row,'status','phase','stage') || 'active',
-      contractAmount: parseFloat(col(row,'contractamount','contractvalue','budget','price').replace(/[^0-9.]/g,'')) || 0,
+      // QA wave 2C: blank = not recorded (null), never 0 — 0 would
+      // read as a real $0 contract base for change orders.
+      contractAmount: parseFloat(col(row,'contractamount','contractvalue','budget','price').replace(/[^0-9.]/g,'')) || null,
       startDate: col(row,'startdate','start','kickoff'),
       estimatedCompletion: col(row,'estimatedcompletion','enddate','completion','finish','duedate'),
       currentPhase: col(row,'currentphase','phase','milestone'),
