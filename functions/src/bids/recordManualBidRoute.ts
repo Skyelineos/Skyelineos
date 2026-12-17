@@ -110,7 +110,12 @@ function cleanStr(v: unknown, max: number): string {
 
 function cleanNonNegative(v: unknown): number | null {
   if (v == null || v === '') return null;
-  const n = typeof v === 'string' ? Number(v.replace(/[$,\s]/g, '')) : Number(v);
+  // Only real numbers / numeric strings: Number(true) === 1 and
+  // Number([]) === 0 would silently turn garbage into a $1 / $0 row.
+  if (typeof v !== 'number' && typeof v !== 'string') return null;
+  const cleaned = typeof v === 'string' ? v.replace(/[$,\s]/g, '') : v;
+  if (cleaned === '') return null;
+  const n = Number(cleaned);
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 

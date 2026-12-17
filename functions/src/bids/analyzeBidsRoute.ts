@@ -375,9 +375,25 @@ function parseJson(response: any): any {
 
 function numOrNull(v: any): number | null {
   if (v == null || v === '') return null;
+  // Only real numbers / numeric strings. Number(true) === 1 and
+  // Number([]) === 0 would turn AI-output garbage into a $1 / $0 bid.
+  if (typeof v !== 'number' && typeof v !== 'string') return null;
   const cleaned = typeof v === 'string' ? v.replace(/[$,\s]/g, '') : v;
+  if (cleaned === '') return null;
   const n = Number(cleaned);
   return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Money that can never be negative (bid total, line totals, allowances,
+ * unit prices): a negative extraction is a misread, not a price — null
+ * it so staff review sees "missing" instead of a negative bid in the
+ * leveling matrix. Alternates stay signed (deductive alternates are
+ * legitimately negative), so they keep plain numOrNull.
+ */
+function nonNegativeOrNull(v: any): number | null {
+  const n = numOrNull(v);
+  return n != null && n >= 0 ? n : null;
 }
 
 function strOrNull(v: any): string | null {
@@ -418,16 +434,16 @@ export function normalizeBid(parsed: any): any {
     .filter((it: any) => it && typeof it === 'object')
     .map((it: any) => ({
       description: strOrNull(it.description) || '',
-      qty: numOrNull(it.qty),
+      qty: nonNegativeOrNull(it.qty),
       unit: strOrNull(it.unit),
-      unit_cost: numOrNull(it.unit_cost),
-      total: numOrNull(it.total),
+      unit_cost: nonNegativeOrNull(it.unit_cost),
+      total: nonNegativeOrNull(it.total),
       category: strOrNull(it.category),
     }))
     .filter((it: any) => it.description || it.total != null || it.unit_cost != null);
 
   const allowances = (Array.isArray(parsed.allowances) ? parsed.allowances : [])
-    .map((a: any) => ({ description: strOrNull(a?.description) || '', amount: numOrNull(a?.amount) }))
+    .map((a: any) => ({ description: strOrNull(a?.description) || '', amount: nonNegativeOrNull(a?.amount) }))
     .filter((a: any) => a.description || a.amount != null);
 
   const alternates = (Array.isArray(parsed.alternates) ? parsed.alternates : [])
@@ -438,7 +454,7 @@ export function normalizeBid(parsed: any): any {
     .map((u: any) => ({
       description: strOrNull(u?.description) || '',
       unit: strOrNull(u?.unit),
-      price: numOrNull(u?.price),
+      price: nonNegativeOrNull(u?.price),
     }))
     .filter((u: any) => u.description || u.price != null);
 
@@ -450,7 +466,7 @@ export function normalizeBid(parsed: any): any {
     vendor_phone: strOrNull(parsed.vendor_phone),
     scope_summary: strOrNull(parsed.scope_summary),
     trade: strOrNull(parsed.trade),
-    base_bid_total: numOrNull(parsed.base_bid_total),
+    base_bid_total: nonNegativeOrNull(parsed.base_bid_total),
     line_items,
     inclusions: strArray(parsed.inclusions),
     exclusions: strArray(parsed.exclusions),

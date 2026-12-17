@@ -69,3 +69,51 @@ describe('normalizeBid company fields', () => {
     expect(bid.scope_summary).toBeNull();
   });
 });
+
+describe('normalizeBid garbage rejection (smoke, Dec 17)', () => {
+  test('non-object extraction falls back to low-confidence manual review', () => {
+    for (const junk of [null, undefined, 'bid text', 42, true]) {
+      const bid = normalizeBid(junk);
+      expect(bid.vendor_name).toBeNull();
+      expect(bid.base_bid_total).toBeNull();
+      expect(bid.line_items).toEqual([]);
+      expect(bid.confidence).toBe('low');
+      expect(bid.notes).toMatch(/review the PDF manually/);
+    }
+  });
+
+  test('negative / boolean / array amounts never become a bid price', () => {
+    // Before this round: -5000 stayed -5000, true became $1, [] became $0.
+    expect(normalizeBid({ vendor_name: 'X', base_bid_total: -5000 }).base_bid_total).toBeNull();
+    expect(normalizeBid({ vendor_name: 'X', base_bid_total: true }).base_bid_total).toBeNull();
+    expect(normalizeBid({ vendor_name: 'X', base_bid_total: [] }).base_bid_total).toBeNull();
+    expect(normalizeBid({ vendor_name: 'X', base_bid_total: 'not a price' }).base_bid_total).toBeNull();
+    expect(normalizeBid({ vendor_name: 'X', base_bid_total: '$1,250.50' }).base_bid_total).toBe(1250.5);
+  });
+
+  test('negative line-item money is nulled; deductive alternate stays signed', () => {
+    const bid = normalizeBid({
+      vendor_name: 'Tradez LLC',
+      base_bid_total: 100000,
+      line_items: [
+        { description: 'Framing', qty: -2, unit_cost: -50, total: -100 },
+        { description: 'Trusses', qty: 1, unit_cost: 20000, total: 20000 },
+        'garbage row',
+        { description: '', total: null },
+      ],
+      allowances: [{ description: 'Fixtures', amount: -3000 }],
+      alternates: [{ description: 'Deduct: no garage finish', amount: -8000 }],
+    });
+    expect(bid.line_items).toHaveLength(2);
+    expect(bid.line_items[0]).toMatchObject({ qty: null, unit_cost: null, total: null });
+    expect(bid.line_items[1]).toMatchObject({ total: 20000 });
+    expect(bid.allowances[0].amount).toBeNull();
+    expect(bid.alternates[0].amount).toBe(-8000);
+  });
+
+  test('boolean/array line-item amounts reject the manual payload', () => {
+    expect(sanitizeManualLineItems([{ description: 'x', total: true }])).toBeNull();
+    expect(sanitizeManualLineItems([{ description: 'x', qty: [] }])).toBeNull();
+    expect(sanitizeManualLineItems([{ description: 'x', total: '  ' }])).toBeNull();
+  });
+});
