@@ -31,6 +31,7 @@ import { KNOWN_PROJECTS, VALID_TRADES } from './invoiceEmailScanner';
 // the webhook secret) can no longer approve anything.
 export function verifyTelegramCallback(req: any): boolean {
   const secret = process.env.TELEGRAM_WEBHOOK_SECRET || '';
+  if (!secret) console.warn('[apCallback] TELEGRAM_WEBHOOK_SECRET unset — chat-id gate only; provision secret + setWebhook secret_token');
   if (secret) {
     const presented = String(req.headers?.['x-telegram-bot-api-secret-token'] || '');
     const a = Buffer.from(presented);
