@@ -201,8 +201,8 @@ export function registerApRoutes(
     const { jobName, projectId: projectIdInput, trade, status, notes, paymentStatus, paidDate, paidAmount,
       lienWaiverReceived, lienWaiverRef, lienWaiverOverrideReason } = req.body || {};
     if (projectIdInput !== undefined && projectIdInput !== null
-      && typeof projectIdInput !== 'string') {
-      return res.status(400).json({ error: 'projectId must be a string or null' });
+      && (typeof projectIdInput !== 'string' || !projectIdInput.trim())) {
+      return res.status(400).json({ error: 'projectId must be a non-empty string or null (null unassigns)' });
     }
 
     const patch: Record<string, any> = { updatedAt: admin.firestore.FieldValue.serverTimestamp() };
@@ -341,6 +341,37 @@ export function registerApRoutes(
         // ledger/cashWIP unassigned bucket already shows it.
       }
 
+      // ── Paid-invoice reassignment guard ───────────────────────────────
+      // A paid invoice's auto-expense (and possibly its draw billing)
+      // lives under its current project. Moving/unassigning it here
+      // would split the books: ledger follows the expense, cash/WIP and
+      // summary follow the stamp. Require un-marking paid first (which
+      // unbills an open draw), then reassign, then re-mark paid.
+      // Assigning a paid invoice that was unassigned/ambiguous is the
+      // opposite case: no expense exists yet, so bill it now.
+      let billNow = false;
+      const attributionTouched = projectIdInput !== undefined || jobName !== undefined;
+      if (inv0.paymentStatus === 'paid' && attributionTouched) {
+        const priorStamp = typeof inv0.projectId === 'string' && inv0.projectId.trim()
+          ? inv0.projectId.trim() : null;
+        if (priorStamp && effectiveProjectId !== priorStamp) {
+          return res.status(409).json({
+            error: 'Invoice is paid and billed under its current job — un-mark paid first, then reassign.',
+            code: 'PAID_INVOICE_REASSIGN',
+          });
+        }
+        if (!priorStamp && inv0.jobName) {
+          const prior = attributeByJobName(inv0.jobName, await fetchProjectRefs(db));
+          if (prior.projectId && effectiveProjectId !== prior.projectId) {
+            return res.status(409).json({
+              error: 'Invoice is paid and billed under its current job — un-mark paid first, then reassign.',
+              code: 'PAID_INVOICE_REASSIGN',
+            });
+          }
+        }
+        if (effectiveProjectId && effectiveProjectId !== priorStamp) billNow = true;
+      }
+
       // ── Lien-waiver pay gate ──────────────────────────────────────────
       // No invoice transitions to paid (or partial) without a lien waiver
       // on file. GC/admin may override with a recorded reason; the
@@ -367,13 +398,20 @@ export function registerApRoutes(
       // Writes to projects/{projectId}/expenses/ap-{id} so it shows up in job
       // financials AND assigns it to its draw period — before Dec 17, 2026
       // AP-paid invoices created an expense that no draw ever billed.
-      if (paymentStatus === 'paid') {
+      let expenseWarning: string | null = null;
+      if (paymentStatus === 'paid' || billNow) {
         const inv = snap.data() as any;
         // Stamped/explicit project wins; a name alone only resolves when
         // unambiguous (attribution above). The old limit(1) name query
         // billed whichever duplicate-name project Firestore returned
         // first — ambiguous now creates no expense until assigned.
         const projectId = effectiveProjectExists ? effectiveProjectId : null;
+        if (!projectId) {
+          expenseWarning = effectiveProjectId
+            ? 'Paid, but its stamped job no longer exists — no expense/draw created. Reassign it to a job.'
+            : 'Paid, but not assigned to a job (or the job name is ambiguous) — no expense/draw created. Assign it to a job.';
+          console.warn(`[apRoutes] invoice ${id}: ${expenseWarning}`);
+        }
         if (projectId) {
           try {
             const effectiveJobName = attributionJobName || projectId;
@@ -554,7 +592,7 @@ export function registerApRoutes(
         }
       }
 
-      return res.json({ ok: true, id, patch });
+      return res.json({ ok: true, id, patch, ...(expenseWarning ? { warning: expenseWarning } : {}) });
     } catch (e: any) {
       console.error('[apRoutes] patch invoice error:', e?.message);
       return res.status(500).json({ error: 'Failed to update invoice' });

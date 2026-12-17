@@ -165,7 +165,10 @@ export function computeCashWip(
   for (const proj of projects || []) {
     const projectId = String(proj?.id || '');
     if (!projectId || accByProject.has(projectId)) { excludedRecords++; continue; }
-    const name = typeof proj?.name === 'string' && proj.name.trim() ? proj.name : null;
+    const name =
+      typeof proj?.name === 'string' && proj.name.trim() ? proj.name
+      : typeof proj?.projectName === 'string' && proj.projectName.trim() ? proj.projectName
+      : null;
     accByProject.set(projectId, {
       row: {
         projectId,

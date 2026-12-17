@@ -586,10 +586,13 @@ export default function AccountsPayable() {
     }
     try {
       const paidDate = paymentStatus === 'paid' ? new Date().toISOString().slice(0, 10) : null;
-      await apiFetch(`/api/ap/invoices/${id}`, {
+      const res = await apiFetch(`/api/ap/invoices/${id}`, {
         method: 'PATCH',
         body: JSON.stringify({ paymentStatus, paidDate, lienWaiverReceived }),
       });
+      if (res?.warning) {
+        toast({ title: 'Paid, but not billed to a job', description: res.warning, variant: 'destructive' });
+      }
       setInvoices((prev) =>
         prev.map((inv) =>
           inv.id === id ? { ...inv, paymentStatus, paidDate, lienWaiverReceived: lienWaiverReceived ?? inv.lienWaiverReceived } : inv,

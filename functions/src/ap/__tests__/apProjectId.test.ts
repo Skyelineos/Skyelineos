@@ -263,6 +263,42 @@ describe('PATCH /api/ap/invoices/:id projectId stamping', () => {
   });
 });
 
+describe('paid invoice attribution guard (Claude check)', () => {
+  test('reassigning or unassigning a paid stamped invoice → 409, unchanged', async () => {
+    const a = setup({ jobName: 'Duplex', projectId: 'p2', paymentStatus: 'paid' });
+    expect((await a.patch({ projectId: 'p3' })).statusCode).toBe(409);
+    expect(a.db.store.get('ap_invoices/inv-1').projectId).toBe('p2');
+    const b = setup({ jobName: 'Duplex', projectId: 'p2', paymentStatus: 'paid' });
+    expect((await b.patch({ projectId: null })).statusCode).toBe(409);
+    expect(b.db.store.get('ap_invoices/inv-1').projectId).toBe('p2');
+  });
+
+  test('assigning a paid ambiguous invoice bills the picked job now', async () => {
+    const { db, patch } = setup({
+      jobName: 'Duplex', paymentStatus: 'paid', paidDate: '2026-12-12',
+    });
+    const { statusCode } = await patch({ projectId: 'p3' });
+    expect(statusCode).toBe(200);
+    expect(db.store.has('projects/p3/expenses/ap-inv-1')).toBe(true);
+  });
+
+  test('marking ambiguous invoice paid returns a warning, no expense', async () => {
+    const { db, patch } = setup({ jobName: 'Duplex' });
+    const { statusCode, payload } = await patch(
+      { paymentStatus: 'paid', paidDate: '2026-12-12' },
+    );
+    expect(statusCode).toBe(200);
+    expect(payload.warning).toContain('not assigned to a job');
+    expect(Array.from(db.store.keys()).filter((p) => p.includes('/expenses/')))
+      .toEqual([]);
+  });
+
+  test('blank-string projectId → 400 (only null unassigns)', async () => {
+    const { patch } = setup();
+    expect((await patch({ projectId: '  ' })).statusCode).toBe(400);
+  });
+});
+
 describe('GET /api/ap/summary attribution', () => {
   test('stamped duplicate-name invoices group separately by projectId', async () => {
     const { db, summary } = setup({ jobName: 'Duplex', projectId: 'p2', amount: 100 });
@@ -274,6 +310,11 @@ describe('GET /api/ap/summary attribution', () => {
       vendor: 'V', amount: 400, jobName: 'Duplex', // ambiguous, unstamped
       trade: 'Electrical', status: 'approved', paymentStatus: 'unpaid',
     });
+    db.store.set('ap_invoices/inv-4', {
+      vendor: 'V', amount: 800, jobName: 'Gardanier Residence',
+      projectId: 'deleted', // dangling stamp: Unassigned, no name fallback
+      trade: 'Electrical', status: 'approved', paymentStatus: 'unpaid',
+    });
     const { statusCode, payload } = await summary();
     expect(statusCode).toBe(200);
     const byId = Object.fromEntries(
@@ -283,5 +324,8 @@ describe('GET /api/ap/summary attribution', () => {
     expect(byId.p3.total).toBe(200);
     expect(byId.none.job).toBe('Duplex');
     expect(byId.none.total).toBe(400);
+    const unassigned = payload.byJob.find((j: any) => j.job === 'Unassigned');
+    expect(unassigned.total).toBe(800);
+    expect(unassigned.projectId).toBeNull();
   });
 });
