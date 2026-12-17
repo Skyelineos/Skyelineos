@@ -54,13 +54,15 @@ interface Props {
   scope?: TakeoffScope;
   // Optional: when set, pushing to estimate will use this estimate id; otherwise opens a picker.
   estimateId?: string;
+  // May be async (ProjectTakeoff writes estimate lines to Firestore).
+  // The studio only clears the selection / reports success after it resolves.
   onPushToEstimate?: (lineItems: Array<{
     description: string;
     qty: number;
     unit: string;
     trade?: string;
     sourceMeasurementId: string;
-  }>) => void;
+  }>) => void | Promise<void>;
   // Optional: in sub scope, lets the parent bid form know which measurements
   // the sub wants attached to their bid submission.
   onAttachToBid?: (measurements: Array<{
@@ -145,6 +147,7 @@ export default function TakeoffStudio({ projectId, projectName, scope, estimateI
   const [selectedMeasurementId, setSelectedMeasurementId] = useState<string | null>(null);
   const [activeCountId, setActiveCountId] = useState<string | null>(null);
   const [pushSelection, setPushSelection] = useState<Set<string>>(new Set());
+  const [pushing, setPushing] = useState(false);
 
   // ─── Upload state ───────────────────────────────────────────────────────
   const [uploading, setUploading] = useState(false);
@@ -776,7 +779,7 @@ export default function TakeoffStudio({ projectId, projectName, scope, estimateI
   }, [tool, inProgressPoints, activeCountId]);
 
   // ─── Push to estimate ───────────────────────────────────────────────────
-  const handlePushToEstimate = () => {
+  const handlePushToEstimate = async () => {
     if (pushSelection.size === 0) {
       toast({ title: 'Nothing selected', description: 'Check measurements to push.' });
       return;
@@ -797,9 +800,21 @@ export default function TakeoffStudio({ projectId, projectName, scope, estimateI
           sourceMeasurementId: m.id,
         };
       });
-    onPushToEstimate?.(items);
-    toast({ title: 'Pushed to estimate', description: `${items.length} line item(s) added.` });
-    setPushSelection(new Set());
+    // No success toast here: the parent owns the write and reports the real
+    // result. (This used to toast "Pushed to estimate" while writing nothing.)
+    setPushing(true);
+    try {
+      await onPushToEstimate?.(items);
+      setPushSelection(new Set());
+    } catch (e: any) {
+      toast({
+        title: 'Push to estimate failed',
+        description: e?.message || 'Nothing was written. Try again.',
+        variant: 'destructive',
+      });
+    } finally {
+      setPushing(false);
+    }
   };
 
   // ─── Render ─────────────────────────────────────────────────────────────
@@ -1176,11 +1191,11 @@ export default function TakeoffStudio({ projectId, projectName, scope, estimateI
             <div className="p-3 border-t">
               <Button
                 className="w-full"
-                disabled={pushSelection.size === 0}
+                disabled={pushSelection.size === 0 || pushing}
                 onClick={handlePushToEstimate}
               >
                 <Send className="w-4 h-4 mr-2" />
-                Push {pushSelection.size} to Estimate
+                {pushing ? 'Pushing…' : `Push ${pushSelection.size} to Estimate`}
               </Button>
             </div>
           )}
