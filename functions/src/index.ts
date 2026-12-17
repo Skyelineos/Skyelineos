@@ -154,6 +154,10 @@ registerSmsInboundRoute(app, admin.firestore());
 registerSmsWebhookRoute(app, admin.firestore());
 registerVoiceRoutes(app, admin.firestore());
 registerBidTokenEndpoint(app, admin.firestore());
+// Proposal e-sign (feat/70-ai): public token view/sign — token is the auth,
+// hashed at rest, single-use. Staff link issue/revoke register after gate.
+import { registerProposalSignPublicRoutes, registerProposalSignStaffRoutes } from './estimates/proposalSignRoutes';
+registerProposalSignPublicRoutes(app, admin.firestore()); // GET/POST /api/proposals/sign/:token
 registerLeadIntakeRoute(app, admin.firestore());
 registerQboWebhookRoutes(app, admin.firestore()); // POST /api/qbo/webhook + GET /api/qbo/sync-customers
 // Stripe ACH webhook (build-only): HMAC signature is the auth, so it mounts
@@ -251,6 +255,9 @@ import { registerPaymentRoutes } from './payments/paymentRoutes';
 registerPaymentRoutes(app, db); // /api/projects/:id/client-invoices/* (incl. ACH intent, 503 until configured)
 registerFeedbackRoutes(app);         // POST /api/feedback (authenticated, with optional screenshot upload)
 registerApRoutes(app, db);          // /api/ap/{scan,invoices,:id,summary}
+import { registerInvoiceReviewRoutes } from './ap/invoiceReviewQueue';
+registerInvoiceReviewRoutes(app, db); // /api/ap/review-queue{,/:id,/approve,/reject} — extraction→human review→AP invoice
+registerProposalSignStaffRoutes(app, db); // POST /api/estimates/:id/sign-link{,/revoke}
 import { registerCostLedgerRoutes } from './financial/costLedgerRoutes';
 registerCostLedgerRoutes(app, db);  // GET /api/financial/cost-ledger + /api/projects/:id/cost-ledger (finance, read-only)
 

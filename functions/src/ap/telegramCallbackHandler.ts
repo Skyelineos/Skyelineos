@@ -17,6 +17,19 @@ import * as admin from 'firebase-admin';
 import { timingSafeEqual } from 'crypto';
 import { KNOWN_PROJECTS, VALID_TRADES } from './invoiceEmailScanner';
 import { attributeByJobName, type ProjectRef } from './projectAttribution';
+import {
+  approveQueueItem, rejectQueueItem, REVIEW_QUEUE_COLLECTION,
+} from './invoiceReviewQueue';
+
+// feat/70-ai: new prompts carry invoice_review_queue ids; pre-existing
+// prompts carry legacy ap_invoices ids. Resolve which collection owns
+// the id so both keyboards keep working.
+async function reviewCollectionFor(
+  db: FirebaseFirestore.Firestore, docId: string,
+): Promise<string> {
+  const q = await db.collection(REVIEW_QUEUE_COLLECTION).doc(docId).get();
+  return q.exists ? REVIEW_QUEUE_COLLECTION : 'ap_invoices';
+}
 
 async function fetchProjectRefs(db: FirebaseFirestore.Firestore): Promise<ProjectRef[]> {
   const snap = await db.collection('projects').get();
@@ -194,9 +207,24 @@ export async function handleTelegramCallback(req: Request, res: Response): Promi
     // ── Parse callback data ─────────────────────────────────────────────────
     if (data.startsWith('ap_approve:')) {
       const docId = data.slice('ap_approve:'.length);
-      const preSnap = await db.collection('ap_invoices').doc(docId).get();
+      const coll = await reviewCollectionFor(db, docId);
+      const preSnap = await db.collection(coll).doc(docId).get();
       if (!preSnap.exists || preSnap.data()?.status !== 'pending_review') {
         await answerCallbackQuery(botToken, callbackQueryId, 'Already reviewed');
+        return;
+      }
+      if (coll === REVIEW_QUEUE_COLLECTION) {
+        // Approval creates the AP invoice — the only queue→ledger path.
+        try {
+          await approveQueueItem(db, docId, 'telegram');
+        } catch (e: any) {
+          await answerCallbackQuery(botToken, callbackQueryId, `⚠️ ${e?.message || 'Approve failed'}`);
+          return;
+        }
+        await answerCallbackQuery(botToken, callbackQueryId, '✅ Invoice approved');
+        const qSnap = await db.collection(coll).doc(docId).get();
+        await editMessage(botToken, chatId, messageId,
+          buildSummaryText(qSnap.data() || {}, '✅ Approved'));
         return;
       }
       await answerCallbackQuery(botToken, callbackQueryId, '✅ Invoice approved');
@@ -228,9 +256,18 @@ export async function handleTelegramCallback(req: Request, res: Response): Promi
 
     } else if (data.startsWith('ap_reject:')) {
       const docId = data.slice('ap_reject:'.length);
-      const preSnap = await db.collection('ap_invoices').doc(docId).get();
+      const coll = await reviewCollectionFor(db, docId);
+      const preSnap = await db.collection(coll).doc(docId).get();
       if (!preSnap.exists || preSnap.data()?.status !== 'pending_review') {
         await answerCallbackQuery(botToken, callbackQueryId, 'Already reviewed');
+        return;
+      }
+      if (coll === REVIEW_QUEUE_COLLECTION) {
+        await rejectQueueItem(db, docId, 'telegram');
+        await answerCallbackQuery(botToken, callbackQueryId, '❌ Invoice rejected');
+        const qSnap = await db.collection(coll).doc(docId).get();
+        await editMessage(botToken, chatId, messageId,
+          buildSummaryText(qSnap.data() || {}, '❌ Rejected'));
         return;
       }
       await answerCallbackQuery(botToken, callbackQueryId, '❌ Invoice rejected');
@@ -307,14 +344,17 @@ export async function handleTelegramCallback(req: Request, res: Response): Promi
       // project; a duplicate name stays unassigned for the web UI,
       // where the picker carries the real project id.
       const attr = attributeByJobName(resolvedJob, await fetchProjectRefs(db));
-      await db.collection('ap_invoices').doc(docId).update({
+      const coll = await reviewCollectionFor(db, docId);
+      const preSnap = await db.collection(coll).doc(docId).get();
+      if (!preSnap.exists || preSnap.data()?.status !== 'pending_review') return;
+      await db.collection(coll).doc(docId).update({
         jobName: attr.jobName,
         projectId: attr.projectId,
         projectIdSource: attr.source,
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
       // Update the original message if we have messageId in the doc
-      const snap = await db.collection('ap_invoices').doc(docId).get();
+      const snap = await db.collection(coll).doc(docId).get();
       const invoiceData = snap.data() || {};
       if (invoiceData.telegramMessageId && invoiceData.status === 'pending_review') {
         await editMessage(
@@ -341,12 +381,15 @@ export async function handleTelegramCallback(req: Request, res: Response): Promi
       const docId = rest.slice(0, colonIdx);
       const trade = rest.slice(colonIdx + 1);
       await answerCallbackQuery(botToken, callbackQueryId, `Trade set to: ${trade}`);
-      await db.collection('ap_invoices').doc(docId).update({
+      const coll = await reviewCollectionFor(db, docId);
+      const preSnap = await db.collection(coll).doc(docId).get();
+      if (!preSnap.exists || preSnap.data()?.status !== 'pending_review') return;
+      await db.collection(coll).doc(docId).update({
         trade,
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
       // Update the original message
-      const snap = await db.collection('ap_invoices').doc(docId).get();
+      const snap = await db.collection(coll).doc(docId).get();
       const invoiceData = snap.data() || {};
       if (invoiceData.telegramMessageId && invoiceData.status === 'pending_review') {
         await editMessage(

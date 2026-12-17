@@ -2233,6 +2233,23 @@ service cloud.firestore {
       allow write: if false; // Cloud Function only
     }
 
+    // Invoice review queue (feat/70-ai) — extracted invoices awaiting human
+    // approve/edit/reject; approval creates the ap_invoices payable
+    // server-side. GC/admin may read for a future review UI; all writes go
+    // through the API routes (Admin SDK) so dedupe/approval stay atomic.
+    match /invoice_review_queue/{itemId} {
+      allow read: if isGCOnly();
+      allow write: if false; // Cloud Function only
+    }
+
+    // Proposal e-sign tokens (feat/70-ai) — doc id is sha256(token); the
+    // raw token exists only in the link. Clients must never read this
+    // collection directly — Cloud Functions only (bidInviteTokens pattern).
+    match /proposalSignTokens/{tokenHash} {
+      allow read: if false;
+      allow write: if false;
+    }
+
     // Notification automation job queue — delayed/multi-step notification steps
     // enqueued by fireTrigger and executed by the scheduled sweeper. Written and
     // read exclusively by Cloud Functions (Admin SDK bypasses these rules).
