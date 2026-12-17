@@ -21,6 +21,10 @@ import * as admin from 'firebase-admin';
 import { scanInvoices } from './invoiceEmailScanner';
 import { extractInvoiceFromStoragePath } from './pdfExtractor';
 import { handleTelegramCallback } from './telegramCallbackHandler';
+import {
+  assignExpenseToDrawPeriod,
+  removeExpenseFromOpenDrawPeriod,
+} from '../expenses/drawRoutes';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -201,8 +205,15 @@ export function registerApRoutes(
         return res.status(400).json({ error: `Invalid paymentStatus: ${paymentStatus}` });
       }
       patch.paymentStatus = paymentStatus;
-      patch.paidDate = paidDate || null;
-      patch.paidAmount = paidAmount || null;
+      // Only overwrite when the caller actually sent the field — the AP
+      // UI marks paid with a date but no amount, and wiping a recorded
+      // paidAmount to null loses what was really paid. Un-marking paid
+      // clears both (stale paid fields on an unpaid invoice lie);
+      // partial keeps them (a partial payment's date/amount are real).
+      if (paidDate !== undefined) patch.paidDate = paidDate || null;
+      else if (paymentStatus === 'unpaid') patch.paidDate = null;
+      if (paidAmount !== undefined) patch.paidAmount = paidAmount ?? null;
+      else if (paymentStatus === 'unpaid') patch.paidAmount = null;
     }
 
     if (Object.keys(patch).length <= 1) {
@@ -216,7 +227,9 @@ export function registerApRoutes(
       await ref.update(patch);
 
       // ── Auto-create expense record when marked paid ───────────────────────────
-      // Writes to projects/{projectId}/expenses/{id} so it shows up in job financials.
+      // Writes to projects/{projectId}/expenses/ap-{id} so it shows up in job
+      // financials AND assigns it to its draw period — before Dec 17, 2026
+      // AP-paid invoices created an expense that no draw ever billed.
       if (paymentStatus === 'paid') {
         const inv = snap.data() as any;
         const effectiveJobName = (jobName !== undefined ? jobName : inv.jobName) as string | null;
@@ -248,43 +261,170 @@ export function registerApRoutes(
               };
               const category = tradeToCategory[effectiveTrade] || 'other';
 
-              // Idempotency: don't create duplicate if already has an expense from this AP invoice
-              const existingExpense = await db
+              const expensesCol = db
                 .collection('projects').doc(projectId)
-                .collection('expenses')
-                .where('apInvoiceId', '==', id)
-                .limit(1)
-                .get();
+                .collection('expenses');
+              const effectiveDate =
+                paidDate || inv.paidDate || inv.invoiceDate ||
+                new Date().toISOString().slice(0, 10);
 
-              if (existingExpense.empty) {
-                await db.collection('projects').doc(projectId).collection('expenses').add({
-                  apInvoiceId: id,               // link back to AP record
-                  projectId,
-                  projectName: effectiveJobName,
-                  vendor: inv.vendor || 'Unknown',
-                  amount: effectiveAmount,
-                  date: paidDate || inv.invoiceDate || new Date().toISOString().slice(0, 10),
-                  category,
-                  tradeCategory: effectiveTrade,
-                  description: `Invoice from ${inv.vendor || inv.fromName || 'vendor'} — ${effectiveTrade}`,
-                  receiptStoragePath: (inv.attachmentPaths || [])[0] || null,
-                  receiptImageUrl: null,
-                  status: 'reconciled',           // already paid
-                  qboTransactionId: null,
-                  qboMatchedAt: null,
-                  qboSynced: false,
-                  qboSyncError: null,
-                  capturedBy: req.user?.uid || 'ap_auto',
-                  capturedAt: admin.firestore.Timestamp.now(),
-                  notes: `Auto-created from AP invoice ${id}`,
-                  lineItems: [],
-                  source: 'ap_invoice',
-                });
+              // Idempotency: deterministic expense id `ap-{invoiceId}` so a
+              // double-click / retry can never create two expenses. Legacy
+              // expenses (random id, apInvoiceId stamp) are found by query
+              // and reused — re-marking paid then self-heals their missing
+              // draw assignment instead of duplicating them.
+              let expenseId = `ap-${id}`;
+              let expenseAmount = effectiveAmount;
+              let expenseDate = effectiveDate;
+              let existingDrawPeriodId: string | null = null;
+              const deterministic = await expensesCol.doc(expenseId).get();
+              if (deterministic.exists) {
+                const existing = deterministic.data() as any;
+                expenseAmount = Number(existing.amount) || effectiveAmount;
+                expenseDate = existing.date || effectiveDate;
+                existingDrawPeriodId = existing.drawPeriodId || null;
+              } else {
+                const legacy = await expensesCol
+                  .where('apInvoiceId', '==', id)
+                  .limit(1)
+                  .get();
+                if (!legacy.empty) {
+                  const existing = legacy.docs[0].data() as any;
+                  expenseId = legacy.docs[0].id;
+                  expenseAmount = Number(existing.amount) || effectiveAmount;
+                  expenseDate = existing.date || effectiveDate;
+                  existingDrawPeriodId = existing.drawPeriodId || null;
+                } else {
+                  try {
+                    await expensesCol.doc(expenseId).create({
+                      apInvoiceId: id,               // link back to AP record
+                      projectId,
+                      projectName: effectiveJobName,
+                      vendor: inv.vendor || 'Unknown',
+                      amount: effectiveAmount,
+                      date: effectiveDate,
+                      category,
+                      tradeCategory: effectiveTrade,
+                      description: `Invoice from ${inv.vendor || inv.fromName || 'vendor'} — ${effectiveTrade}`,
+                      receiptStoragePath: (inv.attachmentPaths || [])[0] || null,
+                      receiptImageUrl: null,
+                      status: 'reconciled',           // already paid
+                      qboTransactionId: null,
+                      qboMatchedAt: null,
+                      qboSynced: false,
+                      qboSyncError: null,
+                      capturedBy: req.user?.uid || 'ap_auto',
+                      capturedAt: admin.firestore.Timestamp.now(),
+                      notes: `Auto-created from AP invoice ${id}`,
+                      lineItems: [],
+                      source: 'ap_invoice',
+                    });
+                  } catch (createErr: any) {
+                    // Lost a create race — the other writer's doc is the
+                    // expense; fall through to draw assignment with it.
+                    if (!(createErr?.code === 6 ||
+                      /already exists/i.test(String(createErr?.message || '')))) {
+                      throw createErr;
+                    }
+                    const raced = await expensesCol.doc(expenseId).get();
+                    const existing = (raced.data() || {}) as any;
+                    expenseAmount = Number(existing.amount) || effectiveAmount;
+                    expenseDate = existing.date || effectiveDate;
+                  }
+                }
               }
+
+              // Already billed in a period that still lists it → keep that
+              // assignment (guards double-count if a closed period the
+              // expense rolled out of is ever reopened by hand).
+              if (existingDrawPeriodId) {
+                const periodSnap = await db
+                  .collection('projects').doc(projectId)
+                  .collection('drawPeriods').doc(existingDrawPeriodId)
+                  .get();
+                const ids = (periodSnap.data() as any)?.expenseIds;
+                if (Array.isArray(ids) && ids.includes(expenseId)) {
+                  return res.json({ ok: true, id, patch });
+                }
+              }
+
+              // Bill it: assign to the draw period for its date. Closed
+              // (already-sent) periods are never mutated — the expense
+              // rolls into the next open period instead.
+              const assignment = await assignExpenseToDrawPeriod(
+                db,
+                projectId,
+                expenseId,
+                expenseDate,
+                expenseAmount,
+                effectiveJobName,
+              );
+              await expensesCol.doc(expenseId).update({
+                drawPeriodId: assignment.periodId,
+                drawAssignmentDeferredFrom: assignment.deferredFromPeriodId,
+              });
             }
           } catch (expErr: any) {
             // Non-fatal — AP record is already updated, just log
             console.error('[apRoutes] auto-expense creation failed:', expErr?.message);
+          }
+        }
+      }
+
+      // ── Un-marking paid unbills from an OPEN draw ─────────────────────────
+      // A paid-by-mistake invoice must not stay in a draw that hasn't been
+      // sent yet. A submitted/paid draw is never mutated — the expense
+      // keeps its stamp and a human corrects the sent draw.
+      if (paymentStatus === 'unpaid') {
+        const inv = snap.data() as any;
+        const effectiveJobName = (jobName !== undefined ? jobName : inv.jobName) as string | null;
+        if (effectiveJobName) {
+          try {
+            const projSnap = await db
+              .collection('projects')
+              .where('name', '==', effectiveJobName)
+              .limit(1)
+              .get();
+            const projectId = projSnap.empty ? null : projSnap.docs[0].id;
+            if (projectId) {
+              const expensesCol = db
+                .collection('projects').doc(projectId)
+                .collection('expenses');
+              let expenseSnap = await expensesCol.doc(`ap-${id}`).get();
+              if (!expenseSnap.exists) {
+                const legacy = await expensesCol
+                  .where('apInvoiceId', '==', id)
+                  .limit(1)
+                  .get();
+                expenseSnap = legacy.empty ? expenseSnap : legacy.docs[0];
+              }
+              const expense = expenseSnap.exists
+                ? (expenseSnap.data() as any)
+                : null;
+              if (expense?.drawPeriodId) {
+                const result = await removeExpenseFromOpenDrawPeriod(
+                  db,
+                  projectId,
+                  expense.drawPeriodId,
+                  expenseSnap.id,
+                  Number(expense.amount) || 0,
+                );
+                if (result === 'removed' || result === 'not-present') {
+                  await expensesCol.doc(expenseSnap.id).update({
+                    drawPeriodId: null,
+                    drawAssignmentDeferredFrom: null,
+                  });
+                } else {
+                  console.warn(
+                    `[apRoutes] invoice ${id} un-marked paid but expense ` +
+                    `${expenseSnap.id} is in closed draw ${expense.drawPeriodId} — ` +
+                    'sent draw needs manual correction',
+                  );
+                }
+              }
+            }
+          } catch (expErr: any) {
+            console.error('[apRoutes] unbill on un-pay failed:', expErr?.message);
           }
         }
       }
