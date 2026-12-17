@@ -379,12 +379,15 @@ export default function ClientFinancials({ projectId, userRole }: ClientFinancia
   // ─── Derived numbers ─────────────────────────────────────────────────────
 
   const contractAmount = project.contractAmount ?? 0;
+  // Credit COs store a positive amount; they subtract from the contract.
+  const signedCo = (co: ChangeOrder) =>
+    ((co as any).type === 'credit' ? -Math.abs(co.amount || 0) : (co.amount || 0));
   const approvedCOs = changeOrders
     .filter(co => co.status === 'approved')
-    .reduce((sum, co) => sum + (co.amount || 0), 0);
+    .reduce((sum, co) => sum + signedCo(co), 0);
   const pendingCOs = changeOrders
     .filter(co => co.status === 'pending')
-    .reduce((sum, co) => sum + (co.amount || 0), 0);
+    .reduce((sum, co) => sum + signedCo(co), 0);
   const currentContract = contractAmount + approvedCOs;
   const totalPaid = draws
     .filter(d => d.status === 'paid')
@@ -783,8 +786,8 @@ export default function ClientFinancials({ projectId, userRole }: ClientFinancia
                     {co.description && <p className="text-xs text-gray-500 truncate">{co.description}</p>}
                   </div>
                   <div className="text-right flex-shrink-0">
-                    <p className={`text-sm font-bold ${co.amount > 0 ? 'text-amber-700' : 'text-green-700'}`}>
-                      {co.amount > 0 ? '+' : ''}{fmt(co.amount)}
+                    <p className={`text-sm font-bold ${signedCo(co) > 0 ? 'text-amber-700' : 'text-green-700'}`}>
+                      {signedCo(co) > 0 ? '+' : ''}{fmt(signedCo(co))}
                     </p>
                   </div>
                   {statusMap && (

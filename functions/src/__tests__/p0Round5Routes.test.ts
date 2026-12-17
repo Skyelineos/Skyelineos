@@ -70,6 +70,11 @@ function makeFakeDb(seed: Record<string, any>) {
     set: async (data: any, opts?: any) => {
       store.set(path, opts?.merge ? { ...(store.get(path) || {}), ...data } : { ...data });
     },
+    // Round 8: draw-period get-or-create uses create() (never clobber).
+    create: async (data: any) => {
+      if (store.has(path)) throw Object.assign(new Error('ALREADY_EXISTS'), { code: 6 });
+      store.set(path, { ...data });
+    },
     update: async (data: any) => {
       if (!store.has(path)) throw new Error(`fake db: update on missing doc ${path}`);
       store.set(path, { ...store.get(path), ...data });
@@ -396,7 +401,11 @@ describe('round 5: portal source sweeps (no direct writes remain)', () => {
     const coBlock = rules.slice(rules.indexOf('match /changeOrders/{orderId}'), rules.indexOf('// Safety forms'));
     expect(coBlock).toMatch(/allow create: if isGCOnly\(\)/);
     expect(coBlock).toMatch(/contractAmountApplied', false\) == false/);
-    expect(coBlock).toMatch(/'contractAmountApplied'\]\)/);
+    expect(coBlock).toMatch(/'contractAmountApplied', 'contractDeltaApplied',/);
+    // Round 8: budget/draw link fields are server-only too.
+    expect(coBlock).toMatch(/budgetApplied', false\) == false/);
+    expect(coBlock).toMatch(/'budgetApplied', 'budgetDeltaApplied', 'budgetTrade',/);
+    expect(coBlock).toMatch(/'drawPeriodId', 'drawPeriodLabel', 'drawBilledAmount',/);
     expect(coBlock).not.toMatch(/clientOwnsProjectId/);
     expect(rules).toMatch(/affectedKeys\(\)\.hasOnly\(\[/);
   });

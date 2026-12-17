@@ -18,6 +18,12 @@
 //
 // Also exports `assignExpenseToDrawPeriod` for expenseRoutes.ts to call after
 // every expense is created so the right period auto-tallies in real time.
+// Approved change orders bill the same way (assignChangeOrderToDrawPeriod,
+// called from changeOrderRoutes.ts): the signed CO amount lands in the next
+// OPEN period as totalChangeOrders, so totalDraw = expenses + invoices +
+// change orders. Voiding a CO removes it from an open period; a CO already
+// in a submitted/paid draw is never silently unbilled (void fails closed
+// in changeOrderRoutes — issue a credit CO instead).
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
@@ -57,9 +63,11 @@ export interface DrawPeriod {
   status: DrawPeriodStatus;
   totalExpenses: number;
   totalInvoices: number;
+  totalChangeOrders: number;
   totalDraw: number;
   expenseIds: string[];
   invoiceIds: string[];
+  changeOrderIds: string[];
   tradeLineItems: DrawTradeItem[];
   submittedAt: admin.firestore.Timestamp | null;
   paidAt: admin.firestore.Timestamp | null;
@@ -241,9 +249,11 @@ export async function getOrCreateDrawPeriod(
     status: 'open',
     totalExpenses: 0,
     totalInvoices: 0,
+    totalChangeOrders: 0,
     totalDraw: 0,
     expenseIds: [],
     invoiceIds: [],
+    changeOrderIds: [],
     tradeLineItems: [],
     submittedAt: null,
     paidAt: null,
@@ -284,6 +294,7 @@ export async function buildTradeLineItems(
   projectId: string,
   currentPeriodId: string,
   expenseDocs: admin.firestore.DocumentSnapshot[],
+  changeOrderDocs: admin.firestore.DocumentSnapshot[] = [],
 ): Promise<DrawTradeItem[]> {
   // 1. Group current period expenses by tradeCategory.
   const thisDrawByTrade = new Map<string, number>();
@@ -294,6 +305,19 @@ export async function buildTradeLineItems(
     const trade = String(ex.tradeCategory || '').trim();
     if (!trade) continue;
     const amt = Number(ex.amount) || 0;
+    thisDrawByTrade.set(trade, (thisDrawByTrade.get(trade) || 0) + amt);
+  }
+  // 1b. Approved change orders bill in this draw under their budget trade
+  // (stamped budgetTrade at approval; 'Change Orders' when none was given).
+  // Only status 'approved' counts — a voided CO left in changeOrderIds by
+  // a crashed void never bills. Amount is the signed delta stamped at
+  // approval (drawBilledAmount), falling back to the raw CO amount.
+  for (const cd of changeOrderDocs) {
+    if (!cd.exists) continue;
+    const co = cd.data() as any;
+    if (co.status !== 'approved') continue;
+    const trade = String(co.budgetTrade || co.tradeCategory || co.trade || 'Change Orders').trim() || 'Change Orders';
+    const amt = changeOrderDrawAmount(co);
     thisDrawByTrade.set(trade, (thisDrawByTrade.get(trade) || 0) + amt);
   }
 
@@ -309,9 +333,12 @@ export async function buildTradeLineItems(
     const trade = String(
       data.trade || data.category || bd.id || '',
     ).trim();
-    const amount = Number(
+    // Contract for the trade = awarded/base budget + approved CO deltas.
+    // changeOrderAmount is tracked separately on the budgetItem so a bid
+    // award overwriting budgetedCost can never erase approved CO money.
+    const amount = (Number(
       data.budgetedCost ?? data.budgetAmount ?? data.contractAmount ?? 0,
-    ) || 0;
+    ) || 0) + (Number(data.changeOrderAmount) || 0);
     if (!trade) continue;
     // Last write wins; budgetedCost via bid award is preferred.
     contractByTrade.set(trade, amount);
@@ -382,18 +409,107 @@ function dayAfterYmd(ymd: string): string {
   return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
 }
 
+type DrawBucket = {
+  idsField: 'expenseIds' | 'changeOrderIds';
+  totalField: 'totalExpenses' | 'totalChangeOrders';
+};
+const EXPENSE_BUCKET: DrawBucket = { idsField: 'expenseIds', totalField: 'totalExpenses' };
+const CHANGE_ORDER_BUCKET: DrawBucket = { idsField: 'changeOrderIds', totalField: 'totalChangeOrders' };
+
+/** Signed amount a CO bills: stamped delta first, else credit-aware sign. */
+export function changeOrderDrawAmount(co: any): number {
+  const stamped = co?.drawBilledAmount ?? co?.contractDeltaApplied;
+  if (typeof stamped === 'number' && Number.isFinite(stamped)) return stamped;
+  const raw = Number(co?.totalAmount ?? co?.amount ?? 0) || 0;
+  return co?.type === 'credit' ? -Math.abs(raw) : raw;
+}
+
+/** totalDraw is always expenses + invoices + change orders. */
+function drawTotal(data: Partial<DrawPeriod>): number {
+  return Number(data.totalExpenses || 0)
+    + Number(data.totalInvoices || 0)
+    + Number(data.totalChangeOrders || 0);
+}
+
 /**
- * Add an expense to its correct draw period and update running totals.
- * Idempotent: if the expense is already in the period.expenseIds array, the
- * totals aren't double-counted.
+ * Add an item (expense or approved change order) to its correct draw
+ * period and update running totals. Idempotent: if the item is already in
+ * the period's id array, the totals aren't double-counted.
  *
  * A period that has left 'open' (submitted/paid/reconciled) is NEVER
- * mutated — its totals were already sent to the client/bank. An expense
+ * mutated — its totals were already sent to the client/bank. An item
  * dated inside a closed period rolls forward into the next open period
  * (deferredFromPeriodId reports where it would have landed), so late
- * invoices still get billed instead of silently changing a sent draw.
- * An expense already counted in a closed period stays there.
- *
+ * invoices / newly approved COs still get billed instead of silently
+ * changing a sent draw. An item already counted in a closed period
+ * stays there.
+ */
+async function assignToDrawPeriod(
+  db: admin.firestore.Firestore,
+  projectId: string,
+  bucket: DrawBucket,
+  itemId: string,
+  itemDate: string,
+  itemAmount: number,
+  projectName?: string,
+): Promise<{
+  periodId: string;
+  periodLabel: string;
+  alreadyAssigned: boolean;
+  deferredFromPeriodId: string | null;
+}> {
+  const amount = Number(itemAmount) || 0;
+  let candidateDate = itemDate;
+  let deferredFromPeriodId: string | null = null;
+  // Bound the roll-forward (36 half-month periods ≈ 18 months) so a run of
+  // closed periods can never loop forever.
+  for (let hop = 0; hop < 36; hop += 1) {
+    const { ref, info } = await getOrCreateDrawPeriod(
+      db,
+      projectId,
+      candidateDate,
+      projectName,
+    );
+    const outcome = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const data = (snap.data() || {}) as Partial<DrawPeriod>;
+      const ids: string[] = Array.isArray(data[bucket.idsField]) ? data[bucket.idsField] as string[] : [];
+      if (ids.includes(itemId)) {
+        return 'already' as const; // already counted (open or closed)
+      }
+      if (data.status && data.status !== 'open') {
+        return 'closed' as const; // never mutate a sent draw
+      }
+      const next: Partial<DrawPeriod> = {
+        ...data,
+        [bucket.totalField]: Number(data[bucket.totalField] || 0) + amount,
+      };
+      tx.update(ref, {
+        [bucket.idsField]: [...ids, itemId],
+        [bucket.totalField]: next[bucket.totalField],
+        totalDraw: drawTotal(next),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+      return 'assigned' as const;
+    });
+    if (outcome === 'closed') {
+      if (!deferredFromPeriodId) deferredFromPeriodId = info.periodId;
+      candidateDate = dayAfterYmd(info.periodEnd);
+      continue;
+    }
+    return {
+      periodId: info.periodId,
+      periodLabel: info.periodLabel,
+      alreadyAssigned: outcome === 'already',
+      deferredFromPeriodId,
+    };
+  }
+  throw new Error(
+    `assignToDrawPeriod: no open draw period within 36 periods of ${itemDate} for project ${projectId}`,
+  );
+}
+
+/**
  * Called from expenseRoutes.ts after every expense create, and from
  * apRoutes.ts when an AP invoice is marked paid.
  */
@@ -409,60 +525,91 @@ export async function assignExpenseToDrawPeriod(
   alreadyAssigned: boolean;
   deferredFromPeriodId: string | null;
 }> {
-  const amount = Number(expenseAmount) || 0;
-  let candidateDate = expenseDate;
-  let deferredFromPeriodId: string | null = null;
-  // Bound the roll-forward (36 half-month periods ≈ 18 months) so a run of
-  // closed periods can never loop forever.
-  for (let hop = 0; hop < 36; hop += 1) {
-    const { ref, info } = await getOrCreateDrawPeriod(
-      db,
-      projectId,
-      candidateDate,
-      projectName,
-    );
-    const outcome = await db.runTransaction(async (tx) => {
-      const snap = await tx.get(ref);
-      const data = (snap.data() || {}) as Partial<DrawPeriod>;
-      const ids: string[] = Array.isArray(data.expenseIds) ? data.expenseIds : [];
-      if (ids.includes(expenseId)) {
-        return 'already' as const; // already counted (open or closed)
-      }
-      if (data.status && data.status !== 'open') {
-        return 'closed' as const; // never mutate a sent draw
-      }
-      const newTotalExpenses = Number(data.totalExpenses || 0) + amount;
-      const newTotalInvoices = Number(data.totalInvoices || 0);
-      tx.update(ref, {
-        expenseIds: admin.firestore.FieldValue.arrayUnion(expenseId),
-        totalExpenses: newTotalExpenses,
-        totalDraw: newTotalExpenses + newTotalInvoices,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-      return 'assigned' as const;
-    });
-    if (outcome === 'closed') {
-      if (!deferredFromPeriodId) deferredFromPeriodId = info.periodId;
-      candidateDate = dayAfterYmd(info.periodEnd);
-      continue;
-    }
-    return {
-      periodId: info.periodId,
-      alreadyAssigned: outcome === 'already',
-      deferredFromPeriodId,
-    };
-  }
-  throw new Error(
-    `assignExpenseToDrawPeriod: no open draw period within 36 periods of ${expenseDate} for project ${projectId}`,
-  );
+  return assignToDrawPeriod(db, projectId, EXPENSE_BUCKET, expenseId, expenseDate, expenseAmount, projectName);
 }
 
 /**
- * Remove an expense from a draw period (AP invoice un-marked paid).
+ * Bill an approved change order in the next open draw period (the period
+ * containing `approvalDate`, rolling forward past submitted/paid draws).
+ * Amount is the signed CO delta — a credit CO reduces the draw.
+ * Idempotent by coId, so an approval replay after a crash re-assigns
+ * safely without double-billing.
+ */
+export async function assignChangeOrderToDrawPeriod(
+  db: admin.firestore.Firestore,
+  projectId: string,
+  changeOrderId: string,
+  approvalDate: string,
+  signedAmount: number,
+  projectName?: string,
+): Promise<{
+  periodId: string;
+  periodLabel: string;
+  alreadyAssigned: boolean;
+  deferredFromPeriodId: string | null;
+}> {
+  // Exactly-once across period boundaries: a CO already counted in ANY
+  // period (open or submitted) is never added to a later one. Without
+  // this, an approval replay after the first period submitted would
+  // bill the CO a second time in the next open period.
+  const existing = await db
+    .collection('projects').doc(projectId)
+    .collection('drawPeriods')
+    .where('changeOrderIds', 'array-contains', changeOrderId)
+    .get();
+  if (!existing.empty) {
+    const doc = existing.docs[0];
+    return {
+      periodId: doc.id,
+      periodLabel: String((doc.data() as any)?.periodLabel || ''),
+      alreadyAssigned: true,
+      deferredFromPeriodId: null,
+    };
+  }
+  return assignToDrawPeriod(db, projectId, CHANGE_ORDER_BUCKET, changeOrderId, approvalDate, signedAmount, projectName);
+}
+
+/**
+ * Remove an item from a draw period (AP invoice un-marked paid, CO void).
  * Only an OPEN period is touched — a submitted/paid draw was already sent
  * and must be corrected by hand, so this reports 'not-open' and changes
- * nothing. Idempotent: absent expense → 'not-present', totals untouched.
+ * nothing. Idempotent: absent item → 'not-present', totals untouched.
  */
+async function removeFromOpenDrawPeriod(
+  db: admin.firestore.Firestore,
+  projectId: string,
+  bucket: DrawBucket,
+  periodId: string,
+  itemId: string,
+  itemAmount: number,
+): Promise<'removed' | 'not-open' | 'not-present'> {
+  const ref = db
+    .collection('projects')
+    .doc(projectId)
+    .collection('drawPeriods')
+    .doc(periodId);
+  const amount = Number(itemAmount) || 0;
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) return 'not-present' as const;
+    const data = (snap.data() || {}) as Partial<DrawPeriod>;
+    const ids: string[] = Array.isArray(data[bucket.idsField]) ? data[bucket.idsField] as string[] : [];
+    if (!ids.includes(itemId)) return 'not-present' as const;
+    if (data.status && data.status !== 'open') return 'not-open' as const;
+    const next: Partial<DrawPeriod> = {
+      ...data,
+      [bucket.totalField]: Number(data[bucket.totalField] || 0) - amount,
+    };
+    tx.update(ref, {
+      [bucket.idsField]: ids.filter((x) => x !== itemId),
+      [bucket.totalField]: next[bucket.totalField],
+      totalDraw: drawTotal(next),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    return 'removed' as const;
+  });
+}
+
 export async function removeExpenseFromOpenDrawPeriod(
   db: admin.firestore.Firestore,
   projectId: string,
@@ -470,55 +617,70 @@ export async function removeExpenseFromOpenDrawPeriod(
   expenseId: string,
   expenseAmount: number,
 ): Promise<'removed' | 'not-open' | 'not-present'> {
-  const ref = db
-    .collection('projects')
-    .doc(projectId)
-    .collection('drawPeriods')
-    .doc(periodId);
-  const amount = Number(expenseAmount) || 0;
-  return db.runTransaction(async (tx) => {
-    const snap = await tx.get(ref);
-    if (!snap.exists) return 'not-present' as const;
-    const data = (snap.data() || {}) as Partial<DrawPeriod>;
-    const ids: string[] = Array.isArray(data.expenseIds) ? data.expenseIds : [];
-    if (!ids.includes(expenseId)) return 'not-present' as const;
-    if (data.status && data.status !== 'open') return 'not-open' as const;
-    const newTotalExpenses = Number(data.totalExpenses || 0) - amount;
-    const newTotalInvoices = Number(data.totalInvoices || 0);
-    tx.update(ref, {
-      expenseIds: ids.filter((x) => x !== expenseId),
-      totalExpenses: newTotalExpenses,
-      totalDraw: newTotalExpenses + newTotalInvoices,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
-    return 'removed' as const;
-  });
+  return removeFromOpenDrawPeriod(db, projectId, EXPENSE_BUCKET, periodId, expenseId, expenseAmount);
 }
 
 /**
- * Remove an expense from whichever OPEN draw period contains it (void path;
- * captured expenses may not carry drawPeriodId on the doc). Closed periods
+ * Remove an item from whichever OPEN draw period contains it (void paths;
+ * captured items may not carry drawPeriodId on the doc). Closed periods
  * are reported, never mutated. Returns per-period outcomes.
  */
+async function removeFromAnyOpenDrawPeriod(
+  db: admin.firestore.Firestore,
+  projectId: string,
+  bucket: DrawBucket,
+  itemId: string,
+  itemAmount: number,
+): Promise<Array<{ periodId: string; result: 'removed' | 'not-open' | 'not-present' }>> {
+  const snap = await db
+    .collection('projects').doc(projectId)
+    .collection('drawPeriods')
+    .where(bucket.idsField, 'array-contains', itemId)
+    .get();
+  const out: Array<{ periodId: string; result: 'removed' | 'not-open' | 'not-present' }> = [];
+  for (const doc of snap.docs) {
+    out.push({
+      periodId: doc.id,
+      result: await removeFromOpenDrawPeriod(db, projectId, bucket, doc.id, itemId, itemAmount),
+    });
+  }
+  return out;
+}
+
 export async function removeExpenseFromAnyOpenDrawPeriod(
   db: admin.firestore.Firestore,
   projectId: string,
   expenseId: string,
   expenseAmount: number,
 ): Promise<Array<{ periodId: string; result: 'removed' | 'not-open' | 'not-present' }>> {
+  return removeFromAnyOpenDrawPeriod(db, projectId, EXPENSE_BUCKET, expenseId, expenseAmount);
+}
+
+/** Periods currently containing a CO (read-only; void pre-check). */
+export async function findChangeOrderDrawPeriods(
+  db: admin.firestore.Firestore,
+  projectId: string,
+  changeOrderId: string,
+): Promise<Array<{ periodId: string; status: string }>> {
   const snap = await db
     .collection('projects').doc(projectId)
     .collection('drawPeriods')
-    .where('expenseIds', 'array-contains', expenseId)
+    .where('changeOrderIds', 'array-contains', changeOrderId)
     .get();
-  const out: Array<{ periodId: string; result: 'removed' | 'not-open' | 'not-present' }> = [];
-  for (const doc of snap.docs) {
-    out.push({
-      periodId: doc.id,
-      result: await removeExpenseFromOpenDrawPeriod(db, projectId, doc.id, expenseId, expenseAmount),
-    });
-  }
-  return out;
+  return snap.docs.map((d) => ({
+    periodId: d.id,
+    status: String((d.data() as any)?.status || 'open'),
+  }));
+}
+
+/** CO void path: unbill from the open period; closed = 'not-open'. */
+export async function removeChangeOrderFromAnyOpenDrawPeriod(
+  db: admin.firestore.Firestore,
+  projectId: string,
+  changeOrderId: string,
+  signedAmount: number,
+): Promise<Array<{ periodId: string; result: 'removed' | 'not-open' | 'not-present' }>> {
+  return removeFromAnyOpenDrawPeriod(db, projectId, CHANGE_ORDER_BUCKET, changeOrderId, signedAmount);
 }
 
 // ── Route registration ──────────────────────────────────────────────────────
@@ -615,34 +777,76 @@ export function registerDrawRoutes(
           }
         }
 
+        // Approved change orders assigned to this period bill here too.
+        // Recompute from the CO docs (approved only) and prune ids whose
+        // CO is no longer approved, mirroring the expense drift fix.
+        const changeOrderIds: string[] = Array.isArray(data.changeOrderIds)
+          ? data.changeOrderIds
+          : [];
+        let recomputedChangeOrders = 0;
+        const changeOrders: any[] = [];
+        let changeOrderDocs: admin.firestore.DocumentSnapshot[] = [];
+        const keptChangeOrderIds: string[] = [];
+        if (changeOrderIds.length > 0) {
+          changeOrderDocs = await Promise.all(
+            changeOrderIds.map((cid) => db.collection('changeOrders').doc(cid).get()),
+          );
+          for (const cd of changeOrderDocs) {
+            if (!cd.exists) continue;
+            const co = cd.data() as any;
+            if (co.status !== 'approved') continue; // voided COs never bill
+            const amt = changeOrderDrawAmount(co);
+            recomputedChangeOrders += amt;
+            keptChangeOrderIds.push(cd.id);
+            // Client-safe fields only: title/amount/trade the homeowner
+            // already approved. No internal cost or audit fields.
+            changeOrders.push({
+              id: cd.id,
+              title: String(co.title || 'Change order'),
+              amount: amt,
+              tradeCategory: co.budgetTrade || co.tradeCategory || co.trade || 'Change Orders',
+              status: co.status,
+            });
+          }
+        }
+
         // Build trade line items for the current period.
         const tradeLineItems = await buildTradeLineItems(
           db,
           projectId,
           ref.id,
           expenseDocs,
+          changeOrderDocs,
         );
 
-        // If the persisted total drifted, fix it; always refresh trade items.
-        const totalDriftedExpenses =
-          Math.abs(recomputedExpenses - Number(data.totalExpenses || 0)) >
-          0.005;
+        // If the persisted totals drifted, fix them; always refresh trade items.
+        const totalDrifted =
+          Math.abs(recomputedExpenses - Number(data.totalExpenses || 0)) > 0.005
+          || Math.abs(recomputedChangeOrders - Number(data.totalChangeOrders || 0)) > 0.005
+          || keptChangeOrderIds.length !== changeOrderIds.length;
         const totalInvoicesNum = Number(data.totalInvoices || 0);
-        await ref.update({
-          ...(totalDriftedExpenses
-            ? {
-              totalExpenses: recomputedExpenses,
-              totalDraw: recomputedExpenses + totalInvoicesNum,
-            }
-            : {}),
-          tradeLineItems,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        });
+        // A submitted/paid period was already sent — never mutate it
+        // from a read, even to fix drift (cf. assign/remove invariants).
+        if (!data.status || data.status === 'open') {
+          await ref.update({
+            ...(totalDrifted
+              ? {
+                totalExpenses: recomputedExpenses,
+                totalChangeOrders: recomputedChangeOrders,
+                changeOrderIds: keptChangeOrderIds,
+                totalDraw: recomputedExpenses + totalInvoicesNum + recomputedChangeOrders,
+              }
+              : {}),
+            tradeLineItems,
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          });
+        }
 
         const fresh = await ref.get();
         res.json({
           ...serializePeriod(fresh.id, fresh.data()),
           expenses,
+          changeOrders,
         });
       } catch (err: any) {
         console.error('[draw-periods/current] error:', err);
@@ -764,7 +968,29 @@ export function registerDrawRoutes(
 
         const recomputedTotal = items.reduce((s, x) => s + x.amount, 0);
         const totalInvoices = Number(period.totalInvoices || 0);
-        const totalDraw = recomputedTotal + totalInvoices;
+
+        // Approved change orders assigned to this period bill in this
+        // draw. Recompute from the CO docs (approved only) so a voided
+        // CO can never ride a submitted draw.
+        const changeOrderIds: string[] = Array.isArray((period as any).changeOrderIds)
+          ? (period as any).changeOrderIds
+          : [];
+        const coDocs = await Promise.all(
+          changeOrderIds.map((cid) => db.collection('changeOrders').doc(cid).get()),
+        );
+        const coItems = coDocs
+          .filter((d) => d.exists && (d.data() as any)?.status === 'approved')
+          .map((d) => {
+            const co = d.data() as any;
+            return {
+              id: d.id,
+              title: String(co.title || 'Change order'),
+              tradeCategory: co.budgetTrade || co.tradeCategory || co.trade || 'Change Orders',
+              amount: changeOrderDrawAmount(co),
+            };
+          });
+        const totalChangeOrders = coItems.reduce((sum, x) => sum + x.amount, 0);
+        const totalDraw = recomputedTotal + totalInvoices + totalChangeOrders;
 
         // Use the period's persisted drawNumber (assigned on creation). Fall
         // back to (count of prior submitted/paid/reconciled draws + 1) for
@@ -787,6 +1013,7 @@ export function registerDrawRoutes(
           projectId,
           ref.id,
           expDocs,
+          coDocs,
         );
 
         // Recipients: client + bank/lender — send to both when on file.
@@ -837,9 +1064,16 @@ export function registerDrawRoutes(
           `${tradeLineItems.length > 0 ? tradeTextRows : '    | (no trade activity)'}\n\n` +
           `Itemized expenses (${items.length}):\n` +
           `${textRows || '  (no expenses recorded)'}\n\n` +
-          `Total expenses: ${fmtCurrency(recomputedTotal)}\n` +
+          (coItems.length > 0
+            ? `\nApproved change orders (${coItems.length}):\n` +
+              coItems.map((c) => `${c.title.padEnd(28).slice(0, 28)}  ${String(c.tradeCategory).padEnd(14).slice(0, 14)}  ${fmtCurrency(c.amount).padStart(12)}`).join('\n') + '\n'
+            : '') +
+          `\nTotal expenses: ${fmtCurrency(recomputedTotal)}\n` +
           (totalInvoices > 0
             ? `Total invoices: ${fmtCurrency(totalInvoices)}\n`
+            : '') +
+          (coItems.length > 0
+            ? `Total change orders: ${fmtCurrency(totalChangeOrders)}\n`
             : '') +
           `TOTAL DRAW: ${fmtCurrency(totalDraw)}\n\n` +
           `Payment is due per the contract terms.\n\n` +
@@ -882,6 +1116,7 @@ export function registerDrawRoutes(
     <div style="font-size:12px;color:#6b7280;margin-top:8px">
       Expenses: ${escapeHtml(fmtCurrency(recomputedTotal))}
       ${totalInvoices > 0 ? ` &middot; Invoices: ${escapeHtml(fmtCurrency(totalInvoices))}` : ''}
+      ${coItems.length > 0 ? ` &middot; Change orders: ${escapeHtml(fmtCurrency(totalChangeOrders))}` : ''}
     </div>
   </div>
 
@@ -917,9 +1152,57 @@ export function registerDrawRoutes(
     </tbody>
   </table>
 
+  ${coItems.length > 0 ? `
+  <h2 style="font-size:14px;text-transform:uppercase;letter-spacing:0.04em;color:#6b7280;margin:24px 0 8px 0">Approved change orders (${coItems.length})</h2>
+  <table style="width:100%;border-collapse:collapse;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden">
+    <tbody>
+      ${coItems.map((c) => `<tr>
+                <td style="padding:6px 8px;border-bottom:1px solid #eee;font-size:12px;color:#141414">${escapeHtml(c.title)}</td>
+                <td style="padding:6px 8px;border-bottom:1px solid #eee;font-size:12px;color:#6b7280">${escapeHtml(String(c.tradeCategory))}</td>
+                <td style="padding:6px 8px;border-bottom:1px solid #eee;font-size:12px;color:#141414;text-align:right;font-variant-numeric:tabular-nums">${escapeHtml(fmtCurrency(c.amount))}</td>
+              </tr>`).join('')}
+    </tbody>
+  </table>` : ''}
+
   <p style="margin:24px 0 4px 0;color:#374151">Payment is due per the contract terms.</p>
   <p style="color:#6b7280;font-size:12px;margin-top:32px">Skyeline Homes</p>
 </div>`;
+
+        // Claim first: flip open -> submitted with the computed totals
+        // in a transaction that re-reads the period. Anything assigned
+        // concurrently after this point sees a closed period and rolls
+        // to the next open one instead of being lost under this submit.
+        const sameIds = (a: any, b: string[]) =>
+          Array.isArray(a) && a.length === b.length && b.every((x) => a.includes(x));
+        const claimed = await db.runTransaction(async (tx) => {
+          const snap2 = await tx.get(ref);
+          const cur = (snap2.data() || {}) as any;
+          if (cur.status !== 'open') return false;
+          // Contents changed since totals were computed (a CO/expense
+          // assigned concurrently): abort so the caller retries with
+          // fresh totals instead of overwriting the new item out.
+          if (!sameIds(cur.expenseIds || [], expenseIds)
+              || !sameIds(cur.changeOrderIds || [], changeOrderIds)
+              || Number(cur.totalInvoices || 0) !== totalInvoices) {
+            return false;
+          }
+          tx.update(ref, {
+            status: 'submitted',
+            submittedAt: admin.firestore.FieldValue.serverTimestamp(),
+            totalExpenses: recomputedTotal,
+            totalChangeOrders,
+            changeOrderIds: coItems.map((c) => c.id),
+            totalDraw,
+            drawNumber,
+            tradeLineItems,
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          });
+          return true;
+        });
+        if (!claimed) {
+          res.status(409).json({ error: 'Draw period changed or is no longer open — refresh and retry.' });
+          return;
+        }
 
         let emailSent = false;
         let emailError: string | undefined;
@@ -948,20 +1231,14 @@ export function registerDrawRoutes(
             'Resend not configured (RESEND_API_KEY missing).';
         }
 
-        // Mark submitted regardless of email outcome — the period state advances
-        // and the user can resend later if SendGrid was misconfigured.
-        await ref.update({
-          status: 'submitted',
-          submittedAt: admin.firestore.FieldValue.serverTimestamp(),
-          totalExpenses: recomputedTotal,
-          totalDraw,
-          drawNumber,
-          tradeLineItems,
-          notes:
-            (period.notes || '') +
-            (emailError ? `\n[submit] ${emailError}` : ''),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        });
+        // Period already claimed/submitted above regardless of email
+        // outcome; only record the email error in notes.
+        if (emailError) {
+          await ref.update({
+            notes: (period.notes || '') + `\n[submit] ${emailError}`,
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          });
+        }
 
         // ── Push to QuickBooks Online (non-blocking) ────────────────────────
         // Mirror the just-submitted draw as a QBO Invoice. We deliberately
@@ -1027,6 +1304,7 @@ export function registerDrawRoutes(
           emailError: emailError || null,
           recipientEmail: recipientEmail || null,
           itemCount: items.length,
+          changeOrderCount: coItems.length,
           invoice,
           invoiceError,
         });
