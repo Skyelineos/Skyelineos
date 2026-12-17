@@ -267,6 +267,24 @@ describe('computeCashWip — AP attribution', () => {
     expect(s.totals.apUnpaid).toBeNull();
   });
 
+  test('stamped projectId wins over ambiguous/stale name; dangling stamp unassigned', () => {
+    const s = computeCashWip(
+      [proj('p1', { name: 'Dup' }), proj('p2', { name: 'Dup' }), proj('Alpha')],
+      [], [],
+      [
+        ap({ amount: 4000, jobName: 'Dup', projectId: 'p2' }),
+        ap({ amount: 1000, jobName: 'Alpha Old', projectId: 'Alpha' }),
+        ap({ amount: 2000, jobName: 'Alpha', projectId: 'deleted' }),
+      ],
+      TODAY,
+    );
+    expect(s.projects.find((r) => r.projectId === 'p2')!.apUnpaid).toBe(4000);
+    expect(s.projects.find((r) => r.projectId === 'p1')!.apUnpaid).toBeNull();
+    expect(s.projects.find((r) => r.projectId === 'Alpha')!.apUnpaid).toBe(1000);
+    expect(s.unassignedAp.apUnpaid).toBe(2000);
+    expect(s.unassignedAp.ambiguousCount).toBe(0);
+  });
+
   test('rejected AP not owed; $0 OCR placeholder excluded; partial w/o paidAmount unknown', () => {
     const s = computeCashWip(
       [proj('Alpha')],

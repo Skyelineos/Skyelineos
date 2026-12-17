@@ -24,14 +24,17 @@
 //   - Unknown amounts are unknown, never zero: an AP invoice whose amount
 //     was never extracted (null/0) is listed with billedCents=null and
 //     counted in unknownAmountCount, not folded into totals as $0.
-//   - AP invoices carry a jobName string, not a projectId. They join a
-//     project only on an exact, unambiguous name match (the same join the
-//     AP-paid flow uses). No match — or a name shared by two projects —
-//     lands in the unassigned bucket. Never guessed onto a job. One
-//     exception: a paid AP invoice's auto-created expense lives under
-//     projects/{id}/expenses, and that path is authoritative — if the
-//     job was renamed after payment, the cost stays on the project whose
-//     draw billed it instead of drifting to unassigned.
+//   - AP invoices carry a jobName string and, since wave 3B, a stamped
+//     projectId when assignment was explicit or the name matched exactly
+//     one project (ap/projectAttribution.ts). The stamp wins over the
+//     name (rename-proof); a dangling stamp (project deleted) lands in
+//     unassigned rather than falling back to a possibly stale name.
+//     Unstamped legacy invoices join only on an exact, unambiguous name
+//     match. No match — or a name shared by two projects — lands in the
+//     unassigned bucket. Never guessed onto a job. One exception above
+//     even the stamp: a paid AP invoice's auto-created expense lives
+//     under projects/{id}/expenses, and that path is authoritative — the
+//     cost stays on the project whose draw billed it.
 //   - An overpaid AP invoice (paidAmount > amount) never offsets other
 //     subs' balances: balance totals clamp per invoice at $0 and the
 //     excess surfaces as overpaidCents.
@@ -144,7 +147,7 @@ export interface ProjectLedger {
 export interface CostLedger {
   generatedAt: string;
   projects: ProjectLedger[];
-  /** AP invoices whose jobName matches no project (or two). Never guessed. */
+  /** AP invoices with no resolvable project (unmatched/ambiguous name, dangling stamp). Never guessed. */
   unassigned: ProjectLedger;
   totals: ProjectLedger;
   entries: LedgerEntry[];
@@ -294,10 +297,15 @@ export function buildCostLedger(input: LedgerInput): CostLedger {
     const paymentStatus = String(inv.paymentStatus || 'unpaid');
     const billedCents = knownDollarsToCents(inv.amount);
     const linked = apLinkedProjects.get(id);
+    const stampedId =
+      typeof inv.projectId === 'string' && inv.projectId.trim()
+        ? inv.projectId.trim() : null;
     const bucket =
       linked && linked.size === 1
         ? bucketForProjectId([...linked][0])
-        : bucketForJobName(inv.jobName);
+        : stampedId
+          ? (byProject.has(stampedId) ? byProject.get(stampedId)! : unassigned)
+          : bucketForJobName(inv.jobName);
     bucket.entryCount++;
 
     let paidCents: number | null = 0;

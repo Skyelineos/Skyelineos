@@ -26,6 +26,22 @@ import {
   assignExpenseToDrawPeriod,
   removeExpenseFromOpenDrawPeriod,
 } from '../expenses/drawRoutes';
+import {
+  attributeByJobName,
+  resolveApProjectId,
+  type ProjectRef,
+} from './projectAttribution';
+
+/** All projects as {id, name} refs for AP attribution resolution. */
+async function fetchProjectRefs(
+  db: FirebaseFirestore.Firestore,
+): Promise<ProjectRef[]> {
+  const snap = await db.collection('projects').get();
+  return snap.docs.map((d) => {
+    const data = d.data() as any;
+    return { id: d.id, name: String(data?.name || data?.projectName || '') };
+  });
+}
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -143,7 +159,7 @@ export function registerApRoutes(
   // ── GET /api/ap/invoices — paginated list with filters ────────────────────
   app.get('/api/ap/invoices', requireApStaff, async (req: any, res: any) => {
     try {
-      const { status, jobName, trade, confidence, page = '1', limit: limitStr = '50' } =
+      const { status, jobName, projectId, trade, confidence, page = '1', limit: limitStr = '50' } =
         req.query as Record<string, string>;
       const pageNum = Math.max(1, parseInt(page, 10) || 1);
       const pageSize = Math.min(200, Math.max(1, parseInt(limitStr, 10) || 50));
@@ -154,6 +170,7 @@ export function registerApRoutes(
 
       if (status) q = q.where('status', '==', status);
       if (jobName) q = q.where('jobName', '==', jobName);
+      if (projectId) q = q.where('projectId', '==', projectId);
       if (trade) q = q.where('trade', '==', trade);
       if (confidence) q = q.where('confidence', '==', confidence);
 
@@ -181,8 +198,12 @@ export function registerApRoutes(
   // ── PATCH /api/ap/invoices/:id — update job / trade / status ─────────────
   app.patch('/api/ap/invoices/:id', requireApStaff, async (req: any, res: any) => {
     const { id } = req.params;
-    const { jobName, trade, status, notes, paymentStatus, paidDate, paidAmount,
+    const { jobName, projectId: projectIdInput, trade, status, notes, paymentStatus, paidDate, paidAmount,
       lienWaiverReceived, lienWaiverRef, lienWaiverOverrideReason } = req.body || {};
+    if (projectIdInput !== undefined && projectIdInput !== null
+      && typeof projectIdInput !== 'string') {
+      return res.status(400).json({ error: 'projectId must be a string or null' });
+    }
 
     const patch: Record<string, any> = { updatedAt: admin.firestore.FieldValue.serverTimestamp() };
 
@@ -229,7 +250,7 @@ export function registerApRoutes(
       else if (paymentStatus === 'unpaid') patch.paidAmount = null;
     }
 
-    if (Object.keys(patch).length <= 1) {
+    if (Object.keys(patch).length <= 1 && projectIdInput === undefined) {
       return res.status(400).json({ error: 'Nothing to update' });
     }
 
@@ -238,12 +259,93 @@ export function registerApRoutes(
       const snap = await ref.get();
       if (!snap.exists) return res.status(404).json({ error: 'Invoice not found' });
 
+      // ── Project attribution (projectId stamp) ─────────────────────────
+      // Explicit projectId wins (validated against a real project doc);
+      // a jobName stamps only on an unambiguous name match; ambiguous
+      // stays unassigned (projectId null), never guessed. An update that
+      // touches neither still heals a legacy invoice: an existing stamp
+      // syncs jobName to the project's current name (rename-proof), and
+      // an unstamped invoice with an unambiguous jobName gets stamped.
+      const inv0 = snap.data() as any;
+      let effectiveProjectId: string | null =
+        typeof inv0.projectId === 'string' && inv0.projectId.trim()
+          ? inv0.projectId.trim() : null;
+      let effectiveProjectExists = false;
+      let attributionJobName: string | null =
+        jobName !== undefined ? (jobName || null) : (inv0.jobName || null);
+
+      if (projectIdInput !== undefined
+        && typeof projectIdInput === 'string' && projectIdInput.trim()) {
+        const pid = projectIdInput.trim();
+        const projSnap = await db.collection('projects').doc(pid).get();
+        if (!projSnap.exists) {
+          return res.status(400).json({ error: `Unknown projectId: ${pid}` });
+        }
+        const projData = projSnap.data() as any;
+        const projName = String(projData?.name || projData?.projectName || pid);
+        if (jobName !== undefined && jobName
+          && String(jobName).trim().toLowerCase() !== projName.trim().toLowerCase()) {
+          return res.status(400).json({
+            error: `jobName "${jobName}" does not match project "${projName}" — send one or the other`,
+          });
+        }
+        patch.projectId = pid;
+        patch.projectIdSource = 'explicit';
+        patch.jobName = projName;
+        effectiveProjectId = pid;
+        effectiveProjectExists = true;
+        attributionJobName = projName;
+      } else if (jobName !== undefined
+        || (projectIdInput !== undefined && !jobName)) {
+        // jobName assignment (or explicit unassign with no jobName):
+        // resolve the name; null/ambiguous/unmatched → unassigned.
+        if (projectIdInput !== undefined && jobName === undefined) {
+          patch.projectId = null;
+          patch.projectIdSource = null;
+          patch.jobName = null;
+          effectiveProjectId = null;
+          attributionJobName = null;
+        } else {
+          const attr = attributeByJobName(jobName, await fetchProjectRefs(db));
+          patch.jobName = attr.jobName;
+          patch.projectId = attr.projectId;
+          patch.projectIdSource = attr.source;
+          effectiveProjectId = attr.projectId;
+          effectiveProjectExists = !!attr.projectId;
+          attributionJobName = attr.jobName;
+        }
+      } else if (effectiveProjectId) {
+        const projSnap = await db.collection('projects').doc(effectiveProjectId).get();
+        if (projSnap.exists) {
+          const projData = projSnap.data() as any;
+          const projName = String(
+            projData?.name || projData?.projectName || attributionJobName || effectiveProjectId,
+          );
+          effectiveProjectExists = true;
+          attributionJobName = projName;
+          if (inv0.jobName !== projName) patch.jobName = projName;
+        }
+        // Dangling stamp: keep it visible as-is; paid flow below will
+        // not create an expense under a deleted project.
+      } else if (attributionJobName) {
+        const attr = attributeByJobName(attributionJobName, await fetchProjectRefs(db));
+        if (attr.projectId) {
+          patch.projectId = attr.projectId;
+          patch.projectIdSource = attr.source;
+          patch.jobName = attr.jobName;
+          effectiveProjectId = attr.projectId;
+          effectiveProjectExists = true;
+          attributionJobName = attr.jobName;
+        }
+        // Ambiguous/unmatched legacy name: leave unstamped — the
+        // ledger/cashWIP unassigned bucket already shows it.
+      }
+
       // ── Lien-waiver pay gate ──────────────────────────────────────────
       // No invoice transitions to paid (or partial) without a lien waiver
       // on file. GC/admin may override with a recorded reason; the
       // override is stamped on the invoice, never silent.
       if (paymentStatus === 'paid' || paymentStatus === 'partial') {
-        const inv0 = snap.data() as any;
         const waiverOnFile = patch.lienWaiverReceived === true
           || (patch.lienWaiverReceived === undefined && inv0.lienWaiverReceived === true);
         if (!waiverOnFile) {
@@ -267,20 +369,15 @@ export function registerApRoutes(
       // AP-paid invoices created an expense that no draw ever billed.
       if (paymentStatus === 'paid') {
         const inv = snap.data() as any;
-        const effectiveJobName = (jobName !== undefined ? jobName : inv.jobName) as string | null;
-        if (effectiveJobName) {
+        // Stamped/explicit project wins; a name alone only resolves when
+        // unambiguous (attribution above). The old limit(1) name query
+        // billed whichever duplicate-name project Firestore returned
+        // first — ambiguous now creates no expense until assigned.
+        const projectId = effectiveProjectExists ? effectiveProjectId : null;
+        if (projectId) {
           try {
-            // Resolve project doc by name
-            const projSnap = await db
-              .collection('projects')
-              .where('name', '==', effectiveJobName)
-              .limit(1)
-              .get();
-
-            const projectDoc = projSnap.empty ? null : projSnap.docs[0];
-            const projectId = projectDoc?.id || null;
-
-            if (projectId) {
+            const effectiveJobName = attributionJobName || projectId;
+            {
               const effectiveAmount = Number(paidAmount || inv.amount || 0);
               const effectiveTrade  = (trade !== undefined ? trade : inv.trade) as string || 'Other';
               // Map AP trade to expense category
@@ -411,17 +508,10 @@ export function registerApRoutes(
       // sent yet. A submitted/paid draw is never mutated — the expense
       // keeps its stamp and a human corrects the sent draw.
       if (paymentStatus === 'unpaid') {
-        const inv = snap.data() as any;
-        const effectiveJobName = (jobName !== undefined ? jobName : inv.jobName) as string | null;
-        if (effectiveJobName) {
+        const projectId = effectiveProjectExists ? effectiveProjectId : null;
+        if (projectId) {
           try {
-            const projSnap = await db
-              .collection('projects')
-              .where('name', '==', effectiveJobName)
-              .limit(1)
-              .get();
-            const projectId = projSnap.empty ? null : projSnap.docs[0].id;
-            if (projectId) {
+            {
               const expensesCol = db
                 .collection('projects').doc(projectId)
                 .collection('expenses');
@@ -474,12 +564,18 @@ export function registerApRoutes(
   // ── GET /api/ap/summary — aggregate totals by job and trade ──────────────
   app.get('/api/ap/summary', requireApStaff, async (_req: any, res: any) => {
     try {
-      const snap = await db
-        .collection('ap_invoices')
-        .where('status', 'in', ['auto_approved', 'approved', 'pending_review'])
-        .get();
+      const [snap, projectRefs] = await Promise.all([
+        db
+          .collection('ap_invoices')
+          .where('status', 'in', ['auto_approved', 'approved', 'pending_review'])
+          .get(),
+        fetchProjectRefs(db),
+      ]);
+      const projectNameById = new Map(projectRefs.map((p) => [p.id, p.name]));
 
-      const byJob: Record<string, { total: number; unpaidTotal: number; paidTotal: number; count: number; unpaidCount: number; paidCount: number; byTrade: Record<string, number> }> = {};
+      // Keyed by resolved projectId when stamped/unambiguous so two
+      // same-name projects never merge; unassigned keeps its raw name.
+      const byJob: Record<string, { job: string; projectId: string | null; total: number; unpaidTotal: number; paidTotal: number; count: number; unpaidCount: number; paidCount: number; byTrade: Record<string, number> }> = {};
       const byTrade: Record<string, { total: number; count: number }> = {};
       let grandTotal = 0;
       let outstandingTotal = 0;  // unpaid + partial
@@ -494,7 +590,14 @@ export function registerApRoutes(
       for (const d of snap.docs) {
         const inv = d.data() as any;
         const amt = Number(inv.amount) || 0;
-        const job = inv.jobName || 'Unassigned';
+        const resolvedId = resolveApProjectId(inv, projectRefs);
+        const stamped = typeof inv.projectId === 'string' && inv.projectId.trim();
+        const job = resolvedId
+          ? (projectNameById.get(resolvedId) || resolvedId)
+          : stamped
+            ? 'Unassigned' // dangling stamp: never fall back to stale name
+            : (inv.jobName || 'Unassigned');
+        const jobKey = resolvedId ? `id:${resolvedId}` : `name:${job}`;
         const trade = inv.trade || 'Other';
         const paymentStatus = inv.paymentStatus || 'unpaid';
 
@@ -512,16 +615,16 @@ export function registerApRoutes(
         }
 
         // By job
-        if (!byJob[job]) byJob[job] = { total: 0, unpaidTotal: 0, paidTotal: 0, count: 0, unpaidCount: 0, paidCount: 0, byTrade: {} };
-        byJob[job].total += amt;
-        byJob[job].count += 1;
-        byJob[job].byTrade[trade] = (byJob[job].byTrade[trade] || 0) + amt;
+        if (!byJob[jobKey]) byJob[jobKey] = { job, projectId: resolvedId, total: 0, unpaidTotal: 0, paidTotal: 0, count: 0, unpaidCount: 0, paidCount: 0, byTrade: {} };
+        byJob[jobKey].total += amt;
+        byJob[jobKey].count += 1;
+        byJob[jobKey].byTrade[trade] = (byJob[jobKey].byTrade[trade] || 0) + amt;
         if (paymentStatus === 'paid') {
-          byJob[job].paidTotal += amt;
-          byJob[job].paidCount += 1;
+          byJob[jobKey].paidTotal += amt;
+          byJob[jobKey].paidCount += 1;
         } else {
-          byJob[job].unpaidTotal += amt;
-          byJob[job].unpaidCount += 1;
+          byJob[jobKey].unpaidTotal += amt;
+          byJob[jobKey].unpaidCount += 1;
         }
 
         // By trade
@@ -541,8 +644,7 @@ export function registerApRoutes(
         unpaidCount,
         paidCount,
         topTrade: topTrade ? { trade: topTrade[0], total: topTrade[1].total } : null,
-        byJob: Object.entries(byJob)
-          .map(([job, v]) => ({ job, ...v }))
+        byJob: Object.values(byJob)
           .sort((a, b) => b.unpaidTotal - a.unpaidTotal),
         byTrade: Object.entries(byTrade)
           .map(([trade, v]) => ({ trade, ...v }))

@@ -21,6 +21,7 @@ import { google } from 'googleapis';
 import { getAuthorizedClient } from '../ingestionLab/googleClient';
 import { extractInvoiceFromStoragePath } from './pdfExtractor';
 import { classifyInvoice } from './invoiceClassifier';
+import { attributeByJobName, type ProjectRef } from './projectAttribution';
 
 // admin.initializeApp() is called in index.ts — do not call here
 
@@ -99,6 +100,9 @@ export interface ApInvoice {
   invoiceDate: string | null;
   dueDate: string | null;
   jobName: string | null;
+  /** Stamped when jobName matched exactly one live project; else null. */
+  projectId: string | null;
+  projectIdSource: 'explicit' | 'name_match' | null;
   trade: string;
   confidence: 'high' | 'medium' | 'low';
   status: 'auto_approved' | 'pending_review' | 'approved' | 'rejected';
@@ -319,11 +323,16 @@ export async function scanInvoices(
 
   // ── Fetch live project names from Firestore ──────────────────────────
   let liveProjects: string[] = [];
+  let liveProjectRefs: ProjectRef[] = [];
   try {
     const projectsSnap = await db.collection('projects').get();
-    liveProjects = projectsSnap.docs
-      .map((d) => (d.data().name || d.data().projectName || '').trim())
-      .filter(Boolean);
+    liveProjectRefs = projectsSnap.docs
+      .map((d) => ({
+        id: d.id,
+        name: String(d.data().name || d.data().projectName || '').trim(),
+      }))
+      .filter((p) => p.name);
+    liveProjects = liveProjectRefs.map((p) => p.name);
     if (liveProjects.length === 0) liveProjects = KNOWN_PROJECTS;
     console.log(`[apScan] Using ${liveProjects.length} projects for classification`);
   } catch {
@@ -491,6 +500,11 @@ export async function scanInvoices(
       const status: ApInvoice['status'] =
         classification.confidence === 'high' ? 'auto_approved' : 'pending_review';
 
+      // Stamp projectId only on an unambiguous live-project name match.
+      // Duplicate-name or fallback-list matches stay unassigned (null)
+      // for a human to pick — never guessed at scan time.
+      const attribution = attributeByJobName(classification.jobName, liveProjectRefs);
+
       // Write Firestore doc
       const docData: Omit<ApInvoice, 'telegramMessageId'> & { telegramMessageId: number | null } = {
         gmailMessageId: msgId,
@@ -500,7 +514,9 @@ export async function scanInvoices(
         amount: classification.amount,
         invoiceDate: classification.invoiceDate,
         dueDate: classification.dueDate,
-        jobName: classification.jobName,
+        jobName: attribution.jobName,
+        projectId: attribution.projectId,
+        projectIdSource: attribution.source,
         trade: classification.trade,
         confidence: classification.confidence,
         status,
