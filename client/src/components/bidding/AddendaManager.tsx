@@ -21,6 +21,11 @@ import {
   createAddendum, listAddenda, addApproval, publishIfApproved, quorumMet, requiredRoles,
 } from '@/lib/ssot/addenda';
 import type { Addendum, ApprovalRole } from '@/lib/ssot/types';
+import {
+  buildApprovalRecord,
+  approvalLabel,
+  actorMatchesApprovalRole,
+} from '@/lib/trust/statusIntegrity';
 
 interface Props {
   projectId: string;
@@ -102,12 +107,18 @@ export function AddendaManager({ projectId, designerAssigned = false }: Props) {
   };
 
   const recordApproval = async (a: Addendum, role: ApprovalRole) => {
+    if (!actorMatchesApprovalRole(user?.role, role)) {
+      const ok = window.confirm(
+        `Record ${role} approval on their behalf?\n\nOnly do this if the ${role} actually approved this addendum (in person, by phone, or by email). It will be recorded as staff-recorded by ${user?.name || 'you'}, not as the ${role}'s own approval.`,
+      );
+      if (!ok) return;
+    }
     try {
-      await addApproval(projectId, a.id, {
-        role,
+      await addApproval(projectId, a.id, buildApprovalRecord(role, {
         uid: (user as any)?.firebaseUid || user?.id?.toString() || 'staff',
-        name: user?.name || role,
-      });
+        name: user?.name,
+        role: user?.role,
+      }));
       await refresh();
     } catch (e: any) {
       toast({ title: 'Could not record approval', description: e?.message, variant: 'destructive' });
@@ -230,9 +241,16 @@ export function AddendaManager({ projectId, designerAssigned = false }: Props) {
                           disabled={haveRoles.has(role)}
                         >
                           {haveRoles.has(role) && <CheckCircle2 className="w-3 h-3 text-green-600" />}
-                          {role}
+                          {haveRoles.has(role) || actorMatchesApprovalRole(user?.role, role)
+                            ? role
+                            : `Record ${role} approval (staff)`}
                         </Button>
                       ))}
+                      {(a.approvals ?? []).length > 0 && (
+                        <span className="text-[11px] text-gray-500 w-full">
+                          {(a.approvals ?? []).map(x => approvalLabel(x)).join(' · ')}
+                        </span>
+                      )}
                       <Button
                         size="sm"
                         className="h-7 text-[11px] gap-1 text-white ml-auto"

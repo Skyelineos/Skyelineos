@@ -1,5 +1,10 @@
-import React from 'react';
+import React, { useMemo } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { useAuth } from '../hooks/use-auth';
+import { db } from '@/lib/firebase';
+import { getScopedDocs, scopeKey } from '@/lib/projectScope';
+import { useProjectScope } from '@/hooks/useProjectScope';
+import { computeScheduleStats } from '@/lib/schedule/scheduleStats';
 import { GlobalScheduleCalendar } from '../components/schedule/GlobalScheduleCalendar';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 import { Calendar, Users, Clock, AlertCircle } from 'lucide-react';
@@ -7,6 +12,28 @@ import { AppLayout } from '../components/layout/AppLayout';
 
 export default function GlobalSchedule() {
   const { user } = useAuth();
+  // Headline stats come from the SAME scoped task query the calendar below
+  // renders (shared react-query cache key), so they can never disagree with
+  // the calendar — and are never the old hardcoded 7 / 142 / 23 / 5.
+  const scope = useProjectScope();
+  const { data: tasks, isLoading: statsLoading, error: statsError } = useQuery<any[]>({
+    queryKey: ['/api/tasks/all-active', scopeKey(scope)],
+    enabled: scope.kind !== 'loading',
+    queryFn: async () => {
+      const docs = await getScopedDocs({ db, collectionName: 'tasks', scope });
+      return docs.map(d => ({ id: d.id, ...d.data } as any));
+    },
+    staleTime: 2 * 60 * 1000,
+    refetchInterval: 60 * 1000,
+    refetchOnWindowFocus: false,
+  });
+  const stats = useMemo(
+    () => (tasks ? computeScheduleStats(tasks) : null),
+    [tasks],
+  );
+  // Unknown is shown as unknown, never as a made-up number or a fake zero.
+  const statValue = (n: number | undefined) =>
+    statsLoading || statsError || n === undefined ? '—' : String(n);
 
   if (!user) {
     return (
@@ -53,9 +80,9 @@ export default function GlobalSchedule() {
               <Users className="h-4 w-4 text-muted-foreground" />
             </CardHeader>
             <CardContent>
-              <div className="text-2xl font-bold">7</div>
+              <div className="text-2xl font-bold">{statValue(stats?.projectCount)}</div>
               <p className="text-xs text-muted-foreground">
-                Across all portfolios
+                Projects with tasks on this calendar
               </p>
             </CardContent>
           </Card>
@@ -66,9 +93,9 @@ export default function GlobalSchedule() {
               <Calendar className="h-4 w-4 text-muted-foreground" />
             </CardHeader>
             <CardContent>
-              <div className="text-2xl font-bold">142</div>
+              <div className="text-2xl font-bold">{statValue(stats?.totalTasks)}</div>
               <p className="text-xs text-muted-foreground">
-                +12 from last week
+                Across those projects
               </p>
             </CardContent>
           </Card>
@@ -79,22 +106,22 @@ export default function GlobalSchedule() {
               <Clock className="h-4 w-4 text-muted-foreground" />
             </CardHeader>
             <CardContent>
-              <div className="text-2xl font-bold">23</div>
+              <div className="text-2xl font-bold">{statValue(stats?.dueThisWeek)}</div>
               <p className="text-xs text-muted-foreground">
-                8 overdue
+                Open tasks ending in the next 7 days
               </p>
             </CardContent>
           </Card>
 
           <Card>
             <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-              <CardTitle className="text-sm font-medium">Critical Tasks</CardTitle>
+              <CardTitle className="text-sm font-medium">Overdue</CardTitle>
               <AlertCircle className="h-4 w-4 text-muted-foreground" />
             </CardHeader>
             <CardContent>
-              <div className="text-2xl font-bold text-red-600">5</div>
+              <div className="text-2xl font-bold text-red-600">{statValue(stats?.overdue)}</div>
               <p className="text-xs text-muted-foreground">
-                Needs attention
+                Open tasks past their end date
               </p>
             </CardContent>
           </Card>

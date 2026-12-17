@@ -155,6 +155,17 @@ export interface Contract {
   // Lifecycle
   createdAt: string;           // ISO
   createdBy: string;           // Firebase uid
+  // Status integrity (Dec 17 2026): every status change stamps who set it
+  // and how. Entering 'signed'/'active' requires signedDocumentUrl — see
+  // lib/trust/statusIntegrity.ts.
+  statusHistory?: Array<{
+    status: string;
+    actorUid: string;
+    actorName?: string;
+    actorRole?: string;
+    source: 'staff_manual' | 'signed_document_attached' | 'system';
+    at: string;                // ISO
+  }>;
   signedAt?: string;
   effectiveDate?: string;
   endDate?: string;
