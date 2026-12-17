@@ -95,7 +95,9 @@ export default function ContractorSignoffQueue({ projectId }: Props) {
       const designOk = wantsDesign || !!existing?.designSignoff;
       const costOk = wantsCost || !!existing?.costSignoff;
       if (designOk && costOk) {
-        internalUpdate.gcApproved = true;
+        // gcApproved boolean stays on the main doc (client lifecycle signal);
+        // who/when are internal.
+        update.gcApproved = true;
         internalUpdate.gcApprovedAt = serverTimestamp();
         internalUpdate.gcApprovedBy = user?.firebaseUid || 'unknown';
         update.lifecycle = 'GC-Approved';

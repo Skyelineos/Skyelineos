@@ -3,7 +3,7 @@
  * Migrate selection internal/vendor fields off the client-readable main doc
  * into projects/{pid}/selections/{sid}/internal/data (staff/designer only).
  *
- * Fields moved: bids, actualCost, costSignoff, gcApproved, gcApprovedAt,
+ * Fields moved: bids, actualCost, costSignoff, gcApprovedAt,
  * gcApprovedBy, preferredVendorIds, acceptedBidId, linkedEstimateId,
  * linkedEstimateLineId, seededBy, approvedByEmail.
  * (Keep in sync with functions/src/projects/selectionInternal.ts.)
@@ -27,7 +27,7 @@ const APPLY = process.argv.includes('--apply');
 const CONFIRM_PROD = process.argv.includes('--confirm-prod');
 const PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'skyelineos';
 const INTERNAL_FIELDS = [
-  'bids', 'actualCost', 'costSignoff', 'gcApproved', 'gcApprovedAt',
+  'bids', 'actualCost', 'costSignoff', 'gcApprovedAt',
   'gcApprovedBy', 'preferredVendorIds', 'acceptedBidId', 'linkedEstimateId',
   'linkedEstimateLineId', 'seededBy', 'approvedByEmail',
 ];
@@ -72,17 +72,38 @@ console.log(`Backup written: ${backupPath}`);
 let done = 0;
 for (const m of moves) {
   const selRef = db.doc(`projects/${m.projectId}/selections/${m.selectionId}`);
-  const batch = db.batch();
-  batch.set(selRef.collection('internal').doc('data'), {
-    ...m.internal,
-    internalMovedAt: admin.firestore.FieldValue.serverTimestamp(),
-  }, { merge: true });
-  const deletions = {};
-  for (const f of Object.keys(m.internal)) {
-    deletions[f] = admin.firestore.FieldValue.delete();
-  }
-  batch.update(selRef, deletions);
-  await batch.commit();
+  const internalRef = selRef.collection('internal').doc('data');
+  // Per-doc transaction, re-reading both docs: never overwrite internal
+  // data written after the scan, never delete a main-doc value that
+  // changed after the scan without moving its current value.
+  await db.runTransaction(async (tx) => {
+    const [mainSnap, internalSnap] = await Promise.all([tx.get(selRef), tx.get(internalRef)]);
+    if (!mainSnap.exists) return;
+    const data = mainSnap.data() || {};
+    const stray = {};
+    for (const f of INTERNAL_FIELDS) {
+      if (Object.prototype.hasOwnProperty.call(data, f)) stray[f] = data[f];
+    }
+    if (Object.keys(stray).length === 0) return;
+    const existing = internalSnap.exists ? (internalSnap.data() || {}) : {};
+    const merged = { ...existing };
+    for (const [k, v] of Object.entries(stray)) {
+      if (k === 'bids' && Array.isArray(v)) {
+        const current = Array.isArray(existing.bids) ? existing.bids : [];
+        const ids = new Set(current.map((b) => b?.id).filter(Boolean));
+        merged.bids = [...current, ...v.filter((b) => !b?.id || !ids.has(b.id))];
+      } else if (!Object.prototype.hasOwnProperty.call(existing, k) || existing[k] == null) {
+        merged[k] = v;
+      }
+    }
+    tx.set(internalRef, {
+      ...merged,
+      internalMovedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    const deletions = {};
+    for (const f of Object.keys(stray)) deletions[f] = admin.firestore.FieldValue.delete();
+    tx.update(selRef, deletions);
+  });
   done += 1;
 }
 console.log(`Moved internal fields for ${done} selection doc(s).`);

@@ -14,6 +14,7 @@ import {
   splitSelectionInternal,
   hasSelectionInternalFields,
   mergeSelectionInternal,
+  mergeStrayInternalFields,
 } from '../selectionInternal';
 import { sanitizeSelectionForRole } from '../selectionDto';
 
@@ -45,6 +46,7 @@ describe('splitSelectionInternal', () => {
       expect(internal).toHaveProperty(f);
     }
     expect(main.allowanceAmount).toBe(1000);
+    expect(main.gcApproved).toBe(true); // boolean lifecycle signal stays main
     expect(main.items).toEqual(FULL.items);
     expect(JSON.stringify(main)).not.toContain('v@example.com');
     expect(JSON.stringify(main)).not.toContain('4200');
@@ -70,6 +72,27 @@ describe('splitSelectionInternal', () => {
     const merged = mergeSelectionInternal(main, { ...internal, internalMovedAt: 't' });
     expect(merged).toEqual(FULL);
     expect(mergeSelectionInternal(main, null)).toEqual(main);
+  });
+
+  test('stray merge never overwrites existing internal data; bids union by id', () => {
+    const existing = {
+      bids: [{ id: 'b1', amount: 4200 }, { id: 'b2', amount: 4300 }],
+      costSignoff: { by: 'gc-new' },
+      actualCost: 4200,
+    };
+    const stray = {
+      bids: [{ id: 'b1', amount: 1 }, { id: 'b3', amount: 4400 }],
+      costSignoff: { by: 'stale' },
+      acceptedBidId: 'b2',
+    };
+    const merged = mergeStrayInternalFields(existing, stray);
+    expect(merged.bids).toEqual([
+      { id: 'b1', amount: 4200 }, { id: 'b2', amount: 4300 }, { id: 'b3', amount: 4400 },
+    ]);
+    expect(merged.costSignoff).toEqual({ by: 'gc-new' });
+    expect(merged.actualCost).toBe(4200);
+    expect(merged.acceptedBidId).toBe('b2'); // absent field fills
+    expect(mergeStrayInternalFields(null, stray)).toEqual(stray);
   });
 
   test('client/sub DTOs over the split main doc expose no vendor money', () => {

@@ -26,12 +26,17 @@
 
 import type * as admin from 'firebase-admin';
 
-/** Fields that must never sit on the client/sub-readable main doc. */
+/**
+ * Fields that must never sit on the client/sub-readable main doc.
+ * NOTE: `gcApproved` (boolean) deliberately stays on the main doc — it is
+ * a client-facing lifecycle signal (ClientSelectionsTimeline,
+ * selectionsProgress) with no money in it; who/when (gcApprovedBy/At) are
+ * internal.
+ */
 export const SELECTION_INTERNAL_FIELDS: readonly string[] = [
   'bids', // vendor bid amounts + vendor email/phone
   'actualCost',
   'costSignoff',
-  'gcApproved',
   'gcApprovedAt',
   'gcApprovedBy',
   'preferredVendorIds',
@@ -73,6 +78,32 @@ export function mergeSelectionInternal<T extends Record<string, any>>(
   if (!internal) return { ...main };
   const { internalMovedAt: _moved, ...rest } = internal;
   return { ...main, ...rest };
+}
+
+/**
+ * Merge stray internal fields (found on the main doc) into the existing
+ * internal doc WITHOUT overwriting newer internal data (Claude check
+ * blocker, Dec 16): a stale legacy write must never clobber the real
+ * bids/sign-off. Scalar/object fields only fill when absent in internal;
+ * bids[] unions by bid id (existing internal entry wins on id clash,
+ * stray entries with new ids are appended).
+ */
+export function mergeStrayInternalFields(
+  existingInternal: Record<string, any> | null | undefined,
+  stray: Record<string, any>,
+): Record<string, any> {
+  const existing = existingInternal || {};
+  const out: Record<string, any> = { ...existing };
+  for (const [k, v] of Object.entries(stray || {})) {
+    if (k === 'bids' && Array.isArray(v)) {
+      const current: any[] = Array.isArray(existing.bids) ? existing.bids : [];
+      const ids = new Set(current.map((b) => b?.id).filter(Boolean));
+      out.bids = [...current, ...v.filter((b) => !b?.id || !ids.has(b.id))];
+    } else if (!Object.prototype.hasOwnProperty.call(existing, k) || existing[k] == null) {
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 export function selectionInternalRef(

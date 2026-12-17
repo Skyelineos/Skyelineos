@@ -1512,12 +1512,26 @@ service cloud.firestore {
       allow delete: if isProjectScopedStaff(projectId);
 
       // Internal/vendor fields for this selection (see INTERNAL SPLIT note
-      // above). Staff + assigned designer only — client and sub are denied
-      // even on their own project. The selectionInternalGuard trigger
-      // (Admin SDK, bypasses rules) moves stray internal fields here.
+      // above). Client and sub are denied even on their own project. The
+      // selectionInternalGuard trigger (Admin SDK, bypasses rules) moves
+      // stray internal fields here. Staff write freely; an assigned
+      // designer may only touch bid-request/estimate-link fields on an
+      // UNLOCKED selection — cost sign-off / gcApproved* / acceptedBidId
+      // are staff-only integrity fields (Claude check, Dec 16).
       match /internal/{docId} {
-        allow read, create, update: if isProjectScopedStaff(projectId)
+        allow read: if isProjectScopedStaff(projectId)
           || isAssignedDesigner(projectId);
+        allow create, update: if isProjectScopedStaff(projectId);
+        allow create: if isAssignedDesigner(projectId)
+          && get(/databases/$(database)/documents/projects/$(projectId)/selections/$(selectionId)).data.get('locked', false) == false
+          && request.resource.data.keys().hasOnly([
+               'bids', 'preferredVendorIds',
+               'linkedEstimateId', 'linkedEstimateLineId', 'seededBy']);
+        allow update: if isAssignedDesigner(projectId)
+          && get(/databases/$(database)/documents/projects/$(projectId)/selections/$(selectionId)).data.get('locked', false) == false
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+               'bids', 'preferredVendorIds',
+               'linkedEstimateId', 'linkedEstimateLineId', 'seededBy']);
         allow delete: if isProjectScopedStaff(projectId);
       }
     }

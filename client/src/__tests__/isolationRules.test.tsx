@@ -708,6 +708,12 @@ describe('P0 round 4', () => {
         bids: [{ vendorName: 'VendorCo', vendorEmail: 'v@example.com', amount: 4200 }],
         actualCost: 4200, costSignoff: { by: UID.gc },
       });
+      await db.doc('projects/projA/selections/selLocked').set({
+        room: 'Kitchen', category: 'Cabinets', locked: true,
+      });
+      await db.doc('projects/projA/selections/selLocked/internal/data').set({
+        bids: [], costSignoff: { by: UID.gc },
+      });
       for (const t of ['r4Match', 'r4Mismatch', 'r4BadPid']) {
         await db.doc(`communications/${t}/messages/m1`).set({ authorUid: UID.gc, text: 'hi', source: 'human' });
       }
@@ -813,6 +819,17 @@ describe('P0 round 4', () => {
       await assertSucceeds(internal(who).get());
     }
     await assertSucceeds(internal('gc').set({ actualCost: 4300 }, { merge: true }));
+    // Designer: bid-request fields on unlocked selection OK; sign-off
+    // integrity fields never; nothing on a locked selection.
+    await assertSucceeds(internal('designerA').set(
+      { bids: [{ vendorName: 'NewCo', amount: 0 }] }, { merge: true }));
+    await assertFails(internal('designerA').set(
+      { costSignoff: { by: UID.designerA } }, { merge: true }));
+    await assertFails(internal('designerA').set(
+      { acceptedBidId: 'b1' }, { merge: true }));
+    await assertFails(fs('designerA')
+      .doc('projects/projA/selections/selLocked/internal/data')
+      .set({ bids: [{ vendorName: 'LateCo', amount: 0 }] }, { merge: true }));
   });
   test('selections: assigned sub has NO direct read even for inSsot rows; owning client reads main doc only', async () => {
     await assertFails(fs('subA').doc('projects/projA/selections/selInternal').get());

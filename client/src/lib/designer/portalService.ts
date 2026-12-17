@@ -329,7 +329,23 @@ export function listenSelections(
 ) {
   return onSnapshot(
     selectionsCol(pid),
-    (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }))),
+    (snap) => {
+      const rows = snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+      // Internal split: estimate links live in internal/data (designer-
+      // readable) — merge so the tracker panel sees linkedEstimateId.
+      Promise.all(rows.map(async (row) => {
+        try {
+          const internalSnap = await getDoc(
+            doc(db, 'projects', pid, 'selections', row.id, 'internal', 'data'),
+          );
+          return internalSnap.exists()
+            ? { ...row, ...(internalSnap.data() as any) }
+            : row;
+        } catch {
+          return row;
+        }
+      })).then((merged) => cb(merged as DesignSelection[]));
+    },
     onErr
   );
 }
