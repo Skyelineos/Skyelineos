@@ -260,6 +260,51 @@ describe('AP mark-paid → draw assignment', () => {
     expect(expense.drawAssignmentDeferredFrom).toBe('proj-1-2026-12-A');
   });
 
+  test('un-marking paid unbills from the open draw and clears paid fields', async () => {
+    const { db, app } = setup();
+    await markPaid(app, { paymentStatus: 'paid', paidDate: '2026-12-12', paidAmount: 1250.5 });
+    const { statusCode } = await markPaid(app, { paymentStatus: 'unpaid' });
+    expect(statusCode).toBe(200);
+
+    const period = db.store.get('projects/proj-1/drawPeriods/proj-1-2026-12-A');
+    expect(period.expenseIds).toEqual([]);
+    expect(period.totalDraw).toBe(0);
+    const expense = db.store.get('projects/proj-1/expenses/ap-inv-1');
+    expect(expense.drawPeriodId).toBeNull();
+    const inv = db.store.get('ap_invoices/inv-1');
+    expect(inv.paymentStatus).toBe('unpaid');
+    expect(inv.paidDate).toBeNull();
+    expect(inv.paidAmount).toBeNull();
+  });
+
+  test('already-billed expense is not re-added if its origin period reopens', async () => {
+    const { db, app } = setup({
+      'projects/proj-1/drawPeriods/proj-1-2026-12-A': {
+        projectId: 'proj-1', status: 'open',
+        periodStart: '2026-12-01', periodEnd: '2026-12-15',
+        expenseIds: [], totalExpenses: 0, totalInvoices: 0, totalDraw: 0,
+      },
+      'projects/proj-1/drawPeriods/proj-1-2026-12-B': {
+        projectId: 'proj-1', status: 'open',
+        periodStart: '2026-12-16', periodEnd: '2026-12-31',
+        expenseIds: ['ap-inv-1'], totalExpenses: 1250.5,
+        totalInvoices: 0, totalDraw: 1250.5,
+      },
+      'projects/proj-1/expenses/ap-inv-1': {
+        apInvoiceId: 'inv-1', amount: 1250.5, date: '2026-12-12',
+        status: 'reconciled', source: 'ap_invoice',
+        drawPeriodId: 'proj-1-2026-12-B',
+        drawAssignmentDeferredFrom: 'proj-1-2026-12-A',
+      },
+    });
+    await markPaid(app); // date maps to A, but already billed in B
+
+    expect(db.store.get('projects/proj-1/drawPeriods/proj-1-2026-12-A').expenseIds)
+      .toEqual([]);
+    expect(db.store.get('projects/proj-1/drawPeriods/proj-1-2026-12-B').totalDraw)
+      .toBe(1250.5);
+  });
+
   test('marking paid without paidAmount keeps a recorded paidAmount', async () => {
     const { db, app } = setup({
       'ap_invoices/inv-1': { ...INVOICE, paidAmount: 1200 },

@@ -450,6 +450,44 @@ export async function assignExpenseToDrawPeriod(
   );
 }
 
+/**
+ * Remove an expense from a draw period (AP invoice un-marked paid).
+ * Only an OPEN period is touched — a submitted/paid draw was already sent
+ * and must be corrected by hand, so this reports 'not-open' and changes
+ * nothing. Idempotent: absent expense → 'not-present', totals untouched.
+ */
+export async function removeExpenseFromOpenDrawPeriod(
+  db: admin.firestore.Firestore,
+  projectId: string,
+  periodId: string,
+  expenseId: string,
+  expenseAmount: number,
+): Promise<'removed' | 'not-open' | 'not-present'> {
+  const ref = db
+    .collection('projects')
+    .doc(projectId)
+    .collection('drawPeriods')
+    .doc(periodId);
+  const amount = Number(expenseAmount) || 0;
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) return 'not-present' as const;
+    const data = (snap.data() || {}) as Partial<DrawPeriod>;
+    const ids: string[] = Array.isArray(data.expenseIds) ? data.expenseIds : [];
+    if (!ids.includes(expenseId)) return 'not-present' as const;
+    if (data.status && data.status !== 'open') return 'not-open' as const;
+    const newTotalExpenses = Number(data.totalExpenses || 0) - amount;
+    const newTotalInvoices = Number(data.totalInvoices || 0);
+    tx.update(ref, {
+      expenseIds: ids.filter((x) => x !== expenseId),
+      totalExpenses: newTotalExpenses,
+      totalDraw: newTotalExpenses + newTotalInvoices,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    return 'removed' as const;
+  });
+}
+
 // ── Route registration ──────────────────────────────────────────────────────
 
 export function registerDrawRoutes(

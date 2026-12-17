@@ -21,7 +21,10 @@ import * as admin from 'firebase-admin';
 import { scanInvoices } from './invoiceEmailScanner';
 import { extractInvoiceFromStoragePath } from './pdfExtractor';
 import { handleTelegramCallback } from './telegramCallbackHandler';
-import { assignExpenseToDrawPeriod } from '../expenses/drawRoutes';
+import {
+  assignExpenseToDrawPeriod,
+  removeExpenseFromOpenDrawPeriod,
+} from '../expenses/drawRoutes';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -204,9 +207,13 @@ export function registerApRoutes(
       patch.paymentStatus = paymentStatus;
       // Only overwrite when the caller actually sent the field — the AP
       // UI marks paid with a date but no amount, and wiping a recorded
-      // paidAmount to null loses what was really paid.
+      // paidAmount to null loses what was really paid. Un-marking paid
+      // clears both (stale paid fields on an unpaid invoice lie);
+      // partial keeps them (a partial payment's date/amount are real).
       if (paidDate !== undefined) patch.paidDate = paidDate || null;
+      else if (paymentStatus === 'unpaid') patch.paidDate = null;
       if (paidAmount !== undefined) patch.paidAmount = paidAmount ?? null;
+      else if (paymentStatus === 'unpaid') patch.paidAmount = null;
     }
 
     if (Object.keys(patch).length <= 1) {
@@ -269,11 +276,13 @@ export function registerApRoutes(
               let expenseId = `ap-${id}`;
               let expenseAmount = effectiveAmount;
               let expenseDate = effectiveDate;
+              let existingDrawPeriodId: string | null = null;
               const deterministic = await expensesCol.doc(expenseId).get();
               if (deterministic.exists) {
                 const existing = deterministic.data() as any;
                 expenseAmount = Number(existing.amount) || effectiveAmount;
                 expenseDate = existing.date || effectiveDate;
+                existingDrawPeriodId = existing.drawPeriodId || null;
               } else {
                 const legacy = await expensesCol
                   .where('apInvoiceId', '==', id)
@@ -284,6 +293,7 @@ export function registerApRoutes(
                   expenseId = legacy.docs[0].id;
                   expenseAmount = Number(existing.amount) || effectiveAmount;
                   expenseDate = existing.date || effectiveDate;
+                  existingDrawPeriodId = existing.drawPeriodId || null;
                 } else {
                   try {
                     await expensesCol.doc(expenseId).create({
@@ -324,6 +334,20 @@ export function registerApRoutes(
                 }
               }
 
+              // Already billed in a period that still lists it → keep that
+              // assignment (guards double-count if a closed period the
+              // expense rolled out of is ever reopened by hand).
+              if (existingDrawPeriodId) {
+                const periodSnap = await db
+                  .collection('projects').doc(projectId)
+                  .collection('drawPeriods').doc(existingDrawPeriodId)
+                  .get();
+                const ids = (periodSnap.data() as any)?.expenseIds;
+                if (Array.isArray(ids) && ids.includes(expenseId)) {
+                  return res.json({ ok: true, id, patch });
+                }
+              }
+
               // Bill it: assign to the draw period for its date. Closed
               // (already-sent) periods are never mutated — the expense
               // rolls into the next open period instead.
@@ -343,6 +367,64 @@ export function registerApRoutes(
           } catch (expErr: any) {
             // Non-fatal — AP record is already updated, just log
             console.error('[apRoutes] auto-expense creation failed:', expErr?.message);
+          }
+        }
+      }
+
+      // ── Un-marking paid unbills from an OPEN draw ─────────────────────────
+      // A paid-by-mistake invoice must not stay in a draw that hasn't been
+      // sent yet. A submitted/paid draw is never mutated — the expense
+      // keeps its stamp and a human corrects the sent draw.
+      if (paymentStatus === 'unpaid') {
+        const inv = snap.data() as any;
+        const effectiveJobName = (jobName !== undefined ? jobName : inv.jobName) as string | null;
+        if (effectiveJobName) {
+          try {
+            const projSnap = await db
+              .collection('projects')
+              .where('name', '==', effectiveJobName)
+              .limit(1)
+              .get();
+            const projectId = projSnap.empty ? null : projSnap.docs[0].id;
+            if (projectId) {
+              const expensesCol = db
+                .collection('projects').doc(projectId)
+                .collection('expenses');
+              let expenseSnap = await expensesCol.doc(`ap-${id}`).get();
+              if (!expenseSnap.exists) {
+                const legacy = await expensesCol
+                  .where('apInvoiceId', '==', id)
+                  .limit(1)
+                  .get();
+                expenseSnap = legacy.empty ? expenseSnap : legacy.docs[0];
+              }
+              const expense = expenseSnap.exists
+                ? (expenseSnap.data() as any)
+                : null;
+              if (expense?.drawPeriodId) {
+                const result = await removeExpenseFromOpenDrawPeriod(
+                  db,
+                  projectId,
+                  expense.drawPeriodId,
+                  expenseSnap.id,
+                  Number(expense.amount) || 0,
+                );
+                if (result === 'removed' || result === 'not-present') {
+                  await expensesCol.doc(expenseSnap.id).update({
+                    drawPeriodId: null,
+                    drawAssignmentDeferredFrom: null,
+                  });
+                } else {
+                  console.warn(
+                    `[apRoutes] invoice ${id} un-marked paid but expense ` +
+                    `${expenseSnap.id} is in closed draw ${expense.drawPeriodId} — ` +
+                    'sent draw needs manual correction',
+                  );
+                }
+              }
+            }
+          } catch (expErr: any) {
+            console.error('[apRoutes] unbill on un-pay failed:', expErr?.message);
           }
         }
       }
