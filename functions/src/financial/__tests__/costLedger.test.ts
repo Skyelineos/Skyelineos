@@ -214,7 +214,18 @@ describe('buildCostLedger', () => {
       { id: 'inv-x', projectId: 'p2', data: { status: 'sent', dueDate: '2026-12-01' } },
       { id: 'inv-y', projectId: 'p2', data: { status: 'paid', amountDueCents: 10000, amountPaidCents: 12500, balanceCents: -2500, dueDate: null } },
     );
-    const { totals } = buildCostLedger(input);
+    const ledger = buildCostLedger(input);
+    const { totals } = ledger;
+    // cost/receivable are derived by finalize() after the rollup —
+    // assert they equal the per-project + unassigned sums, not $0.
+    const buckets = [...ledger.projects, ledger.unassigned];
+    for (const k of ['incurredCents', 'paidOutCents', 'owedToSubsCents'] as const) {
+      expect(totals.cost[k]).toBe(buckets.reduce((n, b) => n + b.cost[k], 0));
+    }
+    for (const k of ['billedCents', 'collectedCents', 'outstandingCents', 'overdueCents'] as const) {
+      expect(totals.receivable[k]).toBe(buckets.reduce((n, b) => n + b.receivable[k], 0));
+    }
+    expect(totals.cost.incurredCents).toBeGreaterThan(0);
     expect(totals.ap.overpaidCents).toBe(3000);
     expect(totals.ap.unknownAmountCount).toBe(1);
     expect(totals.clientInvoices.unknownAmountCount).toBe(1);
