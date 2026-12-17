@@ -23,13 +23,15 @@ describe('verifyTelegramCallback', () => {
   });
   test('wrong chat id → reject (forged approval)', () => {
     process.env.TELEGRAM_CHAT_ID = '999';
-    expect(verifyTelegramCallback(req(12345))).toBe(false);
-    expect(verifyTelegramCallback(req(undefined))).toBe(false);
+    process.env.TELEGRAM_WEBHOOK_SECRET = 's3cret-token';
+    const h = { 'x-telegram-bot-api-secret-token': 's3cret-token' };
+    expect(verifyTelegramCallback(req(12345, h))).toBe(false);
+    expect(verifyTelegramCallback(req(undefined, h))).toBe(false);
   });
-  test('configured chat id → accept', () => {
+  test('chat id alone no longer accepts — unset webhook secret fails closed', () => {
     process.env.TELEGRAM_CHAT_ID = '999';
-    expect(verifyTelegramCallback(req(999))).toBe(true);
-    expect(verifyTelegramCallback(req('999'))).toBe(true);
+    expect(verifyTelegramCallback(req(999))).toBe(false);
+    expect(verifyTelegramCallback(req('999'))).toBe(false);
   });
   test('webhook secret configured → header must match', () => {
     process.env.TELEGRAM_CHAT_ID = '999';

@@ -2018,6 +2018,12 @@ registerDeleteBidRequestRoute(app, admin.firestore());
 // Route: POST /api/bids/award
 import { registerAwardBidRoute } from './bids/awardBidRoute';
 registerAwardBidRoute(app, admin.firestore());
+
+// Bid deselect / un-award — inverse of award; releases the
+// pending-paperwork hold, voids unsigned POs, unwinds budget sync.
+// Route: POST /api/bids/deselect
+import { registerDeselectBidRoute } from './bids/deselectBidRoute';
+registerDeselectBidRoute(app, admin.firestore());
 import { registerPoRoutes } from './bids/generatePoRoute';
 registerPoRoutes(app, admin.firestore());
 
@@ -2443,6 +2449,13 @@ exports.api = onRequest(
       // Feedback system — immediate Telegram pings to Tyler on new submissions.
       'TELEGRAM_BOT_TOKEN',
       'TELEGRAM_CHAT_ID',
+      // AP Telegram webhook authenticity (telegramCallbackHandler):
+      // X-Telegram-Bot-Api-Secret-Token must match this. The secret must
+      // exist in Secret Manager BEFORE this deploys or the functions
+      // deploy fails (deliberate fail-closed), and the same value must
+      // be registered via Telegram setWebhook secret_token — see the
+      // provisioning steps in telegramCallbackHandler.ts.
+      'TELEGRAM_WEBHOOK_SECRET',
     ],
     memory: '512MiB',
     timeoutSeconds: 540, // Reels can take 30-90s to process
@@ -2513,9 +2526,15 @@ export { recommendationTaskBridge } from './projects/recommendationTaskBridge';
 //    client-readable main selection doc into selections/{id}/internal/data.
 export { selectionInternalGuard } from './projects/selectionInternalGuard';
 
-// ── One-shot: sweep existing selection docs' internal fields into
-//    internal/data; marker-guarded, exits early after a clean run.
-export { oneShotSelectionInternalMigration } from './projects/selectionInternalMigration';
+// ── One-shot selection-internal sweep: REMOVED Dec 17, 2026. The sweep
+//    completed clean in prod (marker _admin/selectionInternalMigration:
+//    scanned=1, moved=0, errors=0), so the 5-minute scheduled function
+//    no longer needs to exist — selectionInternalGuard above remains
+//    the permanent backstop for any future stray internal field.
+//    The marker doc is deliberately left in Firestore as the record
+//    of the completed run; do not delete it. Deploying this removal
+//    deletes the deployed function + its scheduler job (firebase
+//    deploy --only functions prompts / needs --force non-interactively).
 
 // ── AP Invoice Scanner: scheduled every 30 minutes ────────────────────────────
 // Scans Gmail for invoice emails, classifies with Claude Haiku, stores in

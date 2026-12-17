@@ -771,6 +771,12 @@ async function executeAward(
           if (typeof txReq.trade === 'string' && txReq.trade.trim()) trade = txReq.trade.trim();
           tx.update(bidRef, {
             status: SELECTED_PENDING_PAPERWORK,
+            // Pre-selection status, so /api/bids/deselect can revert
+            // to exactly where the bid was (received vs pending_review).
+            // Only stamp from a revertable status: re-selecting an
+            // already-selected bid must not overwrite the original.
+            ...(txBid.status === 'received' || txBid.status === 'pending_review'
+              ? { previousStatus: txBid.status } : {}),
             selectedAt: admin.firestore.FieldValue.serverTimestamp(),
             selectedByUserId: reviewerUid,
             paperworkMissingItems: check.missingItems,
@@ -945,6 +951,11 @@ async function executeAward(
       }
       tx.update(bidRef, {
         status: 'awarded',
+        // Pre-award status for /api/bids/deselect (see selection path).
+        // Finalizing from selected_pending_paperwork keeps the original
+        // previousStatus stamped at selection time.
+        ...(txBid.status === 'received' || txBid.status === 'pending_review'
+          ? { previousStatus: txBid.status } : {}),
         awardedAt: admin.firestore.FieldValue.serverTimestamp(),
         awardedByUserId: reviewerUid,
         complianceVerifiedAt: admin.firestore.FieldValue.serverTimestamp(),

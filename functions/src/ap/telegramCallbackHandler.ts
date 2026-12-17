@@ -20,24 +20,41 @@ import { KNOWN_PROJECTS, VALID_TRADES } from './invoiceEmailScanner';
 // ── Webhook authenticity ────────────────────────────────────────────────────
 // This endpoint is public (Telegram can't send a Firebase JWT) and its
 // actions approve/reject AP invoices, so an unverified POST was a forged
-// approval. Fail closed:
-//   1. If TELEGRAM_WEBHOOK_SECRET is configured, the
-//      X-Telegram-Bot-Api-Secret-Token header must match it (set the same
-//      value via Telegram setWebhook secret_token; bind the secret on the
-//      api function once created in Secret Manager).
+// approval. Fail closed — BOTH gates are mandatory:
+//   1. TELEGRAM_WEBHOOK_SECRET must be configured AND the
+//      X-Telegram-Bot-Api-Secret-Token header must match it. The chat
+//      id alone is not a secret (it appears in every message payload),
+//      so an unset secret now rejects everything instead of degrading
+//      to chat-id-only. The secret is bound on the api function in
+//      index.ts, so a deploy before the secret exists in Secret
+//      Manager fails loudly instead of silently weakening this gate.
 //   2. The callback must come from the configured review chat
 //      (TELEGRAM_CHAT_ID, already a bound secret). Unconfigured → reject.
-// A forged POST that doesn't know the review chat id (and, once provisioned,
-// the webhook secret) can no longer approve anything.
+//
+// Provisioning (one-time, BEFORE deploying the binding — order matters):
+//   a. firebase functions:secrets:set TELEGRAM_WEBHOOK_SECRET
+//      (value: 32+ random chars from [A-Za-z0-9_-], Telegram's allowed
+//      secret_token charset; generate locally, never commit it)
+//   b. Register the same value with Telegram using the existing bot
+//      token (Secret Manager TELEGRAM_BOT_TOKEN, do not print it):
+//      POST https://api.telegram.org/bot<token>/setWebhook
+//        { url: <current webhook url>, secret_token: <same value> }
+//      Read the current URL first via getWebhookInfo so allowed_updates
+//      etc. are preserved. Do this BEFORE deploying: the currently
+//      deployed code ignores the header, so there is no window where
+//      Telegram callbacks are rejected.
+//   c. Deploy functions (binds the secret; from this deploy the header
+//      is mandatory). Rotation = repeat a–c with a new value.
 export function verifyTelegramCallback(req: any): boolean {
   const secret = process.env.TELEGRAM_WEBHOOK_SECRET || '';
-  if (!secret) console.warn('[apCallback] TELEGRAM_WEBHOOK_SECRET unset — chat-id gate only; provision secret + setWebhook secret_token');
-  if (secret) {
-    const presented = String(req.headers?.['x-telegram-bot-api-secret-token'] || '');
-    const a = Buffer.from(presented);
-    const b = Buffer.from(secret);
-    if (a.length !== b.length || !timingSafeEqual(a, b)) return false;
+  if (!secret) {
+    console.warn('[apCallback] TELEGRAM_WEBHOOK_SECRET unset — rejecting callback (fail closed); provision secret + setWebhook secret_token');
+    return false;
   }
+  const presented = String(req.headers?.['x-telegram-bot-api-secret-token'] || '');
+  const a = Buffer.from(presented);
+  const b = Buffer.from(secret);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return false;
   const allowedChat = String(process.env.TELEGRAM_CHAT_ID || '').trim();
   if (!allowedChat) return false;
   const chatId = req.body?.callback_query?.message?.chat?.id;

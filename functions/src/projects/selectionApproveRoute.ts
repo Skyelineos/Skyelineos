@@ -246,4 +246,139 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
       }
     },
   );
+
+  // POST /api/projects/:projectId/selections/:selectionId/deselect
+  //
+  // The inverse of approve: GC/admin reset an approved selection back
+  // to builder review so another option can be chosen. Until now the
+  // approve route's own 409 ("ask the builder to reset it") pointed at
+  // a reset that did not exist server-side.
+  //
+  // Guarantees:
+  //   1. WHO: GC/admin only (requireRole + requireProjectAccess). The
+  //      client who approved cannot un-approve — that is a builder
+  //      decision, same as voiding a CO.
+  //   2. LOCK/STATE: a locked selection cannot be deselected (403);
+  //      a selection that is not approved → 409, except an idempotent
+  //      replay of a deselect that already landed (200, replay:true).
+  //   3. CHANGE ORDER: a still-pending overage CO is voided in the
+  //      same transaction (no orphan CO billing the client for a
+  //      deselected option). An APPROVED CO blocks with 409 — void it
+  //      through the CO decision route first, which reverses the
+  //      contractAmount bump and already returns the selection to GC
+  //      review; duplicating that contract math here would risk a
+  //      double reversal.
+  //   4. REVERT + AUDIT: status pending_approval, clientApprovalStatus
+  //      'Checking w/ Builder' (mirrors the CO-void path), selected
+  //      option/overage/approval stamps cleared, items back to
+  //      'proposed', deselectedBy/At/Reason + previousSelectedOptionId
+  //      stamped. Re-approval then re-prices from the stored doc and
+  //      mints a revision-suffixed CO (approve route, round 7).
+  app.post(
+    '/api/projects/:projectId/selections/:selectionId/deselect',
+    requireRole('admin', 'gc'),
+    requireProjectAccess,
+    async (req: any, res: any) => {
+      try {
+        const { projectId, selectionId } = req.params;
+        const uid: string = req.user.uid;
+        const role = String(req.userRole || req.userProfile?.role || '');
+        const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
+          ? req.body.reason.trim().slice(0, 500)
+          : null;
+        const selRef = db.collection('projects').doc(projectId).collection('selections').doc(selectionId);
+
+        const outcome = await db.runTransaction(async (tx: any) => {
+          const selSnap = await tx.get(selRef);
+          if (!selSnap.exists) throw approveError(404, 'Selection not found');
+          const sel = (selSnap.data() || {}) as any;
+
+          const approved = APPROVED_STATES.has(sel.status) || sel.clientApprovalStatus === 'Approved';
+          if (!approved) {
+            // Replay only when the selection still sits in the exact
+            // state a deselect leaves it in — a selection that has
+            // since moved on is a plain 409, not a fake success.
+            if (sel.deselectedAt && sel.status === 'pending_approval'
+              && sel.clientApprovalStatus === 'Checking w/ Builder') {
+              return { replay: true, voidedChangeOrderId: null as string | null };
+            }
+            throw approveError(409, 'Selection is not approved — nothing to deselect');
+          }
+          if (sel.locked === true) throw approveError(403, 'Selection is locked — unlock it before deselecting');
+
+          let voidedChangeOrderId: string | null = null;
+          if (typeof sel.changeOrderId === 'string' && sel.changeOrderId) {
+            const coRef = db.collection('changeOrders').doc(sel.changeOrderId);
+            const coSnap = await tx.get(coRef);
+            if (coSnap.exists) {
+              const co = coSnap.data() as any;
+              if (co.status === 'approved') {
+                throw approveError(409, 'The overage change order for this selection is already approved — void that change order first, then deselect');
+              }
+              if (co.status === 'pending') {
+                if (co.contractAmountApplied === true) {
+                  throw approveError(409, 'Change order amount is marked applied but the change order is not approved — manual reconciliation required');
+                }
+                tx.update(coRef, {
+                  status: 'voided',
+                  previousStatus: co.status,
+                  contractAmountApplied: false,
+                  decidedBy: uid,
+                  decidedByName: String(req.userProfile?.name || req.user?.name || ''),
+                  decidedByRole: role,
+                  decisionNote: 'Selection deselected',
+                  decidedAt: admin.firestore.FieldValue.serverTimestamp(),
+                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                });
+                voidedChangeOrderId = sel.changeOrderId;
+              }
+              else if (!['voided', 'declined', 'rejected'].includes(co.status)) {
+                // Unknown/live CO status: unlinking would orphan a CO
+                // that may still bill the client. Fail closed.
+                throw approveError(409, `The change order for this selection has status '${co.status || 'unknown'}' — reconcile it before deselecting`);
+              }
+              // voided/declined CO: already inert, just unlink below.
+            }
+          }
+
+          const ts = admin.firestore.FieldValue.serverTimestamp();
+          tx.update(selRef, {
+            status: 'pending_approval',
+            clientApprovalStatus: 'Checking w/ Builder',
+            previousSelectedOptionId: sel.selectedOptionId ?? null,
+            selectedOptionId: null,
+            changeOrderId: null,
+            approvedOverage: 0,
+            approvedBy: null,
+            approvedByName: null,
+            approvedByRole: null,
+            approvedAt: null,
+            deselectedBy: uid,
+            deselectedByName: String(req.userProfile?.name || req.user?.name || ''),
+            deselectedByRole: role,
+            deselectedAt: ts,
+            deselectReason: reason,
+            deselectCount: (Number(sel.deselectCount) || 0) + 1,
+            ...(Array.isArray(sel.items)
+              ? { items: sel.items.map((i: any) => (i?.status === 'approved' ? { ...i, status: 'proposed' } : i)) }
+              : {}),
+            updatedAt: ts,
+          });
+          return { replay: false, voidedChangeOrderId };
+        });
+
+        const updated = await selRef.get();
+        return res.json({
+          ...sanitizeSelectionForRole(role, { id: updated.id, ...(updated.data() || {}) }),
+          deselected: true,
+          alreadyDeselected: outcome.replay,
+          voidedChangeOrderId: outcome.voidedChangeOrderId,
+        });
+      } catch (e: any) {
+        if (e && typeof e.httpStatus === 'number') return res.status(e.httpStatus).json({ error: e.message });
+        console.error('[selections/deselect] error:', e?.message || e);
+        return res.status(500).json({ error: 'Failed to deselect selection' });
+      }
+    },
+  );
 }

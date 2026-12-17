@@ -18,7 +18,7 @@ import { useEffect, useState } from 'react';
 import {
   collection, query, where, getDocs,
 } from 'firebase/firestore';
-import { db } from '@/lib/firebase';
+import { db, auth } from '@/lib/firebase';
 import { useAuth } from '@/hooks/use-auth';
 import { useToast } from '@/hooks/use-toast';
 import {
@@ -76,6 +76,7 @@ export function BidDetailSlideOver({ open, projectId, bidRequestId, tradeLabel, 
   const [idx, setIdx] = useState(0);                   // which bid is displayed
   const [awardingBid, setAwardingBid] = useState<PortalBid | null>(null);
   const [sharing, setSharing] = useState(false);
+  const [deselecting, setDeselecting] = useState(false);
   const [budgetChannelId, setBudgetChannelId] = useState<string | null>(null);
 
   // Load bids whenever the panel opens / bidRequestId changes.
@@ -148,6 +149,33 @@ export function BidDetailSlideOver({ open, projectId, bidRequestId, tradeLabel, 
       toast({ title: 'Share failed', description: e?.message, variant: 'destructive' });
     } finally {
       setSharing(false);
+    }
+  }
+
+  // Deselect / un-award (GC/admin only; server enforces). Releases the
+  // pending-paperwork hold, voids unsigned POs, reopens the request.
+  const canDeselect = ['gc', 'admin'].includes((user?.role || '').toLowerCase())
+    && (bid?.status === 'awarded' || bid?.status === 'selected_pending_paperwork');
+  async function handleDeselect() {
+    if (!bid) return;
+    if (!window.confirm(`Deselect ${bid.subName}? The bid request reopens and any unsigned purchase order for this bid is voided.`)) return;
+    setDeselecting(true);
+    try {
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) throw new Error('Not signed in');
+      const res = await fetch('/api/bids/deselect', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${idToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bidId: bid.id, projectId }),
+      });
+      const data = await res.json().catch(() => ({} as any));
+      if (!res.ok || !data.ok) throw new Error(data?.error || `Deselect failed (status ${res.status})`);
+      toast({ title: 'Bid deselected', description: 'The bid request is open again.' });
+      onClose();
+    } catch (e: any) {
+      toast({ title: 'Deselect failed', description: e?.message || String(e), variant: 'destructive' });
+    } finally {
+      setDeselecting(false);
     }
   }
 
@@ -232,6 +260,9 @@ export function BidDetailSlideOver({ open, projectId, bidRequestId, tradeLabel, 
                       <Badge variant="outline" className="text-[11px]">{bid.trade || tradeLabel}</Badge>
                       {bid.status === 'awarded' && (
                         <Badge className="text-[11px] bg-green-600 text-white border-0">Awarded</Badge>
+                      )}
+                      {bid.status === 'selected_pending_paperwork' && (
+                        <Badge className="text-[11px] bg-amber-500 text-white border-0">Selected — pending paperwork</Badge>
                       )}
                       {bids.length > 1 && idx === 0 && bid.status !== 'awarded' && (
                         <Badge className="text-[11px] border-0" style={{ backgroundColor: '#C9A96E', color: '#fff' }}>
@@ -433,7 +464,7 @@ export function BidDetailSlideOver({ open, projectId, bidRequestId, tradeLabel, 
                   onClick={() => setAwardingBid(bid)}
                 >
                   <Award className="w-4 h-4" />
-                  Award Bid
+                  {bid.status === 'selected_pending_paperwork' ? 'Finalize Award' : 'Award Bid'}
                 </Button>
               )}
               {bid.status === 'awarded' && (
@@ -441,6 +472,23 @@ export function BidDetailSlideOver({ open, projectId, bidRequestId, tradeLabel, 
                   <CheckCircle2 className="w-4 h-4" />
                   This bid has been awarded
                 </div>
+              )}
+              {bid.status === 'selected_pending_paperwork' && (
+                <div className="flex items-center justify-center gap-2 text-sm text-amber-700 font-medium py-1">
+                  <CheckCircle2 className="w-4 h-4" />
+                  Selected — waiting on paperwork
+                </div>
+              )}
+              {canDeselect && (
+                <Button
+                  variant="outline"
+                  className="w-full gap-2 text-red-700 border-red-200 hover:bg-red-50 h-10"
+                  onClick={handleDeselect}
+                  disabled={deselecting}
+                >
+                  <XCircle className="w-4 h-4" />
+                  {deselecting ? 'Deselecting…' : bid.status === 'awarded' ? 'Deselect (un-award) bid' : 'Deselect bid'}
+                </Button>
               )}
 
               {/* Secondary actions */}
