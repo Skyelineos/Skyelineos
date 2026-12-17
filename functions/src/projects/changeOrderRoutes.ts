@@ -538,10 +538,18 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
         let drawPeriodLabel: string | null = null;
         let drawWarning: string | null = null;
         if (decision === 'voided' && voidBilledAmount !== 0) {
-          drawSync = await removeChangeOrderFromAnyOpenDrawPeriod(
-            db, projectId, coId, voidBilledAmount,
-          );
-          if (drawSync.some((d) => d.result === 'not-open')) {
+          try {
+            drawSync = await removeChangeOrderFromAnyOpenDrawPeriod(
+              db, projectId, coId, voidBilledAmount,
+            );
+          } catch (e: any) {
+            // Void already committed; a replay of the void reconciles
+            // the removal idempotently.
+            console.error('CO void draw removal failed', e?.message || e);
+            drawSync = [];
+            drawWarning = 'Change order voided, but removing it from the open draw failed — void it again to finish, or check the draw manually.';
+          }
+          if (drawSync && drawSync.some((d) => d.result === 'not-open')) {
             // Raced a draw submit between pre-check and commit: the CO
             // is voided and contract/budget reversed, but the sent draw
             // still bills it — surface loudly for a credit CO.

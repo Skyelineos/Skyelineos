@@ -377,9 +377,12 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ decision }),
     });
+    const body = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
       throw new Error(body.error || `Decision failed (${res.status})`);
+    }
+    if (body.drawWarning) {
+      toast({ title: 'Draw billing warning', description: body.drawWarning, variant: 'destructive' });
     }
   };
 
