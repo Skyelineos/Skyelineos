@@ -81,6 +81,9 @@ interface Props {
   canReview: boolean;
   /** Staff only (admin/gc/PM): approval != purchase authorization. */
   canAuthorizePurchase?: boolean;
+  /** Viewer role; designers may propose/approve/reopen but rules deny
+   *  them ordered/delivered/installed + audit/authorization stamps. */
+  viewerRole?: string;
 }
 
 export function SelectionTrackerPanel({
@@ -94,6 +97,7 @@ export function SelectionTrackerPanel({
   canEdit,
   canReview,
   canAuthorizePurchase = false,
+  viewerRole,
 }: Props) {
   const [editing, setEditing] = useState<DesignSelection | null>(null);
   const [adding, setAdding] = useState(false);
@@ -200,6 +204,7 @@ export function SelectionTrackerPanel({
             canEdit={canEdit}
             canReview={canReview}
             canAuthorizePurchase={canAuthorizePurchase}
+            isDesigner={viewerRole === 'designer'}
             onEdit={() => setEditing(s)}
           />
         ))}
@@ -256,6 +261,7 @@ function SelectionRow({
   canEdit,
   canReview,
   canAuthorizePurchase,
+  isDesigner,
   onEdit,
 }: {
   projectId: string;
@@ -265,6 +271,7 @@ function SelectionRow({
   canEdit: boolean;
   canReview: boolean;
   canAuthorizePurchase: boolean;
+  isDesigner: boolean;
   onEdit: () => void;
 }) {
   const { toast } = useToast();
@@ -304,7 +311,9 @@ function SelectionRow({
           throw new Error(data.error || 'Failed to approve selection');
         }
       } else {
-        await setSelectionPipelineStatus(projectId, s, next);
+        await setSelectionPipelineStatus(projectId, s, next, {
+          asDesigner: isDesigner,
+        });
       }
       const vars = {
         itemName: s.itemName || s.category || 'a selection',
@@ -583,7 +592,13 @@ function SelectionRow({
                         // One step forward, or reopen to Proposed.
                         !(i === statusIdx + 1 || (st === 'proposed' && statusIdx > 0)) ||
                         (st === 'approved' && !hasLink) ||
-                        (st === 'ordered' && !purchaseAuthorized)
+                        (st === 'ordered' && !purchaseAuthorized) ||
+                        // Rules: designers stop at Approved and cannot
+                        // reopen an ordered/delivered/installed selection.
+                        (isDesigner && i > SELECTION_PIPELINE.indexOf('approved')) ||
+                        (isDesigner &&
+                          st === 'proposed' &&
+                          statusIdx > SELECTION_PIPELINE.indexOf('approved'))
                       }
                     >
                       {PIPELINE_LABELS[st]}

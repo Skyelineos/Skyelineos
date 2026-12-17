@@ -35,12 +35,16 @@
 //     different option after approval → 409.
 //  5. CO ORIGIN: the overage CO is stamped origin:'server' — the marker the
 //     CO decision route requires before a homeowner may approve a CO.
+//  6. FULFILLMENT: pipelineStatus ordered/delivered/installed → 409 on
+//     approve AND deselect/reopen, unless GC/admin sends explicit
+//     { staffOverride: true }. Approval history is internal-only
+//     (selections/{id}/internal/data), never on the client-readable doc.
 
 import * as admin from 'firebase-admin';
 import { requireRole } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
 import { sanitizeSelectionForRole } from './selectionDto';
-import { selectionInternalRef } from './selectionInternal';
+import { selectionInternalRef, mergeSelectionInternal } from './selectionInternal';
 
 /** Who may approve: the owning client, or GC/admin on their behalf. */
 export const requireSelectionApprover = requireRole('admin', 'gc', 'client');
@@ -52,6 +56,71 @@ export function selectionOverageCoId(projectId: string, selectionId: string, opt
 }
 
 const APPROVED_STATES = new Set(['approved', 'pending_change_order']);
+
+/** Pipeline states past approval: the item is being fulfilled. */
+export const FULFILLMENT_PIPELINE_STATES = new Set(['ordered', 'delivered', 'installed']);
+
+/**
+ * Effective pipeline status for the fulfillment guard: explicit
+ * pipelineStatus wins; legacy rows derive from designStatus so an
+ * ordered legacy selection is not reopenable just because the new
+ * field was never backfilled.
+ */
+export function effectivePipelineStatus(sel: any): string {
+  const explicit = String(sel?.pipelineStatus || '').toLowerCase().trim();
+  if (['proposed', 'approved', 'ordered', 'delivered', 'installed'].includes(explicit)) {
+    return explicit;
+  }
+  const legacy = String(sel?.designStatus || '').toLowerCase().replace(/[\s_-]/g, '');
+  if (legacy === 'ordered') return 'ordered';
+  if (legacy === 'delivered') return 'delivered';
+  if (legacy === 'installed') return 'installed';
+  if (legacy === 'approved') return 'approved';
+  return 'proposed';
+}
+
+/**
+ * Dec 17 NO-GO: approve/reopen must not silently rewind a selection
+ * that is already ordered/delivered/installed — re-approving would
+ * reset purchase authorization and mint a fresh overage CO for an
+ * item already bought; reopening would orphan the order. Staff
+ * (gc/admin) may override explicitly with { staffOverride: true };
+ * a client can never override.
+ */
+export function assertNotInFulfillment(
+  sel: any,
+  role: string,
+  staffOverride: unknown,
+  action: string,
+): void {
+  const pipeline = effectivePipelineStatus(sel);
+  if (!FULFILLMENT_PIPELINE_STATES.has(pipeline)) return;
+  if (staffOverride === true && (role === 'gc' || role === 'admin')) return;
+  throw approveError(
+    409,
+    `Selection is already ${pipeline} — it cannot be ${action} without an explicit staff override`,
+  );
+}
+
+/**
+ * Approval history lives in selections/{id}/internal/data (Dec 17
+ * NO-GO: snapshots carry vendor/sku/manufacturer/unitPrice + approver
+ * uid; the main doc is client-readable and the DTO never exposes
+ * history). Union internal + any legacy main-doc history by version,
+ * internal entry wins on clash.
+ */
+export function mergeApprovalHistory(internalHist: unknown, mainHist: unknown): any[] {
+  const byVersion = new Map<number, any>();
+  for (const h of Array.isArray(mainHist) ? mainHist : []) {
+    const v = Number(h?.version);
+    if (Number.isFinite(v)) byVersion.set(v, h);
+  }
+  for (const h of Array.isArray(internalHist) ? internalHist : []) {
+    const v = Number(h?.version);
+    if (Number.isFinite(v)) byVersion.set(v, h);
+  }
+  return [...byVersion.entries()].sort((a, b) => a[0] - b[0]).map(([, h]) => h);
+}
 
 function approveError(httpStatus: number, message: string): Error & { httpStatus: number } {
   return Object.assign(new Error(message), { httpStatus });
@@ -133,10 +202,19 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
 
         const selRef = db.collection('projects').doc(projectId).collection('selections').doc(selectionId);
 
+        const staffOverride = req.body?.staffOverride === true;
+        const internalRef = selectionInternalRef(db, projectId, selectionId);
         const outcome = await db.runTransaction(async (tx: any) => {
-          const selSnap = await tx.get(selRef);
+          const [selSnap, internalSnap] = await Promise.all([
+            tx.get(selRef), tx.get(internalRef),
+          ]);
           if (!selSnap.exists) throw approveError(404, 'Selection not found');
           const sel = (selSnap.data() || {}) as any;
+          const internal = (internalSnap.exists ? internalSnap.data() : {}) as any;
+
+          // Ordered/delivered/installed: no re-approve (even as an
+          // idempotent replay) without explicit staff override.
+          assertNotInFulfillment(sel, role, staffOverride, 'approved again');
 
           const alreadyApproved = APPROVED_STATES.has(sel.status) || sel.clientApprovalStatus === 'Approved';
           if (alreadyApproved) {
@@ -253,17 +331,34 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
             });
           }
 
-          // approvedByEmail is an internal field — it goes to
-          // selections/{id}/internal/data, never the client-readable doc.
+          // approvedByEmail + approvalHistory are internal fields —
+          // they go to selections/{id}/internal/data, never the
+          // client-readable doc (history snapshots carry vendor/sku/
+          // manufacturer/unitPrice). Any legacy history still on the
+          // main doc is folded into internal and deleted from main.
           const { approvedByEmail, ...approverMain } = approver;
+          const audit = buildApprovalAudit(
+            {
+              ...sel,
+              approvalHistory: mergeApprovalHistory(
+                internal.approvalHistory, sel.approvalHistory,
+              ),
+            },
+            approverMain,
+            new Date().toISOString(),
+          );
+          const { approvalHistory, ...auditMain } = audit;
           tx.set(
-            selectionInternalRef(db, projectId, selectionId),
-            { approvedByEmail },
+            internalRef,
+            { approvedByEmail, approvalHistory },
             { merge: true },
           );
           const update: Record<string, any> = {
             ...approverMain,
-            ...buildApprovalAudit(sel, approverMain, new Date().toISOString()),
+            ...auditMain,
+            ...(Object.prototype.hasOwnProperty.call(sel, 'approvalHistory')
+              ? { approvalHistory: admin.firestore.FieldValue.delete() }
+              : {}),
             approvedAt: admin.firestore.FieldValue.serverTimestamp(),
             clientApprovalStatus: 'Approved',
             status: changeOrderId && !coAlreadyApproved ? 'pending_change_order' : 'approved',
@@ -280,11 +375,18 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
           return { changeOrderId, overage: Math.max(0, overage), replay: false };
         });
 
-        const updated = await selRef.get();
-        // Field-strip for the client (bids/actualCost/internal links stay
-        // server-side); GC/admin approving on their behalf get the full doc.
+        const [updated, updatedInternal] = await Promise.all([
+          selRef.get(), internalRef.get(),
+        ]);
+        // Field-strip for the client (bids/actualCost/approvalHistory
+        // stay server-side); GC/admin approving on their behalf get the
+        // full doc with internal fields merged back.
+        const full = mergeSelectionInternal(
+          { id: updated.id, ...(updated.data() || {}) },
+          updatedInternal.exists ? updatedInternal.data() : null,
+        );
         return res.json({
-          ...sanitizeSelectionForRole(role, { id: updated.id, ...(updated.data() || {}) }),
+          ...sanitizeSelectionForRole(role, full),
           changeOrderId: outcome.changeOrderId,
           overage: outcome.overage,
           alreadyApproved: outcome.replay,
@@ -338,10 +440,16 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
           : null;
         const selRef = db.collection('projects').doc(projectId).collection('selections').doc(selectionId);
 
+        const staffOverride = req.body?.staffOverride === true;
         const outcome = await db.runTransaction(async (tx: any) => {
           const selSnap = await tx.get(selRef);
           if (!selSnap.exists) throw approveError(404, 'Selection not found');
           const sel = (selSnap.data() || {}) as any;
+
+          // Ordered/delivered/installed: reopening would orphan the
+          // order — explicit staff override required (this route is
+          // already GC/admin only; the flag makes it deliberate).
+          assertNotInFulfillment(sel, role, staffOverride, 'reopened');
 
           const approved = APPROVED_STATES.has(sel.status) || sel.clientApprovalStatus === 'Approved';
           if (!approved) {
@@ -415,6 +523,15 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
             deselectedByRole: role,
             deselectedAt: ts,
             deselectReason: reason,
+            ...(FULFILLMENT_PIPELINE_STATES.has(effectivePipelineStatus(sel))
+              ? {
+                  deselectPipelineOverride: {
+                    fromPipelineStatus: effectivePipelineStatus(sel),
+                    byUid: uid,
+                    at: new Date().toISOString(),
+                  },
+                }
+              : {}),
             deselectCount: (Number(sel.deselectCount) || 0) + 1,
             ...(Array.isArray(sel.items)
               ? { items: sel.items.map((i: any) => (i?.status === 'approved' ? { ...i, status: 'proposed' } : i)) }

@@ -136,6 +136,7 @@ export function RoomWorkspace(props: Props) {
             canEdit={canEdit}
             canReview={canReview}
             canAuthorizePurchase={['admin', 'gc', 'projectManager'].includes(userRole)}
+            viewerRole={userRole}
           />
         )}
         {tab === 'discussion' && (

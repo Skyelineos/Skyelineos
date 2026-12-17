@@ -7,7 +7,7 @@ import {
   dollarsToCents, resolveBudgetSlot, computeBudgetLines,
   evaluatePoBudget, summarizePoInvoices, registerPoBudgetRoutes,
 } from '../poBudget';
-import { generatePo, registerPoRoutes } from '../../bids/generatePoRoute';
+import { generatePo, registerPoRoutes, bidPoDocId } from '../../bids/generatePoRoute';
 import { registerApRoutes } from '../../ap/apRoutes';
 
 jest.mock('firebase-admin', () => ({
@@ -331,6 +331,57 @@ describe('generatePo budget stamp', () => {
     expect(result.existing).toBe(false);
     expect(result.poId).not.toBe('po-void');
     expect(result.budgetStatus).toBe('within');
+  });
+
+  test('deterministic doc id; voided deterministic PO → next revision on re-award', async () => {
+    expect(bidPoDocId('bid/9 x')).toBe('bid-bid_9_x');
+    expect(bidPoDocId('bid-9', 2)).toBe('bid-bid-9-r2');
+    const db = seedProject({
+      'projects/p1/purchaseOrders/bid-bid-9': {
+        trade: 'Framing', status: 'void', amount: 50000, bidId: 'bid-9', poNumber: 'PO-OLD',
+      },
+      'projects/p1/purchaseOrders/bid-bid-9-r2': {
+        trade: 'Framing', status: 'cancelled', amount: 50000, bidId: 'bid-9', poNumber: 'PO-OLD2',
+      },
+    });
+    (globalThis as any).__fakeDb = db;
+    const result = await generatePo(db as any, {
+      projectId: 'p1', bidId: 'bid-9', awardedSubUid: 'sub-1', awardedByUid: 'gc-1',
+      bid: { trade: 'Framing', totalAmount: 50000, subName: 'Acme', subEmail: 'a@test.local' },
+    });
+    expect(result.existing).toBe(false);
+    expect(result.poId).toBe('bid-bid-9-r3');
+    // Void docs are untouched audit history, never resurrected/overwritten.
+    expect(db.store.get('projects/p1/purchaseOrders/bid-bid-9').poNumber).toBe('PO-OLD');
+    expect(db.store.get('projects/p1/purchaseOrders/bid-bid-9-r3').status).toBe('draft');
+  });
+
+  test('concurrent generatePo for one bid creates exactly one PO (transactional)', async () => {
+    const db: any = seedProject();
+    // Model Firestore transaction contention: transactions serialize
+    // (the loser retries and re-runs its query against committed state).
+    let lock: Promise<unknown> = Promise.resolve();
+    const rawTx = db.runTransaction;
+    db.runTransaction = (fn: any) => {
+      const run = lock.then(() => rawTx(fn));
+      lock = run.catch(() => undefined);
+      return run;
+    };
+    (globalThis as any).__fakeDb = db;
+    const input = {
+      projectId: 'p1', bidId: 'bid-race', awardedSubUid: 'sub-1', awardedByUid: 'gc-1',
+      bid: { trade: 'Framing', totalAmount: 50000, subName: 'Acme', subEmail: 'a@test.local' },
+    };
+    const [a, b] = await Promise.all([
+      generatePo(db as any, input),
+      generatePo(db as any, input),
+    ]);
+    expect(a.poId).toBe('bid-bid-race');
+    expect(b.poId).toBe(a.poId);
+    expect([a.existing, b.existing].sort()).toEqual([false, true]);
+    const pos = [...db.store.keys()].filter((k: string) =>
+      k.startsWith('projects/p1/purchaseOrders/'));
+    expect(pos).toHaveLength(1);
   });
 
   test('no budget line: budgetStatus is no_budget_line, never within/$0', async () => {

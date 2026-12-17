@@ -387,7 +387,8 @@ export async function createSelection(
     pipelineStatus: 'proposed',
     purchaseAuthorization: 'not_authorized',
     approvalVersion: 0,
-    approvalHistory: [],
+    // approvalHistory is internal-only (selections/{id}/internal/data,
+    // server-stamped) — never written to the client-readable main doc.
     designStatus: 'inReview' as SelectionDesignStatus,
     clientApprovalStatus: input.clientApprovalStatus ?? 'Checking w/ Client',
     clientApprovalRequired: input.clientApprovalRequired ?? true,
@@ -465,12 +466,27 @@ export async function updateSelection(
 export async function setSelectionPipelineStatus(
   pid: string,
   sel: DesignSelection,
-  next: SelectionPipelineStatus
+  next: SelectionPipelineStatus,
+  opts?: { asDesigner?: boolean }
 ): Promise<void> {
-  const patch = transitionSelection(sel, next, {
-    uid: uid(),
-    name: actorName(),
-  });
+  const patch: Record<string, unknown> = {
+    ...transitionSelection(sel, next, {
+      uid: uid(),
+      name: actorName(),
+    }),
+  };
+  if (opts?.asDesigner) {
+    // firestore.rules deny designer writes to the approval audit +
+    // purchase-authorization stamps (server/staff-stamped only) and to
+    // pipeline states past 'approved'. Strip them so a designer
+    // propose/approve/reopen write is not rejected wholesale; the
+    // versioned history is stamped by the server approve route /
+    // staff writes and lives in internal/data.
+    delete patch.approvalHistory;
+    delete patch.approvalVersion;
+    delete patch.purchaseAuthorizedBy;
+    delete patch.purchaseAuthorizedAt;
+  }
   await updateDoc(doc(db, 'projects', pid, 'selections', sel.id), {
     ...patch,
     ...(next === 'approved' ? { approvedAt: serverTimestamp() } : {}),

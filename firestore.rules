@@ -1498,7 +1498,8 @@ service cloud.firestore {
     match /projects/{projectId}/selections/{selectionId} {
       // INTERNAL SPLIT (Dec 16 2026): vendor/internal fields (bids[],
       // actualCost, costSignoff, gcApproved*, preferredVendorIds,
-      // acceptedBidId, linkedEstimate*, seededBy, approvedByEmail) live in
+      // acceptedBidId, linkedEstimate*, seededBy, approvedByEmail,
+      // approvalHistory) live in
       // the internal/data subdoc below — staff/designer only. The main doc
       // carries spec + client-facing money only, so the owning client's
       // direct read can no longer reach vendor money. Subs get NO direct
@@ -1527,13 +1528,54 @@ service cloud.firestore {
       // authorization (Slice D): a designer may propose/approve and may
       // clear purchase authorization, but may never SET it to 'authorized'
       // — that is a staff-only action, enforced here, not just in the UI.
+      // NO-GO fixes (Dec 17 2026): designer direct writes also may not
+      // forge the approval audit (approvalHistory/approvalVersion are
+      // server-stamped; history lives in internal/data), stamp purchase
+      // authorization (purchaseAuthorizedBy/Name/At), or move the
+      // pipeline past 'approved' — ordered/delivered/installed are staff
+      // fulfillment states, and a selection already there cannot be
+      // moved back by a designer either. Once purchase is authorized
+      // (or the selection is ordered+), commercial fields are frozen for
+      // the designer: editing price/vendor/qty after authorization would
+      // silently re-price an authorized buy. Clearing authorization is
+      // allowed only as part of reopening to 'proposed' in the same
+      // write, so clear-then-edit cannot bypass the freeze.
       allow create: if isAssignedDesigner(projectId)
-        && request.resource.data.get('purchaseAuthorization', 'not_authorized') != 'authorized';
+        && request.resource.data.get('purchaseAuthorization', 'not_authorized') != 'authorized'
+        && request.resource.data.get('pipelineStatus', 'proposed') in ['proposed', 'approved']
+        && !(request.resource.data.get('designStatus', 'inReview') in ['ordered', 'installed'])
+        && request.resource.data.get('approvalHistory', []) is list
+        && request.resource.data.get('approvalHistory', []).size() == 0
+        && request.resource.data.get('approvalVersion', 0) == 0
+        && request.resource.data.get('purchaseAuthorizedBy', null) == null
+        && request.resource.data.get('purchaseAuthorizedByName', null) == null
+        && request.resource.data.get('purchaseAuthorizedAt', null) == null;
       allow update: if isAssignedDesigner(projectId)
         && resource.data.get('locked', false) == false
-        && (request.resource.data.get('purchaseAuthorization', 'not_authorized') == 'not_authorized'
-            || request.resource.data.get('purchaseAuthorization', 'not_authorized')
-               == resource.data.get('purchaseAuthorization', 'not_authorized'));
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+             'approvalHistory', 'approvalVersion',
+             'purchaseAuthorizedBy', 'purchaseAuthorizedByName',
+             'purchaseAuthorizedAt'])
+        && (!('pipelineStatus' in request.resource.data.diff(resource.data).affectedKeys())
+            || (request.resource.data.get('pipelineStatus', 'proposed') in ['proposed', 'approved']
+                && !(resource.data.get('pipelineStatus', 'proposed')
+                     in ['ordered', 'delivered', 'installed'])))
+        && (!('designStatus' in request.resource.data.diff(resource.data).affectedKeys())
+            || (!(request.resource.data.get('designStatus', 'inReview') in ['ordered', 'installed'])
+                && !(resource.data.get('pipelineStatus', 'proposed')
+                     in ['ordered', 'delivered', 'installed'])))
+        && (request.resource.data.get('purchaseAuthorization', 'not_authorized')
+              == resource.data.get('purchaseAuthorization', 'not_authorized')
+            || (request.resource.data.get('purchaseAuthorization', 'not_authorized') == 'not_authorized'
+                && request.resource.data.get('pipelineStatus', 'proposed') == 'proposed'
+                && 'pipelineStatus' in request.resource.data.diff(resource.data).affectedKeys()))
+        && ((resource.data.get('purchaseAuthorization', 'not_authorized') != 'authorized'
+             && !(resource.data.get('pipelineStatus', 'proposed')
+                  in ['ordered', 'delivered', 'installed']))
+            || !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+                 'unitPrice', 'selectedAmount', 'allowanceAmount', 'varianceAmount',
+                 'vendor', 'sku', 'manufacturer', 'quantity', 'orderQuantity',
+                 'sqftOrQuantity', 'items', 'options']));
       allow delete: if isProjectScopedStaff(projectId);
 
       // Internal/vendor fields for this selection (see INTERNAL SPLIT note
