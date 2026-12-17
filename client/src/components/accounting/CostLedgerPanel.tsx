@@ -17,10 +17,10 @@ interface ProjectLedger {
   ap: {
     billedCents: number; paidCents: number; balanceCents: number;
     pendingReviewCents: number; pendingReviewCount: number;
-    unknownAmountCount: number; unknownPaidCount: number;
+    unknownAmountCount: number; unknownPaidCount: number; overpaidCents: number;
   };
   expenses: { totalCents: number; duplicateExcludedCount: number; unknownAmountCount: number };
-  clientInvoices: { billedCents: number; paidCents: number; balanceCents: number; overdueBalanceCents: number };
+  clientInvoices: { billedCents: number; paidCents: number; balanceCents: number; overdueBalanceCents: number; unknownAmountCount: number; unknownPaidCount: number };
   cost: { incurredCents: number; paidOutCents: number; owedToSubsCents: number };
   receivable: { billedCents: number; collectedCents: number; outstandingCents: number; overdueCents: number };
   hasUnknownAmounts: boolean;
@@ -69,7 +69,9 @@ export function CostLedgerPanel() {
   const unknownCount = data
     ? data.totals.ap.unknownAmountCount +
       data.totals.ap.unknownPaidCount +
-      data.totals.expenses.unknownAmountCount
+      data.totals.expenses.unknownAmountCount +
+      data.totals.clientInvoices.unknownAmountCount +
+      data.totals.clientInvoices.unknownPaidCount
     : 0;
 
   return (

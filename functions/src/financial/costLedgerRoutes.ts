@@ -10,7 +10,12 @@
 //
 // Finance-gated (admin/gc via requireFinance): the register shows sub
 // costs and margins, so PM/client/sub/designer never see it — same line
-// as the rest of company finance (middleware/rbac.ts, D-001). No writes,
+// as the rest of company finance (middleware/rbac.ts, D-001). gc is
+// company-wide for finance (requireFinance is the global-finance gate),
+// so the all-jobs list and ?projectId= need no per-project check; the
+// per-project route still runs requireProjectAccess for consistency
+// with its sibling project routes. Registered after the /api auth gate
+// in index.ts, like registerApRoutes beside it. No writes,
 // no migration: ap_invoices + projects/{id}/expenses +
 // projects/{id}/clientInvoices are read as they are. See costLedger.ts
 // for the aggregation semantics (AP/expense dedupe, pending-review and
@@ -100,7 +105,7 @@ export function registerCostLedgerRoutes(
       });
     } catch (err: any) {
       console.error('[cost-ledger] error:', err);
-      res.status(500).json({ error: err.message || 'Failed to build cost ledger' });
+      res.status(500).json({ error: 'Failed to build cost ledger' });
     }
   });
 
@@ -125,7 +130,7 @@ export function registerCostLedgerRoutes(
         });
       } catch (err: any) {
         console.error('[cost-ledger/project] error:', err);
-        res.status(500).json({ error: err.message || 'Failed to build cost ledger' });
+        res.status(500).json({ error: 'Failed to build cost ledger' });
       }
     },
   );

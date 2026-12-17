@@ -111,10 +111,12 @@ describe('buildCostLedger', () => {
     const input = baseInput();
     input.projects.push({ id: 'p3', name: 'Gardanier' });
     const ledger = buildCostLedger(input);
-    // a1/a2/a3/a4/a5 jobName now matches two projects → all unassigned.
-    expect(ledger.unassigned.ap.billedCents).toBe(70000 + 1400000);
+    // a2/a3/a4/a5 jobName now matches two projects → unassigned. a1 is
+    // the exception: its paid expense lives under p1, which is
+    // authoritative over the ambiguous name.
+    expect(ledger.unassigned.ap.billedCents).toBe(70000 + 400000);
     const g = ledger.projects.find((p) => p.projectId === 'p1')!;
-    expect(g.ap.billedCents).toBe(0);
+    expect(g.ap.billedCents).toBe(1000000);
     // Expenses/client invoices join by path id, unaffected; ap-a1 is
     // still a duplicate of the (unassigned but counted) a1.
     expect(g.expenses.totalCents).toBe(75025);
@@ -150,6 +152,57 @@ describe('buildCostLedger', () => {
     expect(inv.status).toBe('overdue');
     const dates = ledger.entries.map((e) => e.date).filter(Boolean) as string[];
     expect(dates).toEqual([...dates].sort().reverse());
+  });
+
+  test('renamed job: linked expense project wins over stale jobName', () => {
+    const input = baseInput();
+    // Job was "Gardanier Old" when the AP invoice was scanned/paid; the
+    // project has since been renamed, so the name join fails — but the
+    // paid expense lives under p1 and its draw billed it there.
+    input.apInvoices = [
+      { id: 'r1', data: { vendor: 'Truss Co', amount: 3000, jobName: 'Gardanier Old', status: 'approved', paymentStatus: 'paid', paidAmount: 3000 } },
+    ];
+    input.expenses = [
+      { id: 'ap-r1', projectId: 'p1', data: { vendor: 'Truss Co', amount: 3000, status: 'reconciled', apInvoiceId: 'r1' } },
+    ];
+    input.clientInvoices = [];
+    const ledger = buildCostLedger(input);
+    const g = ledger.projects.find((p) => p.projectId === 'p1')!;
+    expect(g.ap.billedCents).toBe(300000);
+    expect(g.expenses.duplicateExcludedCents).toBe(300000);
+    expect(ledger.unassigned.ap.billedCents).toBe(0);
+    expect(ledger.entries.find((e) => e.id === 'r1')!.projectId).toBe('p1');
+  });
+
+  test('overpaid AP never offsets what other subs are owed', () => {
+    const input = baseInput();
+    input.apInvoices = [
+      { id: 'o1', data: { vendor: 'Overpaid', amount: 1000, jobName: 'Gardanier', status: 'approved', paymentStatus: 'paid', paidAmount: 1400 } },
+      { id: 'o2', data: { vendor: 'Still Owed', amount: 500, jobName: 'Gardanier', status: 'approved', paymentStatus: 'unpaid' } },
+    ];
+    input.expenses = [];
+    input.clientInvoices = [];
+    const g = buildCostLedger(input).projects.find((p) => p.projectId === 'p1')!;
+    expect(g.ap.balanceCents).toBe(50000);
+    expect(g.ap.overpaidCents).toBe(40000);
+    expect(g.cost.owedToSubsCents).toBe(50000);
+  });
+
+  test('client invoice with missing amount is unknown, not $0 billed', () => {
+    const input = baseInput();
+    input.apInvoices = [];
+    input.expenses = [];
+    input.clientInvoices = [
+      { id: 'inv-x', projectId: 'p1', data: { status: 'sent', dueDate: '2026-12-01' } },
+    ];
+    const ledger = buildCostLedger(input);
+    const g = ledger.projects.find((p) => p.projectId === 'p1')!;
+    expect(g.clientInvoices.billedCents).toBe(0);
+    expect(g.clientInvoices.unknownAmountCount).toBe(1);
+    expect(g.hasUnknownAmounts).toBe(true);
+    const entry = ledger.entries.find((e) => e.id === 'inv-x')!;
+    expect(entry.billedCents).toBeNull();
+    expect(entry.exclusionReason).toBe('unknown_amount');
   });
 
   test('empty input is an honest empty register', () => {

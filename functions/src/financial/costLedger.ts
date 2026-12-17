@@ -27,7 +27,14 @@
 //   - AP invoices carry a jobName string, not a projectId. They join a
 //     project only on an exact, unambiguous name match (the same join the
 //     AP-paid flow uses). No match — or a name shared by two projects —
-//     lands in the unassigned bucket. Never guessed onto a job.
+//     lands in the unassigned bucket. Never guessed onto a job. One
+//     exception: a paid AP invoice's auto-created expense lives under
+//     projects/{id}/expenses, and that path is authoritative — if the
+//     job was renamed after payment, the cost stays on the project whose
+//     draw billed it instead of drifting to unassigned.
+//   - An overpaid AP invoice (paidAmount > amount) never offsets other
+//     subs' balances: balance totals clamp per invoice at $0 and the
+//     excess surfaces as overpaidCents.
 //   - Expenses are costs already incurred (receipt captured = money out),
 //     so they add to incurred + paid-out, never to "owed to subs". Only
 //     unpaid/partial AP balances are owed.
@@ -77,6 +84,9 @@ export interface ApTotals {
   pendingReviewCount: number;
   unknownAmountCount: number;
   unknownPaidCount: number;
+  /** Paid beyond billed, kept OUT of balanceCents so an overpayment
+   *  never masks what other subs are still owed. */
+  overpaidCents: number;
 }
 
 export interface ExpenseTotals {
@@ -97,6 +107,8 @@ export interface ClientInvoiceTotals {
   draftCents: number;
   draftCount: number;
   voidCount: number;
+  unknownAmountCount: number;
+  unknownPaidCount: number;
 }
 
 export interface ProjectLedger {
@@ -170,7 +182,7 @@ function emptyLedger(projectId: string | null, projectName: string): ProjectLedg
     ap: {
       billedCents: 0, paidCents: 0, balanceCents: 0, count: 0,
       pendingReviewCents: 0, pendingReviewCount: 0,
-      unknownAmountCount: 0, unknownPaidCount: 0,
+      unknownAmountCount: 0, unknownPaidCount: 0, overpaidCents: 0,
     },
     expenses: {
       totalCents: 0, count: 0,
@@ -180,6 +192,7 @@ function emptyLedger(projectId: string | null, projectName: string): ProjectLedg
     clientInvoices: {
       billedCents: 0, paidCents: 0, balanceCents: 0, overdueBalanceCents: 0,
       count: 0, draftCents: 0, draftCount: 0, voidCount: 0,
+      unknownAmountCount: 0, unknownPaidCount: 0,
     },
     cost: { incurredCents: 0, paidOutCents: 0, owedToSubsCents: 0 },
     receivable: { billedCents: 0, collectedCents: 0, outstandingCents: 0, overdueCents: 0 },
@@ -207,7 +220,9 @@ function finalize(l: ProjectLedger): ProjectLedger {
   l.hasUnknownAmounts =
     l.ap.unknownAmountCount > 0 ||
     l.ap.unknownPaidCount > 0 ||
-    l.expenses.unknownAmountCount > 0;
+    l.expenses.unknownAmountCount > 0 ||
+    l.clientInvoices.unknownAmountCount > 0 ||
+    l.clientInvoices.unknownPaidCount > 0;
   return l;
 }
 
@@ -252,6 +267,20 @@ export function buildCostLedger(input: LedgerInput): CostLedger {
     return ids && ids.length === 1 ? byProject.get(ids[0])! : unassigned;
   };
 
+  // AP invoice → project of its linked (non-void) expense, when exactly
+  // one project claims it. Authoritative over the jobName join (above).
+  const apLinkedProjects = new Map<string, Set<string>>();
+  for (const { id, projectId, data } of input.expenses || []) {
+    if (String(data?.status || 'pending') === 'void') continue;
+    const apId =
+      (typeof data?.apInvoiceId === 'string' && data.apInvoiceId) ||
+      (id.startsWith('ap-') ? id.slice(3) : null);
+    if (!apId) continue;
+    const set = apLinkedProjects.get(apId) || new Set<string>();
+    set.add(projectId);
+    apLinkedProjects.set(apId, set);
+  }
+
   // ── AP invoices ──────────────────────────────────────────────────────────
   // First pass decides which AP invoices count, so the expense pass can
   // tell a true duplicate (AP counted) from the only record of a cost
@@ -262,7 +291,11 @@ export function buildCostLedger(input: LedgerInput): CostLedger {
     const status = String(inv.status || 'pending_review');
     const paymentStatus = String(inv.paymentStatus || 'unpaid');
     const billedCents = knownDollarsToCents(inv.amount);
-    const bucket = bucketForJobName(inv.jobName);
+    const linked = apLinkedProjects.get(id);
+    const bucket =
+      linked && linked.size === 1
+        ? bucketForProjectId([...linked][0])
+        : bucketForJobName(inv.jobName);
     bucket.entryCount++;
 
     let paidCents: number | null = 0;
@@ -292,7 +325,10 @@ export function buildCostLedger(input: LedgerInput): CostLedger {
       bucket.ap.billedCents += billedCents!;
       if (paidCents !== null) bucket.ap.paidCents += paidCents;
       else bucket.ap.unknownPaidCount++;
-      if (balanceCents !== null) bucket.ap.balanceCents += balanceCents;
+      if (balanceCents !== null) {
+        bucket.ap.balanceCents += Math.max(0, balanceCents);
+        if (balanceCents < 0) bucket.ap.overpaidCents += -balanceCents;
+      }
     }
 
     entries.push({
@@ -362,11 +398,22 @@ export function buildCostLedger(input: LedgerInput): CostLedger {
   for (const { id, projectId, data } of input.clientInvoices || []) {
     const inv = data || {};
     const status = String(inv.status || 'draft');
-    const billedCents = Math.round(finite(inv.amountDueCents) ?? 0);
-    const paidCents = Math.round(finite(inv.amountPaidCents) ?? 0);
-    const balanceCents = Math.round(finite(inv.balanceCents) ?? billedCents - paidCents);
+    // amountDueCents is the invoice TOTAL (payments/clientInvoice.ts:
+    // balance = amountDue − amountPaid). Missing/non-finite is unknown,
+    // never a silent $0 — same rule as the AP/expense paths.
+    const billedRaw = finite(inv.amountDueCents);
+    const billedCents = billedRaw === null ? null : Math.round(billedRaw);
+    const paidRaw = finite(inv.amountPaidCents);
+    const paidCents = paidRaw === null ? null : Math.round(paidRaw);
+    const balanceRaw = finite(inv.balanceCents);
+    const balanceCents =
+      balanceRaw !== null
+        ? Math.round(balanceRaw)
+        : billedCents !== null && paidCents !== null
+          ? billedCents - paidCents
+          : null;
     const effective = deriveEffectiveStatus(
-      { status: status as any, balanceCents, dueDate: inv.dueDate || null },
+      { status: status as any, balanceCents: balanceCents ?? 0, dueDate: inv.dueDate || null },
       input.today,
     );
     const bucket = bucketForProjectId(projectId);
@@ -374,16 +421,24 @@ export function buildCostLedger(input: LedgerInput): CostLedger {
 
     let exclusion: LedgerEntry['exclusionReason'] = null;
     if (status === 'void') { exclusion = 'void'; bucket.clientInvoices.voidCount++; }
-    else if (status === 'draft') {
+    else if (billedCents === null) {
+      exclusion = 'unknown_amount';
+      bucket.clientInvoices.unknownAmountCount++;
+    } else if (status === 'draft') {
       exclusion = 'draft';
       bucket.clientInvoices.draftCount++;
       bucket.clientInvoices.draftCents += billedCents;
     } else {
       bucket.clientInvoices.count++;
       bucket.clientInvoices.billedCents += billedCents;
-      bucket.clientInvoices.paidCents += paidCents;
-      bucket.clientInvoices.balanceCents += balanceCents;
-      if (effective === 'overdue') bucket.clientInvoices.overdueBalanceCents += balanceCents;
+      if (paidCents !== null) bucket.clientInvoices.paidCents += paidCents;
+      else bucket.clientInvoices.unknownPaidCount++;
+      if (balanceCents !== null) {
+        bucket.clientInvoices.balanceCents += Math.max(0, balanceCents);
+        if (effective === 'overdue') {
+          bucket.clientInvoices.overdueBalanceCents += Math.max(0, balanceCents);
+        }
+      }
     }
 
     entries.push({
