@@ -2513,6 +2513,10 @@ export { recommendationTaskBridge } from './projects/recommendationTaskBridge';
 //    client-readable main selection doc into selections/{id}/internal/data.
 export { selectionInternalGuard } from './projects/selectionInternalGuard';
 
+// ── One-shot: sweep existing selection docs' internal fields into
+//    internal/data; marker-guarded, exits early after a clean run.
+export { oneShotSelectionInternalMigration } from './projects/selectionInternalMigration';
+
 // ── AP Invoice Scanner: scheduled every 30 minutes ────────────────────────────
 // Scans Gmail for invoice emails, classifies with Claude Haiku, stores in
 // ap_invoices Firestore collection, and sends Telegram review prompts.
