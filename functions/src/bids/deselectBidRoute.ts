@@ -151,6 +151,10 @@ export function registerDeselectBidRoute(
           if (poStatus === 'signed') {
             throw deselectError(409, `Purchase order ${(poDoc.data() as any)?.poNumber || poDoc.id} for this bid is signed — void the PO explicitly before deselecting.`);
           }
+          const matchedIds = (poDoc.data() as any)?.matchedInvoiceIds;
+          if (Array.isArray(matchedIds) && matchedIds.length > 0) {
+            throw deselectError(409, `Purchase order ${(poDoc.data() as any)?.poNumber || poDoc.id} for this bid has matched AP invoices — unmatch/reconcile them before deselecting.`);
+          }
           if (!['draft', 'sent', 'void', 'voided', 'cancelled', 'canceled'].includes(poStatus)) {
             throw deselectError(409, `Purchase order ${(poDoc.data() as any)?.poNumber || poDoc.id} for this bid has status '${poStatus || 'unknown'}' — reconcile it before deselecting.`);
           }

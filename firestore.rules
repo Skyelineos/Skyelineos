@@ -1707,15 +1707,16 @@ service cloud.firestore {
     }
 
     // Bid-award purchase orders — vendor pricing + budget commitment
-    // (amountCents, invoicedCents, remainingCommitmentCents; see
-    // budget/poBudget.ts). Staff read scoped to the project; the named
-    // vendor sub reads only their own PO. Client/designer: no read,
-    // ever — vendor pricing never reaches the client. Writes are
+    // (amountCents, invoicedCents, remainingCommitmentCents, plus the
+    // staff-only budgetCheck/budgetOverride; see budget/poBudget.ts).
+    // Direct reads are staff-only: rules cannot field-filter, so a
+    // sub/client direct read would leak the internal baseline. The
+    // vendor sees their own PO through the API list route, which
+    // strips the budget fields from a sub's projection. Writes are
     // Cloud-Function only (generatePo / send / acknowledge / AP match
     // recompute all run server-side), so direct writes are denied.
     match /projects/{projectId}/purchaseOrders/{poId} {
-      allow read: if isProjectScopedStaff(projectId)
-        || (isSubOnly() && resource.data.get('vendorId', '') == request.auth.uid);
+      allow read: if isProjectScopedStaff(projectId);
       allow create, update, delete: if false;
     }
 

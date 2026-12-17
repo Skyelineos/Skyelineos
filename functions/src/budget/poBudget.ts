@@ -45,10 +45,17 @@
 // PO is allowed but flagged (overInvoicedCents + response warning):
 // change orders are real, and the budget block is the money gate.
 //
-// Vendor pricing never reaches the client: the commitments route is
-// staff-only (admin/gc, assigned PM — same as trade-budgets read),
-// the project PO list now applies filterPurchaseOrdersForRole, and
-// firestore.rules staff-scopes direct reads of the subcollection.
+// Vendor pricing never reaches the client, and the internal budget
+// never reaches the vendor: the commitments route is staff-only
+// (admin/gc, assigned PM — same as trade-budgets read), the project
+// PO list applies filterPurchaseOrdersForRole AND strips the budget
+// fields from a sub's projection, and firestore.rules allows NO
+// direct sub/client read of the subcollection at all (staff only;
+// the vendor's own commitment fields reach them through the API).
+//
+// The commitment fields stamped on the PO are advisory (any invoice
+// mutation path that skips recomputePoCommitment can stale them);
+// GET budget-commitments recomputes live and is authoritative.
 
 import * as admin from 'firebase-admin';
 import { requireRole } from '../middleware/rbac';
@@ -254,7 +261,12 @@ export function computeBudgetLines(
 
   for (const po of pos || []) {
     const status = norm(po.status);
-    if (VOID_PO_STATUSES.has(status)) continue;
+    if (VOID_PO_STATUSES.has(status)) {
+      // Invoices matched to a voided PO are real money — they fall
+      // back to the unmatched pool instead of vanishing from actual.
+      unmatched.push(...(matchedByPo.get(String(po.id)) || []));
+      continue;
+    }
     const summary = poSummary(po, matchedByPo.get(String(po.id)) || []);
     // Stamped slot wins when it still exists; else resolve by trade.
     let line: BudgetLine | undefined =
@@ -265,13 +277,23 @@ export function computeBudgetLines(
     }
     if (!line) {
       unassignedPos.push(summary);
+      if (!COMMITTED_PO_STATUSES.has(status) && !PENDING_PO_STATUSES.has(status)) {
+        unmatched.push(...(matchedByPo.get(String(po.id)) || []));
+      }
       continue;
     }
     line.pos.push(summary);
     const amount = summary.amountCents ?? 0;
     if (COMMITTED_PO_STATUSES.has(status)) line.committedCents += amount;
     else if (PENDING_PO_STATUSES.has(status)) line.pendingCents += amount;
-    else continue; // draft: listed, but commits nothing yet
+    else {
+      // Draft/unknown status: the PO commits nothing, but invoices
+      // matched to it are actual money — count them unmatched rather
+      // than dropping them. (Matching to a draft PO is also rejected
+      // at the AP endpoint; this covers legacy/voided-after-match.)
+      unmatched.push(...(matchedByPo.get(String(po.id)) || []));
+      continue;
+    }
     line.actualCents += summary.invoicedCents;
     line.paidCents += summary.paidCents;
     line.exposureCents += Math.max(amount, summary.invoicedCents);
@@ -301,10 +323,16 @@ export function computeBudgetLines(
 }
 
 export interface PoBudgetCheck {
-  status: 'within' | 'over' | 'no_budget_line' | 'ambiguous_budget_line';
+  status: 'within' | 'over' | 'no_budget_line' | 'ambiguous_budget_line' | 'unpriced';
   slotId: string | null;
   budgetCents: number | null;
   budgetSource: 'awarded' | 'baseline' | null;
+  // The placeholder the awarded number replaced — an award above
+  // baseline stays visible even though the gate uses awardedCents.
+  baselineCents: number | null;
+  overBaselineByCents: number;
+  // Unmatched invoices already eating this line (why remaining is low).
+  unmatchedActualCents: number;
   exposureAfterCents: number | null;
   remainingAfterCents: number | null;
   overByCents: number;
@@ -321,6 +349,17 @@ export function evaluatePoBudget(
   apInvoices: Array<Record<string, any>>,
   po: Record<string, any>,
 ): PoBudgetCheck {
+  // An unpriced PO (missing/corrupt/zero amount) commits unknown
+  // money — never $0, never "within". Issue is blocked until priced.
+  const amountCents = poAmountCents(po);
+  if (amountCents === null || amountCents === 0) {
+    return {
+      status: 'unpriced', slotId: null, budgetCents: null,
+      budgetSource: null, baselineCents: null, overBaselineByCents: 0,
+      unmatchedActualCents: 0, exposureAfterCents: null,
+      remainingAfterCents: null, overByCents: 0,
+    };
+  }
   const stamped = po.budgetSlotId
     ? (slots || []).find((s) => String(s.id) === String(po.budgetSlotId))
     : undefined;
@@ -334,6 +373,9 @@ export function evaluatePoBudget(
       slotId: null,
       budgetCents: null,
       budgetSource: null,
+      baselineCents: null,
+      overBaselineByCents: 0,
+      unmatchedActualCents: 0,
       exposureAfterCents: null,
       remainingAfterCents: null,
       overByCents: 0,
@@ -345,11 +387,17 @@ export function evaluatePoBudget(
   const others = (pos || []).filter((p) => String(p.id) !== String(po.id ?? ''));
   const { lines } = computeBudgetLines(slots, [...others, candidate], apInvoices);
   const line = lines.find((l) => l.slotId === String(resolved.slot!.id))!;
+  const baselineCents = isValidCents(resolved.slot!.baselineCents)
+    ? resolved.slot!.baselineCents : null;
   return {
     status: line.overBudget ? 'over' : 'within',
     slotId: line.slotId,
     budgetCents: line.budgetCents,
     budgetSource: line.budgetSource,
+    baselineCents,
+    overBaselineByCents: baselineCents === null
+      ? 0 : Math.max(0, line.exposureCents - baselineCents),
+    unmatchedActualCents: line.unmatchedActualCents,
     exposureAfterCents: line.exposureCents,
     remainingAfterCents: line.remainingCents,
     overByCents: Math.max(0, -line.remainingCents),
@@ -360,16 +408,18 @@ export function evaluatePoBudget(
 export async function loadProjectBudgetInputs(
   db: admin.firestore.Firestore,
   projectId: string,
+  tx?: any,
 ): Promise<{
   slots: Array<Record<string, any>>;
   pos: Array<Record<string, any>>;
   apInvoices: Array<Record<string, any>>;
 }> {
   const projectRef = db.collection('projects').doc(projectId);
+  const get = (ref: any) => (tx ? tx.get(ref) : ref.get());
   const [slotSnap, poSnap, apSnap] = await Promise.all([
-    projectRef.collection('tradeBudgets').get(),
-    projectRef.collection('purchaseOrders').get(),
-    db.collection('ap_invoices').where('projectId', '==', projectId).get(),
+    get(projectRef.collection('tradeBudgets')),
+    get(projectRef.collection('purchaseOrders')),
+    get(db.collection('ap_invoices').where('projectId', '==', projectId)),
   ]);
   const rows = (snap: any) => snap.docs.map((d: any) => ({ id: d.id, ...(d.data() || {}) }));
   return { slots: rows(slotSnap), pos: rows(poSnap), apInvoices: rows(apSnap) };
@@ -388,26 +438,30 @@ export async function recomputePoCommitment(
 ): Promise<PoCommitment | null> {
   const poRef = db.collection('projects').doc(projectId)
     .collection('purchaseOrders').doc(poId);
-  const [poSnap, invSnap] = await Promise.all([
-    poRef.get(),
-    db.collection('ap_invoices').where('matchedPoId', '==', poId).get(),
-  ]);
-  if (!poSnap.exists) return null;
-  const invoices = invSnap.docs
-    .map((d: any) => ({ id: d.id, ...(d.data() || {}) }))
-    // A stale stamp naming another project's PO id collision must
-    // never decrement this PO.
-    .filter((inv: any) => !inv.matchedProjectId || inv.matchedProjectId === projectId);
-  const commitment = summarizePoInvoices(poSnap.data() || {}, invoices);
-  await poRef.update({
-    invoicedCents: commitment.invoicedCents,
-    paidCents: commitment.paidCents,
-    matchedInvoiceIds: commitment.matchedInvoiceIds,
-    remainingCommitmentCents: commitment.remainingCommitmentCents,
-    overInvoicedCents: commitment.overInvoicedCents,
-    commitmentUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+  // Transactional read-compute-write: concurrent invoice patches
+  // serialize on the PO doc instead of last-writer-wins staleness.
+  return db.runTransaction(async (tx: any) => {
+    const [poSnap, invSnap] = await Promise.all([
+      tx.get(poRef),
+      tx.get(db.collection('ap_invoices').where('matchedPoId', '==', poId)),
+    ]);
+    if (!poSnap.exists) return null;
+    const invoices = invSnap.docs
+      .map((d: any) => ({ id: d.id, ...(d.data() || {}) }))
+      // A stale stamp naming another project's PO id collision must
+      // never decrement this PO.
+      .filter((inv: any) => !inv.matchedProjectId || inv.matchedProjectId === projectId);
+    const commitment = summarizePoInvoices(poSnap.data() || {}, invoices);
+    tx.update(poRef, {
+      invoicedCents: commitment.invoicedCents,
+      paidCents: commitment.paidCents,
+      matchedInvoiceIds: commitment.matchedInvoiceIds,
+      remainingCommitmentCents: commitment.remainingCommitmentCents,
+      overInvoicedCents: commitment.overInvoicedCents,
+      commitmentUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    return commitment;
   });
-  return commitment;
 }
 
 export function registerPoBudgetRoutes(

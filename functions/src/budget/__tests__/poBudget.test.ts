@@ -224,6 +224,22 @@ describe('pure commitment math', () => {
     expect(none.budgetCents).toBeNull();
   });
 
+  test('invoices matched to draft/void POs still count as actual', () => {
+    const pos = [
+      { id: 'po1', trade: 'Framing', status: 'draft', amount: 60000 },
+      { id: 'po2', trade: 'Framing', status: 'void', amount: 60000 },
+    ];
+    const invoices = [
+      { id: 'i1', matchedPoId: 'po1', trade: 'Framing', amount: 10000, status: 'approved', paymentStatus: 'paid' },
+      { id: 'i2', matchedPoId: 'po2', trade: 'Framing', amount: 5000, status: 'approved', paymentStatus: 'unpaid' },
+    ];
+    const { lines } = computeBudgetLines([SLOT], pos, invoices);
+    expect(lines[0].committedCents).toBe(0);
+    expect(lines[0].actualCents).toBe(1500000);
+    expect(lines[0].exposureCents).toBe(1500000);
+    expect(lines[0].remainingCents).toBe(8500000);
+  });
+
   test('summarizePoInvoices excludes rejected, partial paid subset', () => {
     const c = summarizePoInvoices({ amount: 10000 }, [
       { id: 'a', amount: 4000, status: 'approved', paymentStatus: 'paid' },
@@ -273,6 +289,9 @@ describe('PO list isolation (vendor pricing)', () => {
       'projects/p1/purchaseOrders/po1': {
         trade: 'Framing', status: 'signed', amount: 60000,
         vendorId: 'sub-1', vendorName: 'Acme',
+        budgetSlotId: 'slot-framing',
+        budgetCheck: { status: 'over', budgetCents: 10000000, overByCents: 5 },
+        budgetOverride: { reason: 'internal note' },
       },
       'projects/p1/purchaseOrders/po2': {
         trade: 'Roofing', status: 'signed', amount: 30000,
@@ -295,11 +314,15 @@ describe('PO list isolation (vendor pricing)', () => {
     expect((await list(invoke, 'd-1', 'designer')).statusCode).toBe(403);
   });
 
-  test('sub sees only own PO; gc sees all', async () => {
+  test('sub sees only own PO, budget fields stripped; gc sees all', async () => {
     const { invoke } = setup();
     const sub = await list(invoke, 'sub-1', 'sub');
     expect(sub.statusCode).toBe(200);
     expect(sub.payload.map((p: any) => p.id)).toEqual(['po1']);
+    // Internal baseline never reaches the vendor.
+    expect(sub.payload[0].budgetCheck).toBeUndefined();
+    expect(sub.payload[0].budgetOverride).toBeUndefined();
+    expect(sub.payload[0].budgetSlotId).toBeUndefined();
     const gc = await list(invoke, 'tyler-1', 'gc');
     expect(gc.payload).toHaveLength(2);
   });
@@ -353,14 +376,27 @@ describe('PO send over-budget block', () => {
     expect(po.budgetOverride.overByCents).toBe(1000000);
   });
 
-  test('within budget PM sends; no budget line sends flagged unknown', async () => {
+  test('within budget PM sends; no budget line: PM blocked, GC ack stamped', async () => {
     const a = setup(5000);
     expect((await a.send('pm-1', 'projectManager')).statusCode).toBe(200);
     const b = setup(500000, 'Plumbing');
+    const pm = await b.send('pm-1', 'projectManager');
+    expect(pm.statusCode).toBe(422);
+    expect(pm.payload.code).toBe('PO_NO_BUDGET_LINE');
     const r = await b.send('tyler-1', 'gc');
     expect(r.statusCode).toBe(200);
     expect(r.payload.budgetCheck.status).toBe('no_budget_line');
     expect(r.payload.budgetCheck.budgetCents).toBeNull();
+    expect(b.db.store.get('projects/p1/purchaseOrders/po-new').budgetAck.byUid)
+      .toBe('tyler-1');
+  });
+
+  test('unpriced PO cannot be issued by anyone', async () => {
+    const { db, send } = setup(0);
+    const r = await send('tyler-1', 'gc', { overrideReason: 'whatever' });
+    expect(r.statusCode).toBe(422);
+    expect(r.payload.code).toBe('PO_UNPRICED');
+    expect(db.store.get('projects/p1/purchaseOrders/po-new').status).toBe('draft');
   });
 });
 
@@ -433,7 +469,11 @@ describe('AP invoice PO matching', () => {
     const noJob = setup({ projectId: null, jobName: null });
     expect((await noJob.patch({ poId: 'po1' })).statusCode).toBe(400);
 
-    const { patch } = setup();
+    const { db, patch } = setup();
+    db.store.set('projects/p1/purchaseOrders/po-draft', {
+      poNumber: 'PO-D', trade: 'Framing', status: 'draft', amount: 1000,
+    });
+    expect((await patch({ poId: 'po-draft' })).payload.code).toBe('PO_MATCH_DRAFT');
     expect((await patch({ poId: 'po-elsewhere' })).payload.code).toBe('PO_MATCH_NOT_FOUND');
     expect((await patch({ poId: 'po-void' })).statusCode).toBe(409);
     await patch({ poId: 'po1' });

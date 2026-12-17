@@ -426,6 +426,12 @@ export function registerApRoutes(
               code: 'PO_MATCH_NOT_FOUND',
             });
           }
+          if (String((poSnap.data() as any)?.status || '').toLowerCase() === 'draft') {
+            return res.status(409).json({
+              error: 'This purchase order has not been issued yet — send it before matching invoices to it.',
+              code: 'PO_MATCH_DRAFT',
+            });
+          }
           if (VOID_PO_STATUSES.has(String((poSnap.data() as any)?.status || '').toLowerCase())) {
             return res.status(409).json({
               error: 'This purchase order has been voided — it cannot take invoices.',
