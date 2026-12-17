@@ -8,6 +8,7 @@ import { CLIENT_PHASES as PHASES } from '@/lib/clientPhases';
 import { useAuth } from '@/hooks/use-auth';
 import { useToast } from '@/hooks/use-toast';
 import { getQboStatus, createDrawPaymentLink } from '@/lib/qbo';
+import ClientInvoicesPanel from './ClientInvoicesPanel';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
@@ -432,6 +433,9 @@ export default function ClientFinancials({ projectId, userRole }: ClientFinancia
 
   return (
     <div className="p-6 space-y-8">
+
+      {/* ── Your Invoices (payments core, homeowner-scoped) ──────── */}
+      <ClientInvoicesPanel projectId={projectId} />
 
       {/* ── Budget Summary ───────────────────────────────────────── */}
       <div>
