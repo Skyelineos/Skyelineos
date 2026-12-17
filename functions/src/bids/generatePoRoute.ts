@@ -289,8 +289,10 @@ export function registerPoRoutes(
           sentByUid: decoded?.uid || null,
           budgetSlotId: budgetCheck.slotId,
           budgetCheck: { ...budgetCheck, checkedAt: new Date().toISOString() },
-          ...(budgetOverride ? { budgetOverride } : {}),
-          ...(budgetAck ? { budgetAck } : {}),
+          // Clear whichever stamp does not apply, so a re-issue never
+          // carries a stale override/ack from an earlier claim.
+          budgetOverride: budgetOverride ?? admin.firestore.FieldValue.delete(),
+          budgetAck: budgetAck ?? admin.firestore.FieldValue.delete(),
         });
         return { code: 200, body: null, po, budgetCheck, budgetOverride, alreadyIssued: false };
       });
@@ -356,8 +358,22 @@ export function registerPoRoutes(
       }
       } catch (emailErr) {
         if (!claim.alreadyIssued) {
-          await poRef.update({ status: 'draft', sentAt: null, sentByUid: null })
-            .catch(() => { /* claim stays sent; staff can re-send */ });
+          // Revert ONLY this call's claim, transactionally: if the
+          // vendor already signed (or staff voided) in the seconds
+          // since the claim, that state wins and nothing reverts.
+          await db.runTransaction(async (tx: any) => {
+            const snap = await tx.get(poRef);
+            const cur = snap.data() as any;
+            if (snap.exists && cur.status === 'sent'
+              && cur.sentByUid === (decoded?.uid || null)) {
+              tx.update(poRef, {
+                status: 'draft', sentAt: null, sentByUid: null,
+                budgetCheck: admin.firestore.FieldValue.delete(),
+                budgetOverride: admin.firestore.FieldValue.delete(),
+                budgetAck: admin.firestore.FieldValue.delete(),
+              });
+            }
+          }).catch(() => { /* claim stays sent; staff can re-send */ });
         }
         throw emailErr;
       }

@@ -240,6 +240,17 @@ describe('pure commitment math', () => {
     expect(lines[0].remainingCents).toBe(8500000);
   });
 
+  test('unknown PO status counts as pending; orphan matched invoice is actual', () => {
+    const pos = [{ id: 'po1', trade: 'Framing', status: 'acknowledged', amount: 30000 }];
+    const invoices = [
+      { id: 'i1', matchedPoId: 'po-deleted', trade: 'Framing', amount: 7000, status: 'approved', paymentStatus: 'unpaid' },
+    ];
+    const { lines } = computeBudgetLines([SLOT], pos, invoices);
+    expect(lines[0].pendingCents).toBe(3000000);
+    expect(lines[0].actualCents).toBe(700000);
+    expect(lines[0].exposureCents).toBe(3700000);
+  });
+
   test('summarizePoInvoices excludes rejected, partial paid subset', () => {
     const c = summarizePoInvoices({ amount: 10000 }, [
       { id: 'a', amount: 4000, status: 'approved', paymentStatus: 'paid' },

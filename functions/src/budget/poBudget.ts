@@ -277,7 +277,7 @@ export function computeBudgetLines(
     }
     if (!line) {
       unassignedPos.push(summary);
-      if (!COMMITTED_PO_STATUSES.has(status) && !PENDING_PO_STATUSES.has(status)) {
+      if (status === 'draft') {
         unmatched.push(...(matchedByPo.get(String(po.id)) || []));
       }
       continue;
@@ -285,18 +285,29 @@ export function computeBudgetLines(
     line.pos.push(summary);
     const amount = summary.amountCents ?? 0;
     if (COMMITTED_PO_STATUSES.has(status)) line.committedCents += amount;
-    else if (PENDING_PO_STATUSES.has(status)) line.pendingCents += amount;
-    else {
-      // Draft/unknown status: the PO commits nothing, but invoices
-      // matched to it are actual money — count them unmatched rather
-      // than dropping them. (Matching to a draft PO is also rejected
-      // at the AP endpoint; this covers legacy/voided-after-match.)
+    else if (status === 'draft') {
+      // Draft commits nothing, but invoices matched to it are actual
+      // money — count them unmatched rather than dropping them.
+      // (Matching to a draft PO is also rejected at the AP endpoint;
+      // this covers legacy/voided-after-match.)
       unmatched.push(...(matchedByPo.get(String(po.id)) || []));
       continue;
+    } else {
+      // 'sent' and ANY unknown status (acknowledged, accepted, …)
+      // count as pending commitment — an unrecognized lifecycle
+      // state must never fail open to $0 committed.
+      line.pendingCents += amount;
     }
     line.actualCents += summary.invoicedCents;
     line.paidCents += summary.paidCents;
     line.exposureCents += Math.max(amount, summary.invoicedCents);
+  }
+
+  // Invoices matched to a PO that is not in the list at all (deleted
+  // PO, stale stamp) are still actual money — never dropped.
+  const knownPoIds = new Set((pos || []).map((po) => String(po.id)));
+  for (const [poId, invs] of matchedByPo) {
+    if (!knownPoIds.has(poId)) unmatched.push(...invs);
   }
 
   let unmatchedUnassignedCents = 0;
