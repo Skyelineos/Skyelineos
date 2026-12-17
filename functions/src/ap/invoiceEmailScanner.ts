@@ -6,9 +6,9 @@
 //   1. Extracts sender, subject, body text, and any PDF/image attachments.
 //   2. Uploads attachments to Firebase Storage at ap-invoices/{YYYY-MM}/{msgId}/{filename}.
 //   3. Calls Claude Haiku to classify vendor, amount, dates, job, trade, and confidence.
-//   4. Writes a record to the `ap_invoices` Firestore collection.
-//   5. Emails a review prompt for medium/low confidence invoices;
-//      approve/reject happens in SkyelineOS at /ap.
+//   4. Queues the extraction in `invoice_review_queue` as pending_review
+//      — nothing reaches `ap_invoices` until a human approves.
+//   5. Emails a review prompt; approve/reject in SkyelineOS at /ap.
 //
 // Exports:
 //   scanInvoices(db)   — shared async logic (used by both route + scheduled fn)
@@ -22,8 +22,8 @@ import { google } from 'googleapis';
 import { getAuthorizedClient } from '../ingestionLab/googleClient';
 import { extractInvoiceFromStoragePath } from './pdfExtractor';
 import { classifyInvoice } from './invoiceClassifier';
-import { attributeByJobName, type ProjectRef } from './projectAttribution';
 import { sendAdminEmail, appBaseUrl } from '../notifications/adminEmail';
+import { enqueueExtractedInvoice } from './invoiceReviewQueue';
 
 // admin.initializeApp() is called in index.ts — do not call here
 
@@ -97,6 +97,8 @@ export interface ApInvoice {
   gmailThreadId: string;
   source: 'gmail_scan';
   vendor: string;
+  invoiceNumber?: string | null;
+  dedupeKey?: string | null;
   amount: number | null;
   invoiceDate: string | null;
   dueDate: string | null;
@@ -303,7 +305,7 @@ export async function scanInvoices(
 
   // ── Fetch live project names from Firestore ──────────────────────────
   let liveProjects: string[] = [];
-  let liveProjectRefs: ProjectRef[] = [];
+  let liveProjectRefs: Array<{ id: string; name: string }> = [];
   try {
     const projectsSnap = await db.collection('projects').get();
     liveProjectRefs = projectsSnap.docs
@@ -371,7 +373,11 @@ export async function scanInvoices(
         .where('gmailMessageId', '==', msgId)
         .limit(1)
         .get();
-      if (!existing.empty) {
+      const existingQueued = existing.empty
+        ? await db.collection(REVIEW_QUEUE_COLLECTION)
+            .where('gmailMessageId', '==', msgId).limit(1).get()
+        : null;
+      if (!existing.empty || (existingQueued && !existingQueued.empty)) {
         result.skippedCount += 1;
         continue;
       }
@@ -433,7 +439,7 @@ export async function scanInvoices(
       // ── PDF text extraction — deterministic, no AI ───────────────────────────
       // Reads the PDF text layer directly (pdf-parse). No Claude vision call.
       // Only falls back to AI if text layer is empty (image-only PDF).
-      let pdfOcr: { amount: number | null; invoiceDate: string | null; dueDate: string | null; vendor: string | null; confidence: 'high' | 'medium' | 'low' } | null = null;
+      let pdfOcr: { amount: number | null; invoiceDate: string | null; dueDate: string | null; vendor: string | null; invoiceNumber: string | null; confidence: 'high' | 'medium' | 'low' } | null = null;
       const firstPdf = attachmentPaths.find((p) =>
         /\.(pdf|jpg|jpeg|png|webp)$/i.test(p)
       );
@@ -445,6 +451,7 @@ export async function scanInvoices(
             invoiceDate: extracted.invoiceDate,
             dueDate: extracted.dueDate,
             vendor: extracted.vendor,
+            invoiceNumber: extracted.invoiceNumber,
             confidence: extracted.confidence,
             rawText: extracted.rawText,  // passed to classifier for job matching
           } as any;
@@ -477,52 +484,48 @@ export async function scanInvoices(
         notes:       classified.notes,
       };
 
-      const status: ApInvoice['status'] =
-        classification.confidence === 'high' ? 'auto_approved' : 'pending_review';
-
-      // Stamp projectId only on an unambiguous live-project name match.
-      // Duplicate-name or fallback-list matches stay unassigned (null)
-      // for a human to pick — never guessed at scan time.
-      const attribution = attributeByJobName(classification.jobName, liveProjectRefs);
-
-      // Write Firestore doc
-      const docData: ApInvoice = {
-        gmailMessageId: msgId,
-        gmailThreadId: msg.data.threadId || '',
-        source: 'gmail_scan',
+      // Human-review queue: EVERY extraction waits as pending_review —
+      // no auto_approved path. In-app approval is the only route to
+      // ap_invoices. Unmatched/ambiguous jobName stays projectId: null.
+      const queued = await enqueueExtractedInvoice(db, {
         vendor: classification.vendor,
+        invoiceNumber: pdfOcr?.invoiceNumber ?? null,
         amount: classification.amount,
         invoiceDate: classification.invoiceDate,
         dueDate: classification.dueDate,
-        jobName: attribution.jobName,
-        projectId: attribution.projectId,
-        projectIdSource: attribution.source,
+        jobName: classification.jobName,
         trade: classification.trade,
         confidence: classification.confidence,
-        status,
-        paymentStatus: 'unpaid',   // tracked separately from review status
-        paidDate: null,
-        paidAmount: null,
         aiNotes: classification.notes,
+        attachmentPaths,
+        gmailMessageId: msgId,
+        gmailThreadId: msg.data.threadId || '',
         subject,
         fromEmail,
         fromName,
-        attachmentPaths,
         rawBodySnippet: bodyText.slice(0, 500),
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        reviewedBy: null,
-        reviewedAt: null,
-      };
+      }, 'gmail_scan');
 
-      const docRef = await db.collection('ap_invoices').add(docData);
+      if (queued.duplicate) {
+        result.skippedCount += 1;
+        console.log(`[apScan] duplicate skipped for msg ${msgId} — ${classification.vendor} (queue ${queued.id})`);
+        continue;
+      }
       result.newCount += 1;
+      console.log(`[apScan] queued ${queued.id} for msg ${msgId} — ${classification.vendor} / ${classification.trade} / pending_review`);
 
-      console.log(`[apScan] saved doc ${docRef.id} for msg ${msgId} — ${classification.vendor} / ${classification.trade} / ${status}`);
-
-      // Email prompt for non-high-confidence invoices; approve/reject in-app.
-      if (classification.confidence !== 'high') {
-        await sendInvoiceReviewEmail(docRef.id, { ...docData } as any);
+      // Email prompt for every queued invoice (all need a human).
+      await sendInvoiceReviewEmail(queued.id, {
+        vendor: classification.vendor,
+        amount: classification.amount,
+        jobName: classification.jobName,
+        trade: classification.trade,
+        confidence: classification.confidence,
+        subject, fromEmail, fromName,
+        invoiceDate: classification.invoiceDate,
+        dueDate: classification.dueDate,
+        aiNotes: classification.notes,
+      } as any);
       }
     } catch (e: any) {
       const errMsg = `${msgId}: ${e?.message || 'unknown'}`;

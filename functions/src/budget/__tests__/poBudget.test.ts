@@ -23,7 +23,6 @@ jest.mock('firebase-admin', () => ({
 jest.mock('resend', () => ({ Resend: class { emails = { send: async () => ({}) }; } }));
 jest.mock('../../ap/invoiceEmailScanner', () => ({ scanInvoices: jest.fn() }));
 jest.mock('../../ap/pdfExtractor', () => ({ extractInvoiceFromStoragePath: jest.fn() }));
-jest.mock('../../ap/telegramCallbackHandler', () => ({ handleTelegramCallback: jest.fn() }));
 jest.mock('../../qbo/expenseSync', () => ({ pushDrawToQbo: jest.fn() }));
 
 // ── Fake Firestore + Express (same pattern as apProjectId.test) ────────────
