@@ -252,6 +252,10 @@ registerFeedbackRoutes(app);         // POST /api/feedback (authenticated, with 
 registerApRoutes(app, db);          // /api/ap/{scan,invoices,:id,summary}
 import { registerCostLedgerRoutes } from './financial/costLedgerRoutes';
 registerCostLedgerRoutes(app, db);  // GET /api/financial/cost-ledger + /api/projects/:id/cost-ledger (finance, read-only)
+import { registerCashflowForecastRoutes } from './financial/cashflowRoutes';
+registerCashflowForecastRoutes(app, db);  // GET /api/financial/cashflow-forecast (finance, read-only)
+import { registerQbExportRoutes } from './qbo/exportRoutes';
+registerQbExportRoutes(app, db);  // GET /api/financial/qb-export/preview + POST /api/financial/qb-export (finance; stamps exported docs)
 
 // Real Firestore API endpoints
 // Global project list — staff only. Clients/subs use per-project endpoints.

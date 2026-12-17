@@ -9,6 +9,8 @@ import { PerProjectAccountingTab } from '@/components/accounting/PerProjectAccou
 import { CostLedgerPanel } from '@/components/accounting/CostLedgerPanel';
 import EnhancedFinancialDashboard from '@/components/financial/EnhancedFinancialDashboard';
 import CashWipCard from '@/components/financial/CashWipCard';
+import CashflowForecastCard from '@/components/financial/CashflowForecastCard';
+import { QbExportCard } from '@/components/financial/QbExportCard';
 import { QboConnectionCard } from '@/components/settings/QboConnectionCard';
 
 // Only tabs backed by real records are shown. Budget Analysis, Invoices,
@@ -82,6 +84,8 @@ export default function Financials() {
         <div className="space-y-6">
           <EnhancedFinancialDashboard />
           <CashWipCard />
+          <CashflowForecastCard />
+          <QbExportCard />
         </div>,
       );
       break;
