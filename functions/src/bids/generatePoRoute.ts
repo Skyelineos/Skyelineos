@@ -13,6 +13,7 @@ import * as admin from 'firebase-admin';
 import { Resend } from 'resend';
 import { requireBidsStaff } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
+import { isPoSigner, isGcOrAdmin } from '../middleware/projectScope';
 
 export interface GeneratePoInput {
   projectId: string;
@@ -222,27 +223,51 @@ export function registerPoRoutes(
   });
 
   // POST /api/projects/:projectId/purchase-orders/:poId/acknowledge
-  // Vendor acknowledges/signs the PO (unauthenticated — link from email).
+  // Vendor acknowledges/signs the PO. Behind the /api auth gate, but that
+  // alone let ANY signed-in user forge a vendor signature by naming a
+  // projectId/poId and putting any signerName/signerEmail in the body.
+  // Now only the intended signer may sign:
+  //   * caller uid named on the PO (isPoSigner), or
+  //   * caller verified email == PO vendorEmail (vendorId is often a
+  //     contact id, not an auth uid, on bid-generated POs), or
+  //   * admin/gc recording on the vendor's behalf (signedOnBehalf: true).
+  // Signer identity is derived from the verified token/profile, never
+  // from the request body.
   app.post('/api/projects/:projectId/purchase-orders/:poId/acknowledge', async (req: any, res: any) => {
     try {
       const { projectId, poId } = req.params;
-      const { signerName, signerEmail } = (req.body || {}) as { signerName?: string; signerEmail?: string };
+      const uid: string = req.user?.uid || '';
+      if (!uid) return res.status(401).json({ error: 'Sign in required' });
+      const callerEmail = String(req.user?.email || req.userProfile?.email || '').trim().toLowerCase();
+      const emailVerified = req.user?.email_verified === true;
 
       const poRef = db.collection('projects').doc(projectId).collection('purchaseOrders').doc(poId);
-      const poSnap = await poRef.get();
-      if (!poSnap.exists) return res.status(404).json({ error: 'PO not found' });
-      const po = poSnap.data() as any;
-      if (po.status === 'void') return res.status(410).json({ error: 'This PO has been voided' });
-      if (po.status === 'signed') return res.json({ ok: true, alreadySigned: true });
+      const result = await db.runTransaction(async (tx: any) => {
+        const poSnap = await tx.get(poRef);
+        if (!poSnap.exists) return { code: 404, body: { error: 'PO not found' } };
+        const po = poSnap.data() as any;
+        if (po.status === 'void') return { code: 410, body: { error: 'This PO has been voided' } };
 
-      await poRef.update({
-        status: 'signed',
-        signedAt: admin.firestore.FieldValue.serverTimestamp(),
-        signedByName: signerName || po.vendorName,
-        signedByEmail: signerEmail || po.vendorEmail,
+        const vendorEmail = String(po.vendorEmail || '').trim().toLowerCase();
+        const isSigner = isPoSigner(po, uid)
+          || (emailVerified && !!vendorEmail && callerEmail === vendorEmail);
+        const onBehalf = !isSigner && isGcOrAdmin(req.userProfile?.role);
+        if (!isSigner && !onBehalf) {
+          return { code: 403, body: { error: 'Only the vendor on this purchase order may sign it' } };
+        }
+        if (po.status === 'signed') return { code: 200, body: { ok: true, alreadySigned: true } };
+
+        tx.update(poRef, {
+          status: 'signed',
+          signedAt: admin.firestore.FieldValue.serverTimestamp(),
+          signedByUid: uid,
+          signedByName: req.userProfile?.name || req.user?.name || po.vendorName,
+          signedByEmail: callerEmail || po.vendorEmail,
+          signedOnBehalf: onBehalf,
+        });
+        return { code: 200, body: { ok: true, poNumber: po.poNumber } };
       });
-
-      return res.json({ ok: true, poNumber: po.poNumber });
+      return res.status(result.code).json(result.body);
     } catch (e: any) {
       console.error('[PO acknowledge]', e);
       return res.status(500).json({ error: e?.message || 'Internal error' });
