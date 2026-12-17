@@ -227,6 +227,9 @@ export async function handleTelegramCallback(req: Request, res: Response): Promi
           buildSummaryText(qSnap.data() || {}, '✅ Approved'));
         return;
       }
+      // Legacy prompt (pre-queue ap_invoices doc): approve in place.
+      // Intentional transition path — scanner no longer creates these,
+      // so it dies out as old keyboards are used/ignored (Claude F6).
       await answerCallbackQuery(botToken, callbackQueryId, '✅ Invoice approved');
       const pre = preSnap.data() as any;
       const stampPatch: Record<string, any> = {};

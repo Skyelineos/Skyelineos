@@ -267,19 +267,9 @@ export function registerProposalSignPublicRoutes(app: Express, db: admin.firesto
       ).trim() || null;
       const userAgent = cleanStr(req.headers?.['user-agent'], 500);
 
-      const audit = {
-        typedSignature,
-        signerName,
-        signerEmail: signerEmail || r.tokenData.recipientEmail || null,
-        consent: true,
-        signedAt: now,
-        ip,
-        userAgent,
-        contentHash: r.tokenData.contentHash,
-        totalAmount: Number(r.estimate.totalAmount || 0),
-        tokenHashPrefix: r.tokenHash.slice(0, 12),
-        method: 'typed_signature_link',
-      };
+      // Audit is built inside the transaction from the tx-read estimate,
+      // so stamped totals/hash are exactly what was signed (Claude F2).
+      let audit: Record<string, any> | null = null;
 
       await db.runTransaction(async (tx) => {
         const [tokenSnap, estSnap] = await Promise.all([tx.get(tokenRef), tx.get(estRef)]);
@@ -295,6 +285,19 @@ export function registerProposalSignPublicRoutes(app: Express, db: admin.firesto
             { code: 'conflict' },
           );
         }
+        audit = {
+          typedSignature,
+          signerName,
+          signerEmail: signerEmail || t.recipientEmail || null,
+          consent: true,
+          signedAt: now,
+          ip,
+          userAgent,
+          contentHash: t.contentHash,
+          totalAmount: Number(est.totalAmount || 0),
+          tokenHashPrefix: r.tokenHash.slice(0, 12),
+          method: 'typed_signature_link',
+        };
         tx.update(tokenRef, { status: 'signed', signedAt: now, signerName });
         tx.update(estRef, {
           status: 'accepted',
@@ -312,7 +315,7 @@ export function registerProposalSignPublicRoutes(app: Express, db: admin.firesto
         estimateId,
         status: 'accepted',
         signerName,
-        totalAmount: audit.totalAmount,
+        totalAmount: (audit as any).totalAmount,
       });
     } catch (e: any) {
       if (e?.code === 'conflict') return res.status(409).json({ error: e.message });

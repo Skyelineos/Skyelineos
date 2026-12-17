@@ -248,10 +248,13 @@ export async function enqueueExtractedInvoice(
 
   // Already a payable? (approved earlier, possibly via legacy path)
   const apSnap = await db.collection('ap_invoices').doc(apDocIdForKey(dedupeKey)).get();
-  if (apSnap.exists) {
+  const apByKey = apSnap.exists ? null : await db.collection('ap_invoices')
+    .where('dedupeKey', '==', dedupeKey).limit(1).get();
+  if (apSnap.exists || (apByKey && !apByKey.empty)) {
+    const existingApId = apSnap.exists ? apSnap.id : apByKey!.docs[0].id;
     return {
       id: queueDocIdForKey(dedupeKey), status: 'approved', duplicate: true,
-      duplicateOf: 'ap_invoice', apInvoiceId: apSnap.id, dedupeKey,
+      duplicateOf: 'ap_invoice', apInvoiceId: existingApId, dedupeKey,
     };
   }
 
@@ -335,6 +338,10 @@ export async function approveQueueItem(
     throw Object.assign(new Error(`Cannot approve a ${item.status} item`), { code: 'conflict' });
   }
 
+  // Edits/attribution derive from this read; the transaction re-checks
+  // status, so a concurrent PATCH between read and commit can be
+  // overwritten by the approver's view — acceptable: the approver is the
+  // human deciding the final values (Claude check F5, accepted).
   const merged = applyEdits(item, edits);
   if (!merged.vendor) throw Object.assign(new Error('vendor is required to approve'), { code: 'bad_request' });
   if (merged.amount == null) throw Object.assign(new Error('a positive amount is required to approve'), { code: 'bad_request' });
@@ -345,9 +352,12 @@ export async function approveQueueItem(
   const dedupeKey = invoiceDedupeKey(merged.vendor, merged.invoiceNumber, merged.amount);
   await assertNoDedupeCollision(db, id, dedupeKey);
 
+  // Deterministic AP id in both cases — key-derived, or queue-id-derived
+  // for keyless items — so tx.create() atomically blocks a double-payable
+  // even under concurrent approvals (Claude check F1).
   const apRef = dedupeKey
     ? db.collection('ap_invoices').doc(apDocIdForKey(dedupeKey))
-    : db.collection('ap_invoices').doc();
+    : db.collection('ap_invoices').doc(`apq_${id}`);
   const now = admin.firestore.FieldValue.serverTimestamp();
 
   await db.runTransaction(async (tx) => {
