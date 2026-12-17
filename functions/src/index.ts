@@ -156,6 +156,11 @@ registerVoiceRoutes(app, admin.firestore());
 registerBidTokenEndpoint(app, admin.firestore());
 registerLeadIntakeRoute(app, admin.firestore());
 registerQboWebhookRoutes(app, admin.firestore()); // POST /api/qbo/webhook + GET /api/qbo/sync-customers
+// Stripe ACH webhook (build-only): HMAC signature is the auth, so it mounts
+// before the /api gate like the QBO webhook. Rejects 503 until
+// STRIPE_WEBHOOK_SECRET exists. See payments/stripeAch.ts.
+import { registerStripeWebhookRoute } from './payments/paymentRoutes';
+registerStripeWebhookRoute(app, admin.firestore()); // POST /api/stripe/webhook
 registerApPublicRoutes(app, admin.firestore()); // POST /api/ap/telegram-callback (no auth)
 // P0 round 4 (Blocker A): POST /api/portal-invites/resolve — public (the
 // visitor has no account yet). Exact token lookup, pending + unexpired only,
@@ -242,6 +247,8 @@ registerDailyWorkflowRoutes(app, db); // /api/projects/:id/daily-workflow, /api/
 registerEstimateRoutes(app, db);     // POST /api/estimates/:id/{send-to-client,client-response}
 registerExpenseRoutes(app, db);      // /api/expenses/{capture,:id,:id/reconcile} + /api/projects/:id/expenses
 registerDrawRoutes(app, db);
+import { registerPaymentRoutes } from './payments/paymentRoutes';
+registerPaymentRoutes(app, db); // /api/projects/:id/client-invoices/* (incl. ACH intent, 503 until configured)
 registerFeedbackRoutes(app);         // POST /api/feedback (authenticated, with optional screenshot upload)
 registerApRoutes(app, db);          // /api/ap/{scan,invoices,:id,summary}
 
@@ -2443,6 +2450,13 @@ exports.api = onRequest(
       // Feedback system — immediate Telegram pings to Tyler on new submissions.
       'TELEGRAM_BOT_TOKEN',
       'TELEGRAM_CHAT_ID',
+      // Stripe ACH (payments/stripeAch.ts) is build-only and NOT bound yet:
+      // binding a secret that does not exist in Secret Manager breaks the
+      // deploy. When Tyler creates the Stripe account, create these secrets,
+      // add the names here, and set STRIPE_ACH_ENABLED=true:
+      //   'STRIPE_SECRET_KEY', 'STRIPE_PUBLISHABLE_KEY',
+      //   'STRIPE_WEBHOOK_SECRET', 'STRIPE_ACH_ENABLED',
+      // Catalogued (names only) in the ApiStorage page per CLAUDE.md.
     ],
     memory: '512MiB',
     timeoutSeconds: 540, // Reels can take 30-90s to process

@@ -23,6 +23,12 @@ import type { Express } from 'express';
 import * as admin from 'firebase-admin';
 import { Resend } from 'resend';
 import { pushDrawToQbo } from '../qbo/expenseSync';
+import {
+  dollarsToCents,
+  ensureClientInvoiceForDraw,
+  markClientInvoiceSent,
+  recordInvoicePayment,
+} from '../payments/clientInvoice';
 import { requireFinance, requireProjectFinanceRead } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
 
@@ -681,8 +687,47 @@ export function registerDrawRoutes(
         }
         const period = snap.data() as DrawPeriod;
         if (period.status !== 'open') {
-          res.status(409).json({
-            error: `Cannot submit: period status is '${period.status}'`,
+          // Idempotent re-submit / retry: the draw already went out, so do
+          // NOT re-email or re-push to QBO and never mutate the closed
+          // period. Just make sure its client invoice exists (covers a
+          // first submit that died between marking submitted and creating
+          // the invoice, plus backfill of pre-invoice draws) and report
+          // the current state.
+          let invoice: any = null;
+          let invoiceError: string | null = null;
+          try {
+            const ensured = await ensureClientInvoiceForDraw(db, {
+              projectId,
+              projectName: period.projectName || '',
+              drawPeriodId: periodId,
+              drawNumber: Number(period.drawNumber) || 0,
+              periodLabel: period.periodLabel,
+              totalDrawDollars: Number(period.totalDraw) || 0,
+              dueDate: period.processDate || null,
+              alreadyPaidDollars:
+                period.status === 'paid' || period.status === 'reconciled'
+                  ? Number(period.paidAmount) || 0
+                  : 0,
+            });
+            invoice = ensured.invoice;
+            if (ensured.amountConflict) {
+              invoiceError =
+                'Client invoice amount differs from draw total; invoice left unchanged.';
+            }
+          } catch (e: any) {
+            invoiceError = e?.message || String(e);
+            console.error('[draw-periods/submit] invoice ensure failed:', invoiceError);
+          }
+          res.json({
+            period: serializePeriod(snap.id, period),
+            drawNumber: Number(period.drawNumber) || 0,
+            emailSent: false,
+            emailError: null,
+            recipientEmail: null,
+            itemCount: Array.isArray(period.expenseIds) ? period.expenseIds.length : 0,
+            idempotent: true,
+            invoice,
+            invoiceError,
           });
           return;
         }
@@ -944,6 +989,36 @@ export function registerDrawRoutes(
           );
         });
 
+        // ── Client invoice (first-class billing record for this draw) ─────
+        // Deterministic id + create-only semantics make this safe to retry;
+        // a failure here does not un-submit the draw (email already sent) —
+        // re-submitting the period backfills the invoice idempotently.
+        let invoice: any = null;
+        let invoiceError: string | null = null;
+        try {
+          const ensured = await ensureClientInvoiceForDraw(db, {
+            projectId,
+            projectName,
+            drawPeriodId: periodId,
+            drawNumber,
+            periodLabel: period.periodLabel,
+            totalDrawDollars: totalDraw,
+            dueDate: period.processDate || null,
+            emailSent,
+          });
+          invoice = ensured.invoice;
+          if (ensured.amountConflict) {
+            invoiceError =
+              'Client invoice amount differs from draw total; invoice left unchanged.';
+          } else if (emailSent && !ensured.created) {
+            const sent = await markClientInvoiceSent(db, projectId, ensured.invoiceId);
+            if (sent.ok) invoice = sent.invoice;
+          }
+        } catch (e: any) {
+          invoiceError = e?.message || String(e);
+          console.error('[draw-periods/submit] invoice create failed:', invoiceError);
+        }
+
         const after = await ref.get();
         res.json({
           period: serializePeriod(after.id, after.data()),
@@ -952,6 +1027,8 @@ export function registerDrawRoutes(
           emailError: emailError || null,
           recipientEmail: recipientEmail || null,
           itemCount: items.length,
+          invoice,
+          invoiceError,
         });
       } catch (err: any) {
         console.error('[draw-periods/submit] error:', err);
@@ -1027,8 +1104,52 @@ export function registerDrawRoutes(
           update.notes = (period.notes || '') + `\n[mark-paid] ${notes}`;
         }
         await ref.update(update);
+
+        // Mirror the money onto the client invoice so due/paid/balance stay
+        // truthful. Deterministic payment id: a retried mark-paid can never
+        // double-count. A partial paidAmount leaves the invoice
+        // partially_paid and still collectible even though the draw reads
+        // 'paid' (existing draw semantics). Sync failure is reported, not
+        // fatal — the draw transition above already happened.
+        let invoice: any = null;
+        let invoiceError: string | null = null;
+        try {
+          const ensured = await ensureClientInvoiceForDraw(db, {
+            projectId,
+            projectName: period.projectName || '',
+            drawPeriodId: periodId,
+            drawNumber: Number(period.drawNumber) || 0,
+            periodLabel: period.periodLabel,
+            totalDrawDollars: Number(period.totalDraw) || 0,
+            dueDate: period.processDate || null,
+          });
+          invoice = ensured.invoice;
+          const amountCents = dollarsToCents(paidAmount);
+          if (amountCents > 0) {
+            const outcome = await recordInvoicePayment(
+              db, projectId, ensured.invoiceId,
+              {
+                paymentId: `draw-mark-paid-${periodId}`,
+                amountCents,
+                source: 'draw_mark_paid',
+                reference: paidDate,
+                recordedByUid: uid,
+              },
+            );
+            if (outcome.ok) invoice = outcome.invoice;
+            else invoiceError = outcome.error;
+          }
+        } catch (e: any) {
+          invoiceError = e?.message || String(e);
+          console.error('[draw-periods/mark-paid] invoice sync failed:', invoiceError);
+        }
+
         const after = await ref.get();
-        res.json(serializePeriod(after.id, after.data()));
+        res.json({
+          ...serializePeriod(after.id, after.data()),
+          invoice,
+          invoiceError,
+        });
       } catch (err: any) {
         console.error('[draw-periods/mark-paid] error:', err);
         res
