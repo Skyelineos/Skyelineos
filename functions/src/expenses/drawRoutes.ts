@@ -284,6 +284,7 @@ export async function buildTradeLineItems(
   for (const ed of expenseDocs) {
     if (!ed.exists) continue;
     const ex = ed.data() as any;
+    if (ex.status === 'void') continue; // voided expenses never bill
     const trade = String(ex.tradeCategory || '').trim();
     if (!trade) continue;
     const amt = Number(ex.amount) || 0;
@@ -488,6 +489,32 @@ export async function removeExpenseFromOpenDrawPeriod(
   });
 }
 
+/**
+ * Remove an expense from whichever OPEN draw period contains it (void path;
+ * captured expenses may not carry drawPeriodId on the doc). Closed periods
+ * are reported, never mutated. Returns per-period outcomes.
+ */
+export async function removeExpenseFromAnyOpenDrawPeriod(
+  db: admin.firestore.Firestore,
+  projectId: string,
+  expenseId: string,
+  expenseAmount: number,
+): Promise<Array<{ periodId: string; result: 'removed' | 'not-open' | 'not-present' }>> {
+  const snap = await db
+    .collection('projects').doc(projectId)
+    .collection('drawPeriods')
+    .where('expenseIds', 'array-contains', expenseId)
+    .get();
+  const out: Array<{ periodId: string; result: 'removed' | 'not-open' | 'not-present' }> = [];
+  for (const doc of snap.docs) {
+    out.push({
+      periodId: doc.id,
+      result: await removeExpenseFromOpenDrawPeriod(db, projectId, doc.id, expenseId, expenseAmount),
+    });
+  }
+  return out;
+}
+
 // ── Route registration ──────────────────────────────────────────────────────
 
 export function registerDrawRoutes(
@@ -567,6 +594,7 @@ export function registerDrawRoutes(
           for (const ed of expenseDocs) {
             if (!ed.exists) continue;
             const ex = ed.data() as any;
+            if (ex.status === 'void') continue; // voided expenses never bill
             recomputedExpenses += Number(ex.amount) || 0;
             expenses.push({
               id: ed.id,
@@ -676,7 +704,7 @@ export function registerDrawRoutes(
           expenseIds.map((eid) => expensesCol.doc(eid).get()),
         );
         const items = expDocs
-          .filter((d) => d.exists)
+          .filter((d) => d.exists && (d.data() as any)?.status !== 'void')
           .map((d) => {
             const e = d.data() as any;
             return {
