@@ -9,13 +9,22 @@
 //   ap_reject:{docId}            → sets status to 'rejected'
 //   ap_edit_job:{docId}          → sends job selection keyboard
 //   ap_edit_trade:{docId}        → sends trade selection keyboard
-//   ap_set_job:{docId}:{jobName} → sets jobName on the invoice
+//   ap_set_job:{docId}:{jobName} → sets jobName (+ projectId stamp when unambiguous)
 //   ap_set_trade:{docId}:{trade} → sets trade on the invoice
 
 import type { Request, Response } from 'express';
 import * as admin from 'firebase-admin';
 import { timingSafeEqual } from 'crypto';
 import { KNOWN_PROJECTS, VALID_TRADES } from './invoiceEmailScanner';
+import { attributeByJobName, type ProjectRef } from './projectAttribution';
+
+async function fetchProjectRefs(db: FirebaseFirestore.Firestore): Promise<ProjectRef[]> {
+  const snap = await db.collection('projects').get();
+  return snap.docs.map((d) => {
+    const data = d.data() as any;
+    return { id: d.id, name: String(data?.name || data?.projectName || '') };
+  });
+}
 
 // ── Webhook authenticity ────────────────────────────────────────────────────
 // This endpoint is public (Telegram can't send a Firebase JWT) and its
@@ -191,7 +200,18 @@ export async function handleTelegramCallback(req: Request, res: Response): Promi
         return;
       }
       await answerCallbackQuery(botToken, callbackQueryId, '✅ Invoice approved');
+      const pre = preSnap.data() as any;
+      const stampPatch: Record<string, any> = {};
+      if (!pre.projectId && pre.jobName) {
+        const attr = attributeByJobName(pre.jobName, await fetchProjectRefs(db));
+        if (attr.projectId) {
+          stampPatch.projectId = attr.projectId;
+          stampPatch.projectIdSource = attr.source;
+          stampPatch.jobName = attr.jobName;
+        }
+      }
       await db.collection('ap_invoices').doc(docId).update({
+        ...stampPatch,
         status: 'approved',
         reviewedBy: 'telegram',
         reviewedAt: admin.firestore.Timestamp.now(),
@@ -283,8 +303,14 @@ export async function handleTelegramCallback(req: Request, res: Response): Promi
       const jobName = rest.slice(colonIdx + 1);
       const resolvedJob = jobName === 'none' ? null : jobName;
       await answerCallbackQuery(botToken, callbackQueryId, `Job set to: ${resolvedJob || 'None'}`);
+      // Stamp projectId only when the picked name is exactly one live
+      // project; a duplicate name stays unassigned for the web UI,
+      // where the picker carries the real project id.
+      const attr = attributeByJobName(resolvedJob, await fetchProjectRefs(db));
       await db.collection('ap_invoices').doc(docId).update({
-        jobName: resolvedJob,
+        jobName: attr.jobName,
+        projectId: attr.projectId,
+        projectIdSource: attr.source,
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
       // Update the original message if we have messageId in the doc

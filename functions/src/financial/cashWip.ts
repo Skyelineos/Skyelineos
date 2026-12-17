@@ -6,7 +6,7 @@
 //   projects/{id}                        contractAmount (legacy: contractValue)
 //   projects/{id}/clientInvoices/{id}    payments core (integer cents)
 //   projects/{id}/drawPeriods/{id}       legacy draws with NO client invoice
-//   ap_invoices/{id}                     AP, attributed by exact jobName match
+//   ap_invoices/{id}                     AP, attributed by stamped projectId, else exact jobName
 //
 // Honesty rules (same house style as enhancedSummary.ts / cashPosition.ts):
 //   - Unknown is null, never zero. A project with no contract amount has
@@ -20,10 +20,13 @@
 //     would resurrect voided billing.
 //   - Draft invoices and open draws are not billed yet; void invoices and
 //     rejected AP invoices are not owed. None of them enter the sums.
-//   - AP invoices carry a job NAME, not a projectId (see ap/apRoutes.ts,
-//     which resolves projects the same way). Attribution is exact-name to
-//     exactly one project; unmatched or ambiguous-name AP lands in
-//     `unassignedAp`, never guessed onto a job.
+//   - AP invoices carry a job NAME and, since wave 3B, a stamped
+//     projectId when assignment was explicit or unambiguous
+//     (ap/projectAttribution.ts). The stamp wins over the name; a
+//     dangling stamp lands in `unassignedAp`, never a stale-name
+//     fallback. Unstamped AP attributes exact-name to exactly one
+//     project; unmatched or ambiguous-name AP is unassigned, never
+//     guessed onto a job.
 //   - Records with missing/non-numeric amounts are excluded and counted in
 //     excludedRecords, not silently treated as $0 — and they poison their
 //     project's figure to null: a partial sum is never presented as a
@@ -37,6 +40,10 @@
 //   - Overdue is derived at read time (balance > 0 and today > due date),
 //     reusing deriveEffectiveStatus from the payments core for invoices.
 
+import {
+  projectsMatchingName,
+  resolveApProjectId,
+} from '../ap/projectAttribution';
 import {
   centsToDollars,
   deriveEffectiveStatus,
@@ -153,20 +160,15 @@ export function computeCashWip(
   today: string,
 ): CashWipSummary {
   const accByProject = new Map<string, Acc>();
-  const projectIdsByName = new Map<string, string[]>();
   let excludedRecords = 0;
 
   for (const proj of projects || []) {
     const projectId = String(proj?.id || '');
     if (!projectId || accByProject.has(projectId)) { excludedRecords++; continue; }
-    const name = typeof proj?.name === 'string' && proj.name.trim() ? proj.name : null;
-    if (name) {
-      // Match AP jobName on the trimmed name (still exact + unique-only).
-      const key = name.trim();
-      const ids = projectIdsByName.get(key) || [];
-      ids.push(projectId);
-      projectIdsByName.set(key, ids);
-    }
+    const name =
+      typeof proj?.name === 'string' && proj.name.trim() ? proj.name
+      : typeof proj?.projectName === 'string' && proj.projectName.trim() ? proj.projectName
+      : null;
     accByProject.set(projectId, {
       row: {
         projectId,
@@ -286,6 +288,9 @@ export function computeCashWip(
     }
   }
 
+  const projectRefs = [...accByProject.values()].map((a) => ({
+    id: a.row.projectId, name: a.row.projectName || '',
+  }));
   const unassigned = {
     apUnpaidCents: 0, apUnpaidCount: 0, apOverdueCount: 0,
     apUnknown: false, apRecords: 0, ambiguousCount: 0,
@@ -293,12 +298,16 @@ export function computeCashWip(
   for (const ap of apInvoices || []) {
     const reviewStatus = String(ap?.status || '').toLowerCase();
     if (AP_TERMINAL_STATUSES.has(reviewStatus)) continue; // not owed
-    // Attribute FIRST (exact trimmed job name, unique project only), so a
-    // malformed/placeholder invoice marks its job's AP unknown instead of
-    // vanishing and leaving a clean-looking partial sum (Claude check).
-    const jobName = typeof ap?.jobName === 'string' ? ap.jobName.trim() : null;
-    const matches = jobName ? projectIdsByName.get(jobName) || [] : [];
-    const acc = matches.length === 1 ? accByProject.get(matches[0]) : undefined;
+    // Attribute FIRST (stamped projectId, else exact trimmed job name to
+    // a unique project), so a malformed/placeholder invoice marks its
+    // job's AP unknown instead of vanishing and leaving a clean-looking
+    // partial sum (Claude check). Name join is trimmed + case-insensitive
+    // + unique-only, same as the ledger (was case-sensitive here before
+    // wave 3B; stamped invoices never depended on it).
+    const resolvedId = resolveApProjectId(ap || {}, projectRefs);
+    const stamped = typeof ap?.projectId === 'string' && ap.projectId.trim();
+    const matches = stamped ? [] : projectsMatchingName(ap?.jobName, projectRefs);
+    const acc = resolvedId ? accByProject.get(resolvedId) : undefined;
     const amount = finite(ap?.amount);
     // Missing paymentStatus = unpaid: same default as /api/ap/summary and
     // the AP page. pending_review counts as owed, same as AP summary.

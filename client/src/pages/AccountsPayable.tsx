@@ -98,6 +98,7 @@ interface ApInvoice {
   invoiceDate: string | null;
   dueDate: string | null;
   jobName: string | null;
+  projectId?: string | null;
   trade: string;
   confidence: 'high' | 'medium' | 'low';
   status: 'auto_approved' | 'pending_review' | 'approved' | 'rejected';
@@ -123,7 +124,7 @@ interface Summary {
   unpaidCount: number;
   paidCount: number;
   topTrade: { trade: string; total: number } | null;
-  byJob: Array<{ job: string; total: number; unpaidTotal: number; paidTotal: number; count: number; unpaidCount: number; paidCount: number; byTrade: Record<string, number> }>;
+  byJob: Array<{ job: string; projectId?: string | null; total: number; unpaidTotal: number; paidTotal: number; count: number; unpaidCount: number; paidCount: number; byTrade: Record<string, number> }>;
   byTrade: Array<{ trade: string; total: number; count: number }>;
 }
 
@@ -132,6 +133,11 @@ interface EditState {
   field: 'job' | 'trade';
   currentValue: string;
   newValue: string;
+  // Real Firestore project id when the pick came from the live project
+  // list — this is what disambiguates two jobs with the same name.
+  // Undefined for fallback/local picks (server resolves by name, and
+  // only stamps when that name is unambiguous).
+  newProjectId?: string | null;
   creatingJob?: boolean; // true = showing inline create-job form
 }
 
@@ -140,6 +146,8 @@ interface ProjectOption {
   name: string;
   address?: string;
   status?: string;
+  /** True only when id is a real Firestore project id (not a fallback name). */
+  real?: boolean;
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -466,11 +474,12 @@ export default function AccountsPayable() {
     try {
       const data = await apiFetch('/api/projects');
       const items: ProjectOption[] = (data || []).map((p: any) => ({
-        id: p.id || p.projectId || String(Math.random()),
+        id: p.id || p.projectId || '',
         name: p.name || p.projectName || '',
         address: p.address || p.location || '',
         status: p.status || '',
-      })).filter((p: ProjectOption) => p.name);
+        real: !!(p.id || p.projectId),
+      })).filter((p: ProjectOption) => p.name && p.id);
       const list = items.length > 0 ? items : FALLBACK_PROJECTS.map((n) => ({ id: n, name: n }));
       setProjectOptions(list);
       setAllProjects(list);
@@ -497,10 +506,10 @@ export default function AccountsPayable() {
           source: 'ap_invoice_flow',
         }),
       });
-      const newOpt: ProjectOption = { id: created?.id || name, name, address: newJobAddress.trim() };
+      const newOpt: ProjectOption = { id: created?.id || name, name, address: newJobAddress.trim(), real: !!created?.id };
       setProjectOptions((prev) => [...prev, newOpt]);
       // Assign the new project to the invoice being edited
-      setEditState((s) => s ? { ...s, newValue: name, creatingJob: false } : null);
+      setEditState((s) => s ? { ...s, newValue: name, newProjectId: created?.id || undefined, creatingJob: false } : null);
       setNewJobName('');
       setNewJobAddress('');
       toast({ title: `Job "${name}" created and assigned` });
@@ -508,7 +517,7 @@ export default function AccountsPayable() {
       // If project creation fails, still assign locally so the AP entry is tagged
       const newOpt: ProjectOption = { id: name, name };
       setProjectOptions((prev) => [...prev, newOpt]);
-      setEditState((s) => s ? { ...s, newValue: name, creatingJob: false } : null);
+      setEditState((s) => s ? { ...s, newValue: name, newProjectId: undefined, creatingJob: false } : null);
       setNewJobName('');
       setNewJobAddress('');
       toast({ title: `Job "${name}" saved locally`, description: 'Will sync to Projects when fully connected.' });
@@ -520,7 +529,8 @@ export default function AccountsPayable() {
   // ── Filtered invoices ──────────────────────────────────────────────────────
   const filtered = invoices.filter((inv) => {
     if (filterStatus && inv.status !== filterStatus) return false;
-    if (filterJob && inv.jobName !== filterJob) return false;
+    if (filterJob && inv.jobName !== filterJob
+      && !(inv.projectId && projectOptions.some((p) => p.name === filterJob && p.id === inv.projectId))) return false;
     if (filterTrade && inv.trade !== filterTrade) return false;
     return true;
   });
@@ -576,10 +586,13 @@ export default function AccountsPayable() {
     }
     try {
       const paidDate = paymentStatus === 'paid' ? new Date().toISOString().slice(0, 10) : null;
-      await apiFetch(`/api/ap/invoices/${id}`, {
+      const res = await apiFetch(`/api/ap/invoices/${id}`, {
         method: 'PATCH',
         body: JSON.stringify({ paymentStatus, paidDate, lienWaiverReceived }),
       });
+      if (res?.warning) {
+        toast({ title: 'Paid, but not billed to a job', description: res.warning, variant: 'destructive' });
+      }
       setInvoices((prev) =>
         prev.map((inv) =>
           inv.id === id ? { ...inv, paymentStatus, paidDate, lienWaiverReceived: lienWaiverReceived ?? inv.lienWaiverReceived } : inv,
@@ -616,6 +629,7 @@ export default function AccountsPayable() {
       field,
       currentValue: field === 'job' ? (invoice.jobName || '') : invoice.trade,
       newValue: field === 'job' ? (invoice.jobName || '') : invoice.trade,
+      newProjectId: field === 'job' ? (invoice.projectId ?? undefined) : undefined,
       creatingJob: false,
     });
   };
@@ -624,9 +638,16 @@ export default function AccountsPayable() {
     if (!editState) return;
     setEditSaving(true);
     try {
-      const patch =
+      // Explicit project pick sends the real projectId (server stamps
+      // it); unassign clears both; a fallback/local name sends jobName
+      // only and the server stamps solely on an unambiguous match.
+      const patch: Record<string, any> =
         editState.field === 'job'
-          ? { jobName: editState.newValue || null }
+          ? (!editState.newValue
+              ? { projectId: null }
+              : editState.newProjectId
+                ? { projectId: editState.newProjectId, jobName: editState.newValue }
+                : { jobName: editState.newValue })
           : { trade: editState.newValue };
       await apiFetch(`/api/ap/invoices/${editState.invoiceId}`, {
         method: 'PATCH',
@@ -638,6 +659,9 @@ export default function AccountsPayable() {
             ? {
                 ...inv,
                 jobName: editState.field === 'job' ? (editState.newValue || null) : inv.jobName,
+                projectId: editState.field === 'job'
+                  ? (editState.newValue ? (editState.newProjectId ?? null) : null)
+                  : inv.projectId,
                 trade: editState.field === 'trade' ? editState.newValue : inv.trade,
               }
             : inv,
@@ -1051,7 +1075,7 @@ export default function AccountsPayable() {
               <>
                 {/* Unassigned invoices banner */}
                 {(() => {
-                  const unassigned = invoices.filter(inv => !inv.jobName && inv.status !== 'rejected');
+                  const unassigned = invoices.filter(inv => !inv.jobName && !inv.projectId && inv.status !== 'rejected');
                   if (!unassigned.length) return null;
                   return (
                     <div
@@ -1321,12 +1345,22 @@ export default function AccountsPayable() {
                       Select Job
                     </Label>
                     <Select
-                      value={editState.newValue || 'none'}
+                      value={editState.newProjectId
+                        || (editState.newValue
+                          ? (projectOptions.find((p) => !p.real && p.name === editState.newValue)?.id || editState.newValue)
+                          : 'none')}
                       onValueChange={(v) => {
                         if (v === '__create__') {
                           setEditState((s) => s ? { ...s, creatingJob: true } : null);
+                        } else if (v === 'none') {
+                          setEditState((s) => s ? { ...s, newValue: '', newProjectId: null } : null);
                         } else {
-                          setEditState((s) => s ? { ...s, newValue: v === 'none' ? '' : v } : null);
+                          const opt = projectOptions.find((p) => p.id === v);
+                          setEditState((s) => s ? {
+                            ...s,
+                            newValue: opt?.name || v,
+                            newProjectId: opt?.real ? opt.id : undefined,
+                          } : null);
                         }
                       }}
                     >
@@ -1336,7 +1370,7 @@ export default function AccountsPayable() {
                       <SelectContent className="max-h-72">
                         <SelectItem value="none">— Unassigned</SelectItem>
                         {projectOptions.map((p) => (
-                          <SelectItem key={p.id} value={p.name}>
+                          <SelectItem key={p.id} value={p.id}>
                             {p.name}{p.address ? ` · ${p.address}` : ''}
                           </SelectItem>
                         ))}
@@ -1349,6 +1383,9 @@ export default function AccountsPayable() {
                   {editState.newValue && editState.newValue !== '' && (
                     <p className="text-xs text-muted-foreground">
                       Assigning to: <strong>{editState.newValue}</strong>
+                      {!editState.newProjectId
+                        && projectOptions.filter((p) => p.name === editState.newValue).length > 1
+                        && ' — more than one job has this name; pick the exact one above or it stays unassigned.'}
                     </p>
                   )}
                 </>

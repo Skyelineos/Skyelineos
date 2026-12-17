@@ -174,6 +174,28 @@ describe('buildCostLedger', () => {
     expect(ledger.entries.find((e) => e.id === 'r1')!.projectId).toBe('p1');
   });
 
+  test('stamped projectId wins over stale/ambiguous jobName; dangling stamp unassigned', () => {
+    const input = baseInput();
+    input.projects.push({ id: 'p3', name: 'Gardanier' }); // duplicate name
+    input.apInvoices = [
+      // Stamp resolves the duplicate-name ambiguity onto p3.
+      { id: 's1', data: { vendor: 'V', amount: 1000, jobName: 'Gardanier', projectId: 'p3', status: 'approved', paymentStatus: 'unpaid' } },
+      // Renamed job: stale name, stamp still lands on p1.
+      { id: 's2', data: { vendor: 'V', amount: 2000, jobName: 'Gardanier Old', projectId: 'p1', status: 'approved', paymentStatus: 'unpaid' } },
+      // Dangling stamp: unassigned, never the (matching) name fallback.
+      { id: 's3', data: { vendor: 'V', amount: 4000, jobName: 'Watkins', projectId: 'deleted', status: 'approved', paymentStatus: 'unpaid' } },
+    ];
+    input.expenses = [];
+    input.clientInvoices = [];
+    const ledger = buildCostLedger(input);
+    expect(ledger.projects.find((x) => x.projectId === 'p3')!.ap.billedCents).toBe(100000);
+    expect(ledger.projects.find((x) => x.projectId === 'p1')!.ap.billedCents).toBe(200000);
+    expect(ledger.projects.find((x) => x.projectId === 'p2')!.ap.billedCents).toBe(0);
+    expect(ledger.unassigned.ap.billedCents).toBe(400000);
+    expect(ledger.entries.find((e) => e.id === 's1')!.projectId).toBe('p3');
+    expect(ledger.entries.find((e) => e.id === 's3')!.projectId).toBeNull();
+  });
+
   test('overpaid AP never offsets what other subs are owed', () => {
     const input = baseInput();
     input.apInvoices = [
