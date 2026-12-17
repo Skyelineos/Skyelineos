@@ -2172,6 +2172,48 @@ app.get('/api/financial/enhanced-summary', requireFinance, async (req: any, res:
   } catch (e) { res.status(500).json({ error: 'Failed to load financial summary' }); }
 });
 
+// Cross-job cash/WIP first slice: per-project contract / billed /
+// collected / balance due / AP unpaid / overdue, from client invoices
+// (payments core), legacy draws without an invoice, and ap_invoices
+// attributed by exact job name. Math + honesty rules (unknown = null,
+// never zero; invoice claims its draw so nothing double-counts) live in
+// financial/cashWip.ts (unit-tested). Finance-gated like the summary
+// above: admin/gc only, PM/client/sub/designer get 403 (D-001).
+import { computeCashWip } from './financial/cashWip';
+import { todayYmd } from './payments/clientInvoice';
+app.get('/api/financial/cash-wip', requireFinance, async (req: any, res: any) => {
+  try {
+    const [projectsSnap, invoicesSnap, drawsSnap, apSnap] = await Promise.all([
+      db.collection('projects').get(),
+      // Subcollections: projectId comes from the doc path, not the body,
+      // so a stale/missing projectId field can never misattribute money.
+      db.collectionGroup('clientInvoices').get(),
+      db.collectionGroup('drawPeriods').get(),
+      db.collection('ap_invoices').get(),
+    ]);
+    // id/projectId AFTER the spread: stored fields can never override the
+    // doc id or the path-derived project. Collection-group queries match
+    // same-named subcollections anywhere, so only projects/{id}/... docs
+    // count — anything else is dropped, never misattributed.
+    const withProjectId = (d: any) => ({
+      ...d.data(),
+      id: d.id,
+      projectId: d.ref.parent.parent?.id || '',
+    });
+    const underProjects = (d: any) => d.ref.path.startsWith('projects/');
+    res.json(computeCashWip(
+      projectsSnap.docs.map(d => ({ ...d.data(), id: d.id })),
+      invoicesSnap.docs.filter(underProjects).map(withProjectId),
+      drawsSnap.docs.filter(underProjects).map(withProjectId),
+      apSnap.docs.map(d => ({ ...d.data(), id: d.id })),
+      todayYmd(),
+    ));
+  } catch (e) {
+    console.error('[financial/cash-wip] error:', e);
+    res.status(500).json({ error: 'Failed to load cash/WIP summary' });
+  }
+});
+
 // ── Invoices (sub-contractor invoice stub) ───────────────────────────────────
 // The sub-invoice flow uses /financials in Firestore; these stubs satisfy the
 // frontend queries until a dedicated invoice collection is implemented.

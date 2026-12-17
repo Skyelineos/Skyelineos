@@ -8,6 +8,7 @@ import { CashPositionTab } from '@/components/accounting/CashPositionTab';
 import { PerProjectAccountingTab } from '@/components/accounting/PerProjectAccountingTab';
 import { CostLedgerPanel } from '@/components/accounting/CostLedgerPanel';
 import EnhancedFinancialDashboard from '@/components/financial/EnhancedFinancialDashboard';
+import CashWipCard from '@/components/financial/CashWipCard';
 import { QboConnectionCard } from '@/components/settings/QboConnectionCard';
 
 // Only tabs backed by real records are shown. Budget Analysis, Invoices,
@@ -78,7 +79,10 @@ export default function Financials() {
       content = shell(
         'Financial Overview',
         'Sums of records already in SkyelineOS — unknowns are shown as unknown, never as zero',
-        <EnhancedFinancialDashboard />,
+        <div className="space-y-6">
+          <EnhancedFinancialDashboard />
+          <CashWipCard />
+        </div>,
       );
       break;
   }
