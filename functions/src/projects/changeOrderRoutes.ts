@@ -49,6 +49,40 @@ function coError(httpStatus: number, message: string): Error & { httpStatus: num
 }
 
 export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestore): void {
+  // Record contract total: GC/admin only, server-side (direct client
+  // updateDoc on projects is swept-forbidden). Only fills a missing/
+  // invalid total — correcting an existing one is a deliberate admin
+  // reconciliation, not a dialog side-effect.
+  app.post('/api/projects/:projectId/contract-amount',
+    requireFinance, requireProjectAccess,
+    async (req: any, res: any) => {
+      try {
+        const { projectId } = req.params;
+        const value = req.body?.contractAmount;
+        if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+          return res.status(400).json({ error: 'contractAmount must be a number greater than 0' });
+        }
+        const ref = db.collection('projects').doc(projectId);
+        const result = await db.runTransaction(async (tx: any) => {
+          const snap = await tx.get(ref);
+          if (!snap.exists) throw coError(404, 'Project not found');
+          const cur = snap.data()?.contractAmount;
+          if (typeof cur === 'number' && Number.isFinite(cur) && cur > 0) {
+            throw coError(409, 'Contract total already recorded');
+          }
+          tx.update(ref, {
+            contractAmount: value,
+            contractAmountRecordedBy: req.user.uid,
+            contractAmountRecordedAt: admin.firestore.FieldValue.serverTimestamp(),
+          });
+          return { contractAmount: value };
+        });
+        res.json({ success: true, ...result });
+      } catch (e: any) {
+        res.status(e?.httpStatus || 500).json({ error: e?.message || 'Failed to record contract total' });
+      }
+    });
+
   // Read: staff (PM assigned-only) + owning client. Subs/designers excluded
   // (CO amounts are financial).
   app.get('/api/projects/:projectId/change-orders',

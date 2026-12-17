@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo } from 'react';
 import {
-  collection, orderBy, onSnapshot, addDoc, doc, getDoc, updateDoc,
+  collection, orderBy, onSnapshot, addDoc, doc, getDoc,
   serverTimestamp
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
@@ -202,7 +202,12 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
     }
     setIsSavingContract(true);
     try {
-      await updateDoc(doc(db, 'projects', formData.projectId), { contractAmount: value });
+      const resp = await authFetch(`/api/projects/${formData.projectId}/contract-amount`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contractAmount: value }),
+      });
+      if (!resp.ok) throw new Error((await resp.json().catch(() => ({})))?.error || 'Could not record contract total');
       setDialogContract({ projectId: formData.projectId, contractAmount: value });
       setContractTotalInput('');
       toast({ title: 'Contract total recorded', description: 'You can create the change order now.' });
