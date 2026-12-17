@@ -13,8 +13,8 @@
  *  4. Firestore rules keep tradeBudgets staff-read / no-direct-write.
  */
 import { describe, test, expect } from '@jest/globals';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { resolve, relative, join } from 'node:path';
 import { buildTradeLineItems } from '../../expenses/drawRoutes';
 import { pmProjectSummary, PM_PROJECT_READ_FIELDS } from '../../projects/projectDto';
 
@@ -105,6 +105,32 @@ describe('money/client paths never reference the baseline', () => {
   });
 
   test('only the baseline route + staff panel touch trade-budgets', () => {
+    // Walk both source trees: any new reference to the baseline
+    // collection/endpoint outside the allowlist fails this test, so a
+    // future draw/invoice/client feature cannot quietly start reading it.
+    const allowed = new Set([
+      'functions/src/budget/tradeBudgetRoutes.ts',
+      'functions/src/budget/__tests__/tradeBudgetRoutes.test.ts',
+      'functions/src/budget/__tests__/baselineIsolation.test.ts',
+      'client/src/components/budget/InternalBudgetBaselinePanel.tsx',
+    ]);
+    const offenders: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir)) {
+        const full = join(dir, entry);
+        if (statSync(full).isDirectory()) { walk(full); continue; }
+        if (!/\.(ts|tsx)$/.test(entry)) continue;
+        const rel = relative(REPO, full);
+        if (allowed.has(rel)) continue;
+        const src = readFileSync(full, 'utf8');
+        if (src.includes('tradeBudgets') || src.includes('trade-budgets')) {
+          offenders.push(rel);
+        }
+      }
+    };
+    walk(resolve(REPO, 'functions/src'));
+    walk(resolve(REPO, 'client/src'));
+    expect(offenders).toEqual([]);
     // The staff panel is the one client caller; it must stay staff-gated
     // by the API (roles pinned in tradeBudgetRoutes.test.ts).
     const panel = read('client/src/components/budget/InternalBudgetBaselinePanel.tsx');
@@ -118,7 +144,9 @@ describe('firestore rules: baseline is staff-read, never direct-write', () => {
     const rules = read('firestore.rules');
     const start = rules.indexOf('match /projects/{projectId}/tradeBudgets/{slotId}');
     expect(start).toBeGreaterThan(-1);
-    const block = rules.slice(start, start + 300);
+    // Block ends at its closing brace on its own line (the match line
+    // itself contains {projectId}/{slotId} braces).
+    const block = rules.slice(start, rules.indexOf('\n    }', start) + 6);
     expect(block).toContain('allow read: if isProjectScopedStaff(projectId);');
     expect(block).toContain('allow create, update, delete: if false;');
     // No client/designer/sub read arm in the block.
