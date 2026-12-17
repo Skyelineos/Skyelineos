@@ -104,14 +104,24 @@ describe('money/client paths never reference the baseline', () => {
     expect(src).not.toContain('baselineCents');
   });
 
-  test('only the baseline route + staff panel touch trade-budgets', () => {
+  test('only the baseline route + staff panel + PO commitment touch trade-budgets', () => {
     // Walk both source trees: any new reference to the baseline
     // collection/endpoint outside the allowlist fails this test, so a
     // future draw/invoice/client feature cannot quietly start reading it.
+    // PO-commitment readers (Dec 17, 2026) are allowlisted deliberately:
+    // budget/poBudget.ts reads slots ONLY for the staff-only
+    // committed/actual/remaining view + over-budget issue block, and
+    // bids/generatePoRoute.ts stamps the slot/check on the PO at
+    // award. Neither bills the baseline (draw/AP paths above still
+    // have zero references) and neither is client-reachable — role
+    // gates pinned in poBudget.test.ts.
     const allowed = new Set([
       'functions/src/budget/tradeBudgetRoutes.ts',
+      'functions/src/budget/poBudget.ts',
+      'functions/src/bids/generatePoRoute.ts',
       'functions/src/budget/__tests__/tradeBudgetRoutes.test.ts',
       'functions/src/budget/__tests__/baselineIsolation.test.ts',
+      'functions/src/budget/__tests__/poBudget.test.ts',
       'client/src/components/budget/InternalBudgetBaselinePanel.tsx',
     ]);
     const offenders: string[] = [];
