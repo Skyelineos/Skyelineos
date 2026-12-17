@@ -19,6 +19,14 @@ import {
   type DuplicateMatch,
 } from '@/lib/contacts/duplicateDetection';
 import {
+  contactTrades,
+  primaryTrade,
+  primaryTradeKey,
+  sortContacts,
+  tradeGroupCounts as computeTradeGroupCounts,
+  type ContactSort,
+} from '@/lib/contacts/contactSort';
+import {
   DuplicateContactDialog,
   type DuplicateResolution,
 } from '@/components/contacts/DuplicateContactDialog';
@@ -106,24 +114,8 @@ interface Contact {
   compliance?: Record<string, unknown>;
 }
 
-// All trade labels on a contact (`trades[]` is source of truth, `trade` legacy).
-const contactTrades = (contact: Contact): string[] => {
-  const arr = Array.isArray(contact.trades)
-    ? contact.trades
-        .filter((t) => typeof t === 'string' && t.trim())
-        .map((t) => t.trim())
-    : [];
-  if (arr.length > 0) return arr;
-  return contact.trade && contact.trade.trim() ? [contact.trade.trim()] : [];
-};
-
-// Primary trade used for sorting/grouping. Contacts with no trade (clients,
-// team, uncategorized subs) group last under "No Trade".
-const NO_TRADE_LABEL = 'No Trade / Uncategorized';
-const primaryTrade = (contact: Contact): string =>
-  contactTrades(contact)[0] || NO_TRADE_LABEL;
-
-type ContactSort = 'name' | 'company' | 'trade';
+// contactTrades / primaryTrade / sorting live in @/lib/contacts/contactSort
+// (unit-tested; grouping is case-insensitive).
 
 interface Trade {
   id: string;
@@ -676,8 +668,8 @@ export default function Contacts() {
 
   const filteredContacts = useMemo(
     () =>
-      contacts
-        .filter((contact) => {
+      sortContacts(
+        contacts.filter((contact) => {
           const matchesSearch =
             searchTerm === '' ||
             contact.name?.toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -709,51 +701,17 @@ export default function Contacts() {
               (t) => t.toLowerCase() === tradeFilter.toLowerCase()
             );
           return matchesSearch && matchesRole && matchesCompany && matchesTrade;
-        })
-        .sort((a, b) => {
-          const byName = String(a.name || a.email || '')
-            .toLowerCase()
-            .localeCompare(String(b.name || b.email || '').toLowerCase());
-          if (sortBy === 'company') {
-            const cmp = String(a.company || '')
-              .toLowerCase()
-              .localeCompare(String(b.company || '').toLowerCase());
-            // Contacts with no company sort last.
-            if (!a.company && b.company) return 1;
-            if (a.company && !b.company) return -1;
-            return cmp !== 0 ? cmp : byName;
-          }
-          if (sortBy === 'trade') {
-            const aTrade = primaryTrade(a);
-            const bTrade = primaryTrade(b);
-            // "No Trade" group always last.
-            if (aTrade === NO_TRADE_LABEL && bTrade !== NO_TRADE_LABEL)
-              return 1;
-            if (bTrade === NO_TRADE_LABEL && aTrade !== NO_TRADE_LABEL)
-              return -1;
-            const cmp = aTrade
-              .toLowerCase()
-              .localeCompare(bTrade.toLowerCase());
-            if (cmp !== 0) return cmp;
-            const companyCmp = String(a.company || a.name || '')
-              .toLowerCase()
-              .localeCompare(String(b.company || b.name || '').toLowerCase());
-            return companyCmp !== 0 ? companyCmp : byName;
-          }
-          return byName;
         }),
+        sortBy
+      ),
     [contacts, searchTerm, roleFilter, companyFilter, tradeFilter, sortBy]
   );
 
   // Trade group sizes for the grouped (sort-by-trade) section headers.
-  const tradeGroupCounts = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const contact of filteredContacts) {
-      const trade = primaryTrade(contact);
-      counts.set(trade, (counts.get(trade) || 0) + 1);
-    }
-    return counts;
-  }, [filteredContacts]);
+  const tradeGroupCounts = useMemo(
+    () => computeTradeGroupCounts(filteredContacts),
+    [filteredContacts]
+  );
 
   const uniqueRoles = Array.from(new Set(contacts.map((c) => c.role))).sort();
   const uniqueCompanies = Array.from(
@@ -1142,15 +1100,15 @@ export default function Contacts() {
                   <Fragment key={contact.id}>
                     {sortBy === 'trade' &&
                       (index === 0 ||
-                        primaryTrade(filteredContacts[index - 1]) !==
-                          primaryTrade(contact)) && (
+                        primaryTradeKey(filteredContacts[index - 1]) !==
+                          primaryTradeKey(contact)) && (
                         <div className="flex items-center gap-3 pt-4 first:pt-0">
                           <Wrench className="h-4 w-4 text-[#C9A96E]" />
                           <h3 className="font-semibold text-base">
                             {primaryTrade(contact)}
                           </h3>
                           <Badge variant="secondary" className="text-xs">
-                            {tradeGroupCounts.get(primaryTrade(contact)) || 0}
+                            {tradeGroupCounts.get(primaryTradeKey(contact)) || 0}
                           </Badge>
                           <div className="flex-1 border-t border-gray-200" />
                         </div>
