@@ -248,7 +248,16 @@ export async function getOrCreateDrawPeriod(
     createdAt: now as any,
     updatedAt: now as any,
   };
-  await ref.set(doc);
+  try {
+    // create(), not set(): a concurrent creator must never clobber a
+    // period that already has expenses/totals attached.
+    await ref.create(doc);
+  } catch (e: any) {
+    if (e?.code === 6 || /already exists/i.test(String(e?.message || ''))) {
+      return { ref, info, created: false };
+    }
+    throw e;
+  }
   return { ref, info, created: true };
 }
 
@@ -358,12 +367,28 @@ export async function buildTradeLineItems(
   return items;
 }
 
+/** Day after a YYYY-MM-DD date, as YYYY-MM-DD (UTC math, no TZ drift). */
+function dayAfterYmd(ymd: string): string {
+  const p = parseYmd(ymd);
+  if (!p) return ymd;
+  const d = new Date(Date.UTC(p.y, p.m - 1, p.d + 1));
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+}
+
 /**
  * Add an expense to its correct draw period and update running totals.
  * Idempotent: if the expense is already in the period.expenseIds array, the
  * totals aren't double-counted.
  *
- * Called from expenseRoutes.ts after every expense create.
+ * A period that has left 'open' (submitted/paid/reconciled) is NEVER
+ * mutated — its totals were already sent to the client/bank. An expense
+ * dated inside a closed period rolls forward into the next open period
+ * (deferredFromPeriodId reports where it would have landed), so late
+ * invoices still get billed instead of silently changing a sent draw.
+ * An expense already counted in a closed period stays there.
+ *
+ * Called from expenseRoutes.ts after every expense create, and from
+ * apRoutes.ts when an AP invoice is marked paid.
  */
 export async function assignExpenseToDrawPeriod(
   db: admin.firestore.Firestore,
@@ -372,32 +397,57 @@ export async function assignExpenseToDrawPeriod(
   expenseDate: string,
   expenseAmount: number,
   projectName?: string,
-): Promise<{ periodId: string; alreadyAssigned: boolean }> {
-  const { ref, info } = await getOrCreateDrawPeriod(
-    db,
-    projectId,
-    expenseDate,
-    projectName,
-  );
+): Promise<{
+  periodId: string;
+  alreadyAssigned: boolean;
+  deferredFromPeriodId: string | null;
+}> {
   const amount = Number(expenseAmount) || 0;
-  const alreadyAssigned = await db.runTransaction(async (tx) => {
-    const snap = await tx.get(ref);
-    const data = (snap.data() || {}) as Partial<DrawPeriod>;
-    const ids: string[] = Array.isArray(data.expenseIds) ? data.expenseIds : [];
-    if (ids.includes(expenseId)) {
-      return true; // already counted
-    }
-    const newTotalExpenses = Number(data.totalExpenses || 0) + amount;
-    const newTotalInvoices = Number(data.totalInvoices || 0);
-    tx.update(ref, {
-      expenseIds: admin.firestore.FieldValue.arrayUnion(expenseId),
-      totalExpenses: newTotalExpenses,
-      totalDraw: newTotalExpenses + newTotalInvoices,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+  let candidateDate = expenseDate;
+  let deferredFromPeriodId: string | null = null;
+  // Bound the roll-forward (36 half-month periods ≈ 18 months) so a run of
+  // closed periods can never loop forever.
+  for (let hop = 0; hop < 36; hop += 1) {
+    const { ref, info } = await getOrCreateDrawPeriod(
+      db,
+      projectId,
+      candidateDate,
+      projectName,
+    );
+    const outcome = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const data = (snap.data() || {}) as Partial<DrawPeriod>;
+      const ids: string[] = Array.isArray(data.expenseIds) ? data.expenseIds : [];
+      if (ids.includes(expenseId)) {
+        return 'already' as const; // already counted (open or closed)
+      }
+      if (data.status && data.status !== 'open') {
+        return 'closed' as const; // never mutate a sent draw
+      }
+      const newTotalExpenses = Number(data.totalExpenses || 0) + amount;
+      const newTotalInvoices = Number(data.totalInvoices || 0);
+      tx.update(ref, {
+        expenseIds: admin.firestore.FieldValue.arrayUnion(expenseId),
+        totalExpenses: newTotalExpenses,
+        totalDraw: newTotalExpenses + newTotalInvoices,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+      return 'assigned' as const;
     });
-    return false;
-  });
-  return { periodId: info.periodId, alreadyAssigned };
+    if (outcome === 'closed') {
+      if (!deferredFromPeriodId) deferredFromPeriodId = info.periodId;
+      candidateDate = dayAfterYmd(info.periodEnd);
+      continue;
+    }
+    return {
+      periodId: info.periodId,
+      alreadyAssigned: outcome === 'already',
+      deferredFromPeriodId,
+    };
+  }
+  throw new Error(
+    `assignExpenseToDrawPeriod: no open draw period within 36 periods of ${expenseDate} for project ${projectId}`,
+  );
 }
 
 // ── Route registration ──────────────────────────────────────────────────────

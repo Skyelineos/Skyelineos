@@ -21,6 +21,7 @@ import * as admin from 'firebase-admin';
 import { scanInvoices } from './invoiceEmailScanner';
 import { extractInvoiceFromStoragePath } from './pdfExtractor';
 import { handleTelegramCallback } from './telegramCallbackHandler';
+import { assignExpenseToDrawPeriod } from '../expenses/drawRoutes';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -201,8 +202,11 @@ export function registerApRoutes(
         return res.status(400).json({ error: `Invalid paymentStatus: ${paymentStatus}` });
       }
       patch.paymentStatus = paymentStatus;
-      patch.paidDate = paidDate || null;
-      patch.paidAmount = paidAmount || null;
+      // Only overwrite when the caller actually sent the field — the AP
+      // UI marks paid with a date but no amount, and wiping a recorded
+      // paidAmount to null loses what was really paid.
+      if (paidDate !== undefined) patch.paidDate = paidDate || null;
+      if (paidAmount !== undefined) patch.paidAmount = paidAmount ?? null;
     }
 
     if (Object.keys(patch).length <= 1) {
@@ -216,7 +220,9 @@ export function registerApRoutes(
       await ref.update(patch);
 
       // ── Auto-create expense record when marked paid ───────────────────────────
-      // Writes to projects/{projectId}/expenses/{id} so it shows up in job financials.
+      // Writes to projects/{projectId}/expenses/ap-{id} so it shows up in job
+      // financials AND assigns it to its draw period — before Dec 17, 2026
+      // AP-paid invoices created an expense that no draw ever billed.
       if (paymentStatus === 'paid') {
         const inv = snap.data() as any;
         const effectiveJobName = (jobName !== undefined ? jobName : inv.jobName) as string | null;
@@ -248,39 +254,91 @@ export function registerApRoutes(
               };
               const category = tradeToCategory[effectiveTrade] || 'other';
 
-              // Idempotency: don't create duplicate if already has an expense from this AP invoice
-              const existingExpense = await db
+              const expensesCol = db
                 .collection('projects').doc(projectId)
-                .collection('expenses')
-                .where('apInvoiceId', '==', id)
-                .limit(1)
-                .get();
+                .collection('expenses');
+              const effectiveDate =
+                paidDate || inv.paidDate || inv.invoiceDate ||
+                new Date().toISOString().slice(0, 10);
 
-              if (existingExpense.empty) {
-                await db.collection('projects').doc(projectId).collection('expenses').add({
-                  apInvoiceId: id,               // link back to AP record
-                  projectId,
-                  projectName: effectiveJobName,
-                  vendor: inv.vendor || 'Unknown',
-                  amount: effectiveAmount,
-                  date: paidDate || inv.invoiceDate || new Date().toISOString().slice(0, 10),
-                  category,
-                  tradeCategory: effectiveTrade,
-                  description: `Invoice from ${inv.vendor || inv.fromName || 'vendor'} — ${effectiveTrade}`,
-                  receiptStoragePath: (inv.attachmentPaths || [])[0] || null,
-                  receiptImageUrl: null,
-                  status: 'reconciled',           // already paid
-                  qboTransactionId: null,
-                  qboMatchedAt: null,
-                  qboSynced: false,
-                  qboSyncError: null,
-                  capturedBy: req.user?.uid || 'ap_auto',
-                  capturedAt: admin.firestore.Timestamp.now(),
-                  notes: `Auto-created from AP invoice ${id}`,
-                  lineItems: [],
-                  source: 'ap_invoice',
-                });
+              // Idempotency: deterministic expense id `ap-{invoiceId}` so a
+              // double-click / retry can never create two expenses. Legacy
+              // expenses (random id, apInvoiceId stamp) are found by query
+              // and reused — re-marking paid then self-heals their missing
+              // draw assignment instead of duplicating them.
+              let expenseId = `ap-${id}`;
+              let expenseAmount = effectiveAmount;
+              let expenseDate = effectiveDate;
+              const deterministic = await expensesCol.doc(expenseId).get();
+              if (deterministic.exists) {
+                const existing = deterministic.data() as any;
+                expenseAmount = Number(existing.amount) || effectiveAmount;
+                expenseDate = existing.date || effectiveDate;
+              } else {
+                const legacy = await expensesCol
+                  .where('apInvoiceId', '==', id)
+                  .limit(1)
+                  .get();
+                if (!legacy.empty) {
+                  const existing = legacy.docs[0].data() as any;
+                  expenseId = legacy.docs[0].id;
+                  expenseAmount = Number(existing.amount) || effectiveAmount;
+                  expenseDate = existing.date || effectiveDate;
+                } else {
+                  try {
+                    await expensesCol.doc(expenseId).create({
+                      apInvoiceId: id,               // link back to AP record
+                      projectId,
+                      projectName: effectiveJobName,
+                      vendor: inv.vendor || 'Unknown',
+                      amount: effectiveAmount,
+                      date: effectiveDate,
+                      category,
+                      tradeCategory: effectiveTrade,
+                      description: `Invoice from ${inv.vendor || inv.fromName || 'vendor'} — ${effectiveTrade}`,
+                      receiptStoragePath: (inv.attachmentPaths || [])[0] || null,
+                      receiptImageUrl: null,
+                      status: 'reconciled',           // already paid
+                      qboTransactionId: null,
+                      qboMatchedAt: null,
+                      qboSynced: false,
+                      qboSyncError: null,
+                      capturedBy: req.user?.uid || 'ap_auto',
+                      capturedAt: admin.firestore.Timestamp.now(),
+                      notes: `Auto-created from AP invoice ${id}`,
+                      lineItems: [],
+                      source: 'ap_invoice',
+                    });
+                  } catch (createErr: any) {
+                    // Lost a create race — the other writer's doc is the
+                    // expense; fall through to draw assignment with it.
+                    if (!(createErr?.code === 6 ||
+                      /already exists/i.test(String(createErr?.message || '')))) {
+                      throw createErr;
+                    }
+                    const raced = await expensesCol.doc(expenseId).get();
+                    const existing = (raced.data() || {}) as any;
+                    expenseAmount = Number(existing.amount) || effectiveAmount;
+                    expenseDate = existing.date || effectiveDate;
+                  }
+                }
               }
+
+              // Bill it: assign to the draw period for its date. Closed
+              // (already-sent) periods are never mutated — the expense
+              // rolls into the next open period instead.
+              const assignment = await assignExpenseToDrawPeriod(
+                db,
+                projectId,
+                expenseId,
+                expenseDate,
+                expenseAmount,
+                effectiveJobName,
+              );
+              await expensesCol.doc(expenseId).update({
+                drawPeriodId: assignment.periodId,
+                drawAssignmentDeferredFrom: assignment.deferredFromPeriodId,
+              });
             }
           } catch (expErr: any) {
             // Non-fatal — AP record is already updated, just log
