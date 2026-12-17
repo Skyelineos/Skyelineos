@@ -65,6 +65,9 @@ export interface ClientInvoice {
   paidAt: admin.firestore.Timestamp | null;
   voidedAt: admin.firestore.Timestamp | null;
   achStatus: AchStatus;
+  /** Bumped when an ACH attempt fails/cancels so the next PaymentIntent gets
+   *  a fresh Stripe Idempotency-Key instead of replaying the dead intent. */
+  achAttempt: number;
   lastStripePaymentIntentId: string | null;
   lastPaymentError: string | null;
   qboInvoiceId: string | null;
@@ -140,8 +143,13 @@ export function statusAfterPayment(
 }
 
 export function todayYmd(now: Date = new Date()): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  // Business timezone, not server UTC — overdue must flip on the client's day.
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Denver',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
 }
 
 export function serializeClientInvoice(
@@ -259,6 +267,7 @@ export async function ensureClientInvoiceForDraw(
       paidAt: status === 'paid' ? (now as any) : null,
       voidedAt: null,
       achStatus: 'none',
+      achAttempt: 0,
       lastStripePaymentIntentId: null,
       lastPaymentError: null,
       qboInvoiceId: null,
@@ -281,7 +290,7 @@ export interface RecordPaymentOutcome {
   ok: boolean;
   alreadyRecorded?: boolean;
   invoice?: any;
-  code?: 'not_found' | 'void' | 'already_paid' | 'overpayment' | 'invalid_amount';
+  code?: 'not_found' | 'void' | 'already_paid' | 'overpayment' | 'invalid_amount' | 'amount_mismatch';
   error?: string;
 }
 
@@ -321,6 +330,15 @@ export async function recordInvoicePayment(
     }
     const data = snap.data() as ClientInvoice;
     if (paySnap.exists) {
+      // Same idempotency key, different amount = caller bug, not a retry.
+      const prior = paySnap.data() as InvoicePaymentRecord;
+      if (prior.amountCents !== amountCents) {
+        return {
+          ok: false,
+          code: 'amount_mismatch',
+          error: `Payment ${paymentId} already recorded for ${prior.amountCents} cents, not ${amountCents}`,
+        };
+      }
       return {
         ok: true,
         alreadyRecorded: true,
@@ -438,13 +456,26 @@ export async function setInvoiceAchState(
   error?: string | null,
 ): Promise<boolean> {
   const ref = clientInvoiceRef(db, projectId, invoiceId);
-  const snap = await ref.get();
-  if (!snap.exists) return false;
-  await ref.update({
-    achStatus,
-    ...(paymentIntentId ? { lastStripePaymentIntentId: paymentIntentId } : {}),
-    lastPaymentError: error || null,
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) return false;
+    const data = snap.data() as ClientInvoice;
+    // Out-of-order webhooks: a late `processing`/`failed` must never
+    // downgrade a settled payment (it would also wedge new intents behind
+    // the route's processing guard).
+    if (data.achStatus === 'succeeded' && achStatus !== 'succeeded') {
+      return true;
+    }
+    const update: Record<string, any> = {
+      achStatus,
+      ...(paymentIntentId ? { lastStripePaymentIntentId: paymentIntentId } : {}),
+      lastPaymentError: error || null,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    };
+    if (achStatus === 'failed' || achStatus === 'canceled') {
+      update.achAttempt = (Number(data.achAttempt) || 0) + 1;
+    }
+    tx.update(ref, update);
+    return true;
   });
-  return true;
 }

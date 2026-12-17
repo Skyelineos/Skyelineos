@@ -188,7 +188,12 @@ export default function DrawSchedulePanel({
         { method: 'POST', body: JSON.stringify({}) },
       );
       const body = await res.json();
-      if (body.emailSent) {
+      if (body.idempotent) {
+        toast({
+          title: `Draw #${body.drawNumber} already submitted`,
+          description: 'No duplicate email was sent.',
+        });
+      } else if (body.emailSent) {
         toast({
           title: `Draw #${body.drawNumber} submitted`,
           description: `Email sent to ${body.recipientEmail || 'client'}.`,

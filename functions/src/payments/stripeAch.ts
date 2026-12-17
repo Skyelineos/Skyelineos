@@ -64,17 +64,20 @@ export function getStripeAchConfig(
   };
 }
 
-/** Deterministic Stripe Idempotency-Key for one invoice-balance attempt. */
+/**
+ * Deterministic Stripe Idempotency-Key for one invoice-balance attempt.
+ * Same (invoice, balance, attempt) → same PaymentIntent, so a retried create
+ * can never fork a second debit. `achAttempt` bumps on failed/canceled
+ * (setInvoiceAchState), giving the next try a fresh key instead of replaying
+ * the dead intent for 24h. Client-supplied keys are deliberately NOT mixed
+ * in: two clients with different keys must not create two live intents.
+ */
 export function achIdempotencyKey(
   invoiceId: string,
   balanceCents: number,
-  clientKey?: string | null,
+  achAttempt = 0,
 ): string {
-  const suffix = String(clientKey || '')
-    .replace(/[^A-Za-z0-9_-]/g, '')
-    .slice(0, 64);
-  const base = `ach-${invoiceId}-${Math.round(balanceCents)}`;
-  return suffix ? `${base}-${suffix}` : base;
+  return `ach-${invoiceId}-${Math.round(balanceCents)}-a${Math.max(0, Math.round(achAttempt) || 0)}`;
 }
 
 export interface AchPaymentIntentResult {
@@ -97,9 +100,9 @@ export async function createAchPaymentIntent(args: {
   config: StripeAchConfig;
   invoice: Pick<
     ClientInvoice,
-    'id' | 'projectId' | 'drawPeriodId' | 'drawNumber' | 'balanceCents' | 'currency'
+    | 'id' | 'projectId' | 'drawPeriodId' | 'drawNumber' | 'balanceCents'
+    | 'currency' | 'achAttempt'
   >;
-  clientIdempotencyKey?: string | null;
   fetchImpl?: FetchImpl;
 }): Promise<AchPaymentIntentResult> {
   const { config, invoice } = args;
@@ -138,7 +141,7 @@ export async function createAchPaymentIntent(args: {
       'Idempotency-Key': achIdempotencyKey(
         invoice.id,
         amountCents,
-        args.clientIdempotencyKey,
+        invoice.achAttempt,
       ),
     },
     body: form.toString(),

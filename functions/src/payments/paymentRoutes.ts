@@ -252,12 +252,7 @@ export function registerPaymentRoutes(
         }
         // NOTE: req.body.amount is deliberately never read. The amount is the
         // invoice balance, full stop.
-        const intent = await createAchPaymentIntent({
-          config,
-          invoice,
-          clientIdempotencyKey:
-            String(req.headers['idempotency-key'] || '').trim() || null,
-        });
+        const intent = await createAchPaymentIntent({ config, invoice });
         await setInvoiceAchState(
           db, projectId, invoiceId, 'none', intent.paymentIntentId,
         );
@@ -312,7 +307,14 @@ export function registerStripeWebhookRoute(
     try {
       const result = await handleStripeWebhookEvent(db, verified.event);
       // After a settled ACH payment the draw mirrors to paid, same as manual.
-      if (result.action === 'payment_recorded' && result.invoiceId) {
+      // Sync on already-recorded too: if the first delivery recorded the
+      // payment but died before the draw sync, the Stripe retry lands here
+      // as payment_already_recorded and must still finish the sync.
+      if (
+        (result.action === 'payment_recorded' ||
+          result.action === 'payment_already_recorded') &&
+        result.invoiceId
+      ) {
         const projectId = String(
           verified.event?.data?.object?.metadata?.projectId || '',
         );

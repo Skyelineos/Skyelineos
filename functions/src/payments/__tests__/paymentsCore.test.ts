@@ -19,6 +19,7 @@ import {
   invoiceIdForDraw,
   markClientInvoiceSent,
   recordInvoicePayment,
+  setInvoiceAchState,
   voidClientInvoice,
 } from '../clientInvoice';
 import {
@@ -254,7 +255,7 @@ describe('Stripe ACH config gate', () => {
   test('createAchPaymentIntent refuses when unconfigured, derives amount from balance', async () => {
     const invoice: any = {
       id: 'inv-p1-2026-12-A', projectId: 'p1', drawPeriodId: 'p1-2026-12-A',
-      drawNumber: 8, balanceCents: 15764682, currency: 'usd',
+      drawNumber: 8, balanceCents: 15764682, currency: 'usd', achAttempt: 0,
     };
     await expect(
       createAchPaymentIntent({ config: getStripeAchConfig({}), invoice }),
@@ -355,5 +356,36 @@ describe('Stripe webhook verification + handling', () => {
       type: 'charge.refunded', data: { object: { id: 'ch_1' } },
     });
     expect(foreign.handled).toBe(false);
+  });
+});
+
+describe('review fixes: mismatch, ach state ordering, attempt keys', () => {
+  const invId = invoiceIdForDraw(DRAW.drawPeriodId);
+
+  test('same paymentId with a different amount is rejected, not deduped', async () => {
+    const db = makeDb();
+    await ensureClientInvoiceForDraw(db, { ...DRAW, emailSent: true });
+    await recordInvoicePayment(db, 'p1', invId, {
+      paymentId: 'manual-k1', amountCents: 1000, source: 'manual',
+    });
+    const mismatch = await recordInvoicePayment(db, 'p1', invId, {
+      paymentId: 'manual-k1', amountCents: 2000, source: 'manual',
+    });
+    expect(mismatch).toMatchObject({ ok: false, code: 'amount_mismatch' });
+  });
+
+  test('late processing/failed never downgrades succeeded; failure bumps attempt', async () => {
+    const db = makeDb();
+    await ensureClientInvoiceForDraw(db, { ...DRAW, emailSent: true });
+    await setInvoiceAchState(db, 'p1', invId, 'failed', 'pi_1', 'nsf');
+    let stored = db.store.get(`projects/p1/clientInvoices/${invId}`);
+    expect(stored).toMatchObject({ achStatus: 'failed', achAttempt: 1 });
+    expect(achIdempotencyKey(invId, 100, stored.achAttempt)).not.toBe(
+      achIdempotencyKey(invId, 100, 0),
+    );
+    await setInvoiceAchState(db, 'p1', invId, 'succeeded', 'pi_2');
+    await setInvoiceAchState(db, 'p1', invId, 'processing', 'pi_2');
+    stored = db.store.get(`projects/p1/clientInvoices/${invId}`);
+    expect(stored.achStatus).toBe('succeeded');
   });
 });
