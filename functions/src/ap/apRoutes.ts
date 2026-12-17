@@ -31,6 +31,7 @@ import {
   resolveApProjectId,
   type ProjectRef,
 } from './projectAttribution';
+import { recomputePoCommitment, VOID_PO_STATUSES } from '../budget/poBudget';
 
 /** All projects as {id, name} refs for AP attribution resolution. */
 async function fetchProjectRefs(
@@ -199,7 +200,15 @@ export function registerApRoutes(
   app.patch('/api/ap/invoices/:id', requireApStaff, async (req: any, res: any) => {
     const { id } = req.params;
     const { jobName, projectId: projectIdInput, trade, status, notes, paymentStatus, paidDate, paidAmount,
-      lienWaiverReceived, lienWaiverRef, lienWaiverOverrideReason } = req.body || {};
+      lienWaiverReceived, lienWaiverRef, lienWaiverOverrideReason, poId: poIdInput } = req.body || {};
+    // PO match: a project-subcollection PO id, or null to unmatch.
+    // Matching decrements the PO's remaining commitment
+    // (budget/poBudget.ts); the invoice must be assigned to the PO's
+    // job first — money is never matched across jobs or guessed.
+    if (poIdInput !== undefined && poIdInput !== null
+      && (typeof poIdInput !== 'string' || !poIdInput.trim())) {
+      return res.status(400).json({ error: 'poId must be a non-empty string or null (null unmatches)' });
+    }
     if (projectIdInput !== undefined && projectIdInput !== null
       && (typeof projectIdInput !== 'string' || !projectIdInput.trim())) {
       return res.status(400).json({ error: 'projectId must be a non-empty string or null (null unassigns)' });
@@ -250,7 +259,7 @@ export function registerApRoutes(
       else if (paymentStatus === 'unpaid') patch.paidAmount = null;
     }
 
-    if (Object.keys(patch).length <= 1 && projectIdInput === undefined) {
+    if (Object.keys(patch).length <= 1 && projectIdInput === undefined && poIdInput === undefined) {
       return res.status(400).json({ error: 'Nothing to update' });
     }
 
@@ -392,7 +401,87 @@ export function registerApRoutes(
           patch.lienWaiverOverrideAt = admin.firestore.FieldValue.serverTimestamp();
         }
       }
+      // ── PO match ──────────────────────────────────────────────────────
+      const priorMatchedPoId = typeof inv0.matchedPoId === 'string' && inv0.matchedPoId
+        ? inv0.matchedPoId : null;
+      const priorMatchedProjectId = typeof inv0.matchedProjectId === 'string' && inv0.matchedProjectId
+        ? inv0.matchedProjectId : null;
+      if (poIdInput !== undefined) {
+        if (poIdInput === null) {
+          patch.matchedPoId = null;
+          patch.matchedProjectId = null;
+        } else {
+          const poId = poIdInput.trim();
+          if (!effectiveProjectId || !effectiveProjectExists) {
+            return res.status(400).json({
+              error: 'Assign this invoice to a job before matching it to a purchase order.',
+              code: 'PO_MATCH_NO_JOB',
+            });
+          }
+          const poSnap = await db.collection('projects').doc(effectiveProjectId)
+            .collection('purchaseOrders').doc(poId).get();
+          if (!poSnap.exists) {
+            return res.status(400).json({
+              error: 'Purchase order not found on this job — only bid-award POs on the assigned job can be matched.',
+              code: 'PO_MATCH_NOT_FOUND',
+            });
+          }
+          if (VOID_PO_STATUSES.has(String((poSnap.data() as any)?.status || '').toLowerCase())) {
+            return res.status(409).json({
+              error: 'This purchase order has been voided — it cannot take invoices.',
+              code: 'PO_MATCH_VOID',
+            });
+          }
+          patch.matchedPoId = poId;
+          patch.matchedProjectId = effectiveProjectId;
+        }
+      } else if (priorMatchedPoId && attributionTouched
+        && effectiveProjectId !== priorMatchedProjectId) {
+        // Moving a matched invoice to another job would leave the old
+        // PO decremented by another job's invoice. Unmatch first.
+        return res.status(409).json({
+          error: 'Invoice is matched to a purchase order on its current job — unmatch it first, then reassign.',
+          code: 'PO_MATCHED_REASSIGN',
+        });
+      }
+
       await ref.update(patch);
+
+      // ── PO commitment decrement ───────────────────────────────────────
+      // Recompute every PO this invoice touches (old + new match) from
+      // all invoices matched to it. Runs on ANY patch to a matched
+      // invoice (pay, un-pay, reject, unmatch) so the decrement always
+      // reverses cleanly. Non-fatal like the auto-expense below, but
+      // surfaced as a warning — a stale commitment must never be silent.
+      let poMatch: Record<string, any> | null = null;
+      let poWarning: string | null = null;
+      {
+        const targets = new Map<string, string>();
+        if (priorMatchedPoId && priorMatchedProjectId) {
+          targets.set(priorMatchedPoId, priorMatchedProjectId);
+        }
+        const nextMatchedPoId = patch.matchedPoId !== undefined
+          ? patch.matchedPoId : priorMatchedPoId;
+        if (nextMatchedPoId && effectiveProjectId) {
+          targets.set(nextMatchedPoId, effectiveProjectId);
+        }
+        for (const [targetPoId, targetProjectId] of targets) {
+          try {
+            const commitment = await recomputePoCommitment(db, targetProjectId, targetPoId);
+            if (commitment && targetPoId === nextMatchedPoId) {
+              poMatch = { poId: targetPoId, projectId: targetProjectId, ...commitment };
+              if (commitment.overInvoicedCents > 0) {
+                poWarning = 'Matched invoices exceed this purchase order amount — '
+                  + 'the overage is flagged on the PO (change order or wrong PO?).';
+              }
+            }
+          } catch (poErr: any) {
+            console.error('[apRoutes] PO commitment recompute failed:', poErr?.message);
+            poWarning = 'Invoice updated, but the purchase order commitment could not be '
+              + 'recomputed — re-save the match to retry.';
+          }
+        }
+      }
 
       // ── Auto-create expense record when marked paid ───────────────────────────
       // Writes to projects/{projectId}/expenses/ap-{id} so it shows up in job
@@ -514,7 +603,7 @@ export function registerApRoutes(
                   .get();
                 const ids = (periodSnap.data() as any)?.expenseIds;
                 if (Array.isArray(ids) && ids.includes(expenseId)) {
-                  return res.json({ ok: true, id, patch });
+                  return res.json({ ok: true, id, patch, ...(poMatch ? { poMatch } : {}), ...(poWarning ? { poWarning } : {}) });
                 }
               }
 
@@ -592,7 +681,7 @@ export function registerApRoutes(
         }
       }
 
-      return res.json({ ok: true, id, patch, ...(expenseWarning ? { warning: expenseWarning } : {}) });
+      return res.json({ ok: true, id, patch, ...(expenseWarning ? { warning: expenseWarning } : {}), ...(poMatch ? { poMatch } : {}), ...(poWarning ? { poWarning } : {}) });
     } catch (e: any) {
       console.error('[apRoutes] patch invoice error:', e?.message);
       return res.status(500).json({ error: 'Failed to update invoice' });

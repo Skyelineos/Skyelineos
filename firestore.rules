@@ -1706,6 +1706,19 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
+    // Bid-award purchase orders — vendor pricing + budget commitment
+    // (amountCents, invoicedCents, remainingCommitmentCents; see
+    // budget/poBudget.ts). Staff read scoped to the project; the named
+    // vendor sub reads only their own PO. Client/designer: no read,
+    // ever — vendor pricing never reaches the client. Writes are
+    // Cloud-Function only (generatePo / send / acknowledge / AP match
+    // recompute all run server-side), so direct writes are denied.
+    match /projects/{projectId}/purchaseOrders/{poId} {
+      allow read: if isProjectScopedStaff(projectId)
+        || (isSubOnly() && resource.data.get('vendorId', '') == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
     // Takeoffs — plan measurements scoped to a project. Anyone who can create estimates
     // (GC/admin, an assigned PM, plus the project's designers) can read/write.
     // Clients have no access.

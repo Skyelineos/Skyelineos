@@ -13,7 +13,11 @@ import * as admin from 'firebase-admin';
 import { Resend } from 'resend';
 import { requireBidsStaff } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
-import { isPoSigner, isGcOrAdmin } from '../middleware/projectScope';
+import { isPoSigner, isGcOrAdmin, filterPurchaseOrdersForRole } from '../middleware/projectScope';
+import {
+  dollarsToCents, evaluatePoBudget, loadProjectBudgetInputs,
+  VOID_PO_STATUSES, type PoBudgetCheck,
+} from '../budget/poBudget';
 
 export interface GeneratePoInput {
   projectId: string;
@@ -41,6 +45,19 @@ export interface PurchaseOrder {
   signedByName: null;
   signedByEmail: null;
   notes: string;
+  // Budget tie (budget/poBudget.ts): integer cents + resolved
+  // tradeBudgets slot + commitment state decremented by matched
+  // AP invoices. Null slot = no/ambiguous budget line (unknown,
+  // never $0) — see budgetCheck.status.
+  amountCents: number | null;
+  costCode: string | null;
+  budgetSlotId: string | null;
+  budgetCheck: (PoBudgetCheck & { checkedAt: string }) | null;
+  invoicedCents: number;
+  paidCents: number;
+  matchedInvoiceIds: string[];
+  remainingCommitmentCents: number | null;
+  overInvoicedCents: number;
 }
 
 /**
@@ -78,6 +95,27 @@ export async function generatePo(
   }
 
   const trade = bid.trade || 'general';
+  const amount = bid.totalAmount ?? bid.amount ?? 0;
+  const amountCents = dollarsToCents(amount);
+  const costCode = typeof bid.costCode === 'string' && bid.costCode.trim()
+    ? bid.costCode.trim() : null;
+
+  // Budget snapshot at award: resolve the trade's baseline slot and
+  // whether this PO would put the line over. Warning only here — the
+  // award already happened and the PO is a draft; the BLOCK (GC
+  // override with reason) is at send/issue. A failed snapshot never
+  // blocks PO generation; budgetCheck stays null (unknown).
+  let budgetCheck: PurchaseOrder['budgetCheck'] = null;
+  try {
+    const inputs = await loadProjectBudgetInputs(db, projectId);
+    const check = evaluatePoBudget(inputs.slots, inputs.pos, inputs.apInvoices, {
+      id: '', trade, costCode, amount, amountCents, status: 'draft',
+    });
+    budgetCheck = { ...check, checkedAt: new Date().toISOString() };
+  } catch (e: any) {
+    console.warn('[generatePo] budget snapshot failed (non-blocking):', e?.message || e);
+  }
+
   const timestamp = Date.now();
   const poNumber = `PO-${projectId.slice(0, 6).toUpperCase()}-${trade.toUpperCase().replace(/\s+/g, '-').slice(0, 12)}-${timestamp.toString().slice(-5)}`;
 
@@ -90,7 +128,16 @@ export async function generatePo(
     vendorEmail,
     trade,
     description: bid.description || bid.scope || `${trade} work for ${projectName}`,
-    amount: bid.totalAmount ?? bid.amount ?? 0,
+    amount,
+    amountCents,
+    costCode,
+    budgetSlotId: budgetCheck?.slotId ?? null,
+    budgetCheck,
+    invoicedCents: 0,
+    paidCents: 0,
+    matchedInvoiceIds: [],
+    remainingCommitmentCents: amountCents,
+    overInvoicedCents: 0,
     bidId,
     status: 'draft',
     lineItems: Array.isArray(bid.lineItems) ? bid.lineItems : [],
@@ -118,10 +165,15 @@ export function registerPoRoutes(
   db: admin.firestore.Firestore,
 ) {
   // GET /api/projects/:projectId/purchase-orders
-  // List all POs for a project. Any project member can read (subs need to
-  // see their own PO). requireProjectAccess replaces the inline token verify
-  // that used to trust anyone with a valid Firebase JWT.
+  // POs carry vendor pricing: project staff read all, a sub reads only
+  // POs naming them, client/designer get 403 — the same
+  // filterPurchaseOrdersForRole the top-level PO routes apply. (This
+  // route previously returned every PO, amounts included, to ANY
+  // project member, client included.)
   app.get('/api/projects/:projectId/purchase-orders', requireProjectAccess, async (req: any, res: any) => {
+    if (filterPurchaseOrdersForRole(req.projectRole, req.user.uid, []) === null) {
+      return res.status(403).json({ error: 'Insufficient permissions' });
+    }
     try {
       const snap = await db
         .collection('projects').doc(req.params.projectId)
@@ -129,7 +181,11 @@ export function registerPoRoutes(
         .orderBy('createdAt', 'desc')
         .get();
 
-      return res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+      return res.json(filterPurchaseOrdersForRole(
+        req.projectRole,
+        req.user.uid,
+        snap.docs.map(d => ({ id: d.id, ...d.data() })),
+      ) || []);
     } catch (e: any) {
       console.error('[PO list]', e);
       return res.status(500).json({ error: e?.message || 'Internal error' });
@@ -152,6 +208,42 @@ export function registerPoRoutes(
       const poSnap = await poRef.get();
       if (!poSnap.exists) return res.status(404).json({ error: 'PO not found' });
       const po = poSnap.data() as any;
+      if (VOID_PO_STATUSES.has(String(po.status || '').toLowerCase())) {
+        return res.status(410).json({ error: 'This PO has been voided' });
+      }
+
+      // Over-budget block on first issue (draft → sent): the PO
+      // commits against its trade's budget line, so issuing past the
+      // remaining money requires a GC/admin override WITH a reason,
+      // stamped on the PO. No budget line = unknown budget: allowed,
+      // flagged in the response — never treated as $0. Re-sends of an
+      // already-issued PO skip the check (already counted pending/
+      // committed).
+      let budgetCheck: PoBudgetCheck | null = null;
+      let budgetOverride: Record<string, any> | null = null;
+      if (String(po.status || 'draft').toLowerCase() === 'draft') {
+        const inputs = await loadProjectBudgetInputs(db, projectId);
+        budgetCheck = evaluatePoBudget(
+          inputs.slots, inputs.pos, inputs.apInvoices, { id: poId, ...po },
+        );
+        if (budgetCheck.status === 'over') {
+          const reason = String(req.body?.overrideReason || '').trim();
+          if (!reason || !isGcOrAdmin(req.userProfile?.role)) {
+            return res.status(422).json({
+              error: 'This PO puts its trade over budget — GC/admin override with a reason is required to issue it.',
+              code: 'PO_OVER_BUDGET',
+              budgetCheck,
+            });
+          }
+          budgetOverride = {
+            reason: reason.slice(0, 500),
+            byUid: decoded?.uid || null,
+            at: new Date().toISOString(),
+            overByCents: budgetCheck.overByCents,
+            budgetCents: budgetCheck.budgetCents,
+          };
+        }
+      }
 
       if (!po.vendorEmail) {
         return res.status(400).json({ error: 'No vendor email on file — add one before sending' });
@@ -213,9 +305,20 @@ export function registerPoRoutes(
         status: 'sent',
         sentAt: admin.firestore.FieldValue.serverTimestamp(),
         sentByUid: decoded?.uid || null,
+        ...(budgetCheck
+          ? {
+              budgetSlotId: budgetCheck.slotId,
+              budgetCheck: { ...budgetCheck, checkedAt: new Date().toISOString() },
+            }
+          : {}),
+        ...(budgetOverride ? { budgetOverride } : {}),
       });
 
-      return res.json({ ok: true, poNumber: po.poNumber, sentTo: po.vendorEmail });
+      return res.json({
+        ok: true, poNumber: po.poNumber, sentTo: po.vendorEmail,
+        ...(budgetCheck ? { budgetCheck } : {}),
+        ...(budgetOverride ? { budgetOverride } : {}),
+      });
     } catch (e: any) {
       console.error('[PO send]', e);
       return res.status(500).json({ error: e?.message || 'Internal error' });
