@@ -109,6 +109,8 @@ export interface ClientInvoiceTotals {
   voidCount: number;
   unknownAmountCount: number;
   unknownPaidCount: number;
+  /** Collected beyond billed, clamped out of balance totals. */
+  overpaidCents: number;
 }
 
 export interface ProjectLedger {
@@ -192,7 +194,7 @@ function emptyLedger(projectId: string | null, projectName: string): ProjectLedg
     clientInvoices: {
       billedCents: 0, paidCents: 0, balanceCents: 0, overdueBalanceCents: 0,
       count: 0, draftCents: 0, draftCount: 0, voidCount: 0,
-      unknownAmountCount: 0, unknownPaidCount: 0,
+      unknownAmountCount: 0, unknownPaidCount: 0, overpaidCents: 0,
     },
     cost: { incurredCents: 0, paidOutCents: 0, owedToSubsCents: 0 },
     receivable: { billedCents: 0, collectedCents: 0, outstandingCents: 0, overdueCents: 0 },
@@ -412,22 +414,29 @@ export function buildCostLedger(input: LedgerInput): CostLedger {
         : billedCents !== null && paidCents !== null
           ? billedCents - paidCents
           : null;
-    const effective = deriveEffectiveStatus(
-      { status: status as any, balanceCents: balanceCents ?? 0, dueDate: inv.dueDate || null },
-      input.today,
-    );
+    // Unknown balance: neither "overdue" nor "paid" can be claimed —
+    // keep the stored status rather than deriving from a fake $0.
+    const effective =
+      balanceCents === null
+        ? (status as ReturnType<typeof deriveEffectiveStatus>)
+        : deriveEffectiveStatus(
+            { status: status as any, balanceCents, dueDate: inv.dueDate || null },
+            input.today,
+          );
     const bucket = bucketForProjectId(projectId);
     bucket.entryCount++;
 
     let exclusion: LedgerEntry['exclusionReason'] = null;
     if (status === 'void') { exclusion = 'void'; bucket.clientInvoices.voidCount++; }
-    else if (billedCents === null) {
-      exclusion = 'unknown_amount';
-      bucket.clientInvoices.unknownAmountCount++;
-    } else if (status === 'draft') {
+    else if (status === 'draft') {
+      // Drafts are excluded anyway; a draft with no amount yet is not an
+      // unknown-amount warning.
       exclusion = 'draft';
       bucket.clientInvoices.draftCount++;
-      bucket.clientInvoices.draftCents += billedCents;
+      if (billedCents !== null) bucket.clientInvoices.draftCents += billedCents;
+    } else if (billedCents === null) {
+      exclusion = 'unknown_amount';
+      bucket.clientInvoices.unknownAmountCount++;
     } else {
       bucket.clientInvoices.count++;
       bucket.clientInvoices.billedCents += billedCents;
@@ -435,6 +444,7 @@ export function buildCostLedger(input: LedgerInput): CostLedger {
       else bucket.clientInvoices.unknownPaidCount++;
       if (balanceCents !== null) {
         bucket.clientInvoices.balanceCents += Math.max(0, balanceCents);
+        if (balanceCents < 0) bucket.clientInvoices.overpaidCents += -balanceCents;
         if (effective === 'overdue') {
           bucket.clientInvoices.overdueBalanceCents += Math.max(0, balanceCents);
         }

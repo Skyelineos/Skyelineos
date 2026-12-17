@@ -20,7 +20,7 @@ interface ProjectLedger {
     unknownAmountCount: number; unknownPaidCount: number; overpaidCents: number;
   };
   expenses: { totalCents: number; duplicateExcludedCount: number; unknownAmountCount: number };
-  clientInvoices: { billedCents: number; paidCents: number; balanceCents: number; overdueBalanceCents: number; unknownAmountCount: number; unknownPaidCount: number };
+  clientInvoices: { billedCents: number; paidCents: number; balanceCents: number; overdueBalanceCents: number; unknownAmountCount: number; unknownPaidCount: number; overpaidCents: number };
   cost: { incurredCents: number; paidOutCents: number; owedToSubsCents: number };
   receivable: { billedCents: number; collectedCents: number; outstandingCents: number; overdueCents: number };
   hasUnknownAmounts: boolean;
@@ -148,7 +148,8 @@ export function CostLedgerPanel() {
                 </tbody>
               </table>
             </div>
-            {(pending && pending.pendingReviewCount > 0) || unknownCount > 0 ? (
+            {(pending && pending.pendingReviewCount > 0) || unknownCount > 0 ||
+            data.totals.ap.overpaidCents > 0 || data.totals.clientInvoices.overpaidCents > 0 ? (
               <p className="mt-3 text-xs text-muted-foreground">
                 {pending && pending.pendingReviewCount > 0 && (
                   <>
@@ -156,6 +157,12 @@ export function CostLedgerPanel() {
                     {pending.pendingReviewCount === 1 ? '' : 's'} pending review (
                     {fmt(pending.pendingReviewCents)}) not counted above until approved.{' '}
                   </>
+                )}
+                {data.totals.ap.overpaidCents > 0 && (
+                  <>Subs overpaid by {fmt(data.totals.ap.overpaidCents)} (not netted against amounts owed).{' '}</>
+                )}
+                {data.totals.clientInvoices.overpaidCents > 0 && (
+                  <>Clients overpaid by {fmt(data.totals.clientInvoices.overpaidCents)}.{' '}</>
                 )}
                 {unknownCount > 0 && (
                   <>

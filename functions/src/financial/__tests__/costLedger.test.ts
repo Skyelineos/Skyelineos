@@ -205,6 +205,30 @@ describe('buildCostLedger', () => {
     expect(entry.exclusionReason).toBe('unknown_amount');
   });
 
+  test('grand totals roll up every field incl. overpaid/unknown', () => {
+    const input = baseInput();
+    input.apInvoices.push(
+      { id: 'o1', data: { vendor: 'Overpaid', amount: 100, jobName: 'Watkins', status: 'approved', paymentStatus: 'paid', paidAmount: 130 } },
+    );
+    input.clientInvoices.push(
+      { id: 'inv-x', projectId: 'p2', data: { status: 'sent', dueDate: '2026-12-01' } },
+      { id: 'inv-y', projectId: 'p2', data: { status: 'paid', amountDueCents: 10000, amountPaidCents: 12500, balanceCents: -2500, dueDate: null } },
+    );
+    const { totals } = buildCostLedger(input);
+    expect(totals.ap.overpaidCents).toBe(3000);
+    expect(totals.ap.unknownAmountCount).toBe(1);
+    expect(totals.clientInvoices.unknownAmountCount).toBe(1);
+    expect(totals.clientInvoices.overpaidCents).toBe(2500);
+    expect(totals.hasUnknownAmounts).toBe(true);
+    for (const v of [
+      ...Object.values(totals.ap),
+      ...Object.values(totals.expenses),
+      ...Object.values(totals.clientInvoices),
+    ]) {
+      expect(Number.isFinite(v)).toBe(true);
+    }
+  });
+
   test('empty input is an honest empty register', () => {
     const ledger = buildCostLedger({
       today: TODAY, projects: [], apInvoices: [], expenses: [], clientInvoices: [],
