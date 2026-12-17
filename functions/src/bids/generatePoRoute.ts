@@ -24,7 +24,20 @@ export interface GeneratePoInput {
   bidId: string;
   bid: any;                       // raw Firestore bid document data
   awardedSubUid: string | null;
+  awardedByUid?: string | null;   // audit: who finalized the award
 }
+
+export interface GeneratePoResult {
+  poId: string;
+  poNumber: string;
+  /** True when a live PO for this bid already existed and was reused —
+   *  re-running award/PO generation never creates a duplicate PO. */
+  existing: boolean;
+  budgetStatus: string | null;    // poBudget status, null = unknown
+  budgetSlotId: string | null;
+}
+
+const VOIDED_PO_STATUSES = new Set(['void', 'voided', 'cancelled', 'canceled']);
 
 export interface PurchaseOrder {
   poNumber: string;
@@ -58,17 +71,42 @@ export interface PurchaseOrder {
   matchedInvoiceIds: string[];
   remainingCommitmentCents: number | null;
   overInvoicedCents: number;
+  // Audit stamps: this PO exists because a bid was awarded, by whom.
+  source: 'bid_award';
+  createdByUid: string | null;
+  awardedSubUid: string | null;
 }
 
 /**
  * Creates a Purchase Order document in Firestore when a bid is awarded.
- * Returns the new PO document ID.
+ * Idempotent per bid: if a live (non-void) PO already exists for this
+ * bid on this project, it is returned as-is instead of creating a
+ * duplicate commitment. A voided PO (e.g. from a deselect) does not
+ * block a fresh PO on re-award.
  */
 export async function generatePo(
   db: admin.firestore.Firestore,
   input: GeneratePoInput,
-): Promise<string> {
+): Promise<GeneratePoResult> {
   const { projectId, bidId, bid, awardedSubUid } = input;
+
+  const existingSnap = await db
+    .collection('projects').doc(projectId)
+    .collection('purchaseOrders')
+    .where('bidId', '==', bidId)
+    .get();
+  for (const doc of existingSnap.docs) {
+    const data = doc.data() as any;
+    if (!VOIDED_PO_STATUSES.has(String(data.status || '').toLowerCase())) {
+      return {
+        poId: doc.id,
+        poNumber: String(data.poNumber || doc.id),
+        existing: true,
+        budgetStatus: data.budgetCheck?.status ?? null,
+        budgetSlotId: data.budgetSlotId ?? null,
+      };
+    }
+  }
 
   // Resolve project name
   let projectName = bid.projectName || '';
@@ -147,6 +185,9 @@ export async function generatePo(
     signedByName: null,
     signedByEmail: null,
     notes: '',
+    source: 'bid_award',
+    createdByUid: input.awardedByUid || null,
+    awardedSubUid: awardedSubUid || null,
   };
 
   const poRef = await db
@@ -154,7 +195,13 @@ export async function generatePo(
     .collection('purchaseOrders').add(po);
 
   console.log(`[generatePo] Created PO ${poNumber} (${poRef.id}) for project ${projectId}, bid ${bidId}`);
-  return poRef.id;
+  return {
+    poId: poRef.id,
+    poNumber,
+    existing: false,
+    budgetStatus: budgetCheck?.status ?? null,
+    budgetSlotId: budgetCheck?.slotId ?? null,
+  };
 }
 
 /**

@@ -374,7 +374,7 @@ export default function BidCompareTool() {
             </div>
           )}
 
-          {comparison && <Results comparison={comparison} />}
+          {comparison && <Results comparison={comparison} projectId={projectId} />}
         </div>
       </div>
     </AppLayout>
@@ -480,7 +480,7 @@ function BidCard({ entry, onRemove }: { entry: BidEntry; onRemove: () => void })
 }
 
 // ── Results ──────────────────────────────────────────────────────────────────
-function Results({ comparison }: { comparison: Comparison }) {
+function Results({ comparison, projectId }: { comparison: Comparison; projectId: string }) {
   const vendors = comparison.bids_summary.map((b) => b.vendor);
   const rec = comparison.recommendation;
 
@@ -505,6 +505,21 @@ function Results({ comparison }: { comparison: Comparison }) {
               <ul className="list-disc ml-5 text-sm text-gray-700 space-y-0.5">
                 {rec.risks.map((r, i) => (<li key={i}>{r}</li>))}
               </ul>
+            </div>
+          )}
+          {projectId && (
+            <div className="mt-4 flex items-center gap-3 flex-wrap">
+              <Link
+                href={`/projects/${projectId}/bids`}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-sm font-medium text-white"
+                style={{ backgroundColor: GOLD }}
+              >
+                Award in project bids
+              </Link>
+              <span className="text-xs text-gray-500">
+                Opens this project's bid leveling, where Award selects the winner,
+                requests paperwork only from them, and creates the PO tied to budget.
+              </span>
             </div>
           )}
         </CardContent>
