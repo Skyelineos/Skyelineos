@@ -29,6 +29,12 @@ import { KNOWN_PROJECTS, VALID_TRADES } from './invoiceEmailScanner';
 //      (TELEGRAM_CHAT_ID, already a bound secret). Unconfigured → reject.
 // A forged POST that doesn't know the review chat id (and, once provisioned,
 // the webhook secret) can no longer approve anything.
+// Provisioning (blocked Dec 17: Firebase CLI auth expired — needs
+// `firebase login --reauth`): a. firebase functions:secrets:set
+// TELEGRAM_WEBHOOK_SECRET (32+ chars [A-Za-z0-9_-]); b. setWebhook with
+// same secret_token (read getWebhookInfo first, preserve url/updates)
+// BEFORE deploying, since deployed code ignores the header; c. bind the
+// secret in index.ts, make this gate mandatory, deploy functions.
 export function verifyTelegramCallback(req: any): boolean {
   const secret = process.env.TELEGRAM_WEBHOOK_SECRET || '';
   if (!secret) console.warn('[apCallback] TELEGRAM_WEBHOOK_SECRET unset — chat-id gate only; provision secret + setWebhook secret_token');
