@@ -14,7 +14,34 @@
 
 import type { Request, Response } from 'express';
 import * as admin from 'firebase-admin';
+import { timingSafeEqual } from 'crypto';
 import { KNOWN_PROJECTS, VALID_TRADES } from './invoiceEmailScanner';
+
+// ── Webhook authenticity ────────────────────────────────────────────────────
+// This endpoint is public (Telegram can't send a Firebase JWT) and its
+// actions approve/reject AP invoices, so an unverified POST was a forged
+// approval. Fail closed:
+//   1. If TELEGRAM_WEBHOOK_SECRET is configured, the
+//      X-Telegram-Bot-Api-Secret-Token header must match it (set the same
+//      value via Telegram setWebhook secret_token; bind the secret on the
+//      api function once created in Secret Manager).
+//   2. The callback must come from the configured review chat
+//      (TELEGRAM_CHAT_ID, already a bound secret). Unconfigured → reject.
+// A forged POST that doesn't know the review chat id (and, once provisioned,
+// the webhook secret) can no longer approve anything.
+export function verifyTelegramCallback(req: any): boolean {
+  const secret = process.env.TELEGRAM_WEBHOOK_SECRET || '';
+  if (secret) {
+    const presented = String(req.headers?.['x-telegram-bot-api-secret-token'] || '');
+    const a = Buffer.from(presented);
+    const b = Buffer.from(secret);
+    if (a.length !== b.length || !timingSafeEqual(a, b)) return false;
+  }
+  const allowedChat = String(process.env.TELEGRAM_CHAT_ID || '').trim();
+  if (!allowedChat) return false;
+  const chatId = req.body?.callback_query?.message?.chat?.id;
+  return chatId != null && String(chatId) === allowedChat;
+}
 
 // Bot token is bound to the api Express function via the secrets array in index.ts.
 // Access it via process.env.
@@ -129,6 +156,10 @@ export async function handleTelegramCallback(req: Request, res: Response): Promi
   const update = req.body;
   const callbackQuery = update?.callback_query;
   if (!callbackQuery) return; // Not a callback update (could be a regular message)
+  if (!verifyTelegramCallback(req)) {
+    console.warn('[apCallback] rejected unverified telegram callback');
+    return;
+  }
 
   const callbackQueryId: string = callbackQuery.id;
   const chatId: number = callbackQuery.message?.chat?.id;
@@ -147,6 +178,11 @@ export async function handleTelegramCallback(req: Request, res: Response): Promi
     // ── Parse callback data ─────────────────────────────────────────────────
     if (data.startsWith('ap_approve:')) {
       const docId = data.slice('ap_approve:'.length);
+      const preSnap = await db.collection('ap_invoices').doc(docId).get();
+      if (!preSnap.exists || preSnap.data()?.status !== 'pending_review') {
+        await answerCallbackQuery(botToken, callbackQueryId, 'Already reviewed');
+        return;
+      }
       await answerCallbackQuery(botToken, callbackQueryId, '✅ Invoice approved');
       await db.collection('ap_invoices').doc(docId).update({
         status: 'approved',
@@ -165,6 +201,11 @@ export async function handleTelegramCallback(req: Request, res: Response): Promi
 
     } else if (data.startsWith('ap_reject:')) {
       const docId = data.slice('ap_reject:'.length);
+      const preSnap = await db.collection('ap_invoices').doc(docId).get();
+      if (!preSnap.exists || preSnap.data()?.status !== 'pending_review') {
+        await answerCallbackQuery(botToken, callbackQueryId, 'Already reviewed');
+        return;
+      }
       await answerCallbackQuery(botToken, callbackQueryId, '❌ Invoice rejected');
       await db.collection('ap_invoices').doc(docId).update({
         status: 'rejected',
