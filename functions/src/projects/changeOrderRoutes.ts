@@ -36,10 +36,86 @@
 // reconciliation, no writes. Voiding an approved selection-overage CO
 // also returns its selection to GC review ('Checking w/ Builder') in
 // the same transaction.
+// Round 8 (CO → budget/draw link): approval now also (a) moves the
+// trade's budget line — projects/{id}/budgetItems/{trade}.changeOrderAmount,
+// tracked separately from budgetedCost so a bid award overwriting
+// budgetedCost can never erase approved CO money; the internal baseline
+// (tradeBudgets) is NEVER touched, it is not billable — and (b) bills
+// the signed CO amount in the next OPEN draw period via the shared draw
+// assignment logic (totalChangeOrders; rolls past submitted draws).
+// budgetApplied mirrors contractAmountApplied exactly-once semantics.
+// The applied signed delta is stamped (contractDeltaApplied /
+// budgetDeltaApplied / drawBilledAmount) so void reverses exactly what
+// approval applied. Sign fix: a 'credit' CO stores a positive amount
+// in the UI but must SUBTRACT — delta is -abs(amount) for credits;
+// legacy approved credits (pre-fix, bumped +amount, no stamp) still
+// void-reverse their original raw bump. Voiding a CO already billed in
+// a submitted/paid draw fails closed (409, issue a credit CO) instead
+// of silently unbilling a sent draw; voiding one in an open draw
+// removes it and reverses contract + budget exactly once. Draw
+// assign/remove run outside the decision transaction (house pattern,
+// cf. expense void): both are idempotent by coId and a same-decision
+// replay reconciles a crash between the two steps.
 
 import * as admin from 'firebase-admin';
 import { requireRole, requireFinance } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
+import {
+  assignChangeOrderToDrawPeriod,
+  removeChangeOrderFromAnyOpenDrawPeriod,
+} from '../expenses/drawRoutes';
+
+/** Budget line for COs with no trade named. */
+export const DEFAULT_CO_BUDGET_TRADE = 'Change Orders';
+
+/**
+ * Signed contract/budget/draw delta for a CO. The GC UI stores a credit
+ * CO's amount as a positive number and displays it with a minus sign,
+ * so type 'credit' must subtract: -abs(amount). Everything else uses
+ * the amount as signed (selection overages are positive; a negative
+ * addition amount is already a signed credit).
+ */
+export function signedChangeOrderDelta(co: any): number {
+  const raw = Number(co?.totalAmount ?? co?.amount ?? 0);
+  if (!Number.isFinite(raw)) return raw;
+  return co?.type === 'credit' ? -Math.abs(raw) : raw;
+}
+
+/** Trade whose budget line a CO moves; stamped as budgetTrade at approval. */
+export function budgetTradeFor(co: any): string {
+  const trade = String(co?.budgetTrade || co?.tradeCategory || co?.trade || '').trim();
+  // A '/' would break the budgetItems doc path; fall back to the
+  // catch-all line rather than failing the approval.
+  if (!trade || trade.includes('/') || trade.length > 120) return DEFAULT_CO_BUDGET_TRADE;
+  return trade;
+}
+
+/**
+ * Client-safe CO view: only what the homeowner proposed/approved and
+ * where it bills. No internal markers, audit uids, origin, or cost data.
+ */
+export function clientChangeOrderDto(id: string, data: any): Record<string, unknown> {
+  const ts = (v: any) => v?.toDate?.()?.toISOString?.() ?? null;
+  return {
+    id,
+    projectId: data?.projectId ?? null,
+    title: data?.title ?? '',
+    description: data?.description ?? '',
+    amount: Number(data?.totalAmount ?? data?.amount ?? 0),
+    type: data?.type ?? 'addition',
+    status: data?.status ?? 'pending',
+    tradeCategory: data?.budgetTrade || data?.tradeCategory || data?.trade || null,
+    drawPeriodLabel: data?.drawPeriodLabel ?? null,
+    createdAt: ts(data?.createdAt),
+    decidedAt: ts(data?.decidedAt),
+  };
+}
+
+function todayYmd(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
 
 /** Origins a homeowner is allowed to decide on. */
 export const CLIENT_DECIDABLE_ORIGINS = new Set(['gc', 'server']);
@@ -94,6 +170,10 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
           .where('projectId', '==', projectId)
           .orderBy('createdAt', 'desc')
           .get();
+        const role = String(req.userRole || req.userProfile?.role || '');
+        if (role === 'client') {
+          return res.json(snap.docs.map((d: any) => clientChangeOrderDto(d.id, d.data())));
+        }
         res.json(snap.docs.map((d: any) => ({
           id: d.id, ...d.data(),
           createdAt: d.data().createdAt?.toDate?.()?.toISOString() || null,
@@ -108,13 +188,33 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
     async (req: any, res: any) => {
       try {
         const { projectId } = req.params;
-        const { origin: _o, createdBy: _c, decidedBy: _d, decidedAt: _da, contractAmountApplied: _caa, sourceSelectionId: _ss, sourceOptionId: _so, ...body } = req.body || {};
+        const {
+          origin: _o, createdBy: _c, decidedBy: _d, decidedAt: _da,
+          contractAmountApplied: _caa, contractDeltaApplied: _cda,
+          budgetApplied: _ba, budgetDeltaApplied: _bda, budgetTrade: _bt,
+          drawPeriodId: _dpi, drawPeriodLabel: _dpl, drawBilledAmount: _dba,
+          sourceSelectionId: _ss, sourceOptionId: _so, ...body
+        } = req.body || {};
+        // Optional trade/budget line the CO will move when approved.
+        const rawTrade = body.tradeCategory ?? body.trade;
+        if (rawTrade !== undefined && rawTrade !== null && rawTrade !== '') {
+          if (typeof rawTrade !== 'string' || rawTrade.trim().length > 120 || rawTrade.includes('/')) {
+            return res.status(400).json({ error: 'tradeCategory must be a string of at most 120 characters without a slash' });
+          }
+          body.tradeCategory = rawTrade.trim();
+        } else {
+          delete body.tradeCategory;
+        }
+        delete body.trade;
         const ref = await db.collection('changeOrders').add({
           ...body,
           projectId,
           status: 'pending',
           origin: 'gc',
           contractAmountApplied: false,
+          budgetApplied: false,
+          drawPeriodId: null,
+          drawPeriodLabel: null,
           createdBy: req.user.uid,
           createdAt: admin.firestore.FieldValue.serverTimestamp(),
           updatedAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -143,6 +243,32 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
         const coRef = db.collection('changeOrders').doc(coId);
         const projectRef = db.collection('projects').doc(projectId);
 
+        // Round 8 void pre-step: unbill from the open draw BEFORE the
+        // decision transaction. If the CO already rode a submitted/paid
+        // draw, voiding would silently unbill a sent draw — fail closed
+        // with no writes (issue a credit CO instead). If removal succeeds
+        // but the transaction then rejects (e.g. legacy marker), the CO
+        // stays approved and an approve replay re-assigns it idempotently.
+        let drawSync: Array<{ periodId: string; result: string }> | null = null;
+        if (decision === 'voided') {
+          const preSnap = await coRef.get();
+          const pre = preSnap.exists ? (preSnap.data() as any) : null;
+          if (pre && pre.projectId === projectId
+              && (pre.status === 'approved' || pre.status === 'voided')
+              && typeof pre.contractAmountApplied === 'boolean') {
+            const billed = Number(pre.drawBilledAmount ?? pre.contractDeltaApplied
+              ?? signedChangeOrderDelta(pre));
+            if (Number.isFinite(billed) && billed !== 0) {
+              drawSync = await removeChangeOrderFromAnyOpenDrawPeriod(db, projectId, coId, billed);
+              if (pre.status === 'approved' && drawSync.some((d) => d.result === 'not-open')) {
+                return res.status(409).json({
+                  error: 'This change order was already billed in a submitted draw — it cannot be voided. Issue a credit change order to reverse it in the next draw.',
+                });
+              }
+            }
+          }
+        }
+
         const result = await db.runTransaction(async (tx: any) => {
           const coSnap = await tx.get(coRef);
           if (!coSnap.exists) throw coError(404, 'Change order not found');
@@ -160,7 +286,18 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
           // replay is an idempotent no-op (exactly-once contract effect).
           if (co.status === decision
               || (decision === 'declined' && co.status === 'rejected')) {
-            return { sourceSelectionId: co.sourceSelectionId || null, replay: true, contractAmountApplied: co.contractAmountApplied === true };
+            const replayDelta = decision === 'approved'
+              ? Number(co.contractDeltaApplied ?? signedChangeOrderDelta(co))
+              : 0;
+            return {
+              sourceSelectionId: co.sourceSelectionId || null,
+              replay: true,
+              contractAmountApplied: co.contractAmountApplied === true,
+              budgetApplied: co.budgetApplied === true,
+              budgetTrade: budgetTradeFor(co),
+              delta: Number.isFinite(replayDelta) ? replayDelta : 0,
+              projectName: co.projectName || '',
+            };
           }
           const allowed = co.status === 'pending'
             || (co.status === 'approved' && decision === 'voided');
@@ -168,35 +305,70 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
             throw coError(409, `Change order is already ${co.status || 'resolved'}`);
           }
 
-          const delta = Number(co.totalAmount ?? co.amount ?? 0);
+          // Signed delta: credit COs subtract (see signedChangeOrderDelta).
+          const delta = signedChangeOrderDelta(co);
+          const rawAmount = Number(co.totalAmount ?? co.amount ?? 0);
+          // What approval actually applied. Stamped going forward; a
+          // legacy approval applied the raw amount (pre sign-fix), so
+          // voiding it reverses the raw bump exactly.
+          const appliedDelta = typeof co.contractDeltaApplied === 'number'
+            && Number.isFinite(co.contractDeltaApplied)
+            ? co.contractDeltaApplied
+            : rawAmount;
           const marker = co.contractAmountApplied;
+          const budgetMarker = co.budgetApplied;
+          const budgetTrade = budgetTradeFor(co);
           let contractDelta = 0;
+          let budgetDelta = 0;
           let nextMarker = marker === true;
+          let nextBudgetMarker = budgetMarker === true;
           if (decision === 'approved') {
             if (marker === true) {
               throw coError(409, 'Change order amount is already applied to the contract — manual reconciliation required');
             }
+            if (budgetMarker === true) {
+              throw coError(409, 'Change order amount is already applied to the budget — manual reconciliation required');
+            }
             if (!Number.isFinite(delta)) throw coError(400, 'Change order amount is invalid');
             contractDelta = delta;
+            budgetDelta = delta;
             nextMarker = true;
+            nextBudgetMarker = true;
           } else if (decision === 'voided' && co.status === 'approved') {
             if (marker === true) {
-              if (!Number.isFinite(delta)) throw coError(400, 'Change order amount is invalid');
-              contractDelta = -delta;
+              if (!Number.isFinite(appliedDelta)) throw coError(400, 'Change order amount is invalid');
+              contractDelta = -appliedDelta;
               nextMarker = false;
             } else if (marker === false) {
               nextMarker = false; // known not applied: no subtraction
             } else {
               throw coError(409, 'Legacy approved change order has no contractAmountApplied marker — manual reconciliation required before voiding');
             }
+            if (budgetMarker === true) {
+              const appliedBudgetDelta = typeof co.budgetDeltaApplied === 'number'
+                && Number.isFinite(co.budgetDeltaApplied)
+                ? co.budgetDeltaApplied
+                : appliedDelta;
+              if (!Number.isFinite(appliedBudgetDelta)) throw coError(400, 'Change order amount is invalid');
+              budgetDelta = -appliedBudgetDelta;
+              nextBudgetMarker = false;
+            } else {
+              // false or legacy-missing: budget was never moved by this
+              // CO (the link is new), so there is nothing to reverse.
+              nextBudgetMarker = false;
+            }
           } else {
-            // pending → declined/voided: no contract effect. A true marker
-            // here is inconsistent (applied but never approved) — fail
-            // closed rather than silently losing the reversal.
+            // pending → declined/voided: no contract/budget effect. A true
+            // marker here is inconsistent (applied but never approved) —
+            // fail closed rather than silently losing the reversal.
             if (marker === true) {
               throw coError(409, 'Change order amount is marked applied but the change order is not approved — manual reconciliation required');
             }
+            if (budgetMarker === true) {
+              throw coError(409, 'Change order amount is marked applied to the budget but the change order is not approved — manual reconciliation required');
+            }
             nextMarker = false;
+            nextBudgetMarker = false;
           }
 
           // All reads before writes (Firestore transaction rule).
@@ -228,6 +400,26 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
               }
             }
           }
+          // Budget line read (all reads before writes). Only a non-zero
+          // budget delta touches the line; $0 COs move no money.
+          const budgetItemRef = budgetDelta !== 0
+            ? projectRef.collection('budgetItems').doc(budgetTrade)
+            : null;
+          const budgetItemSnap = budgetItemRef ? await tx.get(budgetItemRef) : null;
+          let budgetItemBase = 0;
+          if (budgetItemRef) {
+            if (decision === 'voided' && !budgetItemSnap.exists) {
+              throw coError(409, 'Budget line for this change order is missing — manual reconciliation required before voiding');
+            }
+            const existing = budgetItemSnap.exists
+              ? (budgetItemSnap.data() as any).changeOrderAmount
+              : undefined;
+            if (existing !== undefined && existing !== null
+                && !(typeof existing === 'number' && Number.isFinite(existing))) {
+              throw coError(409, 'Budget line change-order total is not a valid number — manual reconciliation required');
+            }
+            budgetItemBase = typeof existing === 'number' ? existing : 0;
+          }
           const selectionRef = typeof co.sourceSelectionId === 'string' && co.sourceSelectionId
             ? db.collection('projects').doc(projectId).collection('selections').doc(co.sourceSelectionId)
             : null;
@@ -239,6 +431,14 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
             status: decision,
             previousStatus: co.status,
             contractAmountApplied: nextMarker,
+            budgetApplied: nextBudgetMarker,
+            budgetTrade,
+            ...(decision === 'approved'
+              ? { contractDeltaApplied: contractDelta, budgetDeltaApplied: budgetDelta }
+              : {}),
+            ...(decision !== 'approved'
+              ? { drawPeriodId: null, drawPeriodLabel: null, drawBilledAmount: null }
+              : {}),
             decidedBy: uid,
             decidedByName: String(req.userProfile?.name || req.user?.name || ''),
             decidedByRole: role,
@@ -252,6 +452,30 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
               contractAmount: contractBase + contractDelta,
               updatedAt: admin.firestore.FieldValue.serverTimestamp(),
             });
+          }
+
+          if (budgetItemRef) {
+            // changeOrderAmount is separate from budgetedCost: a bid
+            // award overwriting budgetedCost (or a deselect zeroing it)
+            // must never erase approved CO money, and draw trade lines
+            // sum the two. Preserve an existing line's source/budget.
+            if (budgetItemSnap.exists) {
+              tx.update(budgetItemRef, {
+                changeOrderAmount: budgetItemBase + budgetDelta,
+                lastChangeOrderId: coId,
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              });
+            } else {
+              tx.set(budgetItemRef, {
+                trade: budgetTrade,
+                budgetedCost: 0,
+                changeOrderAmount: budgetItemBase + budgetDelta,
+                source: 'change_order',
+                lastChangeOrderId: coId,
+                createdAt: admin.firestore.FieldValue.serverTimestamp(),
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              });
+            }
           }
 
           if (selectionRef && selectionLinked && decision === 'approved') {
@@ -275,10 +499,61 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
               updatedAt: admin.firestore.FieldValue.serverTimestamp(),
             });
           }
-          return { sourceSelectionId: co.sourceSelectionId || null, replay: false, contractAmountApplied: nextMarker };
+          return {
+            sourceSelectionId: co.sourceSelectionId || null,
+            replay: false,
+            contractAmountApplied: nextMarker,
+            budgetApplied: nextBudgetMarker,
+            budgetTrade,
+            delta: decision === 'approved' ? contractDelta : 0,
+            projectName: co.projectName || '',
+          };
         });
 
-        res.json({ success: true, decision, alreadyDecided: result.replay, contractAmountApplied: result.contractAmountApplied });
+        // Round 8 draw reconcile (outside the decision transaction, cf.
+        // expense void): an approved CO bills in the next open draw
+        // period. Idempotent by coId, so replaying the approval after a
+        // crash here re-assigns without double-billing. $0 COs bill
+        // nothing and are not assigned.
+        let drawPeriodId: string | null = null;
+        let drawPeriodLabel: string | null = null;
+        if (decision === 'approved' && result.delta !== 0) {
+          try {
+            const assignment = await assignChangeOrderToDrawPeriod(
+              db, projectId, coId, todayYmd(), result.delta, result.projectName || undefined,
+            );
+            drawPeriodId = assignment.periodId;
+            drawPeriodLabel = assignment.periodLabel;
+            await coRef.update({
+              drawPeriodId,
+              drawPeriodLabel,
+              drawBilledAmount: result.delta,
+              drawAssignedAt: admin.firestore.FieldValue.serverTimestamp(),
+              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            });
+          } catch (e: any) {
+            // Decision + contract + budget already committed; surface the
+            // draw failure so the caller retries the same decision
+            // (idempotent) instead of believing the CO is billed.
+            console.error('CO draw assignment failed', e?.message || e);
+            return res.status(500).json({
+              error: 'Change order approved and contract/budget updated, but assigning it to a draw period failed — retry the approval to finish billing setup.',
+              decisionApplied: true,
+            });
+          }
+        }
+
+        res.json({
+          success: true,
+          decision,
+          alreadyDecided: result.replay,
+          contractAmountApplied: result.contractAmountApplied,
+          budgetApplied: result.budgetApplied,
+          budgetTrade: result.budgetTrade,
+          drawPeriodId,
+          drawPeriodLabel,
+          ...(drawSync ? { drawSync } : {}),
+        });
       } catch (e: any) {
         if (e && typeof e.httpStatus === 'number') return res.status(e.httpStatus).json({ error: e.message });
         console.error('CO decision failed', e?.message || e);
