@@ -152,3 +152,63 @@ describe('rendering', () => {
     expect(iif.trimEnd().endsWith('ENDTRNS')).toBe(true);
   });
 });
+
+describe('Claude-check fixes', () => {
+  test('expense linked to pending_review bill does not beat it into the books', () => {
+    const input = base();
+    input.apInvoices = [ap('a1', { status: 'pending_review' })];
+    input.expenses = [{ id: 'ap-a1', projectId: 'p1', data: {
+      vendor: 'Acme Framing', amount: 1000, date: '2026-12-03', status: 'reconciled',
+    } }];
+    const r = buildQbExport(input);
+    expect(r.rows).toEqual([]);
+    expect(r.excluded).toContainEqual(
+      { source: 'expense', id: 'ap-a1', reason: 'duplicate_of_ap_invoice' });
+  });
+
+  test('bill excluded when its linked expense already exported', () => {
+    const input = base();
+    input.apInvoices = [ap('a1', {})];
+    input.expenses = [{ id: 'ap-a1', projectId: 'p1', data: {
+      vendor: 'Acme Framing', amount: 1000, date: '2026-12-03',
+      status: 'reconciled', qbExportedAt: '2026-12-04T00:00:00Z',
+    } }];
+    const r = buildQbExport(input);
+    expect(r.rows).toEqual([]);
+    expect(r.excluded).toContainEqual(
+      { source: 'ap_invoice', id: 'a1', reason: 'duplicate_of_expense' });
+  });
+
+  test('second partial payment exports only the delta', () => {
+    const input = base();
+    input.apInvoices = [ap('a1', {
+      qbExportedAt: '2026-12-01T00:00:00Z',
+      qbPaymentExportedAt: '2026-12-01T00:00:00Z',
+      qbPaymentExportedCents: 40000,
+      paymentStatus: 'partial', paidAmount: 650, paidDate: '2026-12-20',
+    })];
+    const r = buildQbExport(input);
+    expect(r.rows).toHaveLength(1);
+    expect(r.rows[0].amountCents).toBe(25000);
+    expect(r.rows[0].stampPatch).toEqual({ qbPaymentExportedCents: 65000 });
+  });
+
+  test('IIF payment signs: BILLPMT Checking negative, PAYMENT Checking positive vs AR', () => {
+    const input = base();
+    input.apInvoices = [ap('a1', { paymentStatus: 'paid', paidAmount: 1000, paidDate: '2026-12-10' })];
+    input.clientPayments = [{ id: 'pay1', projectId: 'p1', invoiceId: 'inv-d1', data: {
+      amountCents: 50000, createdAt: '2026-12-06T00:00:00Z',
+    } }];
+    input.clientInvoices = [{ id: 'inv-d1', projectId: 'p1', data: {
+      status: 'paid', amountDueCents: 50000, amountPaidCents: 50000,
+      projectName: 'Gardanier', createdAt: '2026-12-05T00:00:00Z',
+    } }];
+    const iif = renderQbIif(buildQbExport(input).rows);
+    expect(iif).toContain('TRNS\tBILLPMT\t12/10/2026\tChecking\tAcme Framing\t-1000.00');
+    expect(iif).toContain('SPL\tBILLPMT\t12/10/2026\tAccounts Payable\tAcme Framing\t1000.00');
+    expect(iif).toContain('TRNS\tPAYMENT\t12/06/2026\tChecking\tGardanier\t500.00');
+    expect(iif).toContain('SPL\tPAYMENT\t12/06/2026\tAccounts Receivable\tGardanier\t-500.00');
+    // Paid invoice exports at its TOTAL (amountDueCents), not balance.
+    expect(iif).toContain('TRNS\tINVOICE\t12/05/2026\tAccounts Receivable\tGardanier\t500.00');
+  });
+});

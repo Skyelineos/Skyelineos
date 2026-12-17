@@ -283,7 +283,11 @@ export function computeCashflowForecast(input: CashflowInput): CashflowForecast 
     });
   }
 
-  let cumulative: number | null = opening === null ? null : Math.round(opening);
+  // An undated unknown could land in any week, so cumulative cash is
+  // unknown from the start — not just the horizon total.
+  let cumulative: number | null = opening === null
+    || unknownUndatedIn > 0 || unknownUndatedOut > 0
+    ? null : Math.round(opening);
   const weeks: CashflowWeek[] = buckets.map((b, i) => {
     const inflowCents = b.unknownInflow ? null : b.inflowCents;
     const outflowCents = b.unknownOutflow ? null : b.outflowCents;

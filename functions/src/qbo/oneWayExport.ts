@@ -9,9 +9,14 @@
 //
 // Rows: AP bills (+ their bill payments), direct expenses, client
 // invoices, and client payments received. Semantics mirror costLedger:
-//   - An expense auto-created from a counted AP invoice (ap-{id} /
+//   - An expense auto-created from an AP invoice (ap-{id} /
 //     apInvoiceId) is the SAME money as the bill — excluded as
-//     duplicate_of_ap_invoice, never exported twice.
+//     duplicate_of_ap_invoice whenever the bill exists in any
+//     non-terminal state (even pending_review / unknown amount: it
+//     may export later, and the expense must not beat it into the
+//     books). Reverse direction too: if a linked expense already
+//     reached QuickBooks (exported when the bill was terminal or
+//     missing), the bill is excluded as duplicate_of_expense.
 //   - AP pending_review is a candidate, not a confirmed bill: excluded.
 //     rejected/void/duplicate/cancelled AP, void expenses, and
 //     draft/void client invoices never export.
@@ -26,8 +31,10 @@
 //     qboTransactionId / qboInvoiceId) is skipped as
 //     already_exported / already_in_quickbooks unless the caller
 //     explicitly asks to re-export. AP bill payments carry their own
-//     stamp (qbPaymentExportedAt) so a payment recorded after the bill
-//     was exported still exports on the next run.
+//     stamp (qbPaymentExportedAt + qbPaymentExportedCents) so a
+//     payment recorded after the bill was exported still exports on
+//     the next run — as the DELTA over what already exported, since
+//     paidAmount is cumulative across partial payments.
 //   - Duplicate source ids inside one input are exported once.
 //
 // Every row carries a deterministic RefNumber (SKY-…) and its source
@@ -61,6 +68,8 @@ export interface QbExportRow {
   sourcePath: string[];
   /** Field the route stamps with the export time on that doc. */
   stampField: 'qbExportedAt' | 'qbPaymentExportedAt';
+  /** Extra fields the route stamps with the export (bill-payment delta). */
+  stampPatch?: Record<string, number>;
 }
 
 export type QbExportExclusionReason =
@@ -68,6 +77,7 @@ export type QbExportExclusionReason =
   | 'already_in_quickbooks'
   | 'duplicate_source_id'
   | 'duplicate_of_ap_invoice'
+  | 'duplicate_of_expense'
   | 'pending_review'
   | 'not_billable_status'
   | 'unknown_amount'
@@ -149,9 +159,26 @@ export function buildQbExport(input: QbExportInput): QbExportResult {
   // ── AP bills (+ bill payments) ─────────────────────────────────────
   // First pass decides which AP invoices export, so the expense pass
   // can tell a duplicate expense from the only record of a cost.
-  // AP ids whose money is in this file OR already in QuickBooks — an
-  // expense linked to one of these is a duplicate either way.
-  const exportedApIds = new Set<string>();
+  // AP ids that exist in a non-terminal state: a linked expense is a
+  // duplicate of the bill even when the bill cannot export YET
+  // (pending review, unknown amount, missing date) — otherwise the
+  // expense exports now and the bill exports later, double-counting.
+  const liveApIds = new Set<string>();
+  for (const { id, data } of input.apInvoices || []) {
+    const status = String(data?.status || 'pending_review').toLowerCase();
+    if (!AP_TERMINAL.has(status)) liveApIds.add(id);
+  }
+  // AP ids whose linked expense already reached QuickBooks (exported
+  // while the bill was terminal/missing, or pushed by live sync):
+  // the bill must not export on top of it.
+  const expenseExportedApIds = new Set<string>();
+  for (const { id, data } of input.expenses || []) {
+    const apId = (typeof data?.apInvoiceId === 'string' && data.apInvoiceId)
+      || (id.startsWith('ap-') ? id.slice(3) : null);
+    if (apId && alreadyExported(data || {}, 'qbExportedAt')) {
+      expenseExportedApIds.add(apId);
+    }
+  }
   for (const { id, data } of input.apInvoices || []) {
     const inv = data || {};
     if (!claim(`ap:${id}`)) {
@@ -186,10 +213,10 @@ export function buildQbExport(input: QbExportInput): QbExportResult {
       || (str(inv.projectId) ? projectName.get(String(inv.projectId).trim()) ?? null : null);
     const prior = alreadyExported(inv, 'qbExportedAt');
     if (prior && !include) {
-      exportedApIds.add(id); // already in the books: expense stays a duplicate
       excluded.push({ source: 'ap_invoice', id, reason: prior });
+    } else if (expenseExportedApIds.has(id) && !include) {
+      excluded.push({ source: 'ap_invoice', id, reason: 'duplicate_of_expense' });
     } else {
-      exportedApIds.add(id);
       rows.push({
         type: 'bill',
         refNumber: `SKY-BILL-${id}`,
@@ -210,20 +237,28 @@ export function buildQbExport(input: QbExportInput): QbExportResult {
     // is unknown and exports nothing rather than a guessed figure.
     const paymentStatus = String(inv.paymentStatus || 'unpaid').toLowerCase();
     if (paymentStatus === 'paid' || paymentStatus === 'partial') {
-      const paidCents = knownDollarsToCents(inv.paidAmount)
+      const cumulativePaidCents = knownDollarsToCents(inv.paidAmount)
         ?? (paymentStatus === 'paid' ? amountCents : null);
       const payDate = ymd(inv.paidDate) || date;
-      const payPrior = inv.qbPaymentExportedAt ? 'already_exported' as const : null;
-      if (paidCents === null) {
+      // paidAmount is cumulative; export only the delta over what a
+      // previous export already carried (qbPaymentExportedCents). A
+      // legacy stamp with no cents figure cannot yield a safe delta.
+      const exportedCentsRaw = finite(inv.qbPaymentExportedCents);
+      const alreadyCarried = include ? 0
+        : exportedCentsRaw !== null ? Math.max(0, Math.round(exportedCentsRaw))
+        : inv.qbPaymentExportedAt ? null : 0;
+      const deltaCents = cumulativePaidCents !== null && alreadyCarried !== null
+        ? cumulativePaidCents - alreadyCarried : null;
+      if (cumulativePaidCents === null) {
         excluded.push({ source: 'ap_invoice', id, reason: 'unknown_amount' });
-      } else if (payPrior && !include) {
-        excluded.push({ source: 'ap_invoice', id, reason: payPrior });
+      } else if (deltaCents === null || deltaCents <= 0) {
+        excluded.push({ source: 'ap_invoice', id, reason: 'already_exported' });
+      } else if (expenseExportedApIds.has(id) && !include && !prior) {
+        excluded.push({ source: 'ap_invoice', id, reason: 'duplicate_of_expense' });
       } else {
         // The payment exports even when the bill itself was already
         // exported earlier (separate stamp) — that is the point of
-        // qbPaymentExportedAt. It also counts the AP id as exported
-        // for expense-dedupe: the money is in the file either way.
-        exportedApIds.add(id);
+        // qbPaymentExportedAt.
         rows.push({
           type: 'bill_payment',
           refNumber: `SKY-BPAY-${id}`,
@@ -231,11 +266,12 @@ export function buildQbExport(input: QbExportInput): QbExportResult {
           dueDate: null,
           name,
           account: null,
-          amountCents: paidCents,
+          amountCents: deltaCents,
           memo: `Payment on AP bill ${id}`,
           jobName,
           sourcePath: ['ap_invoices', id],
           stampField: 'qbPaymentExportedAt',
+          stampPatch: { qbPaymentExportedCents: cumulativePaidCents },
         });
       }
     }
@@ -255,7 +291,7 @@ export function buildQbExport(input: QbExportInput): QbExportResult {
     const apInvoiceId =
       (typeof exp.apInvoiceId === 'string' && exp.apInvoiceId)
       || (id.startsWith('ap-') ? id.slice(3) : null);
-    if (apInvoiceId && exportedApIds.has(apInvoiceId)) {
+    if (apInvoiceId && liveApIds.has(apInvoiceId)) {
       excluded.push({ source: 'expense', id, reason: 'duplicate_of_ap_invoice' });
       continue;
     }
@@ -458,10 +494,17 @@ const IIF_TYPE: Record<QbExportRowType, string> = {
 /**
  * QuickBooks Desktop IIF. Each transaction is a TRNS header line plus
  * one SPL line for the offsetting account, signed so the pair nets to
- * zero. Account names are the recorded trade/category (or
+ * zero, following QuickBooks' own IIF examples:
+ *   INVOICE  TRNS Accounts Receivable +amt / SPL income acct -amt
+ *   PAYMENT  TRNS Checking +amt / SPL Accounts Receivable -amt
+ *   BILL     TRNS Accounts Payable -amt / SPL expense acct +amt
+ *   BILLPMT  TRNS Checking -amt / SPL Accounts Payable +amt
+ *   CHECK    TRNS Checking -amt / SPL expense acct +amt
+ * Expense/income account names are the recorded trade/category (or
  * "Uncategorized" when none was recorded — a visible placeholder for
- * the bookkeeper to remap, not a claim about the chart of accounts).
- * Dates are MM/DD/YYYY as IIF expects.
+ * the bookkeeper to remap, not a claim about the chart of accounts;
+ * accounts that do not exist in the company file must be created or
+ * remapped on import). Dates are MM/DD/YYYY as IIF expects.
  */
 export function renderQbIif(rows: QbExportRow[]): string {
   const iifDate = (ymdDate: string): string => {
@@ -474,30 +517,24 @@ export function renderQbIif(rows: QbExportRow[]): string {
     '!ENDTRNS',
   ];
   for (const r of rows) {
-    const account = iifCell(r.account || 'Uncategorized');
     const name = iifCell(r.name);
     const memo = iifCell(r.memo);
     const job = iifCell(r.jobName || '');
-    // Money owed TO us (invoice) debits receivables positive; money we
-    // owe / paid out is negative on the AP/expense side. The SPL line
-    // carries the opposite sign so TRNS+SPL = 0.
-    const trnsAmount = (r.type === 'invoice' || r.type === 'bill_payment')
-      ? dollars(r.amountCents)
-      : `-${dollars(r.amountCents)}`;
-    const splAmount = trnsAmount.startsWith('-')
-      ? trnsAmount.slice(1) : `-${trnsAmount}`;
-    const trnsAccount = r.type === 'invoice' || r.type === 'receive_payment'
-      ? 'Accounts Receivable'
-      : r.type === 'expense' || r.type === 'bill_payment'
-        ? 'Checking'
-        : 'Accounts Payable';
+    const amt = dollars(r.amountCents);
+    const booked = iifCell(r.account || 'Uncategorized');
+    const [trnsAccount, trnsAmount, splAccount, splAmount] =
+      r.type === 'invoice' ? ['Accounts Receivable', amt, booked, `-${amt}`]
+      : r.type === 'receive_payment' ? ['Checking', amt, 'Accounts Receivable', `-${amt}`]
+      : r.type === 'bill' ? ['Accounts Payable', `-${amt}`, booked, amt]
+      : r.type === 'bill_payment' ? ['Checking', `-${amt}`, 'Accounts Payable', amt]
+      : ['Checking', `-${amt}`, booked, amt]; // expense
     lines.push([
       'TRNS', IIF_TYPE[r.type], iifDate(r.date), trnsAccount, name,
       trnsAmount, iifCell(r.refNumber), memo,
       r.dueDate ? iifDate(r.dueDate) : '', job,
     ].join('\t'));
     lines.push([
-      'SPL', IIF_TYPE[r.type], iifDate(r.date), account, name,
+      'SPL', IIF_TYPE[r.type], iifDate(r.date), splAccount, name,
       splAmount, iifCell(r.refNumber), memo, job,
     ].join('\t'));
     lines.push('ENDTRNS');
