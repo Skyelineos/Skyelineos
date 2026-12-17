@@ -115,6 +115,69 @@ describe('computeCashWip — invoice claims its draw', () => {
     );
     expect(s.projects[0].billed).toBeNull();
     expect(s.projects[0].overdueCount).toBe(0);
+    // ...but not silently: the conflict is surfaced (Claude check).
+    expect(s.projects[0].drawInvoiceConflicts).toBe(1);
+  });
+
+  test('one malformed invoice poisons billed to null — no partial sum as complete', () => {
+    const s = computeCashWip(
+      [proj('Alpha', { contractAmount: 1000000 })],
+      [
+        { id: 'inv-d1', projectId: 'Alpha', status: 'sent', amountDueCents: 10000000, amountPaidCents: 0, dueDate: '2027-01-01' },
+        { id: 'inv-d2', projectId: 'Alpha', status: 'sent', amountDueCents: 'oops', amountPaidCents: 0 },
+      ],
+      [], [], TODAY,
+    );
+    const r = s.projects[0];
+    expect(r.billed).toBeNull(); // not $100,000 from the surviving invoice
+    expect(r.collected).toBeNull();
+    expect(r.balanceDue).toBeNull();
+    expect(r.unbilledContract).toBeNull();
+    expect(r.invoiceCount).toBe(1);
+    expect(s.totals.billed).toBeNull();
+    expect(s.totals.projectsMissingBilling).toBe(1);
+  });
+
+  test('placeholder AP on a matched job poisons apUnpaid to null', () => {
+    const s = computeCashWip(
+      [proj('Alpha')],
+      [], [],
+      [
+        { status: 'approved', paymentStatus: 'paid', amount: 5000, paidAmount: 5000, jobName: 'Alpha' },
+        { status: 'approved', paymentStatus: 'unpaid', amount: 0, jobName: 'Alpha' },
+      ],
+      TODAY,
+    );
+    expect(s.projects[0].apUnpaid).toBeNull(); // not a clean $0
+    expect(s.totals.projectsMissingAp).toBe(1);
+  });
+
+  test('partial AP paid in full owes nothing and is not counted unpaid', () => {
+    const s = computeCashWip(
+      [proj('Alpha')],
+      [], [],
+      [{ status: 'approved', paymentStatus: 'partial', amount: 5000, paidAmount: 6000, jobName: 'Alpha', dueDate: '2026-12-01' }],
+      TODAY,
+    );
+    expect(s.projects[0].apUnpaid).toBe(0);
+    expect(s.projects[0].apUnpaidCount).toBe(0);
+    expect(s.projects[0].apOverdueCount).toBe(0);
+  });
+
+  test('billing totals cover one consistent set: billed = collected + balance', () => {
+    const s = computeCashWip(
+      [proj('Complete'), proj('CollectedUnknown')],
+      [{ id: 'inv-a', projectId: 'Complete', status: 'sent', amountDueCents: 10000000, amountPaidCents: 2500000, dueDate: '2027-01-01' }],
+      [{ id: 'd1', projectId: 'CollectedUnknown', status: 'paid', totalDraw: 80000, paidAmount: null }],
+      [], TODAY,
+    );
+    expect(s.totals.billed).toBe(100000); // CollectedUnknown excluded from ALL three
+    expect(s.totals.collected).toBe(25000);
+    expect(s.totals.balanceDue).toBe(75000);
+    expect(s.totals.billed).toBe(s.totals.collected! + s.totals.balanceDue!);
+    expect(s.totals.projectsMissingBilling).toBe(1);
+    // The row itself still shows its known billed amount.
+    expect(s.projects.find((r) => r.projectId === 'CollectedUnknown')!.billed).toBe(80000);
   });
 
   test('legacy submitted draw bills, collects $0 known, counts overdue', () => {

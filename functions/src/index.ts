@@ -2189,15 +2189,20 @@ app.get('/api/financial/cash-wip', requireFinance, async (req: any, res: any) =>
       db.collectionGroup('drawPeriods').get(),
       db.collection('ap_invoices').get(),
     ]);
+    // id/projectId AFTER the spread: stored fields can never override the
+    // doc id or the path-derived project. Collection-group queries match
+    // same-named subcollections anywhere, so only projects/{id}/... docs
+    // count — anything else is dropped, never misattributed.
     const withProjectId = (d: any) => ({
       ...d.data(),
       id: d.id,
-      projectId: d.ref.parent.parent?.id || d.data()?.projectId || '',
+      projectId: d.ref.parent.parent?.id || '',
     });
+    const underProjects = (d: any) => d.ref.path.startsWith('projects/');
     res.json(computeCashWip(
       projectsSnap.docs.map(d => ({ ...d.data(), id: d.id })),
-      invoicesSnap.docs.map(withProjectId),
-      drawsSnap.docs.map(withProjectId),
+      invoicesSnap.docs.filter(underProjects).map(withProjectId),
+      drawsSnap.docs.filter(underProjects).map(withProjectId),
       apSnap.docs.map(d => ({ ...d.data(), id: d.id })),
       todayYmd(),
     ));

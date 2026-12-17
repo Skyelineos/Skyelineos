@@ -20,6 +20,7 @@ export interface CashWipRow {
   overdueCount: number;
   invoiceCount: number;
   legacyDrawCount: number;
+  drawInvoiceConflicts: number;
   excludedRecords: number;
 }
 
@@ -34,6 +35,7 @@ export interface CashWipSummary {
     balanceDue: number | null;
     projectsMissingBilling: number;
     apUnpaid: number | null;
+    projectsMissingAp: number;
     apUnpaidCount: number;
     apOverdueCount: number;
     overdueCount: number;
@@ -43,6 +45,7 @@ export interface CashWipSummary {
     apUnpaid: number | null;
     apUnpaidCount: number;
     apOverdueCount: number;
+    ambiguousCount: number;
   };
   excludedRecords: number;
 }
@@ -75,8 +78,8 @@ export function isCashWipSummary(data: unknown): data is CashWipSummary {
     && Array.isArray(d.projects) && d.projects.every(isRow)
     && !!t && isMoneyOrNull(t.contractTotal) && isMoneyOrNull(t.billed)
     && isMoneyOrNull(t.collected) && isMoneyOrNull(t.balanceDue)
-    && isMoneyOrNull(t.apUnpaid) && isCount(t.overdueCount)
-    && !!u && isMoneyOrNull(u.apUnpaid) && isCount(u.apUnpaidCount)
+    && isMoneyOrNull(t.apUnpaid) && isCount(t.projectsMissingAp) && isCount(t.overdueCount)
+    && !!u && isMoneyOrNull(u.apUnpaid) && isCount(u.apUnpaidCount) && isCount(u.ambiguousCount)
     && isCount(d.excludedRecords);
 }
 
@@ -178,7 +181,8 @@ export default function CashWipCard() {
         </div>
         <p className="text-xs text-muted-foreground mt-3">
           Billed = client invoices plus submitted/paid draws that have no client
-          invoice yet. AP is matched to a job by its exact job name.
+          invoice yet. AP is matched to a job by its exact job name and includes
+          invoices still in review. Totals cover only jobs with complete records.
           {t.projectsMissingContract > 0 &&
             ` ${t.projectsMissingContract} job(s) have no contract amount recorded (Unknown, excluded from the contract total).`}
           {t.projectsMissingBilling > 0 &&

@@ -25,9 +25,15 @@
 //     exactly one project; unmatched or ambiguous-name AP lands in
 //     `unassignedAp`, never guessed onto a job.
 //   - Records with missing/non-numeric amounts are excluded and counted in
-//     excludedRecords, not silently treated as $0. An AP amount of 0 is
+//     excludedRecords, not silently treated as $0 — and they poison their
+//     project's figure to null: a partial sum is never presented as a
+//     complete known number (Claude check, Dec 17). An AP amount of 0 is
 //     the OCR-failed placeholder (see /api/ap/ocr-backfill), so it is
-//     unknown, not "nothing owed".
+//     unknown, not "nothing owed". Billing totals cover one consistent
+//     project set (billed+collected both known) so the footer adds up.
+//   - Invoice amountDueCents is the full draw total (ensureClientInvoice-
+//     ForDraw converts totalDraw once), the same basis as legacy
+//     totalDraw and contractTotal — no retainage netting anywhere.
 //   - Overdue is derived at read time (balance > 0 and today > due date),
 //     reusing deriveEffectiveStatus from the payments core for invoices.
 
@@ -65,6 +71,9 @@ export interface CashWipProjectRow {
   overdueCount: number;
   invoiceCount: number;
   legacyDrawCount: number;
+  /** Billed-status draw suppressed by a draft/void/unknown invoice —
+   *  billing for this job is ambiguous, so billed figures are null. */
+  drawInvoiceConflicts: number;
   excludedRecords: number;
 }
 
@@ -78,6 +87,8 @@ export interface CashWipTotals {
   projectsMissingBilling: number;
   /** Attributed AP only; unassigned AP is reported separately below. */
   apUnpaid: number | null;
+  /** Projects whose apUnpaid is null (no AP records, or unknown amount). */
+  projectsMissingAp: number;
   apUnpaidCount: number;
   apOverdueCount: number;
   overdueCount: number;
@@ -93,6 +104,8 @@ export interface CashWipSummary {
     apUnpaid: number | null;
     apUnpaidCount: number;
     apOverdueCount: number;
+    /** Of the unassigned, how many matched a duplicate project name. */
+    ambiguousCount: number;
   };
   excludedRecords: number;
 }
@@ -108,12 +121,15 @@ const isPastDue = (dueDate: unknown, today: string): boolean =>
  *  contractAmount does not fall through to the legacy contractValue. */
 function contractTotalOf(proj: any): number | null {
   const present = proj?.contractAmount !== undefined && proj?.contractAmount !== null;
-  return present ? finite(proj.contractAmount) : finite(proj?.contractValue);
+  const v = present ? finite(proj.contractAmount) : finite(proj?.contractValue);
+  return v !== null && v >= 0 ? v : null; // negative contract = corrupt
 }
 
 const BILLED_INVOICE_STATUSES = new Set(['submitted', 'sent', 'partially_paid', 'paid']);
 const BILLED_DRAW_STATUSES = new Set(['submitted', 'paid', 'reconciled']);
 const AP_REVIEW_STATUSES = new Set(['auto_approved', 'approved', 'pending_review']);
+/** AP review statuses that mean "not owed" — skipped, not unknown. */
+const AP_TERMINAL_STATUSES = new Set(['rejected', 'void', 'voided', 'duplicate', 'cancelled', 'canceled']);
 
 interface Acc {
   row: CashWipProjectRow;
@@ -121,6 +137,9 @@ interface Acc {
   collectedCents: number;
   billingRecords: number;
   collectedUnknown: boolean;
+  /** A billing record was excluded/conflicting: billed figures are null,
+   *  never a partial sum presented as complete (Claude check). */
+  billingUnknown: boolean;
   apRecords: number;
   apUnpaidCents: number;
   apUnknown: boolean;
@@ -142,9 +161,11 @@ export function computeCashWip(
     if (!projectId || accByProject.has(projectId)) { excludedRecords++; continue; }
     const name = typeof proj?.name === 'string' && proj.name.trim() ? proj.name : null;
     if (name) {
-      const ids = projectIdsByName.get(name) || [];
+      // Match AP jobName on the trimmed name (still exact + unique-only).
+      const key = name.trim();
+      const ids = projectIdsByName.get(key) || [];
       ids.push(projectId);
-      projectIdsByName.set(name, ids);
+      projectIdsByName.set(key, ids);
     }
     accByProject.set(projectId, {
       row: {
@@ -156,22 +177,26 @@ export function computeCashWip(
         unbilledContract: null, percentBilled: null,
         apUnpaid: null, apUnpaidCount: 0, apOverdueCount: 0,
         overdueCount: 0, invoiceCount: 0, legacyDrawCount: 0,
-        excludedRecords: 0,
+        drawInvoiceConflicts: 0, excludedRecords: 0,
       },
       billedCents: 0, collectedCents: 0, billingRecords: 0,
-      collectedUnknown: false, apRecords: 0, apUnpaidCents: 0, apUnknown: false,
+      collectedUnknown: false, billingUnknown: false,
+      apRecords: 0, apUnpaidCents: 0, apUnknown: false,
     });
   }
 
   // Every invoice doc (any status) claims its draw, so the draw is not
   // counted again below. Keyed by project + deterministic invoice id, and
-  // also by the invoice's recorded drawPeriodId when present.
-  const claimedDraws = new Set<string>();
+  // also by the invoice's recorded drawPeriodId when present. The claiming
+  // invoice's status is kept: a billed-status draw suppressed by a
+  // draft/void invoice is a conflict (billing ambiguous), not silence.
+  const claimedDraws = new Map<string, string>();
   for (const inv of clientInvoices || []) {
     const projectId = String(inv?.projectId || '');
-    if (inv?.id) claimedDraws.add(`${projectId}/${inv.id}`);
+    const status = String(inv?.status || '').toLowerCase();
+    if (inv?.id) claimedDraws.set(`${projectId}/${inv.id}`, status);
     if (inv?.drawPeriodId) {
-      claimedDraws.add(`${projectId}/${invoiceIdForDraw(String(inv.drawPeriodId))}`);
+      claimedDraws.set(`${projectId}/${invoiceIdForDraw(String(inv.drawPeriodId))}`, status);
     }
   }
 
@@ -186,6 +211,9 @@ export function computeCashWip(
       !BILLED_INVOICE_STATUSES.has(status) ||
       dueCents === null || paidCents === null || dueCents < 0 || paidCents < 0
     ) {
+      // Excluded billing record: the project's billed figures become
+      // unknown, not a partial sum shown as complete.
+      acc.billingUnknown = true;
       acc.row.excludedRecords++; excludedRecords++; continue;
     }
     acc.billingRecords++;
@@ -207,13 +235,26 @@ export function computeCashWip(
     const projectId = String(draw?.projectId || '');
     const acc = accByProject.get(projectId);
     if (!acc) { excludedRecords++; continue; }
-    if (claimedDraws.has(`${projectId}/${invoiceIdForDraw(String(draw?.id || ''))}`)) {
-      continue; // the client invoice above is this draw's billing record
-    }
     const status = String(draw?.status || '').toLowerCase();
+    const claimStatus = claimedDraws.get(
+      `${projectId}/${invoiceIdForDraw(String(draw?.id || ''))}`,
+    );
+    if (claimStatus !== undefined) {
+      // The client invoice is this draw's billing record — unless the draw
+      // was billed (submitted/paid/reconciled) and its invoice is draft,
+      // void, or unknown-status: then real billing would silently vanish.
+      // Suppressing the draw is right; silence is not (Claude check).
+      if (BILLED_DRAW_STATUSES.has(status) && !BILLED_INVOICE_STATUSES.has(claimStatus)) {
+        acc.billingUnknown = true;
+        acc.row.drawInvoiceConflicts++;
+        acc.row.excludedRecords++; excludedRecords++;
+      }
+      continue;
+    }
     if (status === 'open') continue; // not billed yet
     const totalDraw = finite(draw?.totalDraw);
     if (!BILLED_DRAW_STATUSES.has(status) || totalDraw === null || totalDraw < 0) {
+      acc.billingUnknown = true;
       acc.row.excludedRecords++; excludedRecords++; continue;
     }
     acc.billingRecords++;
@@ -233,6 +274,8 @@ export function computeCashWip(
     } else {
       acc.collectedCents += collectedCents;
       const balanceCents = billedCents - collectedCents;
+      // processDate is the draw's payment-due date (drawRoutes: "when
+      // payment is due"; it becomes the client invoice's dueDate).
       if (
         balanceCents > 0 &&
         status !== 'reconciled' &&
@@ -243,23 +286,41 @@ export function computeCashWip(
     }
   }
 
-  const unassigned = { apUnpaidCents: 0, apUnpaidCount: 0, apOverdueCount: 0, apUnknown: false, apRecords: 0 };
+  const unassigned = {
+    apUnpaidCents: 0, apUnpaidCount: 0, apOverdueCount: 0,
+    apUnknown: false, apRecords: 0, ambiguousCount: 0,
+  };
   for (const ap of apInvoices || []) {
     const reviewStatus = String(ap?.status || '').toLowerCase();
-    if (reviewStatus === 'rejected') continue; // not owed
+    if (AP_TERMINAL_STATUSES.has(reviewStatus)) continue; // not owed
+    // Attribute FIRST (exact trimmed job name, unique project only), so a
+    // malformed/placeholder invoice marks its job's AP unknown instead of
+    // vanishing and leaving a clean-looking partial sum (Claude check).
+    const jobName = typeof ap?.jobName === 'string' ? ap.jobName.trim() : null;
+    const matches = jobName ? projectIdsByName.get(jobName) || [] : [];
+    const acc = matches.length === 1 ? accByProject.get(matches[0]) : undefined;
     const amount = finite(ap?.amount);
+    // Missing paymentStatus = unpaid: same default as /api/ap/summary and
+    // the AP page. pending_review counts as owed, same as AP summary.
     const paymentStatus = String(ap?.paymentStatus || 'unpaid').toLowerCase();
     if (
       !AP_REVIEW_STATUSES.has(reviewStatus) ||
       amount === null || amount <= 0 || // 0 = OCR placeholder, unknown
       !['paid', 'unpaid', 'partial'].includes(paymentStatus)
     ) {
-      excludedRecords++; continue;
+      excludedRecords++;
+      if (acc) { acc.apRecords++; acc.apUnknown = true; }
+      else {
+        unassigned.apRecords++; unassigned.apUnknown = true;
+        if (matches.length > 1) unassigned.ambiguousCount++;
+      }
+      continue;
     }
-    const jobName = typeof ap?.jobName === 'string' ? ap.jobName : null;
-    const matches = jobName ? projectIdsByName.get(jobName) || [] : [];
-    const acc = matches.length === 1 ? accByProject.get(matches[0]) : undefined;
-    if (acc) acc.apRecords++; else unassigned.apRecords++;
+    if (acc) acc.apRecords++;
+    else {
+      unassigned.apRecords++;
+      if (matches.length > 1) unassigned.ambiguousCount++;
+    }
     if (paymentStatus === 'paid') continue;
 
     let unpaidCents: number | null = dollarsToCents(amount);
@@ -270,7 +331,10 @@ export function computeCashWip(
           ? Math.max(0, dollarsToCents(amount) - dollarsToCents(paidAmount))
           : null;
     }
-    const overdue = isPastDue(ap?.dueDate, today) && (unpaidCents === null || unpaidCents > 0);
+    // Partial paid in full (paidAmount >= amount) owes nothing: it is a
+    // known $0 record, not an unpaid invoice.
+    if (unpaidCents === 0) continue;
+    const overdue = isPastDue(ap?.dueDate, today);
     if (acc) {
       acc.row.apUnpaidCount++;
       if (overdue) acc.row.apOverdueCount++;
@@ -287,7 +351,7 @@ export function computeCashWip(
   const rows: CashWipProjectRow[] = [];
   for (const acc of accByProject.values()) {
     const r = acc.row;
-    if (acc.billingRecords > 0) {
+    if (acc.billingRecords > 0 && !acc.billingUnknown) {
       r.billed = centsToDollars(acc.billedCents);
       if (!acc.collectedUnknown) {
         r.collected = centsToDollars(acc.collectedCents);
@@ -326,19 +390,26 @@ export function computeCashWip(
       : null;
   };
 
+  // Billing totals cover ONE consistent project set — rows where billed
+  // AND collected are both fully known — so billed = collected +
+  // balanceDue in the footer (Claude check: per-field sums mixed scopes).
+  // projectsMissingBilling counts every row left out of that set.
+  const billingComplete = rows.filter(
+    (r) => r.billed !== null && r.collected !== null && r.balanceDue !== null,
+  );
+
   return {
     asOf: today,
     projects: rows,
     totals: {
       contractTotal: sumKnown(rows.map((r) => r.contractTotal)),
       projectsMissingContract: rows.filter((r) => r.contractTotal === null).length,
-      billed: sumKnown(rows.map((r) => r.billed)),
-      collected: sumKnown(rows.map((r) => r.collected)),
-      balanceDue: sumKnown(rows.map((r) => r.balanceDue)),
-      projectsMissingBilling: rows.filter(
-        (r) => r.billed === null || r.collected === null,
-      ).length,
+      billed: sumKnown(billingComplete.map((r) => r.billed)),
+      collected: sumKnown(billingComplete.map((r) => r.collected)),
+      balanceDue: sumKnown(billingComplete.map((r) => r.balanceDue)),
+      projectsMissingBilling: rows.length - billingComplete.length,
       apUnpaid: sumKnown(rows.map((r) => r.apUnpaid)),
+      projectsMissingAp: rows.filter((r) => r.apUnpaid === null).length,
       apUnpaidCount: rows.reduce((s, r) => s + r.apUnpaidCount, 0),
       apOverdueCount: rows.reduce((s, r) => s + r.apOverdueCount, 0),
       overdueCount: rows.reduce((s, r) => s + r.overdueCount, 0),
@@ -351,6 +422,7 @@ export function computeCashWip(
           : null,
       apUnpaidCount: unassigned.apUnpaidCount,
       apOverdueCount: unassigned.apOverdueCount,
+      ambiguousCount: unassigned.ambiguousCount,
     },
     excludedRecords,
   };

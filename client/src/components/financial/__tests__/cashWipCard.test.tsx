@@ -28,7 +28,7 @@ const row = {
   contractTotal: null, billed: 100000, collected: 40000, balanceDue: 60000,
   unbilledContract: null, percentBilled: null,
   apUnpaid: null, apUnpaidCount: 0, apOverdueCount: 0,
-  overdueCount: 2, invoiceCount: 3, legacyDrawCount: 0, excludedRecords: 0,
+  overdueCount: 2, invoiceCount: 3, legacyDrawCount: 0, drawInvoiceConflicts: 0, excludedRecords: 0,
 };
 
 const summary = {
@@ -37,10 +37,10 @@ const summary = {
   totals: {
     contractTotal: null, projectsMissingContract: 1,
     billed: 100000, collected: 40000, balanceDue: 60000,
-    projectsMissingBilling: 0, apUnpaid: null, apUnpaidCount: 0,
+    projectsMissingBilling: 0, apUnpaid: null, projectsMissingAp: 1, apUnpaidCount: 0,
     apOverdueCount: 0, overdueCount: 2, projectCount: 1,
   },
-  unassignedAp: { apUnpaid: 5000, apUnpaidCount: 1, apOverdueCount: 0 },
+  unassignedAp: { apUnpaid: 5000, apUnpaidCount: 1, apOverdueCount: 0, ambiguousCount: 0 },
   excludedRecords: 1,
 };
 
