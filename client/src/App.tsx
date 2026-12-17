@@ -14,6 +14,7 @@ import { NotificationCenter } from '@/components/notifications/NotificationCente
 import { PushNotificationPrompt } from '@/components/notifications/PushNotificationPrompt';
 import { QuickExpenseFAB } from '@/components/expenses/QuickExpenseFAB';
 import { FeedbackButton } from '@/components/FeedbackButton';
+import { EnvironmentBanner } from '@/components/layout/EnvironmentBanner';
 import ProtectedRoute from '@/auth/ProtectedRoute';
 import { RoleGuard } from '@/components/auth/RoleGuard';
 import { RoleBasedRedirect } from '@/components/auth/RoleBasedRedirect';
@@ -1262,6 +1263,7 @@ export default function App() {
             <BrandingProvider>
               <AdminViewProvider>
                 <ConfirmProvider>
+                  <EnvironmentBanner />
                   <AppContent />
                   <Toaster />
                 </ConfirmProvider>
