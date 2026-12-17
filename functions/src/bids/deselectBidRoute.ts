@@ -151,6 +151,15 @@ export function registerDeselectBidRoute(
           if (poStatus === 'signed') {
             throw deselectError(409, `Purchase order ${(poDoc.data() as any)?.poNumber || poDoc.id} for this bid is signed — void the PO explicitly before deselecting.`);
           }
+          // Authoritative check (the PO's matchedInvoiceIds stamp is
+          // advisory and can stale): any AP invoice matched to this
+          // PO blocks voiding it via deselect.
+          const matchedSnap = await tx.get(
+            db.collection('ap_invoices').where('matchedPoId', '==', poDoc.id).limit(1),
+          );
+          if (!matchedSnap.empty) {
+            throw deselectError(409, `Purchase order ${(poDoc.data() as any)?.poNumber || poDoc.id} for this bid has matched AP invoices — unmatch/reconcile them before deselecting.`);
+          }
           if (!['draft', 'sent', 'void', 'voided', 'cancelled', 'canceled'].includes(poStatus)) {
             throw deselectError(409, `Purchase order ${(poDoc.data() as any)?.poNumber || poDoc.id} for this bid has status '${poStatus || 'unknown'}' — reconcile it before deselecting.`);
           }

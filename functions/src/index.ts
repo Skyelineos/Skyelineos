@@ -69,6 +69,7 @@ import { registerContactDirectoryRoutes, registerContactCreateRoute } from './co
 import { registerSelectionApproveRoute } from './projects/selectionApproveRoute';
 import { registerChangeOrderRoutes } from './projects/changeOrderRoutes';
 import { registerTradeBudgetRoutes } from './budget/tradeBudgetRoutes';
+import { registerPoBudgetRoutes } from './budget/poBudget';
 import { registerPortalInviteResolveRoute } from './auth/portalInviteResolveRoute';
 import { registerInstagramRoutes } from './social/instagramRoutes';
 
@@ -1393,6 +1394,9 @@ registerChangeOrderRoutes(app, db);
 // designer/client/sub none; writes GC/admin only. See
 // budget/tradeBudgetRoutes.ts + docs/internal-budget-baseline.md.
 registerTradeBudgetRoutes(app, db);
+// POs tied to budget: committed vs actual vs remaining per trade line
+// (staff-only; vendor pricing). See budget/poBudget.ts.
+registerPoBudgetRoutes(app, db);
 
 // ── AI Rendering ──────────────────────────────────────────────────────────────
 

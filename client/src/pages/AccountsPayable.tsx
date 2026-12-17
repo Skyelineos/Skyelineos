@@ -106,6 +106,8 @@ interface ApInvoice {
   paidDate: string | null;
   paidAmount: number | null;
   lienWaiverReceived?: boolean;
+  matchedPoId?: string | null;
+  matchedProjectId?: string | null;
   aiNotes: string;
   subject: string;
   fromEmail: string;
@@ -174,6 +176,64 @@ async function apiFetch(path: string, opts: RequestInit = {}): Promise<any> {
     throw new Error(err.error || `HTTP ${res.status}`);
   }
   return res.json();
+}
+
+// Match an AP invoice to a bid-award PO on its job — matching
+// decrements the PO's remaining commitment server-side
+// (budget/poBudget.ts). Staff-only page; POs carry vendor pricing.
+function PoMatchSelect({ invoice, onMatched }: {
+  invoice: ApInvoice;
+  onMatched: (poId: string | null) => void;
+}) {
+  const [pos, setPos] = useState<Array<{ id: string; poNumber?: string; vendorName?: string; trade?: string; amount?: number; status?: string }>>([]);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!invoice.projectId) return;
+    let live = true;
+    apiFetch(`/api/projects/${invoice.projectId}/purchase-orders`)
+      .then((rows) => { if (live && Array.isArray(rows)) setPos(rows); })
+      .catch(() => { if (live) setPos([]); });
+    return () => { live = false; };
+  }, [invoice.projectId]);
+  if (!invoice.projectId) {
+    return <p className="text-xs text-muted-foreground">Assign a job first to match this invoice to a purchase order.</p>;
+  }
+  const match = async (poId: string | null) => {
+    setSaving(true); setError(null);
+    try {
+      const res = await apiFetch(`/api/ap/invoices/${invoice.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ poId }),
+      });
+      if (res?.poWarning) setError(res.poWarning);
+      onMatched(poId);
+    } catch (e: any) {
+      setError(e.message || 'Match failed');
+    } finally { setSaving(false); }
+  };
+  return (
+    <div className="flex flex-wrap items-center gap-2 py-2">
+      <Label htmlFor={`po-match-${invoice.id}`} className="text-xs">Purchase order</Label>
+      <select
+        id={`po-match-${invoice.id}`}
+        className="rounded-md border px-2 py-1 text-xs"
+        disabled={saving}
+        value={invoice.matchedPoId || ''}
+        onChange={(e) => void match(e.target.value || null)}
+      >
+        <option value="">Not matched</option>
+        {pos.filter((po) => po.status !== 'void').map((po) => (
+          <option key={po.id} value={po.id}>
+            {po.poNumber || po.id} — {po.vendorName || 'vendor'} ({po.trade || 'trade'})
+            {typeof po.amount === 'number' ? ` $${po.amount.toLocaleString('en-US')}` : ''}
+          </option>
+        ))}
+      </select>
+      {invoice.matchedPoId && <span className="text-xs text-green-700">Matched — decrements PO commitment</span>}
+      {error && <span className="text-xs text-red-600">{error}</span>}
+    </div>
+  );
 }
 
 function fmt(n: number | null | undefined): string {
@@ -1050,6 +1110,13 @@ export default function AccountsPayable() {
                           {expandedId === inv.id && (
                             <tr key={`${inv.id}-detail`}>
                               <td colSpan={8} className="p-0">
+                                <div className="px-4">
+                                  <PoMatchSelect
+                                    invoice={inv}
+                                    onMatched={(poId) => setInvoices((prev) => prev.map((i) =>
+                                      i.id === inv.id ? { ...i, matchedPoId: poId, matchedProjectId: poId ? inv.projectId : null } : i))}
+                                  />
+                                </div>
                                 <InvoiceRowDetail invoice={inv} />
                               </td>
                             </tr>

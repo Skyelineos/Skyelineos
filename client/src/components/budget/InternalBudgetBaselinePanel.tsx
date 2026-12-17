@@ -27,6 +27,18 @@ interface TradeBudgetSlot {
   revision?: number;
 }
 
+interface BudgetLine {
+  slotId: string;
+  budgetCents: number;
+  budgetSource: 'awarded' | 'baseline';
+  committedCents: number;
+  pendingCents: number;
+  actualCents: number;
+  paidCents: number;
+  remainingCents: number;
+  overBudget: boolean;
+}
+
 interface Totals {
   slotCount: number;
   awardedCount: number;
@@ -68,6 +80,7 @@ export default function InternalBudgetBaselinePanel({ projectId }: { projectId: 
   const canSee = canEdit || role === 'projectManager';
 
   const [slots, setSlots] = useState<TradeBudgetSlot[]>([]);
+  const [lines, setLines] = useState<Record<string, BudgetLine>>({});
   const [totals, setTotals] = useState<Totals | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -91,6 +104,15 @@ export default function InternalBudgetBaselinePanel({ projectId }: { projectId: 
       if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
       setSlots(Array.isArray(data.slots) ? data.slots : []);
       setTotals(data.totals || null);
+      // Committed vs actual vs remaining per line (POs tied to budget).
+      // Best-effort: the baseline still renders if this fails.
+      try {
+        const cres = await authFetch(`/api/projects/${projectId}/budget-commitments`);
+        const cdata = await cres.json().catch(() => ({}));
+        if (cres.ok && Array.isArray(cdata.lines)) {
+          setLines(Object.fromEntries(cdata.lines.map((l: BudgetLine) => [l.slotId, l])));
+        }
+      } catch { /* commitments are additive */ }
     } catch (e: any) {
       setError(e?.message || 'Failed to load internal budget baseline');
     } finally {
@@ -221,6 +243,9 @@ export default function InternalBudgetBaselinePanel({ projectId }: { projectId: 
                       <th className="py-2 pr-4">Baseline</th>
                       <th className="py-2 pr-4">Status</th>
                       <th className="py-2 pr-4">Awarded</th>
+                      <th className="py-2 pr-4">Committed (POs)</th>
+                      <th className="py-2 pr-4">Actual (invoiced)</th>
+                      <th className="py-2 pr-4">Remaining</th>
                       {canEdit && <th className="py-2" />}
                     </tr>
                   </thead>
@@ -272,6 +297,38 @@ export default function InternalBudgetBaselinePanel({ projectId }: { projectId: 
                         </td>
                         <td className="py-2 pr-4">
                           {slot.awardedCents != null ? fmtCents(slot.awardedCents) : '—'}
+                        </td>
+                        <td className="py-2 pr-4">
+                          {lines[slot.id] ? (
+                            <>
+                              {fmtCents(lines[slot.id].committedCents + lines[slot.id].pendingCents)}
+                              {lines[slot.id].pendingCents > 0 && (
+                                <span className="block text-xs text-muted-foreground">
+                                  incl. {fmtCents(lines[slot.id].pendingCents)} sent, unsigned
+                                </span>
+                              )}
+                            </>
+                          ) : '—'}
+                        </td>
+                        <td className="py-2 pr-4">
+                          {lines[slot.id] ? (
+                            <>
+                              {fmtCents(lines[slot.id].actualCents)}
+                              <span className="block text-xs text-muted-foreground">
+                                {fmtCents(lines[slot.id].paidCents)} paid
+                              </span>
+                            </>
+                          ) : '—'}
+                        </td>
+                        <td className="py-2 pr-4">
+                          {lines[slot.id] ? (
+                            <span className={lines[slot.id].overBudget ? 'font-semibold text-red-600' : ''}>
+                              {fmtCents(lines[slot.id].remainingCents)}
+                              {lines[slot.id].overBudget && (
+                                <Badge variant="destructive" className="ml-2">Over budget</Badge>
+                              )}
+                            </span>
+                          ) : '—'}
                         </td>
                         {canEdit && (
                           <td className="py-2">

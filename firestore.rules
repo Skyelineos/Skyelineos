@@ -1722,6 +1722,20 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
+    // Bid-award purchase orders — vendor pricing + budget commitment
+    // (amountCents, invoicedCents, remainingCommitmentCents, plus the
+    // staff-only budgetCheck/budgetOverride; see budget/poBudget.ts).
+    // Direct reads are staff-only: rules cannot field-filter, so a
+    // sub/client direct read would leak the internal baseline. The
+    // vendor sees their own PO through the API list route, which
+    // strips the budget fields from a sub's projection. Writes are
+    // Cloud-Function only (generatePo / send / acknowledge / AP match
+    // recompute all run server-side), so direct writes are denied.
+    match /projects/{projectId}/purchaseOrders/{poId} {
+      allow read: if isProjectScopedStaff(projectId);
+      allow create, update, delete: if false;
+    }
+
     // Takeoffs — plan measurements scoped to a project. Anyone who can create estimates
     // (GC/admin, an assigned PM, plus the project's designers) can read/write.
     // Clients have no access.
