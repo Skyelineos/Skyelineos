@@ -320,6 +320,25 @@ describe('ach/payment-intent while unconfigured', () => {
     expect(res.body.missing).toContain('STRIPE_ACH_ENABLED');
   });
 
+  test('draft invoice intent: 404 homeowner / 409 staff once ACH configured', async () => {
+    process.env.STRIPE_ACH_ENABLED = 'true';
+    process.env.STRIPE_SECRET_KEY = 'sk_test_x';
+    process.env.STRIPE_PUBLISHABLE_KEY = 'pk_test_x';
+    process.env.STRIPE_WEBHOOK_SECRET = 'whsec_x';
+    const routes = makeApp(seedDb());
+    const owner = await dispatch(
+      routes, 'POST',
+      '/api/projects/p1/client-invoices/inv-draft/ach/payment-intent', OWNER,
+    );
+    expect(owner.statusCode).toBe(404);
+    const gc = await dispatch(
+      routes, 'POST',
+      '/api/projects/p1/client-invoices/inv-draft/ach/payment-intent', GC,
+    );
+    expect(gc.statusCode).toBe(409);
+    expect(gc.body.code).toBe('draft');
+  });
+
   test('other project homeowner cannot start an intent', async () => {
     const routes = makeApp(seedDb());
     const res = await dispatch(

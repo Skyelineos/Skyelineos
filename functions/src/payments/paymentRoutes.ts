@@ -51,18 +51,19 @@ function params(req: any): { projectId: string; invoiceId: string } {
 }
 
 /**
- * True when the caller is the homeowner (client role). requireRole stashes
- * the normalized role on req.userRole; fall back to the raw profile role so
- * the check still holds if middleware order ever changes. Homeowners get the
- * allowlist DTO and never see draft/void invoices; GC/admin keep the full
- * record. Project scoping itself is requireProjectAccess's job — a client
- * only ever reaches handlers for a project they own.
+ * True unless the caller is positively GC/admin. requireRole stashes the
+ * normalized role on req.userRole; fall back to the raw profile role so the
+ * check still holds if middleware order ever changes. Fail CLOSED: only
+ * admin/gc get the full record (draft/void, internal fields, missing-config
+ * names); the homeowner — and any unexpected role value — gets the
+ * allowlist DTO. Project scoping itself is requireProjectAccess's job — a
+ * client only ever reaches handlers for a project they own.
  */
 function isHomeowner(req: any): boolean {
   const role = String(req.userRole || req.userProfile?.role || '')
     .toLowerCase()
     .replace(/_/g, '');
-  return role === 'client';
+  return role !== 'admin' && role !== 'gc';
 }
 
 /**
@@ -294,6 +295,17 @@ export function registerPaymentRoutes(
           return;
         }
         const invoice = { ...(snap.data() as ClientInvoice), id: snap.id };
+        if (invoice.status === 'draft') {
+          // Not billed yet — no debit may start against it. Invoice ids are
+          // deterministic (inv-{drawPeriodId}), so a homeowner probing a
+          // guessed draft id gets the same 404 as the GET route.
+          if (isHomeowner(req)) {
+            res.status(404).json({ error: 'Client invoice not found' });
+          } else {
+            res.status(409).json({ error: 'Invoice is still a draft', code: 'draft' });
+          }
+          return;
+        }
         if (invoice.status === 'void') {
           res.status(409).json({ error: 'Invoice is void', code: 'void' });
           return;
