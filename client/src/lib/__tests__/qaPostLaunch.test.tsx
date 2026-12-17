@@ -12,7 +12,7 @@ import { describe, test, expect } from '@jest/globals';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { checkContractForChangeOrder } from '@/lib/changeOrders/contractGuard';
-import { assessEnvironment, isStagingHostname } from '@/lib/environmentGuard';
+import { assessEnvironment } from '@/lib/environmentGuard';
 
 describe('checkContractForChangeOrder', () => {
   test('missing contract total blocks a non-zero CO (unknown is not $0)', () => {
@@ -82,10 +82,18 @@ describe('assessEnvironment (staging guard)', () => {
     if (r.kind === 'staging') expect(r.pointsAtProduction).toBe(false);
   });
 
+  test('preview channels and stg/test hosts on the prod project are flagged (allowlist)', () => {
+    for (const hostname of ['skyelineos--pr-12.web.app', 'stg.example.com', 'test.example.com']) {
+      const r = assessEnvironment({ hostname, firebaseProjectId: 'skyelineos' });
+      expect(r.kind).toBe('staging');
+      if (r.kind === 'staging') expect(r.pointsAtProduction).toBe(true);
+    }
+  });
+
   test('production and localhost get no staging banner', () => {
     expect(assessEnvironment({ hostname: 'skyelineos.web.app', firebaseProjectId: 'skyelineos' }).kind).toBe('production');
     expect(assessEnvironment({ hostname: 'localhost', firebaseProjectId: 'skyelineos' }).kind).toBe('development');
-    expect(isStagingHostname('skyelineos.web.app')).toBe(false);
+    expect(assessEnvironment({ hostname: 'skyelineos.firebaseapp.com', firebaseProjectId: 'skyelineos' }).kind).toBe('production');
   });
 });
 
@@ -99,6 +107,15 @@ describe('fake numbers stay removed (AdminPortal / Settings)', () => {
     }
     // The one real surface remains.
     expect(src).toContain('UserManagement');
+  });
+
+  test('CO creation wiring calls the guard before addDoc and fails closed', () => {
+    const src = read('../../pages/ChangeOrders.tsx');
+    const guardAt = src.indexOf('checkContractForChangeOrder(projectForGuard, amount)');
+    const addAt = src.indexOf("addDoc(collection(db, 'changeOrders')");
+    expect(guardAt).toBeGreaterThan(-1);
+    expect(addAt).toBeGreaterThan(guardAt);
+    expect(src).toContain('Could not verify this project');
   });
 
   test('Settings has no fake profile, sessions, or dead weather API', () => {

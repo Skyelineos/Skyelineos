@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo } from 'react';
 import {
-  collection, orderBy, onSnapshot, addDoc, doc, getDoc,
+  collection, orderBy, onSnapshot, addDoc, doc, getDoc, updateDoc,
   serverTimestamp
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
@@ -187,6 +187,35 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
     }
     return null;
   })();
+  // No other UI sets project.contractAmount (why 10/11 projects lack
+  // one) — let the builder record it right here instead of dead-ending
+  // the first change order (Claude check, Dec 17 2026).
+  const [contractTotalInput, setContractTotalInput] = useState('');
+  const [isSavingContract, setIsSavingContract] = useState(false);
+  const canSetContractTotal = !!contractWarning && dialogContract !== 'error'
+    && dialogContract !== 'loading' && !!formData.projectId;
+  const handleSetContractTotal = async () => {
+    const value = parseFloat(contractTotalInput);
+    if (!formData.projectId || !Number.isFinite(value) || value <= 0) {
+      toast({ title: 'Enter the contract total', description: 'The contract total must be a number greater than $0.', variant: 'destructive' });
+      return;
+    }
+    setIsSavingContract(true);
+    try {
+      await updateDoc(doc(db, 'projects', formData.projectId), { contractAmount: value });
+      setDialogContract({ projectId: formData.projectId, contractAmount: value });
+      setContractTotalInput('');
+      toast({ title: 'Contract total recorded', description: 'You can create the change order now.' });
+    } catch (error: unknown) {
+      toast({
+        title: 'Could not record contract total',
+        description: error instanceof Error ? error.message : 'Try again, or ask an admin to record it.',
+        variant: 'destructive',
+      });
+    } finally {
+      setIsSavingContract(false);
+    }
+  };
 
   // Subscribe to changeOrders
   // Isolation round (Dec 14 2026): changeOrders reads are project-scoped
@@ -680,8 +709,25 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
             </DialogHeader>
             <form onSubmit={handleSubmit} className="space-y-4">
               {contractWarning && (
-                <div role="alert" className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
-                  {contractWarning}
+                <div role="alert" className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 space-y-2">
+                  <p>{contractWarning}</p>
+                  {canSetContractTotal && (
+                    <div className="flex gap-2">
+                      <Input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        placeholder="Contract total ($)"
+                        aria-label="Contract total in dollars"
+                        value={contractTotalInput}
+                        onChange={e => setContractTotalInput(e.target.value)}
+                        className="bg-white"
+                      />
+                      <Button type="button" variant="outline" disabled={isSavingContract} onClick={handleSetContractTotal}>
+                        {isSavingContract ? 'Saving...' : 'Record contract total'}
+                      </Button>
+                    </div>
+                  )}
                 </div>
               )}
               <div>
