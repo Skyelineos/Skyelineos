@@ -17,7 +17,7 @@
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
 import Anthropic from '@anthropic-ai/sdk';
-import { assignExpenseToDrawPeriod } from './drawRoutes';
+import { assignExpenseToDrawPeriod, removeExpenseFromAnyOpenDrawPeriod } from './drawRoutes';
 import { pushExpenseToQbo } from '../qbo/expenseSync';
 import {
   requireFinance,
@@ -577,9 +577,40 @@ export function registerExpenseRoutes(
         res.status(404).json({ error: 'Expense not found' });
         return;
       }
+      const before = snap.data() as any;
       await ref.update(update);
+
+      // Void/un-void must move the draw with it: a voided expense still in
+      // an open draw was billing the client. Closed draws are never
+      // mutated — reported back so the sent draw can be corrected by hand.
+      let drawSync: any = null;
+      try {
+        if (update.status === 'void' && before.status !== 'void') {
+          drawSync = await removeExpenseFromAnyOpenDrawPeriod(
+            db, projectId, expenseId, Number(before.amount) || 0,
+          );
+          if (drawSync.some((d: any) => d.result === 'not-open')) {
+            console.warn(`[expenses/patch] voided ${expenseId} sits in a closed draw — manual correction needed`);
+          }
+          await ref.update({ drawPeriodId: null });
+        } else if (before.status === 'void' && update.status && update.status !== 'void') {
+          const amount = Number(update.amount ?? before.amount) || 0;
+          const date = String(update.date || before.date || '');
+          if (date) {
+            const assignment = await assignExpenseToDrawPeriod(
+              db, projectId, expenseId, date, amount, before.projectName,
+            );
+            drawSync = assignment;
+            await ref.update({ drawPeriodId: assignment.periodId });
+          }
+        }
+      } catch (drawErr: any) {
+        console.error('[expenses/patch] draw sync on void failed:', drawErr?.message);
+        drawSync = { error: drawErr?.message || 'draw sync failed' };
+      }
+
       const after = await ref.get();
-      res.json(serializeExpense(after.id, after.data()));
+      res.json({ ...serializeExpense(after.id, after.data()), drawSync });
     } catch (err: any) {
       console.error('[expenses/patch] error:', err);
       res
