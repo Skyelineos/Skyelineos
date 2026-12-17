@@ -36,6 +36,14 @@ const FULL: Record<string, any> = {
   linkedEstimateLineId: 'line1',
   seededBy: 'admin1',
   approvedByEmail: 'client@example.com',
+  approvalHistory: [
+    {
+      version: 1, approvedBy: 'client1', approvedByName: 'Steve',
+      approvedAt: '2026-12-17T12:00:00.000Z',
+      snapshot: { vendor: 'VendorCo', sku: 'V-1', manufacturer: 'Acme', unitPrice: 99 },
+    },
+  ],
+  approvalVersion: 1, // bare counter stays on the main doc
 };
 
 describe('splitSelectionInternal', () => {
@@ -93,6 +101,29 @@ describe('splitSelectionInternal', () => {
     expect(merged.actualCost).toBe(4200);
     expect(merged.acceptedBidId).toBe('b2'); // absent field fills
     expect(mergeStrayInternalFields(null, stray)).toEqual(stray);
+  });
+
+  test('stray approvalHistory unions by version, internal entry wins', () => {
+    const existing = {
+      approvalHistory: [{ version: 1, approvedBy: 'client1', snapshot: { sku: 'real' } }],
+    };
+    const stray = {
+      approvalHistory: [
+        { version: 1, approvedBy: 'forged', snapshot: { sku: 'fake' } },
+        { version: 2, approvedBy: 'client1', snapshot: { sku: 'v2' } },
+      ],
+    };
+    const merged = mergeStrayInternalFields(existing, stray);
+    expect(merged.approvalHistory).toEqual([
+      { version: 1, approvedBy: 'client1', snapshot: { sku: 'real' } },
+      { version: 2, approvedBy: 'client1', snapshot: { sku: 'v2' } },
+    ]);
+    // Split: history never on main, version counter stays.
+    const { main, internal } = splitSelectionInternal(FULL);
+    expect(main).not.toHaveProperty('approvalHistory');
+    expect(main.approvalVersion).toBe(1);
+    expect(internal.approvalHistory).toHaveLength(1);
+    expect(JSON.stringify(main)).not.toContain('VendorCo');
   });
 
   test('client/sub DTOs over the split main doc expose no vendor money', () => {

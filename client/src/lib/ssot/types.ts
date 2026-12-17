@@ -29,9 +29,17 @@ export type ApprovalRole = 'client' | 'gc' | 'designer';
 
 export interface AddendumApproval {
   role: ApprovalRole;
+  /** The REAL person who clicked — never a stand-in for the role. */
   uid: string;
   name?: string;
   approvedAt?: Timestamp;
+  // Status integrity (Dec 17 2026): 'self' = that role's own approval;
+  // 'staff_recorded_on_behalf' = staff recording an approval given offline.
+  // Absent on legacy records (source not tracked — label it that way).
+  source?: 'self' | 'staff_recorded_on_behalf';
+  recordedByUid?: string;
+  recordedByName?: string;
+  recordedByRole?: string;
 }
 
 export interface Addendum {

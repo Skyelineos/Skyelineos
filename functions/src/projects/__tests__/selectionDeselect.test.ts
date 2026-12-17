@@ -9,7 +9,10 @@ import { registerSelectionApproveRoute } from '../selectionApproveRoute';
 
 jest.mock('firebase-admin', () => {
   const firestoreFn: any = () => (globalThis as any).__fakeDb;
-  firestoreFn.FieldValue = { serverTimestamp: () => 'SERVER_TIMESTAMP' };
+  firestoreFn.FieldValue = {
+    serverTimestamp: () => 'SERVER_TIMESTAMP',
+    delete: () => ({ __delete: true }),
+  };
   return { firestore: firestoreFn, auth: () => ({}) };
 });
 
@@ -51,10 +54,18 @@ function makeFakeDb(seed: Record<string, any>) {
   const runTransaction = (fn: (tx: any) => Promise<any>) => {
     const run = lock.then(async () => {
       const writes: Array<() => void> = [];
+      const apply = (path: string, data: any, merge: boolean) => {
+        const next = merge ? { ...(store.get(path) || {}) } : {};
+        for (const [k, v] of Object.entries(data)) {
+          if ((v as any)?.__delete) delete next[k];
+          else next[k] = v;
+        }
+        store.set(path, next);
+      };
       const tx = {
         get: async (ref: any) => ref.get(),
-        set: (ref: any, data: any, opts?: any) => writes.push(() => store.set(ref.path, opts?.merge ? { ...(store.get(ref.path) || {}), ...data } : { ...data })),
-        update: (ref: any, data: any) => writes.push(() => store.set(ref.path, { ...(store.get(ref.path) || {}), ...data })),
+        set: (ref: any, data: any, opts?: any) => writes.push(() => apply(ref.path, data, !!opts?.merge)),
+        update: (ref: any, data: any) => writes.push(() => apply(ref.path, data, true)),
       };
       const out = await fn(tx);
       writes.forEach((w) => w());
@@ -182,5 +193,93 @@ describe('selection deselect', () => {
       room: 'Kitchen', locked: false, status: 'pending_approval', clientApprovalStatus: 'Checking w/ Client',
     });
     expect((await call(app, KEY, reqAs('u-gc', 'gc'))).status).toBe(409);
+  });
+});
+
+const APPROVE_KEY = 'POST /api/projects/:projectId/selections/:selectionId/approve';
+
+describe('fulfillment guard (ordered/delivered/installed) + internal history', () => {
+  const orderedSel = (over: Record<string, any> = {}) => ({
+    ...db.store.get('projects/projA/selections/sel1'),
+    pipelineStatus: 'ordered',
+    purchaseAuthorization: 'authorized',
+    ...over,
+  });
+
+  test.each(['ordered', 'delivered', 'installed'])(
+    'deselect/reopen of %s selection → 409, nothing written',
+    async (pipelineStatus) => {
+      db.store.set('projects/projA/selections/sel1', orderedSel({ pipelineStatus }));
+      const out = await call(app, KEY, reqAs('u-gc', 'gc'));
+      expect(out.status).toBe(409);
+      expect(out.body.error).toContain(pipelineStatus);
+      expect(db.store.get('projects/projA/selections/sel1').pipelineStatus).toBe(pipelineStatus);
+      expect(db.store.get('changeOrders/co1').status).toBe('pending');
+    },
+  );
+
+  test('legacy designStatus ordered (no pipelineStatus) also blocks reopen', async () => {
+    const sel = orderedSel({ designStatus: 'ordered' });
+    delete sel.pipelineStatus;
+    db.store.set('projects/projA/selections/sel1', sel);
+    expect((await call(app, KEY, reqAs('u-gc', 'gc'))).status).toBe(409);
+  });
+
+  test('explicit staffOverride reopens an ordered selection and stamps the override', async () => {
+    db.store.set('projects/projA/selections/sel1', orderedSel());
+    const out = await call(app, KEY, reqAs('u-gc', 'gc', { staffOverride: true }));
+    expect(out.status).toBe(200);
+    const sel = db.store.get('projects/projA/selections/sel1');
+    expect(sel.pipelineStatus).toBe('proposed');
+    expect(sel.deselectPipelineOverride.fromPipelineStatus).toBe('ordered');
+    expect(sel.deselectPipelineOverride.byUid).toBe('u-gc');
+  });
+
+  test('approve of ordered selection → 409 even for GC without override; client cannot override', async () => {
+    db.store.set('projects/projA', {
+      name: 'Alpha', assignedUserIds: [], clientIds: [], clientUid: 'u-client',
+    });
+    db.store.set('projects/projA/selections/sel1', orderedSel());
+    expect((await call(app, APPROVE_KEY, reqAs('u-gc', 'gc'))).status).toBe(409);
+    expect(
+      (await call(app, APPROVE_KEY, reqAs('u-client', 'client', { staffOverride: true }))).status,
+    ).toBe(409);
+    expect(db.store.get('projects/projA/selections/sel1').pipelineStatus).toBe('ordered');
+  });
+
+  test('approve writes approvalHistory to internal/data only, folds legacy main history', async () => {
+    db.store.set('projects/projA', {
+      name: 'Alpha', assignedUserIds: [], clientIds: [], clientUid: 'u-client',
+    });
+    db.store.set('projects/projA/selections/sel1', {
+      room: 'Kitchen', category: 'Tile', itemName: 'Leona', vendor: 'TileCo',
+      sku: 'T-1', manufacturer: 'Acme', unitPrice: 12.5, quantity: 200,
+      allowanceAmount: 5000, locked: false, pipelineStatus: 'proposed',
+      status: 'pending_approval', clientApprovalStatus: 'Checking w/ Client',
+      approvalVersion: 1,
+      // Legacy history still on the client-readable main doc.
+      approvalHistory: [{
+        version: 1, approvedBy: 'u-client', approvedByName: 'Client',
+        approvedAt: '2026-12-01T00:00:00.000Z', snapshot: { sku: 'OLD' },
+      }],
+      items: [{ id: 'i1', status: 'proposed', totalCost: 4000 }],
+    });
+    const out = await call(app, APPROVE_KEY, reqAs('u-client', 'client'));
+    expect(out.status).toBe(200);
+    // Client response carries no history / authorization stamps.
+    expect(out.body).not.toHaveProperty('approvalHistory');
+    expect(out.body).not.toHaveProperty('purchaseAuthorizedBy');
+    const main = db.store.get('projects/projA/selections/sel1');
+    expect(main).not.toHaveProperty('approvalHistory');
+    expect(main.approvalVersion).toBe(2);
+    expect(main.pipelineStatus).toBe('approved');
+    const internal = db.store.get('projects/projA/selections/sel1/internal/data');
+    expect(internal.approvalHistory).toHaveLength(2);
+    expect(internal.approvalHistory[0].snapshot.sku).toBe('OLD');
+    expect(internal.approvalHistory[1].version).toBe(2);
+    expect(internal.approvalHistory[1].snapshot).toMatchObject({
+      vendor: 'TileCo', sku: 'T-1', manufacturer: 'Acme', unitPrice: 12.5,
+    });
+    expect(internal.approvedByEmail).toBe('u-client@test.local');
   });
 });

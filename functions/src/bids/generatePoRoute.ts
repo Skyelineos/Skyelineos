@@ -24,7 +24,20 @@ export interface GeneratePoInput {
   bidId: string;
   bid: any;                       // raw Firestore bid document data
   awardedSubUid: string | null;
+  awardedByUid?: string | null;   // audit: who finalized the award
 }
+
+export interface GeneratePoResult {
+  poId: string;
+  poNumber: string;
+  /** True when a live PO for this bid already existed and was reused —
+   *  re-running award/PO generation never creates a duplicate PO. */
+  existing: boolean;
+  budgetStatus: string | null;    // poBudget status, null = unknown
+  budgetSlotId: string | null;
+}
+
+const VOIDED_PO_STATUSES = new Set(['void', 'voided', 'cancelled', 'canceled']);
 
 export interface PurchaseOrder {
   poNumber: string;
@@ -58,16 +71,39 @@ export interface PurchaseOrder {
   matchedInvoiceIds: string[];
   remainingCommitmentCents: number | null;
   overInvoicedCents: number;
+  // Audit stamps: this PO exists because a bid was awarded, by whom.
+  source: 'bid_award';
+  createdByUid: string | null;
+  awardedSubUid: string | null;
+}
+
+/**
+ * Deterministic PO doc id for a bid award. Revision 1 is the first PO;
+ * a voided PO (deselect) keeps its id forever (audit), so a re-award
+ * mints the next revision id instead of resurrecting the void doc.
+ */
+export function bidPoDocId(bidId: string, revision = 1): string {
+  const clean = String(bidId).replace(/[^A-Za-z0-9_-]/g, '_');
+  return revision <= 1 ? `bid-${clean}` : `bid-${clean}-r${revision}`;
 }
 
 /**
  * Creates a Purchase Order document in Firestore when a bid is awarded.
- * Returns the new PO document ID.
+ * Idempotent per bid — transactionally (Dec 17 NO-GO: the old
+ * query-then-add raced; two concurrent awards could both see "no PO"
+ * and both add, double-committing the budget). Now the bidId query,
+ * the budget snapshot reads, and the create all run in ONE transaction
+ * writing a DETERMINISTIC doc id: concurrent transactions contend on
+ * that doc, Firestore retries the loser, and its re-run query finds
+ * the winner's live PO and returns it as `existing`. A live legacy PO
+ * (random id, pre-deterministic) is likewise found by the query and
+ * reused. A voided PO (e.g. from a deselect) does not block a fresh
+ * PO on re-award — it takes the next revision id.
  */
 export async function generatePo(
   db: admin.firestore.Firestore,
   input: GeneratePoInput,
-): Promise<string> {
+): Promise<GeneratePoResult> {
   const { projectId, bidId, bid, awardedSubUid } = input;
 
   // Resolve project name
@@ -100,61 +136,127 @@ export async function generatePo(
   const costCode = typeof bid.costCode === 'string' && bid.costCode.trim()
     ? bid.costCode.trim() : null;
 
-  // Budget snapshot at award: resolve the trade's baseline slot and
-  // whether this PO would put the line over. Warning only here — the
-  // award already happened and the PO is a draft; the BLOCK (GC
-  // override with reason) is at send/issue. A failed snapshot never
-  // blocks PO generation; budgetCheck stays null (unknown).
-  let budgetCheck: PurchaseOrder['budgetCheck'] = null;
-  try {
-    const inputs = await loadProjectBudgetInputs(db, projectId);
-    const check = evaluatePoBudget(inputs.slots, inputs.pos, inputs.apInvoices, {
-      id: '', trade, costCode, amount, amountCents, status: 'draft',
-    });
-    budgetCheck = { ...check, checkedAt: new Date().toISOString() };
-  } catch (e: any) {
-    console.warn('[generatePo] budget snapshot failed (non-blocking):', e?.message || e);
+  const posCol = db.collection('projects').doc(projectId).collection('purchaseOrders');
+
+  const result = await db.runTransaction(async (tx: any): Promise<GeneratePoResult> => {
+    // Idempotency read INSIDE the transaction (was: query, then add,
+    // outside any transaction — the race this fixes).
+    const existingSnap = await tx.get(posCol.where('bidId', '==', bidId));
+    const existingIds = new Set<string>();
+    for (const doc of existingSnap.docs) {
+      existingIds.add(doc.id);
+      const data = doc.data() as any;
+      if (!VOIDED_PO_STATUSES.has(String(data.status || '').toLowerCase())) {
+        return {
+          poId: doc.id,
+          poNumber: String(data.poNumber || doc.id),
+          existing: true,
+          budgetStatus: data.budgetCheck?.status ?? null,
+          budgetSlotId: data.budgetSlotId ?? null,
+        };
+      }
+    }
+
+    // Deterministic id, revision-suffixed past voided POs. The
+    // candidate doc is also read directly: a cleaned-id collision
+    // (bid "a/b" vs "a_b") or a doc whose bidId field was stripped
+    // must never be overwritten — skip to the next revision. A live
+    // doc at the candidate id for THIS bid (query raced a legacy
+    // write) is reused, not duplicated.
+    let poRef: any = null;
+    for (let revision = 1; revision <= 100; revision++) {
+      const candidateId = bidPoDocId(bidId, revision);
+      if (existingIds.has(candidateId)) continue; // voided PO keeps its id
+      const candidateRef = posCol.doc(candidateId);
+      const candidateSnap = await tx.get(candidateRef);
+      if (!candidateSnap.exists) {
+        poRef = candidateRef;
+        break;
+      }
+      const data = candidateSnap.data() as any;
+      if (data.bidId === bidId
+        && !VOIDED_PO_STATUSES.has(String(data.status || '').toLowerCase())) {
+        return {
+          poId: candidateId,
+          poNumber: String(data.poNumber || candidateId),
+          existing: true,
+          budgetStatus: data.budgetCheck?.status ?? null,
+          budgetSlotId: data.budgetSlotId ?? null,
+        };
+      }
+      // Voided (bidId stripped) or another bid's collision: next revision.
+    }
+    if (!poRef) {
+      throw new Error(`Too many prior purchase orders for bid ${bidId} — reconcile before re-awarding`);
+    }
+
+    // Budget snapshot at award, read in the same transaction so the
+    // check and the commitment it describes commit atomically.
+    // Warning only here — the award already happened and the PO is a
+    // draft; the BLOCK (GC override with reason) is at send/issue. A
+    // failed snapshot never blocks PO generation; budgetCheck stays
+    // null (unknown).
+    let budgetCheck: PurchaseOrder['budgetCheck'] = null;
+    try {
+      const inputs = await loadProjectBudgetInputs(db, projectId, tx);
+      const check = evaluatePoBudget(inputs.slots, inputs.pos, inputs.apInvoices, {
+        id: poRef.id, trade, costCode, amount, amountCents, status: 'draft',
+      });
+      budgetCheck = { ...check, checkedAt: new Date().toISOString() };
+    } catch (e: any) {
+      console.warn('[generatePo] budget snapshot failed (non-blocking):', e?.message || e);
+    }
+
+    const timestamp = Date.now();
+    const poNumber = `PO-${projectId.slice(0, 6).toUpperCase()}-${trade.toUpperCase().replace(/\s+/g, '-').slice(0, 12)}-${timestamp.toString().slice(-5)}`;
+
+    const po: PurchaseOrder = {
+      poNumber,
+      projectId,
+      projectName,
+      vendorId: awardedSubUid || bid.subContactId || null,
+      vendorName: bid.subName || bid.subCompany || bid.vendorName || 'Unknown Vendor',
+      vendorEmail,
+      trade,
+      description: bid.description || bid.scope || `${trade} work for ${projectName}`,
+      amount,
+      amountCents,
+      costCode,
+      budgetSlotId: budgetCheck?.slotId ?? null,
+      budgetCheck,
+      invoicedCents: 0,
+      paidCents: 0,
+      matchedInvoiceIds: [],
+      remainingCommitmentCents: amountCents,
+      overInvoicedCents: 0,
+      bidId,
+      status: 'draft',
+      lineItems: Array.isArray(bid.lineItems) ? bid.lineItems : [],
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      sentAt: null,
+      signedAt: null,
+      signedByName: null,
+      signedByEmail: null,
+      notes: '',
+      source: 'bid_award',
+      createdByUid: input.awardedByUid || null,
+      awardedSubUid: awardedSubUid || null,
+    };
+
+    tx.set(poRef, po);
+    return {
+      poId: poRef.id,
+      poNumber,
+      existing: false,
+      budgetStatus: budgetCheck?.status ?? null,
+      budgetSlotId: budgetCheck?.slotId ?? null,
+    };
+  });
+
+  if (!result.existing) {
+    console.log(`[generatePo] Created PO ${result.poNumber} (${result.poId}) for project ${projectId}, bid ${bidId}`);
   }
-
-  const timestamp = Date.now();
-  const poNumber = `PO-${projectId.slice(0, 6).toUpperCase()}-${trade.toUpperCase().replace(/\s+/g, '-').slice(0, 12)}-${timestamp.toString().slice(-5)}`;
-
-  const po: PurchaseOrder = {
-    poNumber,
-    projectId,
-    projectName,
-    vendorId: awardedSubUid || bid.subContactId || null,
-    vendorName: bid.subName || bid.subCompany || bid.vendorName || 'Unknown Vendor',
-    vendorEmail,
-    trade,
-    description: bid.description || bid.scope || `${trade} work for ${projectName}`,
-    amount,
-    amountCents,
-    costCode,
-    budgetSlotId: budgetCheck?.slotId ?? null,
-    budgetCheck,
-    invoicedCents: 0,
-    paidCents: 0,
-    matchedInvoiceIds: [],
-    remainingCommitmentCents: amountCents,
-    overInvoicedCents: 0,
-    bidId,
-    status: 'draft',
-    lineItems: Array.isArray(bid.lineItems) ? bid.lineItems : [],
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
-    sentAt: null,
-    signedAt: null,
-    signedByName: null,
-    signedByEmail: null,
-    notes: '',
-  };
-
-  const poRef = await db
-    .collection('projects').doc(projectId)
-    .collection('purchaseOrders').add(po);
-
-  console.log(`[generatePo] Created PO ${poNumber} (${poRef.id}) for project ${projectId}, bid ${bidId}`);
-  return poRef.id;
+  return result;
 }
 
 /**

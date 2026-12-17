@@ -45,6 +45,20 @@ const FULL_SELECTION: Record<string, any> = {
   linkedEstimateLineId: 'line1',
   seededBy: 'admin1',
   approvedByEmail: 'client@example.com',
+  // Approval audit history is internal-only (snapshots carry vendor/
+  // sku/manufacturer/unitPrice + approver uid); authorization stamps too.
+  approvalHistory: [
+    {
+      version: 1, approvedBy: 'client1', approvedByName: 'Steve',
+      approvedAt: '2026-12-17T12:00:00.000Z',
+      snapshot: { vendor: 'TileCo', sku: 'T-1', manufacturer: 'Acme', unitPrice: 12.5 },
+    },
+  ],
+  approvalVersion: 1,
+  purchaseAuthorization: 'authorized',
+  purchaseAuthorizedBy: 'gc1',
+  purchaseAuthorizedByName: 'Tyler',
+  purchaseAuthorizedAt: '2026-12-17T13:00:00.000Z',
   clientApprovalStatus: 'Checking w/ Client',
   status: 'pending_approval',
   lifecycle: 'Bids-Received',
@@ -86,6 +100,8 @@ const SUB_FORBIDDEN = [
   'varianceAmount', 'approvedOverage', 'bids', 'preferredVendorIds',
   'acceptedBidId', 'costSignoff', 'gcApproved', 'linkedEstimateId',
   'linkedEstimateLineId', 'seededBy', 'approvedByEmail',
+  'approvalHistory', 'approvalVersion', 'purchaseAuthorization',
+  'purchaseAuthorizedBy', 'purchaseAuthorizedByName', 'purchaseAuthorizedAt',
   'clientApprovalStatus', 'status', 'lifecycle', 'notes', 'comments',
   'futureSecretField',
 ];
@@ -93,7 +109,9 @@ const SUB_FORBIDDEN = [
 const CLIENT_FORBIDDEN = [
   'actualCost', 'bids', 'preferredVendorIds', 'acceptedBidId',
   'costSignoff', 'gcApproved', 'linkedEstimateId', 'linkedEstimateLineId',
-  'seededBy', 'approvedByEmail', 'futureSecretField',
+  'seededBy', 'approvedByEmail', 'approvalHistory',
+  'purchaseAuthorizedBy', 'purchaseAuthorizedByName', 'purchaseAuthorizedAt',
+  'futureSecretField',
 ];
 
 describe('selectionDto field-strip', () => {

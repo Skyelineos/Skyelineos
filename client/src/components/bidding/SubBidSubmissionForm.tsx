@@ -61,6 +61,7 @@ import type {
   BidPricing,
 } from './types';
 import { computeBidPricing } from '@/lib/bidPricing';
+import { validateBidSubmission } from '@/lib/bidding/bidValidation';
 import { publishedAddendaForTrades } from '@/lib/ssot/addenda';
 import type { Addendum } from '@/lib/ssot/types';
 import { SsotFileBrowser } from './SsotFileBrowser';
@@ -562,28 +563,20 @@ export function SubBidSubmissionForm({
     }
   };
 
-  const validate = (): string | null => {
-    if (bidMode === 'lineItems') {
-      if (lines.length === 0 || lines.every((l) => !l.description.trim()))
-        return 'Add at least one line item';
-    } else {
-      if (!quoteFile) return 'Upload your quote PDF';
-      if (!quoteTotal || quoteTotal <= 0) return 'Enter the total bid amount';
-    }
-    if (!daysToComplete || daysToComplete <= 0)
-      return 'Enter estimated business days to complete';
-    if (!insurance.carrier.trim()) return 'Insurance carrier is required';
-    if (!insurance.policyNumber.trim())
-      return 'Insurance policy number is required';
-    if (!insurance.expiration) return 'Insurance expiration date is required';
-    if (!license.number.trim()) return 'Contractor license number is required';
-    if (!agreementAcknowledged)
-      return 'You must acknowledge the subcontractor agreement requirement';
-    if (addenda.length > 0 && !addendaAcknowledged) {
-      return 'Confirm your bid includes the listed changes to the plans';
-    }
-    return null;
-  };
+  // Insurance / W-9 / license are NOT validated here — paperwork is an
+  // award-time gate (Tyler Dec 16; server enforces it in awardBidRoute).
+  // The fields below stay as optional uploads for subs who have them handy.
+  const validate = (): string | null =>
+    validateBidSubmission({
+      bidMode,
+      lineDescriptions: lines.map((l) => l.description),
+      hasQuoteFile: !!quoteFile,
+      quoteTotal,
+      daysToComplete,
+      agreementAcknowledged,
+      addendaCount: addenda.length,
+      addendaAcknowledged,
+    });
 
   const handleSubmit = async () => {
     if (!user) return;
@@ -1563,17 +1556,19 @@ export function SubBidSubmissionForm({
         <CardHeader className="pb-3">
           <CardTitle className="text-base flex items-center gap-2">
             <Shield className="w-4 h-4 text-blue-500" />
-            Insurance
+            Insurance <span className="text-xs font-normal text-muted-foreground">(optional now)</span>
           </CardTitle>
           <CardDescription className="text-xs">
-            Required for all submitted bids.
+            Not needed to submit a bid. Skyeline will ask for a current
+            Certificate of Insurance only if your bid is awarded — add it now
+            if you have it handy.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
           <div className="grid grid-cols-2 gap-3">
             <div>
               <Label htmlFor="ins-carrier">
-                Carrier <span className="text-red-500 font-bold">*</span>
+                Carrier
               </Label>
               <Input
                 id="ins-carrier"
@@ -1585,7 +1580,7 @@ export function SubBidSubmissionForm({
             </div>
             <div>
               <Label htmlFor="ins-policy">
-                Policy # <span className="text-red-500 font-bold">*</span>
+                Policy #
               </Label>
               <Input
                 id="ins-policy"
@@ -1597,7 +1592,7 @@ export function SubBidSubmissionForm({
             </div>
             <div>
               <Label htmlFor="ins-exp">
-                Expiration <span className="text-red-500 font-bold">*</span>
+                Expiration
               </Label>
               <Input
                 id="ins-exp"
@@ -1656,14 +1651,17 @@ export function SubBidSubmissionForm({
         <CardHeader className="pb-3">
           <CardTitle className="text-base flex items-center gap-2">
             <Building2 className="w-4 h-4 text-purple-500" />
-            Contractor License
+            Contractor License <span className="text-xs font-normal text-muted-foreground">(optional now)</span>
           </CardTitle>
+          <CardDescription className="text-xs">
+            Not needed to submit a bid — required before awarded work begins.
+          </CardDescription>
         </CardHeader>
         <CardContent>
           <div className="grid grid-cols-3 gap-3">
             <div className="col-span-1">
               <Label htmlFor="lic-num">
-                License # <span className="text-red-500 font-bold">*</span>
+                License #
               </Label>
               <Input
                 id="lic-num"
@@ -1675,7 +1673,7 @@ export function SubBidSubmissionForm({
             </div>
             <div className="col-span-1">
               <Label htmlFor="lic-state">
-                State <span className="text-red-500 font-bold">*</span>
+                State
               </Label>
               <Input
                 id="lic-state"

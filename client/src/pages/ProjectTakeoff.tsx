@@ -9,6 +9,7 @@ import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/hooks/use-auth';
 import { ChevronLeft, AlertTriangle } from 'lucide-react';
 import TakeoffStudio from '@/components/takeoff/TakeoffStudio';
+import { pushTakeoffToEstimate } from '@/lib/takeoff/pushToEstimate';
 
 // Canonical role names first (per shared/auth-types.ts); legacy snake_case
 // 'project_manager' left as an alias so any historical user doc still resolves.
@@ -93,12 +94,22 @@ export default function ProjectTakeoff() {
           <TakeoffStudio
             projectId={projectId!}
             projectName={project.name}
-            onPushToEstimate={(items) => {
-              toast({
-                title: 'Pushed to estimate',
-                description: `${items.length} item(s) added. Open Estimates to review.`,
+            onPushToEstimate={async (items) => {
+              // Real write: appends/updates line items on the project's open
+              // estimate (creating a draft if none exists), then opens it.
+              const result = await pushTakeoffToEstimate({
+                projectId: projectId!,
+                projectName: project.name,
+                items,
+                actorUid: user?.firebaseUid || user?.id?.toString(),
               });
-              // Future: route to EstimateBuilder with prefilled line items.
+              toast({
+                title: result.createdEstimate
+                  ? 'Draft estimate created from takeoff'
+                  : 'Pushed to estimate',
+                description: `${result.added} line(s) added, ${result.updated} updated on "${result.estimateTitle}". Add unit costs there.`,
+              });
+              setLocation(`/estimates?openEstimate=${result.estimateId}`);
             }}
           />
         </div>

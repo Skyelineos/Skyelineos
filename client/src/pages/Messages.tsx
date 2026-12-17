@@ -3,6 +3,8 @@ import { collection, onSnapshot, orderBy, query } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { ProjectChat } from '@/components/messaging/ProjectChat';
+import { EmptyState } from '@/components/common/EmptyState';
+import { MessageSquare } from 'lucide-react';
 
 interface ProjLite { id: string; name: string }
 
@@ -41,7 +43,14 @@ export default function Messages() {
         </div>
         {projectId
           ? <ProjectChat projectId={projectId} />
-          : <p className="text-sm text-gray-500">No projects yet.</p>}
+          : (
+            <EmptyState
+              size="compact"
+              icon={<MessageSquare className="h-5 w-5" />}
+              title="No projects yet"
+              description="Project message channels appear here once a project exists."
+            />
+          )}
       </div>
     </AppLayout>
   );

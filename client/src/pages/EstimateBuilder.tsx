@@ -1741,6 +1741,10 @@ function EstimateModal({
                   changeItem(measuringItemId, 'description', first.description);
                 }
                 changeItem(measuringItemId, 'takeoffMeasurementId', first.sourceMeasurementId);
+                toast({
+                  title: 'Quantity applied from takeoff',
+                  description: `${first.qty} ${first.unit} — save the estimate to keep it.`,
+                });
                 // Recalc total
                 const item = items.find(i => i.id === measuringItemId);
                 if (item) changeItem(measuringItemId, 'total', first.qty * item.unitCost);

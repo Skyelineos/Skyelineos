@@ -7,7 +7,8 @@ import { useQuery } from '@tanstack/react-query';
 import { collection, getDocs, query as fsQuery, where, doc as fsDoc, updateDoc, serverTimestamp } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { getScopedDocs, scopeKey } from '@/lib/projectScope';
-import { useProjectScope } from '@/hooks/useProjectScope';
+import { useProjectScope, useScopedProjectList } from '@/hooks/useProjectScope';
+import { normalizeTask } from '@/lib/schedule/crossJob';
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/card';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
@@ -47,6 +48,7 @@ export function GlobalScheduleCalendar({ projectId }: GlobalScheduleCalendarProp
   // Isolation round (Dec 14 2026): the global view is scoped per assigned
   // project for PMs (rules reject an unfiltered PM list); admin/gc unchanged.
   const scope = useProjectScope();
+  const projectList = useScopedProjectList();
   const { data: tasks = [], isLoading, error } = useQuery<any>({
     queryKey: projectId ? [`/api/projects/${projectId}/schedule`] : ['/api/tasks/all-active', scopeKey(scope)],
     enabled: !!projectId || scope.kind !== 'loading',
@@ -105,8 +107,15 @@ export function GlobalScheduleCalendar({ projectId }: GlobalScheduleCalendarProp
   const events: CalendarEvent[] = useMemo(() => {
     if (!tasks) return [];
 
+    const names = new Map(projectList.map(p => [p.id, p.name]));
     return tasks
-      .filter(task => filterProject === 'all' || task.projectId.toString() === filterProject)
+      // Undated tasks cannot be placed on a calendar; GlobalSchedule counts
+      // them as "date unknown" instead of inventing a date here.
+      .filter(task => {
+        const n = normalizeTask(task, names);
+        return n.startMs !== null && n.endMs !== null;
+      })
+      .filter(task => filterProject === 'all' || String(task.projectId ?? '') === filterProject)
       .map(task => {
         // Get colors based on status
         let backgroundColor = '#3174ad';
@@ -138,7 +147,7 @@ export function GlobalScheduleCalendar({ projectId }: GlobalScheduleCalendarProp
 
         return {
           id: task.id.toString(),
-          title: `${task.title} (P${task.projectId})`,
+          title: `${task.title || task.name || 'Task'}${names.get(String(task.projectId)) ? ` — ${names.get(String(task.projectId))}` : ''}`,
           start: task.startDate,
           end: task.endDate,
           projectId: task.projectId,
@@ -155,7 +164,7 @@ export function GlobalScheduleCalendar({ projectId }: GlobalScheduleCalendarProp
           },
         };
       });
-  }, [tasks, filterProject]);
+  }, [tasks, filterProject, projectList]);
 
   // Get unique projects for filter
   const projects = useMemo(() => {
@@ -165,12 +174,12 @@ export function GlobalScheduleCalendar({ projectId }: GlobalScheduleCalendarProp
       if (!uniqueProjects.has(task.projectId)) {
         uniqueProjects.set(task.projectId, {
           id: task.projectId,
-          name: `Project ${task.projectId}`, // You might want to fetch actual project names
+          name: projectList.find(p => p.id === String(task.projectId))?.name || `Project ${task.projectId}`,
         });
       }
     });
     return Array.from(uniqueProjects.values());
-  }, [tasks]);
+  }, [tasks, projectList]);
 
   // Handle event drop (drag and drop)
   const handleEventDrop = async (info: any) => {
@@ -336,10 +345,10 @@ export function GlobalScheduleCalendar({ projectId }: GlobalScheduleCalendarProp
           <span>Total Tasks: {events.length}</span>
           <span>Projects: {projects.length}</span>
           <span>
-            Completed: {events.filter(e => e.status === 'completed').length}
+            Completed: {events.filter(e => ['completed','complete','done'].includes(String(e.status).toLowerCase())).length}
           </span>
           <span>
-            In Progress: {events.filter(e => e.status === 'in_progress').length}
+            In Progress: {events.filter(e => ['in_progress','in progress'].includes(String(e.status).toLowerCase())).length}
           </span>
         </div>
       </CardHeader>

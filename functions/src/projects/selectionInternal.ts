@@ -45,6 +45,14 @@ export const SELECTION_INTERNAL_FIELDS: readonly string[] = [
   'linkedEstimateLineId',
   'seededBy',
   'approvedByEmail',
+  // Approval audit history (Dec 17 NO-GO): snapshots carry vendor / sku /
+  // manufacturer / unitPrice at approval time plus the approver uid.
+  // Those spec fields are client-visible on the live doc, but the
+  // versioned history is an internal audit trail — it must not sit on
+  // the client-readable main doc where a direct read bypasses the DTO
+  // (selectionDto never exposes approvalHistory to client/sub).
+  // approvalVersion (a bare counter) stays on the main doc.
+  'approvalHistory',
 ];
 
 const INTERNAL_SET = new Set(SELECTION_INTERNAL_FIELDS);
@@ -99,6 +107,19 @@ export function mergeStrayInternalFields(
       const current: any[] = Array.isArray(existing.bids) ? existing.bids : [];
       const ids = new Set(current.map((b) => b?.id).filter(Boolean));
       out.bids = [...current, ...v.filter((b) => !b?.id || !ids.has(b.id))];
+    } else if (k === 'approvalHistory' && Array.isArray(v)) {
+      // Union by version (existing internal entry wins): a staff direct
+      // write that appended v(n+1) on the main doc must not lose it to
+      // the guard, and a stale main-doc copy must not rewrite v(n).
+      const current: any[] = Array.isArray(existing.approvalHistory)
+        ? existing.approvalHistory : [];
+      const versions = new Set(
+        current.map((h) => Number(h?.version)).filter((n) => Number.isFinite(n)),
+      );
+      out.approvalHistory = [
+        ...current,
+        ...v.filter((h) => !versions.has(Number(h?.version))),
+      ].sort((a, b) => (Number(a?.version) || 0) - (Number(b?.version) || 0));
     } else if (!Object.prototype.hasOwnProperty.call(existing, k) || existing[k] == null) {
       out[k] = v;
     }
