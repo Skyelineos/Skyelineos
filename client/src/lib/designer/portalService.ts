@@ -51,6 +51,13 @@ import {
   type MoodBoardStatus,
   type SelectionDesignStatus,
 } from './portalTypes';
+import {
+  authorizePurchasePatch,
+  derivePipelineStatus,
+  legacyDesignStatusFor,
+  transitionSelection,
+  type SelectionPipelineStatus,
+} from '@/lib/selections/pipeline';
 
 function uid(): string {
   return auth.currentUser?.uid || '';
@@ -362,6 +369,12 @@ export async function createSelection(
     category: input.category ?? 'Other',
     itemName: input.itemName ?? '',
     vendor: input.vendor ?? null,
+    sku: input.sku ?? null,
+    manufacturer: input.manufacturer ?? null,
+    unitPrice: input.unitPrice ?? null,
+    quantity: input.quantity ?? null,
+    leadTimeDays: input.leadTimeDays ?? null,
+    source: input.source ?? null,
     productUrl: input.productUrl ?? null,
     vendorUrl: input.vendorUrl ?? null,
     specSheetUrl: input.specSheetUrl ?? null,
@@ -369,8 +382,14 @@ export async function createSelection(
     allowanceAmount: Number(input.allowanceAmount) || 0,
     selectedAmount: Number(input.selectedAmount) || 0,
     varianceAmount: variance,
-    designStatus: (input.designStatus ?? 'notStarted') as SelectionDesignStatus,
-    clientApprovalStatus: 'Pending Options',
+    // New selections enter the pipeline as Proposed; approval (and the
+    // separate purchase authorization) happen later, never at create/import.
+    pipelineStatus: 'proposed',
+    purchaseAuthorization: 'not_authorized',
+    approvalVersion: 0,
+    approvalHistory: [],
+    designStatus: 'inReview' as SelectionDesignStatus,
+    clientApprovalStatus: input.clientApprovalStatus ?? 'Checking w/ Client',
     clientApprovalRequired: input.clientApprovalRequired ?? true,
     designerApprovalRequired: input.designerApprovalRequired ?? false,
     isCustom: input.isCustom ?? false,
@@ -416,7 +435,14 @@ export async function updateSelection(
     if (f in next) { internal[f] = next[f]; delete next[f]; }
   }
   if ('selectedAmount' in patch || 'allowanceAmount' in patch) {
-    next.varianceAmount = computeVariance(patch);
+    // Variance needs BOTH amounts; a patch carrying only one (e.g. a Materio
+    // import update) must merge with the stored doc, not zero the other.
+    const existingSnap = await getDoc(doc(db, 'projects', pid, 'selections', selId));
+    const existing = existingSnap.exists() ? (existingSnap.data() as any) : {};
+    next.varianceAmount = computeVariance({
+      allowanceAmount: patch.allowanceAmount ?? existing.allowanceAmount,
+      selectedAmount: patch.selectedAmount ?? existing.selectedAmount,
+    });
   }
   if (Object.keys(internal).length > 0) {
     await setDoc(
@@ -428,24 +454,44 @@ export async function updateSelection(
   await updateDoc(doc(db, 'projects', pid, 'selections', selId), next);
 }
 
-/** Advance a selection's design status, keeping the legacy approval field in sync. */
-export async function setSelectionStatus(
+/**
+ * Move a selection through the pipeline (proposed→approved→ordered→
+ * delivered→installed). Validation + approval versioning live in
+ * lib/selections/pipeline; illegal moves throw before any write.
+ * NOTE: client approval must go through POST /api/.../selections/:id/approve
+ * (rules deny direct client approval writes) — this direct path is for
+ * staff/designer curation.
+ */
+export async function setSelectionPipelineStatus(
   pid: string,
   sel: DesignSelection,
-  status: SelectionDesignStatus
+  next: SelectionPipelineStatus
 ): Promise<void> {
-  const patch: any = { designStatus: status, updatedAt: serverTimestamp() };
-  if (status === 'approved') {
-    patch.clientApprovalStatus = 'Approved';
-    patch.approvedAt = serverTimestamp();
-    patch.approvedBy = uid();
-  } else if (status === 'inReview') {
-    patch.clientApprovalStatus = 'Checking w/ Client';
-  } else if (status === 'notStarted') {
-    patch.clientApprovalStatus = 'Pending Options';
-  }
-  await updateDoc(doc(db, 'projects', pid, 'selections', sel.id), patch);
+  const patch = transitionSelection(sel, next, {
+    uid: uid(),
+    name: actorName(),
+  });
+  await updateDoc(doc(db, 'projects', pid, 'selections', sel.id), {
+    ...patch,
+    ...(next === 'approved' ? { approvedAt: serverTimestamp() } : {}),
+    updatedAt: serverTimestamp(),
+  } as any);
 }
+
+/** Separate staff action: authorize ordering an approved selection.
+ *  Approval alone never authorizes purchase. */
+export async function authorizeSelectionPurchase(
+  pid: string,
+  sel: DesignSelection
+): Promise<void> {
+  const patch = authorizePurchasePatch(sel, { uid: uid(), name: actorName() });
+  await updateDoc(doc(db, 'projects', pid, 'selections', sel.id), {
+    ...patch,
+    updatedAt: serverTimestamp(),
+  } as any);
+}
+
+export { derivePipelineStatus, legacyDesignStatusFor };
 
 export async function verifySelectionLink(
   pid: string,

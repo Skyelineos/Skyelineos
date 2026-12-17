@@ -20,6 +20,7 @@ import { DiscussionPanel } from './DiscussionPanel';
 import { DecisionTrackerPanel } from './DecisionTrackerPanel';
 import { FileLibraryPanel } from './FileLibraryPanel';
 import { AiActionsMenu } from './AiActionsMenu';
+import { selectionsForRoom } from '@/lib/selections/pipeline';
 
 type WorkspaceTab =
   | 'moodboard'
@@ -69,12 +70,10 @@ export function RoomWorkspace(props: Props) {
   } = props;
   const [tab, setTab] = useState<WorkspaceTab>('moodboard');
 
-  const isGeneral = roomId === 'general';
   const roomBoards = moodBoards.filter((b) => b.roomId === roomId);
-  // General Design shows selections not tied to a physical room; otherwise match roomId.
-  const roomSelections = selections.filter((s) =>
-    isGeneral ? !s.roomId : s.roomId === roomId
-  );
+  // Room board grouping: roomId match, else legacy room-name match, else
+  // General / Unassigned — no selection silently disappears.
+  const roomSelections = selectionsForRoom(selections, roomId, roomName, rooms);
   const roomDecisions = decisions.filter((d) => d.roomId === roomId);
   const roomFiles = files.filter((f) => f.roomId === roomId);
 
@@ -132,8 +131,11 @@ export function RoomWorkspace(props: Props) {
             roomId={roomId}
             roomName={roomName}
             selections={roomSelections}
+            allSelections={selections}
+            rooms={rooms}
             canEdit={canEdit}
             canReview={canReview}
+            canAuthorizePurchase={['admin', 'gc', 'projectManager'].includes(userRole)}
           />
         )}
         {tab === 'discussion' && (

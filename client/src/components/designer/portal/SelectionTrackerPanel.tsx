@@ -6,10 +6,13 @@ import {
   Check,
   ExternalLink,
   FileText,
+  FileUp,
   Link2,
   Pencil,
   Plus,
+  Printer,
   ShieldCheck,
+  ShoppingCart,
   X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -34,20 +37,29 @@ import { useToast } from '@/hooks/use-toast';
 import { formatCurrency } from '@/lib/utils';
 import { MOODBOARD_CATEGORIES } from '@/lib/designer/portalTypes';
 import {
-  SELECTION_DESIGN_STATUSES,
   SELECTION_MILESTONES,
   computeVariance,
   selectionHasRequiredLink,
   type DesignSelection,
-  type SelectionDesignStatus,
+  type DesignerRoom,
 } from '@/lib/designer/portalTypes';
 import {
+  PIPELINE_LABELS,
+  SELECTION_PIPELINE,
+  derivePipelineStatus,
+  isPurchaseAuthorized,
+  type SelectionPipelineStatus,
+} from '@/lib/selections/pipeline';
+import { buildSelectionSnapshotHtml } from '@/lib/selections/printSnapshot';
+import { authFetch } from '@/lib/authFetch';
+import { MaterioImportDialog } from './MaterioImportDialog';
+import {
+  authorizeSelectionPurchase,
   createSelection,
   fetchProjectAllowances,
   fetchProjectTasks,
   notifyClientDecided,
-  notifyDesignReviewRequested,
-  setSelectionStatus,
+  setSelectionPipelineStatus,
   updateSelection,
   verifySelectionLink,
   type AllowanceLine,
@@ -62,8 +74,13 @@ interface Props {
   roomId: string;
   roomName: string;
   selections: DesignSelection[];
+  /** All project selections + rooms (Materio matching, print snapshot). */
+  allSelections?: DesignSelection[];
+  rooms?: DesignerRoom[];
   canEdit: boolean;
   canReview: boolean;
+  /** Staff only (admin/gc/PM): approval != purchase authorization. */
+  canAuthorizePurchase?: boolean;
 }
 
 export function SelectionTrackerPanel({
@@ -72,11 +89,38 @@ export function SelectionTrackerPanel({
   roomId,
   roomName,
   selections,
+  allSelections,
+  rooms = [],
   canEdit,
   canReview,
+  canAuthorizePurchase = false,
 }: Props) {
   const [editing, setEditing] = useState<DesignSelection | null>(null);
   const [adding, setAdding] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const { toast } = useToast();
+
+  function printSnapshot() {
+    const html = buildSelectionSnapshotHtml({
+      projectName,
+      roomName,
+      selections,
+      rooms,
+    });
+    const win = window.open('', '_blank');
+    if (!win) {
+      toast({
+        title: 'Pop-up blocked',
+        description: 'Allow pop-ups to open the printable snapshot.',
+        variant: 'destructive',
+      });
+      return;
+    }
+    win.document.write(html);
+    win.document.close();
+    win.focus();
+    win.print();
+  }
 
   const overAllowance = selections.filter((s) => computeVariance(s) > 0).length;
   const missingLinks = selections.filter(
@@ -102,6 +146,25 @@ export function SelectionTrackerPanel({
             scope="room"
             context={{ projectId, roomId, roomName }}
           />
+          <Button
+            size="sm"
+            variant="outline"
+            className="gap-1.5"
+            onClick={printSnapshot}
+            disabled={!selections.length}
+          >
+            <Printer className="w-4 h-4" /> Print / PDF snapshot
+          </Button>
+          {canEdit && (
+            <Button
+              size="sm"
+              variant="outline"
+              className="gap-1.5"
+              onClick={() => setImporting(true)}
+            >
+              <FileUp className="w-4 h-4" /> Materio CSV
+            </Button>
+          )}
           {canEdit && (
             <Button
               size="sm"
@@ -136,10 +199,20 @@ export function SelectionTrackerPanel({
             selection={s}
             canEdit={canEdit}
             canReview={canReview}
+            canAuthorizePurchase={canAuthorizePurchase}
             onEdit={() => setEditing(s)}
           />
         ))}
       </div>
+
+      {importing && (
+        <MaterioImportDialog
+          projectId={projectId}
+          allSelections={allSelections || selections}
+          rooms={rooms}
+          onClose={() => setImporting(false)}
+        />
+      )}
 
       {(adding || editing) && (
         <SelectionDialog
@@ -182,6 +255,7 @@ function SelectionRow({
   selection: s,
   canEdit,
   canReview,
+  canAuthorizePurchase,
   onEdit,
 }: {
   projectId: string;
@@ -190,17 +264,21 @@ function SelectionRow({
   selection: DesignSelection;
   canEdit: boolean;
   canReview: boolean;
+  canAuthorizePurchase: boolean;
   onEdit: () => void;
 }) {
   const { toast } = useToast();
   const variance = computeVariance(s);
   const over = variance > 0;
   const hasLink = selectionHasRequiredLink(s);
-  const status = (s.designStatus || 'notStarted') as SelectionDesignStatus;
-  const canAdvance = hasLink; // gate: can't go inReview/approved without a link/flag
+  const status = derivePipelineStatus(s);
+  const statusIdx = SELECTION_PIPELINE.indexOf(status);
+  const purchaseAuthorized = isPurchaseAuthorized(s);
+  const history = Array.isArray(s.approvalHistory) ? s.approvalHistory : [];
+  const latestApproval = history[history.length - 1];
 
-  async function advance(next: SelectionDesignStatus) {
-    if ((next === 'inReview' || next === 'approved') && !hasLink) {
+  async function advance(next: SelectionPipelineStatus) {
+    if (next === 'approved' && !hasLink) {
       toast({
         title: 'Add a product or spec link first',
         description: 'Or mark the selection Custom / TBD / N/A.',
@@ -209,22 +287,54 @@ function SelectionRow({
       return;
     }
     try {
-      await setSelectionStatus(projectId, s, next);
+      if (canReview && next === 'approved') {
+        // Client approval is server-only (rules deny direct writes; the
+        // route prices overage, mints any CO, and stamps the approval
+        // version/audit). Approval does NOT authorize purchase.
+        const res = await authFetch(
+          `/api/projects/${projectId}/selections/${s.id}/approve`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+          }
+        );
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data.error || 'Failed to approve selection');
+        }
+      } else {
+        await setSelectionPipelineStatus(projectId, s, next);
+      }
       const vars = {
         itemName: s.itemName || s.category || 'a selection',
         room: roomName,
         projectName,
       };
-      if (next === 'inReview' && canEdit) {
-        void notifyDesignReviewRequested(projectId, vars);
-      } else if (canReview && next === 'approved') {
+      if (canReview && next === 'approved') {
         void notifyClientDecided(projectId, { ...vars, decision: 'approved' });
-      } else if (canReview && next === 'notStarted') {
+      } else if (canReview && next === 'proposed') {
         void notifyClientDecided(projectId, { ...vars, decision: 'rejected' });
       }
     } catch (e: any) {
       toast({
         title: 'Update failed',
+        description: e?.message,
+        variant: 'destructive',
+      });
+    }
+  }
+
+  async function authorize() {
+    try {
+      await authorizeSelectionPurchase(projectId, s);
+      toast({
+        title: 'Purchase authorized',
+        description: 'This selection may now be ordered.',
+      });
+    } catch (e: any) {
+      toast({
+        title: 'Could not authorize purchase',
         description: e?.message,
         variant: 'destructive',
       });
@@ -255,23 +365,113 @@ function SelectionRow({
                 N/A
               </span>
             )}
+            {s.source === 'materio-csv' && (
+              <span className="text-xs rounded-full bg-blue-50 px-2 py-0.5 text-blue-600">
+                Materio
+              </span>
+            )}
           </div>
           <p className="text-xs text-gray-500 mt-0.5">
-            {[s.category, s.vendor].filter(Boolean).join(' · ')}
+            {[
+              s.category,
+              s.vendor,
+              s.manufacturer,
+              s.sku ? `SKU ${s.sku}` : null,
+              s.leadTimeDays != null ? `${s.leadTimeDays}-day lead` : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
           </p>
 
+          {/* Pipeline stepper */}
+          <div className="flex items-center gap-1 mt-2 flex-wrap" aria-label={`Status: ${PIPELINE_LABELS[status]}`}>
+            {SELECTION_PIPELINE.map((step, i) => (
+              <span key={step} className="flex items-center gap-1">
+                <span
+                  className={`text-[11px] rounded-full px-2 py-0.5 ${
+                    i < statusIdx
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : i === statusIdx
+                        ? 'bg-[#C9A96E]/20 text-[#8a6a3a] font-semibold'
+                        : 'bg-gray-50 text-gray-400'
+                  }`}
+                >
+                  {PIPELINE_LABELS[step]}
+                </span>
+                {i < SELECTION_PIPELINE.length - 1 && (
+                  <span className="text-gray-300 text-[11px]">→</span>
+                )}
+              </span>
+            ))}
+          </div>
+
+          {/* Approval audit + purchase authorization (separate things) */}
+          {status !== 'proposed' && (
+            <p className="text-xs text-gray-500 mt-2">
+              Approved
+              {s.approvalVersion ? ` v${s.approvalVersion}` : ''}
+              {latestApproval
+                ? ` by ${latestApproval.approvedByName || 'client'} on ${latestApproval.approvedAt.slice(0, 10)}`
+                : s.approvedByName
+                  ? ` by ${s.approvedByName}`
+                  : ''}
+              {' · '}
+              {purchaseAuthorized ? (
+                <span className="text-emerald-600 font-medium">
+                  Purchase authorized
+                  {s.purchaseAuthorizedByName
+                    ? ` by ${s.purchaseAuthorizedByName}`
+                    : ''}
+                </span>
+              ) : (
+                <span className="text-amber-700 font-medium">
+                  Purchase NOT authorized (approval alone does not authorize
+                  ordering)
+                </span>
+              )}
+            </p>
+          )}
+          {history.length > 1 && (
+            <details className="text-xs text-gray-400 mt-1">
+              <summary className="cursor-pointer">
+                Approval history ({history.length} versions)
+              </summary>
+              <ul className="mt-1 space-y-0.5">
+                {history.map((h) => (
+                  <li key={h.version}>
+                    v{h.version} — {h.approvedByName || h.approvedBy} ·{' '}
+                    {h.approvedAt.slice(0, 10)}
+                    {h.snapshot?.selectedAmount != null
+                      ? ` · ${formatCurrency(h.snapshot.selectedAmount)}`
+                      : ''}
+                    {h.snapshot?.sku ? ` · SKU ${h.snapshot.sku}` : ''}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+
           {/* Budget line */}
-          <div className="flex items-center gap-4 mt-2 text-sm">
+          <div className="flex items-center gap-4 mt-2 text-sm flex-wrap">
             <span className="text-gray-500">
               Allowance{' '}
               <span className="font-medium text-gray-800 tabular-nums">
                 {formatCurrency(s.allowanceAmount || 0)}
               </span>
             </span>
+            {s.unitPrice != null && (
+              <span className="text-gray-500">
+                Unit{' '}
+                <span className="font-medium text-gray-800 tabular-nums">
+                  {formatCurrency(s.unitPrice)}
+                </span>
+                {s.quantity != null ? ` × ${s.quantity}` : ''}
+              </span>
+            )}
             <span className="text-gray-500">
               Selected{' '}
               <span className="font-medium text-gray-800 tabular-nums">
-                {formatCurrency(s.selectedAmount || 0)}
+                {s.selectedAmount ? formatCurrency(s.selectedAmount) : 'unknown'}
               </span>
             </span>
             <span
@@ -369,28 +569,44 @@ function SelectionRow({
               </Button>
               <Select
                 value={status}
-                onValueChange={(v) => advance(v as SelectionDesignStatus)}
+                onValueChange={(v) => advance(v as SelectionPipelineStatus)}
               >
                 <SelectTrigger className="h-8 w-36 text-xs">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {SELECTION_DESIGN_STATUSES.map((st) => (
+                  {SELECTION_PIPELINE.map((st, i) => (
                     <SelectItem
                       key={st}
                       value={st}
                       disabled={
-                        (st === 'inReview' || st === 'approved') && !canAdvance
+                        // One step forward, or reopen to Proposed.
+                        !(i === statusIdx + 1 || (st === 'proposed' && statusIdx > 0)) ||
+                        (st === 'approved' && !hasLink) ||
+                        (st === 'ordered' && !purchaseAuthorized)
                       }
                     >
-                      {labelFor(st)}
+                      {PIPELINE_LABELS[st]}
+                      {st === 'ordered' && !purchaseAuthorized
+                        ? ' (needs purchase authorization)'
+                        : ''}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
             </div>
           )}
-          {canReview && status !== 'approved' && (
+          {canAuthorizePurchase && status === 'approved' && !purchaseAuthorized && (
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 gap-1 border-[#C9A96E] text-[#8a6a3a]"
+              onClick={authorize}
+            >
+              <ShoppingCart className="w-3.5 h-3.5" /> Authorize purchase
+            </Button>
+          )}
+          {canReview && status === 'proposed' && (
             <div className="flex items-center gap-1.5">
               <Button
                 size="sm"
@@ -404,9 +620,15 @@ function SelectionRow({
                 size="sm"
                 variant="outline"
                 className="h-8 gap-1 text-red-600 border-red-200"
-                onClick={() => advance('notStarted')}
+                onClick={() =>
+                  toast({
+                    title: 'Tell your builder what to change',
+                    description:
+                      'Use the Discussion tab for this room — rejection does not delete the selection.',
+                  })
+                }
               >
-                <X className="w-3.5 h-3.5" /> Reject
+                <X className="w-3.5 h-3.5" /> Request change
               </Button>
             </div>
           )}
@@ -414,16 +636,6 @@ function SelectionRow({
       </div>
     </div>
   );
-}
-
-function labelFor(s: SelectionDesignStatus): string {
-  return {
-    notStarted: 'Not Started',
-    inReview: 'In Review',
-    approved: 'Approved',
-    ordered: 'Ordered',
-    installed: 'Installed',
-  }[s];
 }
 
 function fmtDate(v: any): string {
@@ -453,6 +665,12 @@ function SelectionDialog({
     itemName: existing?.itemName || '',
     category: existing?.category || 'Custom',
     vendor: existing?.vendor || '',
+    sku: existing?.sku || '',
+    manufacturer: existing?.manufacturer || '',
+    unitPrice: existing?.unitPrice != null ? String(existing.unitPrice) : '',
+    quantity: existing?.quantity != null ? String(existing.quantity) : '',
+    leadTimeDays:
+      existing?.leadTimeDays != null ? String(existing.leadTimeDays) : '',
     productUrl: existing?.productUrl || '',
     specSheetUrl: existing?.specSheetUrl || '',
     vendorUrl: existing?.vendorUrl || '',
@@ -543,6 +761,11 @@ function SelectionDialog({
     ...form,
     allowanceAmount: parseFloat(form.allowanceAmount) || 0,
     selectedAmount: parseFloat(form.selectedAmount) || 0,
+    unitPrice: form.unitPrice ? parseFloat(form.unitPrice) : undefined,
+    quantity: form.quantity ? parseFloat(form.quantity) : undefined,
+    leadTimeDays: form.leadTimeDays
+      ? parseInt(form.leadTimeDays, 10)
+      : undefined,
   };
   const variance = computeVariance(draft);
   const hasLink = selectionHasRequiredLink(draft);
@@ -560,6 +783,13 @@ function SelectionDialog({
         itemName: form.itemName.trim(),
         category: form.category,
         vendor: form.vendor || undefined,
+        sku: form.sku || undefined,
+        manufacturer: form.manufacturer || undefined,
+        unitPrice: form.unitPrice ? parseFloat(form.unitPrice) : undefined,
+        quantity: form.quantity ? parseFloat(form.quantity) : undefined,
+        leadTimeDays: form.leadTimeDays
+          ? parseInt(form.leadTimeDays, 10)
+          : undefined,
         productUrl: form.productUrl || undefined,
         specSheetUrl: form.specSheetUrl || undefined,
         vendorUrl: form.vendorUrl || undefined,
@@ -672,6 +902,54 @@ function SelectionDialog({
               <Input
                 value={form.vendor}
                 onChange={(e) => set('vendor', e.target.value)}
+              />
+            </div>
+            <div>
+              <span className="mb-1 block text-xs font-medium text-gray-500">
+                SKU / model
+              </span>
+              <Input
+                value={form.sku}
+                onChange={(e) => set('sku', e.target.value)}
+              />
+            </div>
+            <div>
+              <span className="mb-1 block text-xs font-medium text-gray-500">
+                Manufacturer
+              </span>
+              <Input
+                value={form.manufacturer}
+                onChange={(e) => set('manufacturer', e.target.value)}
+              />
+            </div>
+            <div>
+              <span className="mb-1 block text-xs font-medium text-gray-500">
+                Unit price ($)
+              </span>
+              <Input
+                value={form.unitPrice}
+                onChange={(e) => set('unitPrice', e.target.value)}
+                inputMode="decimal"
+              />
+            </div>
+            <div>
+              <span className="mb-1 block text-xs font-medium text-gray-500">
+                Quantity
+              </span>
+              <Input
+                value={form.quantity}
+                onChange={(e) => set('quantity', e.target.value)}
+                inputMode="decimal"
+              />
+            </div>
+            <div>
+              <span className="mb-1 block text-xs font-medium text-gray-500">
+                Lead time (days)
+              </span>
+              <Input
+                value={form.leadTimeDays}
+                onChange={(e) => set('leadTimeDays', e.target.value)}
+                inputMode="numeric"
               />
             </div>
             <div>

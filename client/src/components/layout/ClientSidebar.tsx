@@ -4,7 +4,6 @@ import { cn } from '@/lib/utils';
 import { useAuth } from '@/hooks/use-auth';
 import {
   Home,
-  FileText,
   Calendar,
   MessageSquare,
   CheckSquare,
@@ -30,12 +29,8 @@ const sidebarItems = [
     icon: FileSignature,
     path: 'contracts',
   },
-  {
-    id: 'documents',
-    label: 'Documents',
-    icon: FileText,
-    path: 'documents',
-  },
+  // No Documents entry: DocumentsTab is the staff tool (POs/invoices),
+  // hidden from clients — see lib/clientPortalNav.
   {
     id: 'design',
     label: 'Design',
