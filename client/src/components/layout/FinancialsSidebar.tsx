@@ -3,8 +3,11 @@ import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import {
   ArrowLeft,
+  BarChart2,
   BarChart3,
   CreditCard,
+  FileSpreadsheet,
+  Receipt,
   TrendingUp,
   Calculator,
   Settings,
@@ -13,6 +16,16 @@ import {
 
 // Only tabs backed by real records. Dead/fake tabs (Budget Analysis,
 // Invoices, Purchase Orders, Reports) were removed Dec 16, 2026.
+// Contextual money tools (Slice C nav consolidation): Money is the one
+// sidebar door; these are the working screens reached from inside it.
+// Routes unchanged — /ap, /bills, /expenses, /reports still resolve.
+const moneyTools = [
+  { label: 'Accounts Payable', path: '/ap', icon: FileSpreadsheet },
+  { label: 'Bills', path: '/bills', icon: Receipt },
+  { label: 'Expenses', path: '/expenses', icon: Receipt },
+  { label: 'Reports', path: '/reports', icon: BarChart2 },
+];
+
 const financialTabs = [
   { label: 'Overview',      path: '',              icon: BarChart3 },
   { label: 'Cash Position', path: 'cash-flow',     icon: TrendingUp },
@@ -151,6 +164,39 @@ export default function FinancialsSidebar({ isOpen = false, onToggle }: Financia
             );
           })}
         </nav>
+
+        {/* Money tools — contextual shortcuts under the one Money door */}
+        <div
+          className="px-3 py-4 flex-shrink-0"
+          style={{ borderTop: '1px solid rgba(201,169,110,0.15)' }}
+        >
+          <p
+            className="px-3 mb-1.5 text-xs font-sans font-medium uppercase tracking-widest"
+            style={{ color: 'rgba(201,169,110,0.5)', letterSpacing: '0.12em' }}
+          >
+            Money Tools
+          </p>
+          <ul className="space-y-0.5">
+            {moneyTools.map(tool => {
+              const Icon = tool.icon;
+              return (
+                <li key={tool.path}>
+                  <Link
+                    href={tool.path}
+                    className="flex items-center gap-3 px-3 py-2 rounded-md text-sm font-sans font-medium transition-all duration-150 hover:text-white hover:bg-white/5"
+                    style={{ color: 'rgba(255,255,255,0.55)' }}
+                    onClick={() => {
+                      if (window.innerWidth < 1024 && onToggle) onToggle();
+                    }}
+                  >
+                    <Icon className="h-4 w-4 flex-shrink-0" />
+                    <span className="truncate">{tool.label}</span>
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
 
         {/* Footer brand mark */}
         <div

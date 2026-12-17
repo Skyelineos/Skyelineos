@@ -27,9 +27,7 @@ import {
   Clock,
   ShieldCheck,
   BookOpen,
-  BarChart2,
   Hammer,
-  Radio,
   UserCog,
 } from 'lucide-react';
 
@@ -56,14 +54,15 @@ const getNavigationItems = () => [
   { label: 'Catalogs',              href: '/catalogs',             icon: BookOpen,        roles: ['Admin', 'GC', 'ProjectManager', 'Designer'] as const },
   { label: 'Tools',                 href: '/tools',                icon: Hammer,          roles: ['Admin', 'GC', 'ProjectManager'] as const },
   // /financials, /reports RoleGuard: ['admin', 'gc'] — drop PM.
-  { label: 'Finance',               href: '/financials',           icon: DollarSign,      roles: ['Admin', 'GC'] as const },
-  { label: 'Reports',               href: '/reports',              icon: BarChart2,       roles: ['Admin', 'GC'] as const },
+  { label: 'Money',                 href: '/financials',           icon: DollarSign,      roles: ['Admin', 'GC'] as const },
+  // Reports lives under Money (/financials sidebar) — no separate door.
   // /templates RoleGuard: ['admin', 'gc'].
   { label: 'Templates',             href: '/templates',            icon: Hammer,          roles: ['Admin', 'GC'] as const },
-  { label: 'Communication Center',  href: '/communications',       icon: MessageSquare,   roles: ['Admin', 'GC', 'ProjectManager'] as const },
-  // /messages RoleGuard allows every signed-in persona.
-  { label: 'Messaging',             href: '/messages',             icon: MessageSquare,   roles: ['Admin', 'GC', 'ProjectManager', 'Designer', 'Subcontractor', 'Client'] as const },
-  { label: 'Comms Log',             href: '/comms-log',            icon: Radio,           roles: ['Admin', 'GC', 'ProjectManager'] as const },
+  // One comms door for the team; Project Messages + Comms Log are
+  // contextual shortcuts inside Communication. Portal roles keep
+  // Messaging — it is their only door.
+  { label: 'Communication',         href: '/communications',       icon: MessageSquare,   roles: ['Admin', 'GC', 'ProjectManager'] as const },
+  { label: 'Messaging',             href: '/messages',             icon: MessageSquare,   roles: ['Designer', 'Subcontractor', 'Client'] as const },
   // MVP AUDIT (2026-07-04): moved to future-features/.
   // { label: 'Automations',           href: '/automations',          icon: Zap,             roles: ['Admin'] as const },
   // Portal entries: gated to portal users + admin (impersonation). Hiding

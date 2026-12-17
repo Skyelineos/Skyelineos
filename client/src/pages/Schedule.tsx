@@ -149,6 +149,26 @@ export default function Schedule() {
           }
         />
 
+        {/* Contextual shortcuts (Slice C): Schedule is the one sidebar
+            door; the global calendar and timeline views are reached
+            from here. Routes unchanged. */}
+        <div className="flex flex-wrap gap-2">
+          {[
+            { label: 'Global calendar', href: '/global-schedule' },
+            { label: 'Timeline', href: '/timeline' },
+            { label: 'Tasks', href: '/tasks' },
+          ].map((shortcut) => (
+            <button
+              key={shortcut.href}
+              type="button"
+              onClick={() => setLocation(shortcut.href)}
+              className="rounded-md border border-brand-light-gray-blue bg-brand-cream px-3 py-1.5 text-sm font-sans font-medium text-brand-black hover:bg-brand-beige transition-colors"
+            >
+              {shortcut.label}
+            </button>
+          ))}
+        </div>
+
         {/* Schedule Overview Cards — each tile drills into its detail view */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
           <button

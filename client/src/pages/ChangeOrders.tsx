@@ -12,6 +12,8 @@ import { AppLayout } from '@/components/layout/AppLayout';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
+import { StatusBadge } from '@/components/ui/StatusBadge';
+import { EmptyState } from '@/components/common/EmptyState';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
@@ -89,16 +91,6 @@ const defaultForm = (): COFormData => ({
   reason: '',
   tradeCategory: ''
 });
-
-function statusBadge(status: COStatus): string {
-  switch (status) {
-    case 'pending': return 'bg-amber-100 text-amber-700 border-amber-200';
-    case 'approved': return 'bg-green-100 text-green-700 border-green-200';
-    case 'declined': return 'bg-red-100 text-red-700 border-red-200';
-    case 'rejected': return 'bg-red-100 text-red-700 border-red-200';
-    case 'voided': return 'bg-gray-100 text-gray-600 border-gray-200';
-  }
-}
 
 function typeBadge(type: COType): string {
   switch (type) {
@@ -620,16 +612,16 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
             ))}
           </div>
         ) : filtered.length === 0 ? (
-          <Card>
-            <CardContent className="p-12 text-center">
-              <FileText className="h-12 w-12 text-gray-400 mx-auto mb-4" />
-              <h3 className="text-lg font-medium mb-2">No change orders found</h3>
-              <p className="text-gray-600 mb-4">
-                {searchTerm || statusFilter !== 'all' || projectFilter !== 'all'
-                  ? 'Try adjusting your filters'
-                  : 'Create your first change order to get started'}
-              </p>
-              {!searchTerm && statusFilter === 'all' && projectFilter === 'all' && (
+          <EmptyState
+            icon={<FileText className="h-6 w-6" />}
+            title="No change orders found"
+            description={
+              searchTerm || statusFilter !== 'all' || projectFilter !== 'all'
+                ? 'Try adjusting your filters'
+                : 'Create your first change order to get started'
+            }
+            action={
+              !searchTerm && statusFilter === 'all' && projectFilter === 'all' ? (
                 <Button
                   onClick={() => { setFormData(seededForm()); setDialogOpen(true); }}
                   className="text-white"
@@ -638,9 +630,9 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
                   <Plus className="h-4 w-4 mr-2" />
                   New Change Order
                 </Button>
-              )}
-            </CardContent>
-          </Card>
+              ) : undefined
+            }
+          />
         ) : (
           <div className="space-y-2">
             {filtered.map(co => (
@@ -652,9 +644,7 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
                       <div className="flex items-center gap-2 flex-wrap mb-1">
                         <span className="font-medium truncate">{co.title}</span>
                         <Badge className={`text-xs ${typeBadge(co.type)}`}>{co.type}</Badge>
-                        <Badge className={`text-xs border ${statusBadge(co.status)}`}>
-                          {co.status}
-                        </Badge>
+                        <StatusBadge status={co.status} className="text-xs" />
                       </div>
                       <div className="flex items-center gap-4 text-sm text-gray-500 flex-wrap">
                         {co.projectName && (
@@ -888,7 +878,7 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
             {selectedCO && (
               <div className="space-y-4">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <Badge className={`border ${statusBadge(selectedCO.status)}`}>{selectedCO.status}</Badge>
+                  <StatusBadge status={selectedCO.status} />
                   <Badge className={typeBadge(selectedCO.type)}>{selectedCO.type}</Badge>
                 </div>
                 <div>
