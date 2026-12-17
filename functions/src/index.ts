@@ -251,6 +251,8 @@ import { registerPaymentRoutes } from './payments/paymentRoutes';
 registerPaymentRoutes(app, db); // /api/projects/:id/client-invoices/* (incl. ACH intent, 503 until configured)
 registerFeedbackRoutes(app);         // POST /api/feedback (authenticated, with optional screenshot upload)
 registerApRoutes(app, db);          // /api/ap/{scan,invoices,:id,summary}
+import { registerCostLedgerRoutes } from './financial/costLedgerRoutes';
+registerCostLedgerRoutes(app, db);  // GET /api/financial/cost-ledger + /api/projects/:id/cost-ledger (finance, read-only)
 
 // Real Firestore API endpoints
 // Global project list — staff only. Clients/subs use per-project endpoints.

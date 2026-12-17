@@ -6,6 +6,7 @@ import { ClientPaymentsTab } from '@/components/accounting/ClientPaymentsTab';
 import { SubcontractorPaymentsTab } from '@/components/accounting/SubcontractorPaymentsTab';
 import { CashPositionTab } from '@/components/accounting/CashPositionTab';
 import { PerProjectAccountingTab } from '@/components/accounting/PerProjectAccountingTab';
+import { CostLedgerPanel } from '@/components/accounting/CostLedgerPanel';
 import EnhancedFinancialDashboard from '@/components/financial/EnhancedFinancialDashboard';
 import { QboConnectionCard } from '@/components/settings/QboConnectionCard';
 
@@ -56,7 +57,10 @@ export default function Financials() {
       content = shell(
         'Cost Tracking',
         'Per-project accounting from recorded payments, invoices, and POs',
-        <PerProjectAccountingTab />,
+        <div className="space-y-6">
+          <CostLedgerPanel />
+          <PerProjectAccountingTab />
+        </div>,
       );
       break;
     case 'settings':
