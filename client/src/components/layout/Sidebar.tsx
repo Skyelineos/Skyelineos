@@ -23,8 +23,6 @@ import {
   GitPullRequest,
   BookOpen,
   Hash,
-  BarChart2,
-  Radio,
   TrendingUp,
   Hammer,
   UserCog,
@@ -32,7 +30,6 @@ import {
   Briefcase,
   ClipboardCheck,
   FileSpreadsheet,
-  Receipt,
   FileSignature,
   Settings,
 } from 'lucide-react';
@@ -90,26 +87,24 @@ const TEAM_NAV: NavGroup[] = [
     label: 'Tools',
     items: [{ label: 'Tools', href: '/tools', icon: Hammer }],
   },
+  // Nav consolidation (Slice C): one authoritative door per domain.
+  // Money → /financials, whose sidebar carries the contextual tools
+  // (Accounts Payable, Bills, Expenses, Reports). Communication →
+  // /communications, whose header carries Project Messages + Comms
+  // Log shortcuts. The routes themselves are unchanged — deep links
+  // and bookmarks keep working; only the duplicate sidebar doors go.
   {
-    label: 'Finance',
-    items: [
-      { label: 'Financials', href: '/financials', icon: DollarSign },
-      { label: 'Expenses', href: '/expenses', icon: Receipt },
-      { label: 'Bills', href: '/bills', icon: Receipt },
-      { label: 'Accounts Payable', href: '/ap', icon: FileSpreadsheet },
-      { label: 'Reports', href: '/reports', icon: BarChart2 },
-    ],
+    label: 'Money',
+    items: [{ label: 'Money', href: '/financials', icon: DollarSign }],
   },
   {
     label: 'Communication',
     items: [
       {
-        label: 'Communication Center',
+        label: 'Communication',
         href: '/communications',
         icon: MessagesSquare,
       },
-      { label: 'Messaging', href: '/messages', icon: MessageSquare },
-      { label: 'Comms Log', href: '/comms-log', icon: Radio },
     ],
   },
   {
