@@ -195,7 +195,7 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
   const canSetContractTotal = !!contractWarning && dialogContract !== 'error'
     && dialogContract !== 'loading' && !!formData.projectId;
   const handleSetContractTotal = async () => {
-    const value = parseFloat(contractTotalInput);
+    const value = parseFloat(contractTotalInput.replace(/[$,\s]/g, ''));
     if (!formData.projectId || !Number.isFinite(value) || value <= 0) {
       toast({ title: 'Enter the contract total', description: 'The contract total must be a number greater than $0.', variant: 'destructive' });
       return;
