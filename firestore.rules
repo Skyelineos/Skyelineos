@@ -2171,6 +2171,15 @@ service cloud.firestore {
       allow read, write: if false; // Cloud Function only
     }
 
+    // One-way QuickBooks export batches (qbo/exportRoutes.ts): one doc
+    // per export (counts/totals/who/when) plus a short-lived _lock doc.
+    // Finance read (admin/gc, matching requireFinance on the routes);
+    // writes only from the api Cloud Function via Admin SDK.
+    match /qbExports/{docId} {
+      allow read: if isGCOnly();
+      allow write: if false; // Cloud Function only
+    }
+
     // Ingestion Lab (spike) — admin-only namespace, fully isolated from
     // production collections. The single-rule wildcard below is the
     // isolation guarantee: every path under ingestion_lab/** is gated on
