@@ -104,6 +104,7 @@ interface ApInvoice {
   paymentStatus: 'unpaid' | 'paid' | 'partial' | 'unknown';
   paidDate: string | null;
   paidAmount: number | null;
+  lienWaiverReceived?: boolean;
   aiNotes: string;
   subject: string;
   fromEmail: string;
@@ -561,15 +562,27 @@ export default function AccountsPayable() {
 
   // ── Invoice update ─────────────────────────────────────────────────────────
   const handlePaymentStatus = async (id: string, paymentStatus: 'paid' | 'unpaid' | 'partial') => {
+    // Lien-waiver pay gate: server rejects paid without a waiver on file.
+    let lienWaiverReceived: boolean | undefined;
+    if (paymentStatus === 'paid' || paymentStatus === 'partial') {
+      const inv = invoices.find((i) => i.id === id);
+      if (!inv?.lienWaiverReceived) {
+        if (!window.confirm('Lien waiver received for this invoice? Payment requires a lien waiver on file.')) {
+          toast({ title: 'Payment blocked', description: 'Get the lien waiver first, then mark paid.', variant: 'destructive' });
+          return;
+        }
+        lienWaiverReceived = true;
+      }
+    }
     try {
       const paidDate = paymentStatus === 'paid' ? new Date().toISOString().slice(0, 10) : null;
       await apiFetch(`/api/ap/invoices/${id}`, {
         method: 'PATCH',
-        body: JSON.stringify({ paymentStatus, paidDate }),
+        body: JSON.stringify({ paymentStatus, paidDate, lienWaiverReceived }),
       });
       setInvoices((prev) =>
         prev.map((inv) =>
-          inv.id === id ? { ...inv, paymentStatus, paidDate } : inv,
+          inv.id === id ? { ...inv, paymentStatus, paidDate, lienWaiverReceived: lienWaiverReceived ?? inv.lienWaiverReceived } : inv,
         ),
       );
       toast({ title: paymentStatus === 'paid' ? '✅ Marked as paid' : 'Payment status updated' });

@@ -152,6 +152,7 @@ const INVOICE = {
   trade: 'Electrical',
   status: 'approved',
   paymentStatus: 'unpaid',
+  lienWaiverReceived: true,
   invoiceDate: '2026-12-10',
   attachmentPaths: [],
 };
@@ -312,5 +313,38 @@ describe('AP mark-paid → draw assignment', () => {
     await markPaid(app); // UI sends paidDate only
     expect(db.store.get('ap_invoices/inv-1').paidAmount).toBe(1200);
     expect(db.store.get('ap_invoices/inv-1').paymentStatus).toBe('paid');
+  });
+});
+
+
+describe('lien-waiver pay gate', () => {
+  test('paid without waiver → 422, invoice unchanged', async () => {
+    const { db, app } = setup({ 'ap_invoices/inv-1': { ...INVOICE, lienWaiverReceived: false } });
+    const r = await markPaid(app);
+    expect(r.statusCode).toBe(422);
+    expect(r.payload.code).toBe('LIEN_WAIVER_REQUIRED');
+    expect(db.store.get('ap_invoices/inv-1').paymentStatus).toBe('unpaid');
+  });
+  test('paid with waiver in request → 200, waiver stamped', async () => {
+    const { db, app } = setup({ 'ap_invoices/inv-1': { ...INVOICE, lienWaiverReceived: false } });
+    const r = await markPaid(app, { paymentStatus: 'paid', paidDate: '2026-12-12', lienWaiverReceived: true });
+    expect(r.statusCode).toBe(200);
+    expect(db.store.get('ap_invoices/inv-1').lienWaiverReceived).toBe(true);
+    expect(db.store.get('ap_invoices/inv-1').lienWaiverReceivedBy).toBe('tyler-1');
+  });
+  test('GC override with reason → 200, override stamped', async () => {
+    const { db, app } = setup({ 'ap_invoices/inv-1': { ...INVOICE, lienWaiverReceived: false } });
+    const r = await markPaid(app, { paymentStatus: 'paid', paidDate: '2026-12-12', lienWaiverOverrideReason: 'waiver in transit, Tyler approved' });
+    expect(r.statusCode).toBe(200);
+    expect(db.store.get('ap_invoices/inv-1').lienWaiverOverrideReason).toContain('Tyler approved');
+  });
+  test('PM override attempt → 422', async () => {
+    const { app } = setup({ 'ap_invoices/inv-1': { ...INVOICE, lienWaiverReceived: false } });
+    const r = await invoke(app, {
+      user: { uid: 'pm-1' }, userProfile: { role: 'projectManager' },
+      params: { id: 'inv-1' }, query: {}, headers: {},
+      body: { paymentStatus: 'paid', lienWaiverOverrideReason: 'trust me' },
+    });
+    expect(r.statusCode).toBe(422);
   });
 });

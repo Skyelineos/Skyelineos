@@ -21,6 +21,7 @@ import * as admin from 'firebase-admin';
 import { scanInvoices } from './invoiceEmailScanner';
 import { extractInvoiceFromStoragePath } from './pdfExtractor';
 import { handleTelegramCallback } from './telegramCallbackHandler';
+import { isGcOrAdmin } from '../middleware/projectScope';
 import {
   assignExpenseToDrawPeriod,
   removeExpenseFromOpenDrawPeriod,
@@ -180,7 +181,8 @@ export function registerApRoutes(
   // ── PATCH /api/ap/invoices/:id — update job / trade / status ─────────────
   app.patch('/api/ap/invoices/:id', requireApStaff, async (req: any, res: any) => {
     const { id } = req.params;
-    const { jobName, trade, status, notes, paymentStatus, paidDate, paidAmount } = req.body || {};
+    const { jobName, trade, status, notes, paymentStatus, paidDate, paidAmount,
+      lienWaiverReceived, lienWaiverRef, lienWaiverOverrideReason } = req.body || {};
 
     const patch: Record<string, any> = { updatedAt: admin.firestore.FieldValue.serverTimestamp() };
 
@@ -198,6 +200,17 @@ export function registerApRoutes(
       }
     }
     if (notes !== undefined) patch.aiNotes = notes;
+    // Lien waiver on file (Tyler rule Dec 9, 2026: waiver for EVERY invoice).
+    if (lienWaiverReceived !== undefined) {
+      patch.lienWaiverReceived = lienWaiverReceived === true;
+      if (patch.lienWaiverReceived) {
+        patch.lienWaiverReceivedAt = admin.firestore.FieldValue.serverTimestamp();
+        patch.lienWaiverReceivedBy = req.user?.uid || null;
+      }
+    }
+    if (lienWaiverRef !== undefined) {
+      patch.lienWaiverRef = String(lienWaiverRef || '').slice(0, 500) || null;
+    }
     // Payment status (tracked separately from review status)
     if (paymentStatus !== undefined) {
       const validPayment = ['paid', 'unpaid', 'partial'];
@@ -224,6 +237,28 @@ export function registerApRoutes(
       const ref = db.collection('ap_invoices').doc(id);
       const snap = await ref.get();
       if (!snap.exists) return res.status(404).json({ error: 'Invoice not found' });
+
+      // ── Lien-waiver pay gate ──────────────────────────────────────────
+      // No invoice transitions to paid (or partial) without a lien waiver
+      // on file. GC/admin may override with a recorded reason; the
+      // override is stamped on the invoice, never silent.
+      if (paymentStatus === 'paid' || paymentStatus === 'partial') {
+        const inv0 = snap.data() as any;
+        const waiverOnFile = patch.lienWaiverReceived === true
+          || (patch.lienWaiverReceived === undefined && inv0.lienWaiverReceived === true);
+        if (!waiverOnFile) {
+          const reason = String(lienWaiverOverrideReason || '').trim();
+          if (!reason || !isGcOrAdmin(req.userProfile?.role || req.user?.role)) {
+            return res.status(422).json({
+              error: 'Lien waiver required before payment — record the waiver first, or GC/admin override with a reason.',
+              code: 'LIEN_WAIVER_REQUIRED',
+            });
+          }
+          patch.lienWaiverOverrideReason = reason.slice(0, 500);
+          patch.lienWaiverOverrideBy = req.user?.uid || null;
+          patch.lienWaiverOverrideAt = admin.firestore.FieldValue.serverTimestamp();
+        }
+      }
       await ref.update(patch);
 
       // ── Auto-create expense record when marked paid ───────────────────────────
