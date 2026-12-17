@@ -39,8 +39,8 @@
 // Round 8 (CO → budget/draw link): approval now also (a) moves the
 // trade's budget line — projects/{id}/budgetItems/{trade}.changeOrderAmount,
 // tracked separately from budgetedCost so a bid award overwriting
-// budgetedCost can never erase approved CO money; the internal baseline
-// (tradeBudgets) is NEVER touched, it is not billable — and (b) bills
+// budgetedCost can never erase approved CO money; the internal
+// baseline slots are NEVER touched, they are not billable — and (b) bills
 // the signed CO amount in the next OPEN draw period via the shared draw
 // assignment logic (totalChangeOrders; rolls past submitted draws).
 // budgetApplied mirrors contractAmountApplied exactly-once semantics.
