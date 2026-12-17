@@ -3,11 +3,7 @@
 //
 // Express routes for the AP email invoice scanning system.
 //
-// Two registration functions:
-//
-//   registerApPublicRoutes(app, db)
-//     — POST /api/ap/telegram-callback   (no auth — Telegram webhook)
-//     Must be registered BEFORE the /api auth middleware gate in index.ts.
+// One registration function:
 //
 //   registerApRoutes(app, db)
 //     — POST /api/ap/scan                admin-only manual scan trigger
@@ -20,7 +16,6 @@ import type { Express } from 'express';
 import * as admin from 'firebase-admin';
 import { scanInvoices } from './invoiceEmailScanner';
 import { extractInvoiceFromStoragePath } from './pdfExtractor';
-import { handleTelegramCallback } from './telegramCallbackHandler';
 import { isGcOrAdmin } from '../middleware/projectScope';
 import {
   assignExpenseToDrawPeriod,
@@ -52,20 +47,6 @@ interface InvoiceFilter {
   confidence?: string;
   page?: number;
   limit?: number;
-}
-
-// ── Public routes (no auth) ──────────────────────────────────────────────────
-
-export function registerApPublicRoutes(
-  app: Express,
-  _db: FirebaseFirestore.Firestore,
-): void {
-  // Telegram inline keyboard callback webhook
-  // The bot must have this URL registered via setWebhook.
-  // No auth required — Telegram POSTs directly; we respond 200 immediately.
-  app.post('/api/ap/telegram-callback', (req: any, res: any) =>
-    handleTelegramCallback(req, res),
-  );
 }
 
 // ── Authenticated routes ─────────────────────────────────────────────────────
@@ -123,32 +104,19 @@ export function registerApRoutes(
   // ── POST /api/ap/backfill — historical scan (configurable lookback) ──────────
   // Body: { lookbackDays: number }  e.g. 90 for 3 months, 365 for a year
   app.post('/api/ap/backfill', requireApAdmin, async (req: any, res: any) => {
-    const telegramBotToken = process.env.TELEGRAM_BOT_TOKEN;
-    const telegramChatId   = process.env.TELEGRAM_CHAT_ID;
-    if (!telegramBotToken || !telegramChatId) return res.status(500).json({ error: 'Telegram creds missing' });
     const lookbackDays = Math.min(Number(req.body?.lookbackDays) || 90, 730);
     // Return immediately — scan runs async inside the function timeout window
     res.json({ ok: true, message: `Backfill started for ${lookbackDays} days. Invoices will appear in ap_invoices as they are processed.`, lookbackDays });
-    scanInvoices(db, { telegramBotToken, telegramChatId, lookbackDays }).catch((e: any) =>
+    scanInvoices(db, { lookbackDays }).catch((e: any) =>
       console.error('[apRoutes] backfill error:', e?.message),
     );
   });
 
   // ── POST /api/ap/scan — manual trigger ────────────────────────────────────
   // Admin only. Triggers the same Gmail scan logic the scheduled function uses.
-  app.post('/api/ap/scan', requireApAdmin, async (req: any, res: any) => {
-    const telegramBotToken = process.env.TELEGRAM_BOT_TOKEN;
-    const telegramChatId = process.env.TELEGRAM_CHAT_ID;
-
-    if (!telegramBotToken || !telegramChatId) {
-      return res.status(500).json({ error: 'Telegram credentials not configured' });
-    }
-
+  app.post('/api/ap/scan', requireApAdmin, async (_req: any, res: any) => {
     try {
-      const result = await scanInvoices(db, {
-        telegramBotToken,
-        telegramChatId,
-      });
+      const result = await scanInvoices(db);
       return res.json({ ok: true, ...result });
     } catch (e: any) {
       console.error('[apRoutes] scan error:', e?.message);

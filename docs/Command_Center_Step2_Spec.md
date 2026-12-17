@@ -47,7 +47,7 @@ parsing or LLM touches it. Satisfies RAW-WRITE-FIRST.
 **Input schema.**
 Whatever the channel adapter delivers. Email = provider blob. SMS =
 Twilio webhook body. Voice = Twilio recording + transcript URL.
-Telegram = webhook JSON. Portal message = client-side POST.
+Portal message = client-side POST.
 
 **Output schema.**
 `inbound_raw/{rawId}` per Step 1 §E.1. Doc ID deterministic
@@ -80,7 +80,7 @@ query cleanly.
 ```
 NormalizedMessage {
   rawId: string,             // FK back to inbound_raw
-  channel: 'email' | 'sms' | 'voice' | 'telegram' | 'portal' | 'webform',
+  channel: 'email' | 'sms' | 'voice' | 'portal' | 'webform',
   sender: {
     channelSpecific: string, // exact address from provider
     normalized: string,      // E.164 for phone, lowercased for email
@@ -504,7 +504,7 @@ Still trivial. Closing Gap #1 (E.164 phone normalization) and Gap #2
 
 ## 6. What Step 2 does NOT include (deliberate deferrals)
 
-- **Channel adapter code.** Each channel (email/SMS/voice/Telegram/
+- **Channel adapter code.** Each channel (email/SMS/voice/
   portal/webform) needs its own adapter that lands the payload in
   Stage 1. Those are individual commits after this spec approves.
 - **Auth for portal + webform channels.** Signed webhook secrets

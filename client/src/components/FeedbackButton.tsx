@@ -2,7 +2,7 @@
 // letting signed-in staff submit bug reports, feature ideas, or design notes.
 // The screenshot is optional; the form POSTs multipart/form-data to
 // POST /api/feedback which saves to Firestore `feedback_queue` and fires a
-// Telegram notification to Tyler.
+// email notification to Tyler.
 //
 // Suppressed on public / unauthenticated routes to avoid cluttering the sign-in
 // page or portal-facing views.

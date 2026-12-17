@@ -16,7 +16,6 @@ import { registerDailyWorkflowRoutes } from './tasks/dailyWorkflowRoute';
 import { registerEstimateRoutes }   from './estimates/estimateRoutes';
 import { registerExpenseRoutes }    from './expenses/expenseRoutes';
 import { registerDrawRoutes }       from './expenses/drawRoutes';
-import { registerApPublicRoutes }   from './ap/apRoutes';
 import { registerApRoutes }         from './ap/apRoutes';
 
 // Security middleware — added 2026-07-05 to close IDOR + RBAC gaps flagged in
@@ -161,7 +160,6 @@ registerQboWebhookRoutes(app, admin.firestore()); // POST /api/qbo/webhook + GET
 // STRIPE_WEBHOOK_SECRET exists. See payments/stripeAch.ts.
 import { registerStripeWebhookRoute } from './payments/paymentRoutes';
 registerStripeWebhookRoute(app, admin.firestore()); // POST /api/stripe/webhook
-registerApPublicRoutes(app, admin.firestore()); // POST /api/ap/telegram-callback (no auth)
 // P0 round 4 (Blocker A): POST /api/portal-invites/resolve — public (the
 // visitor has no account yet). Exact token lookup, pending + unexpired only,
 // minimal prefill fields, generic 404 otherwise. Replaces the world-readable
@@ -2497,9 +2495,6 @@ exports.api = onRequest(
       // and the shared bearer the workflow uses to post results back.
       'GH_DISPATCH_TOKEN',
       'QA_REPORT_TOKEN',
-      // Feedback system — immediate Telegram pings to Tyler on new submissions.
-      'TELEGRAM_BOT_TOKEN',
-      'TELEGRAM_CHAT_ID',
       // Stripe ACH (payments/stripeAch.ts) is build-only and NOT bound yet:
       // binding a secret that does not exist in Secret Manager breaks the
       // deploy. When Tyler creates the Stripe account, create these secrets,
@@ -2507,10 +2502,6 @@ exports.api = onRequest(
       //   'STRIPE_SECRET_KEY', 'STRIPE_PUBLISHABLE_KEY',
       //   'STRIPE_WEBHOOK_SECRET', 'STRIPE_ACH_ENABLED',
       // Catalogued (names only) in the ApiStorage page per CLAUDE.md.
-      // TELEGRAM_WEBHOOK_SECRET likewise NOT bound yet: Firebase CLI auth
-      // expired Dec 17, secret not provisioned. Provision + setWebhook
-      // secret_token first, then bind here and make handler mandatory
-      // (steps in telegramCallbackHandler.ts). Chat-id gate is live.
     ],
     memory: '512MiB',
     timeoutSeconds: 540, // Reels can take 30-90s to process
@@ -2593,7 +2584,7 @@ export { selectionInternalGuard } from './projects/selectionInternalGuard';
 
 // ── AP Invoice Scanner: scheduled every 30 minutes ────────────────────────────
 // Scans Gmail for invoice emails, classifies with Claude Haiku, stores in
-// ap_invoices Firestore collection, and sends Telegram review prompts.
+// ap_invoices Firestore collection, and emails review prompts (in-app approve/reject).
 // scheduledApScan removed — OpenClaw cron handles the 30-min trigger instead (no IAM issues)
 
 
