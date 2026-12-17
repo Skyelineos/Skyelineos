@@ -171,7 +171,7 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
           .orderBy('createdAt', 'desc')
           .get();
         const role = String(req.userRole || req.userProfile?.role || '');
-        if (role === 'client') {
+        if (!['admin', 'gc', 'projectManager'].includes(role)) {
           return res.json(snap.docs.map((d: any) => clientChangeOrderDto(d.id, d.data())));
         }
         res.json(snap.docs.map((d: any) => ({
@@ -258,7 +258,24 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
               && typeof pre.contractAmountApplied === 'boolean') {
             const billed = Number(pre.drawBilledAmount ?? pre.contractDeltaApplied
               ?? signedChangeOrderDelta(pre));
-            if (Number.isFinite(billed) && billed !== 0) {
+            // Don't unbill if the decision transaction is going to
+            // reject anyway (missing/corrupt budget line, unusable
+            // contract amount): the CO would stay approved but unbilled.
+            let txWouldReject = false;
+            if (pre.status === 'approved' && pre.budgetApplied === true && billed !== 0) {
+              const biSnap = await projectRef.collection('budgetItems')
+                .doc(budgetTradeFor(pre)).get();
+              const biAmt = biSnap.exists ? (biSnap.data() as any).changeOrderAmount : undefined;
+              if (!biSnap.exists || typeof biAmt !== 'number' || !Number.isFinite(biAmt)) {
+                txWouldReject = true;
+              }
+            }
+            if (pre.status === 'approved' && billed !== 0 && !txWouldReject) {
+              const projSnap = await projectRef.get();
+              const ca = projSnap.exists ? (projSnap.data() as any).contractAmount : undefined;
+              if (!(typeof ca === 'number' && Number.isFinite(ca))) txWouldReject = true;
+            }
+            if (!txWouldReject && Number.isFinite(billed) && billed !== 0) {
               drawSync = await removeChangeOrderFromAnyOpenDrawPeriod(db, projectId, coId, billed);
               if (pre.status === 'approved' && drawSync.some((d) => d.result === 'not-open')) {
                 return res.status(409).json({
@@ -416,12 +433,18 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
             if (decision === 'voided' && !budgetItemSnap.exists) {
               throw coError(409, 'Budget line for this change order is missing — manual reconciliation required before voiding');
             }
-            const existing = budgetItemSnap.exists
-              ? (budgetItemSnap.data() as any).changeOrderAmount
-              : undefined;
+            const biData = budgetItemSnap.exists ? (budgetItemSnap.data() as any) : null;
+            // Never write CO money onto an internal/baseline-shaped doc.
+            if (biData && biData.billable === false && biData.visibility === 'internal') {
+              throw coError(409, 'Budget line is an internal baseline slot — manual reconciliation required');
+            }
+            const existing = biData ? biData.changeOrderAmount : undefined;
             if (existing !== undefined && existing !== null
                 && !(typeof existing === 'number' && Number.isFinite(existing))) {
               throw coError(409, 'Budget line change-order total is not a valid number — manual reconciliation required');
+            }
+            if (decision === 'voided' && typeof existing !== 'number') {
+              throw coError(409, 'Budget line has no change-order total to reverse — manual reconciliation required');
             }
             budgetItemBase = typeof existing === 'number' ? existing : 0;
           }
@@ -525,11 +548,23 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
         let drawPeriodLabel: string | null = null;
         if (decision === 'approved' && result.assignDraw && result.delta !== 0) {
           try {
+            // A void may have raced this approval; never bill (or stamp)
+            // a CO that is no longer approved.
+            const freshSnap = await coRef.get();
+            if (!freshSnap.exists || (freshSnap.data() as any).status !== 'approved') {
+              await removeChangeOrderFromAnyOpenDrawPeriod(db, projectId, coId, result.delta);
+              return res.status(409).json({ error: 'Change order is no longer approved — draw billing skipped.' });
+            }
             const assignment = await assignChangeOrderToDrawPeriod(
               db, projectId, coId, todayYmd(), result.delta, result.projectName || undefined,
             );
             drawPeriodId = assignment.periodId;
             drawPeriodLabel = assignment.periodLabel;
+            const stampSnap = await coRef.get();
+            if (!stampSnap.exists || (stampSnap.data() as any).status !== 'approved') {
+              await removeChangeOrderFromAnyOpenDrawPeriod(db, projectId, coId, result.delta);
+              return res.status(409).json({ error: 'Change order is no longer approved — draw billing removed.' });
+            }
             await coRef.update({
               drawPeriodId,
               drawPeriodLabel,

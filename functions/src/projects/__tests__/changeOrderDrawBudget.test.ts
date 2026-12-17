@@ -510,3 +510,49 @@ describe('legacy + submitted-draw guards', () => {
     expect(db.store.get(periodPath(pid))).toMatchObject({ totalChangeOrders: 1, totalDraw: 1 });
   });
 });
+
+describe('Claude-check blockers', () => {
+  test('B1: approval replay after the period submitted does not double-bill', async () => {
+    db.store.set('changeOrders/co1', {
+      projectId: 'projA', title: 'Extra framing', amount: 7000, type: 'addition',
+      tradeCategory: 'Framing', status: 'pending', origin: 'gc',
+      contractAmountApplied: false, budgetApplied: false,
+    });
+    await decide(GC, 'co1', 'approved');
+    const pid = currentPeriodId();
+    db.store.set(periodPath(pid), { ...db.store.get(periodPath(pid)), status: 'submitted' });
+
+    const replay = await decide(GC, 'co1', 'approved');
+    expect(replay.status).toBe(200);
+    expect(replay.body.drawPeriodId).toBe(pid); // found, not re-assigned
+    const periodsWithCo = [...db.store.entries()]
+      .filter(([k, v]) => k.includes('/drawPeriods/') && (v.changeOrderIds || []).includes('co1'));
+    expect(periodsWithCo).toHaveLength(1);
+    expect(db.store.get(periodPath(pid)).totalDraw).toBe(7000);
+  });
+
+  test('B3: credit CO with missing draw stamp still subtracts on submit', async () => {
+    // Crash window: assigned to the period, drawBilledAmount never stamped.
+    const pid = currentPeriodId();
+    const info = periodInfoForDate('projA', todayYmd());
+    db.store.set('changeOrders/coCredit', {
+      projectId: 'projA', title: 'Scope removed', amount: 5000, type: 'credit',
+      status: 'approved', origin: 'gc', contractAmountApplied: true,
+      budgetApplied: true, budgetTrade: 'Framing',
+    });
+    db.store.set(periodPath(pid), {
+      projectId: 'projA', projectName: 'Alpha', drawNumber: 1, status: 'open',
+      periodLabel: info.periodLabel, periodStart: info.periodStart,
+      periodEnd: info.periodEnd, processDate: info.processDate,
+      expenseIds: [], invoiceIds: [], changeOrderIds: ['coCredit'],
+      totalExpenses: 0, totalInvoices: 0, totalChangeOrders: -5000, totalDraw: -5000,
+      tradeLineItems: [], notes: '',
+    });
+    const out = await call(app, 'POST /api/projects/:projectId/draw-periods/:periodId/submit',
+      req(GC, { params: { projectId: 'projA', periodId: pid }, body: {} }));
+    expect(out.status).toBe(200);
+    expect(db.store.get(periodPath(pid))).toMatchObject({
+      status: 'submitted', totalChangeOrders: -5000, totalDraw: -5000,
+    });
+  });
+});

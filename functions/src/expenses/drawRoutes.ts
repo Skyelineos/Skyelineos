@@ -317,7 +317,7 @@ export async function buildTradeLineItems(
     const co = cd.data() as any;
     if (co.status !== 'approved') continue;
     const trade = String(co.budgetTrade || co.tradeCategory || co.trade || 'Change Orders').trim() || 'Change Orders';
-    const amt = Number(co.drawBilledAmount ?? co.totalAmount ?? co.amount) || 0;
+    const amt = changeOrderDrawAmount(co);
     thisDrawByTrade.set(trade, (thisDrawByTrade.get(trade) || 0) + amt);
   }
 
@@ -417,6 +417,14 @@ const EXPENSE_BUCKET: DrawBucket = { idsField: 'expenseIds', totalField: 'totalE
 const CHANGE_ORDER_BUCKET: DrawBucket = { idsField: 'changeOrderIds', totalField: 'totalChangeOrders' };
 
 /** totalDraw is always expenses + invoices + change orders. */
+/** Signed amount a CO bills: stamped delta first, else credit-aware sign. */
+export function changeOrderDrawAmount(co: any): number {
+  const stamped = co?.drawBilledAmount ?? co?.contractDeltaApplied;
+  if (typeof stamped === 'number' && Number.isFinite(stamped)) return stamped;
+  const raw = Number(co?.totalAmount ?? co?.amount ?? 0) || 0;
+  return co?.type === 'credit' ? -Math.abs(raw) : raw;
+}
+
 function drawTotal(data: Partial<DrawPeriod>): number {
   return Number(data.totalExpenses || 0)
     + Number(data.totalInvoices || 0)
@@ -540,6 +548,24 @@ export async function assignChangeOrderToDrawPeriod(
   alreadyAssigned: boolean;
   deferredFromPeriodId: string | null;
 }> {
+  // Exactly-once across period boundaries: a CO already counted in ANY
+  // period (open or submitted) is never added to a later one. Without
+  // this, an approval replay after the first period submitted would
+  // bill the CO a second time in the next open period.
+  const existing = await db
+    .collection('projects').doc(projectId)
+    .collection('drawPeriods')
+    .where('changeOrderIds', 'array-contains', changeOrderId)
+    .get();
+  if (!existing.empty) {
+    const doc = existing.docs[0];
+    return {
+      periodId: doc.id,
+      periodLabel: String((doc.data() as any)?.periodLabel || ''),
+      alreadyAssigned: true,
+      deferredFromPeriodId: null,
+    };
+  }
   return assignToDrawPeriod(db, projectId, CHANGE_ORDER_BUCKET, changeOrderId, approvalDate, signedAmount, projectName);
 }
 
@@ -752,7 +778,7 @@ export function registerDrawRoutes(
             if (!cd.exists) continue;
             const co = cd.data() as any;
             if (co.status !== 'approved') continue; // voided COs never bill
-            const amt = Number(co.drawBilledAmount ?? co.totalAmount ?? co.amount) || 0;
+            const amt = changeOrderDrawAmount(co);
             recomputedChangeOrders += amt;
             keptChangeOrderIds.push(cd.id);
             // Client-safe fields only: title/amount/trade the homeowner
@@ -943,7 +969,7 @@ export function registerDrawRoutes(
               id: d.id,
               title: co.title || 'Change order',
               tradeCategory: co.budgetTrade || co.tradeCategory || co.trade || 'Change Orders',
-              amount: Number(co.drawBilledAmount ?? co.totalAmount ?? co.amount) || 0,
+              amount: changeOrderDrawAmount(co),
             };
           });
         const totalChangeOrders = coItems.reduce((sum, x) => sum + x.amount, 0);
@@ -1125,6 +1151,32 @@ export function registerDrawRoutes(
   <p style="color:#6b7280;font-size:12px;margin-top:32px">Skyeline Homes</p>
 </div>`;
 
+        // Claim first: flip open -> submitted with the computed totals
+        // in a transaction that re-reads the period. Anything assigned
+        // concurrently after this point sees a closed period and rolls
+        // to the next open one instead of being lost under this submit.
+        const claimed = await db.runTransaction(async (tx) => {
+          const snap2 = await tx.get(ref);
+          const cur = (snap2.data() || {}) as any;
+          if (cur.status !== 'open') return false;
+          tx.update(ref, {
+            status: 'submitted',
+            submittedAt: admin.firestore.FieldValue.serverTimestamp(),
+            totalExpenses: recomputedTotal,
+            totalChangeOrders,
+            changeOrderIds: coItems.map((c) => c.id),
+            totalDraw,
+            drawNumber,
+            tradeLineItems,
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          });
+          return true;
+        });
+        if (!claimed) {
+          res.status(409).json({ error: 'Draw period is no longer open — refresh and retry.' });
+          return;
+        }
+
         let emailSent = false;
         let emailError: string | undefined;
         const resendKey = process.env.RESEND_API_KEY;
@@ -1152,22 +1204,14 @@ export function registerDrawRoutes(
             'Resend not configured (RESEND_API_KEY missing).';
         }
 
-        // Mark submitted regardless of email outcome — the period state advances
-        // and the user can resend later if SendGrid was misconfigured.
-        await ref.update({
-          status: 'submitted',
-          submittedAt: admin.firestore.FieldValue.serverTimestamp(),
-          totalExpenses: recomputedTotal,
-          totalChangeOrders,
-          changeOrderIds: coItems.map((c) => c.id),
-          totalDraw,
-          drawNumber,
-          tradeLineItems,
-          notes:
-            (period.notes || '') +
-            (emailError ? `\n[submit] ${emailError}` : ''),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        });
+        // Period already claimed/submitted above regardless of email
+        // outcome; only record the email error in notes.
+        if (emailError) {
+          await ref.update({
+            notes: (period.notes || '') + `\n[submit] ${emailError}`,
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          });
+        }
 
         // ── Push to QuickBooks Online (non-blocking) ────────────────────────
         // Mirror the just-submitted draw as a QBO Invoice. We deliberately

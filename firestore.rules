@@ -1386,8 +1386,13 @@ service cloud.firestore {
         && request.resource.data.get('contractAmountApplied', false) == false
         && request.resource.data.get('budgetApplied', false) == false
         && !('sourceSelectionId' in request.resource.data)
+        && !('contractDeltaApplied' in request.resource.data)
+        && !('budgetDeltaApplied' in request.resource.data)
+        && !('budgetTrade' in request.resource.data)
         && !('drawPeriodId' in request.resource.data)
-        && !('budgetTrade' in request.resource.data);
+        && !('drawPeriodLabel' in request.resource.data)
+        && !('drawBilledAmount' in request.resource.data)
+        && !('drawAssignedAt' in request.resource.data);
       allow update: if isGCOnly()
         && !request.resource.data.diff(resource.data).affectedKeys()
           .hasAny(['status', 'amount', 'totalAmount', 'projectId', 'origin',
