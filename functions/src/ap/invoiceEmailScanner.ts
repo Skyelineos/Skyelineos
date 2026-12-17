@@ -23,7 +23,7 @@ import { getAuthorizedClient } from '../ingestionLab/googleClient';
 import { extractInvoiceFromStoragePath } from './pdfExtractor';
 import { classifyInvoice } from './invoiceClassifier';
 import { sendAdminEmail, appBaseUrl } from '../notifications/adminEmail';
-import { enqueueExtractedInvoice } from './invoiceReviewQueue';
+import { enqueueExtractedInvoice, REVIEW_QUEUE_COLLECTION } from './invoiceReviewQueue';
 
 // admin.initializeApp() is called in index.ts — do not call here
 
@@ -526,7 +526,6 @@ export async function scanInvoices(
         dueDate: classification.dueDate,
         aiNotes: classification.notes,
       } as any);
-      }
     } catch (e: any) {
       const errMsg = `${msgId}: ${e?.message || 'unknown'}`;
       console.error('[apScan] message processing error:', errMsg);
