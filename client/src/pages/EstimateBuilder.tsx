@@ -39,7 +39,7 @@ import {
 import { lazy, Suspense } from 'react';
 import { MinimalSpinner } from '@/components/layout/MinimalSpinner';
 import { buildEstimateTemplate, TEMPLATE_SECTIONS } from '@/data/estimateTemplate';
-import { pushTakeoffToEstimate } from '@/lib/takeoff/pushToEstimate';
+import { mergeTakeoffLines, takeoffItemsToEstimateLines } from '@/lib/takeoff/pushToEstimateLines';
 
 const TakeoffStudio = lazy(() => import('@/components/takeoff/TakeoffStudio'));
 const PortalBidsPanel = lazy(() =>
@@ -1258,15 +1258,15 @@ function EstimateModal({
               <TakeoffStudio
                 projectId={editing.projectId || 'default'}
                 projectName={editing.title}
-                onPushToEstimate={async (items) => {
-                  const result = await pushTakeoffToEstimate({
-                    projectId: editing.projectId || 'default',
-                    projectName: editing.title,
-                    items,
-                  });
+                onPushToEstimate={(pushItems) => {
+                  // Merge into THIS modal's line items (saved with the
+                  // estimate on Save) — writing Firestore directly here
+                  // would be clobbered by the modal's stale local state.
+                  const merged = mergeTakeoffLines(items as any[], takeoffItemsToEstimateLines(pushItems));
+                  setItems(merged.lineItems as LineItem[]);
                   toast({
                     title: 'Pushed to estimate',
-                    description: `${result.added} line(s) added, ${result.updated} updated on "${result.estimateTitle}".`,
+                    description: `${merged.added} line(s) added, ${merged.updated} updated. Add unit costs, then Save.`,
                   });
                   setActiveTab('details');
                 }}

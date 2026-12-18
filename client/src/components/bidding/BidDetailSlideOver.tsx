@@ -440,7 +440,7 @@ export function BidDetailSlideOver({ open, projectId, bidRequestId, tradeLabel, 
                             <span className="block truncate text-[#141414]">{m.label}</span>
                             <span className="block text-xs text-gray-400 truncate">
                               {[m.planName, m.pageNumber ? `p.${m.pageNumber}` : null,
-                                m.type !== 'count' ? (m.scaleVerified ? 'scale verified' : 'scale NOT verified') : null,
+                                m.type !== 'count' && m.scaleVerified !== undefined ? (m.scaleVerified ? 'scale verified (sub-reported)' : 'scale NOT verified') : null,
                               ].filter(Boolean).join(' · ')}
                             </span>
                           </span>
