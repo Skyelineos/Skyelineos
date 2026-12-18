@@ -481,7 +481,12 @@ export async function handleStripeWebhookEvent(
         amountCents,
         // Test-mode settlements are tagged in the permanent record so a
         // fake-money payment can never masquerade as a real one in audit.
-        source: event?.livemode === false ? 'stripe_ach_test' : 'stripe_ach',
+        source:
+          event?.livemode === false ||
+          metaMode === 'test' ||
+          opts.expectedLivemode === false
+            ? 'stripe_ach_test'
+            : 'stripe_ach',
         reference: paymentIntentId,
       });
       await setInvoiceAchState(db, projectId, invoiceId, 'succeeded', paymentIntentId);

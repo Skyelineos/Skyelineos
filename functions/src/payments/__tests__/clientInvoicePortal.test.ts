@@ -398,3 +398,25 @@ describe('stripe/ach/checklist (staff only)', () => {
     }
   });
 });
+
+describe('test mode homeowner intent (direct call)', () => {
+  test('homeowner POST payment-intent in test mode gets 503, nothing starts', async () => {
+    process.env.STRIPE_ACH_ENABLED = 'true';
+    process.env.STRIPE_SECRET_KEY = 'sk_test_x';
+    process.env.STRIPE_PUBLISHABLE_KEY = 'pk_test_x';
+    process.env.STRIPE_WEBHOOK_SECRET = 'whsec_x';
+    const db = seedDb();
+    const routes = makeApp(db);
+    const res = await dispatch(
+      routes, 'POST',
+      '/api/projects/p1/client-invoices/inv-a/ach/payment-intent', OWNER,
+    );
+    expect(res.statusCode).toBe(503);
+    expect(res.body.code).toBe('stripe_ach_not_configured');
+    expect(JSON.stringify(res.body)).not.toContain('STRIPE_');
+    const stored = db.store.get('projects/p1/clientInvoices/inv-a');
+    expect(stored.status).toBe('sent');
+    // Seeded intent id unchanged: no new PaymentIntent was started.
+    expect(stored.lastStripePaymentIntentId).toBe('pi_secret_internal');
+  });
+});

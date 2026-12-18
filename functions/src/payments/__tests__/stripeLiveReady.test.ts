@@ -271,6 +271,24 @@ describe('webhook handling: livemode guard + idempotency', () => {
     expect(stored.amountPaidCents).toBe(0);
   });
 
+  test('flag off but keys present: mode still known, settlement still records (rollback)', async () => {
+    // Rollback claim in docs/STRIPE_ACH_GO_LIVE.md: flipping
+    // STRIPE_ACH_ENABLED off stops new debits but in-flight settlements
+    // still record. Mode derives from keys, not the flag.
+    const cfg = getStripeAchConfig({
+      ...TEST_ENV,
+      STRIPE_ACH_ENABLED: 'false',
+      STRIPE_SECRET_KEY: 'sk_live_x',
+      STRIPE_PUBLISHABLE_KEY: 'pk_live_x',
+    });
+    expect(cfg).toMatchObject({ enabled: false, mode: 'live' });
+    const { db, pi } = await seeded();
+    const out = await handleStripeWebhookEvent(db, {
+      type: 'payment_intent.succeeded', livemode: true, data: { object: pi },
+    }, { expectedLivemode: cfg.mode === 'live' });
+    expect(out.action).toBe('payment_recorded');
+  });
+
   test('late failed/processing after succeeded never un-pays the invoice', async () => {
     const { db, ensured, pi } = await seeded();
     await handleStripeWebhookEvent(db, {

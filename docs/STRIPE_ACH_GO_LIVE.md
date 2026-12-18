@@ -90,7 +90,7 @@ Stay in **test mode** (toggle in the Stripe dashboard) for all of Step 2–4.
    `firebase functions:secrets:set STRIPE_ACH_ENABLED --project skyelineos`
    → enter `true`, then redeploy functions (secret changes need a deploy
    to take effect).
-2. Checklist badge should now read **TEST mode — no real money**.
+2. Checklist badge should now read **TEST mode — staff testing only**.
 3. On a **throwaway test project with a throwaway invoice — never a real
    client's invoice** — pay by bank using Stripe's test bank account:
    routing `110000000`, account `000123456789` (Stripe's documented
@@ -133,15 +133,19 @@ Stay in **test mode** (toggle in the Stripe dashboard) for all of Step 2–4.
 - Payments already processing still record when they settle — that is
   intentional; the money is real either way. Do not delete
   `STRIPE_WEBHOOK_SECRET` while any ACH payment is in flight.
-- Test-mode events can never settle live invoices (and vice versa): the
-  webhook checks the event's mode against the configured keys.
+- Once live keys are configured, test-mode events are ignored by the
+  webhook (mode checked against the configured keys + the mode tagged on
+  each PaymentIntent). The reverse caveat is Step 3: while test keys are
+  configured, a staff test payment DOES mark its (throwaway) invoice paid.
 
 ## Money rules already enforced in code
 
 - Amount always comes from the invoice balance on the server. Anything
   the browser sends as an amount is ignored.
 - One live debit per invoice: a second attempt while one is processing
-  is refused; retries reuse a deterministic Stripe idempotency key.
+  is refused; retries reuse a deterministic Stripe idempotency key. A
+  PaymentIntent that is created but never confirmed does not block the
+  invoice — the next attempt reuses the same intent.
 - `processing` never marks paid. Only `payment_intent.succeeded` records
   money, deduped by PaymentIntent id across webhook redeliveries.
 - Webhooks are HMAC-verified (5-minute tolerance). No signing secret →
@@ -165,6 +169,10 @@ Stay in **test mode** (toggle in the Stripe dashboard) for all of Step 2–4.
 4. **QuickBooks:** Stripe payouts land as bank deposits; match them to
    the draw/invoice there until the QuickBooks exit. The $5 ACH fee
    shows as a separate Stripe fee line.
-5. **Mandate/authorization language** shown to the homeowner at bank
+5. **No in-app undo for an accidental test payment.** If staff test-pays
+   a real invoice, it stays marked paid (tagged `stripe_ach_test`) until
+   a reversal tool is built. Prevention is the gate: throwaway invoices
+   only, homeowners blocked in test mode.
+6. **Mandate/authorization language** shown to the homeowner at bank
    collection time comes with the Elements slice — have it reviewed
    before live (Nacha authorization requirements).
