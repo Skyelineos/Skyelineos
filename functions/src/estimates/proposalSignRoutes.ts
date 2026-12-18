@@ -146,7 +146,9 @@ export function registerProposalSignStaffRoutes(app: Express, db: admin.firestor
         updatedAt: now,
       });
 
-      const signUrl = `${normalizeBaseUrl(process.env.APP_BASE_URL)}/sign/${token}`;
+      // Canonical client page is /proposals/sign/:token (App.tsx also
+      // routes the shorter /sign/:token alias for links already sent).
+      const signUrl = `${normalizeBaseUrl(process.env.APP_BASE_URL)}/proposals/sign/${token}`;
       return res.status(201).json({
         ok: true,
         estimateId: id,

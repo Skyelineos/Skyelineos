@@ -9,6 +9,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { ref as storageRef, getDownloadURL } from 'firebase/storage';
 import { storage } from '@/lib/firebase';
 import { getAuth } from 'firebase/auth';
+import { Link } from 'wouter';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -766,7 +767,12 @@ export default function AccountsPayable() {
               Auto-scanned from Gmail · PDF amounts extracted · keyword-classified
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            {/* AI-read invoices wait for human approve/reject here first;
+                nothing below is a payable until approved there. */}
+            <Button asChild size="sm" variant="outline">
+              <Link href="/ap/review-queue">Invoice Review</Link>
+            </Button>
             <Button
               variant="outline"
               size="sm"

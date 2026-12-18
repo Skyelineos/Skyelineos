@@ -107,6 +107,8 @@ describe('issue sign link', () => {
     const { db, issue } = setup();
     const r = await issue();
     expect(r.statusCode).toBe(201);
+    // Canonical client page (client/src/pages/ProposalSign.tsx).
+    expect(r.payload.signUrl).toContain('/proposals/sign/');
     expect(r.token.length).toBeGreaterThanOrEqual(32);
     const keys = Array.from(db.store.keys());
     expect(keys.some((k) => k.includes(r.token))).toBe(false);
