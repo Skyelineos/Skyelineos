@@ -26,6 +26,7 @@ import { loadFlowFor, renderTemplate } from '../notifications/fireTrigger';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
 import { redactToken } from './bidTokenEndpoint';
 import { staffProjectAccess } from './pmAssignment';
+import { blacklistedVendorIndexes } from './blacklist';
 
 // SKY-003 round 11 (Fix 2): the trusted linkedVia values — the same set
 // submitBidRoute / awardBidRoute / the migration use. A contact's
@@ -562,6 +563,23 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
         return res.status(403).json({ error: 'Only staff assigned to this project can send bid invitations' });
       }
 
+      // Sub blacklist (Tyler, Dec 17, 2026): blacklisted contacts never
+      // receive bid invitations — dropped here, before any token is
+      // minted or email/SMS sent, even if a stale client selected them.
+      const blockedIdx = await blacklistedVendorIndexes(db, data.vendors);
+      const blacklistedSkipped = data.vendors
+        .filter((_, i) => blockedIdx.has(i))
+        .map((v) => ({ vendorName: v.vendorName, contactId: v.contactId || null, skipped: true, reason: 'blacklisted' }));
+      if (blockedIdx.size > 0) {
+        data.vendors = data.vendors.filter((_, i) => !blockedIdx.has(i));
+        if (data.vendors.length === 0) {
+          return res.status(400).json({
+            error: 'All selected subs are blacklisted (do-not-use). No invitations sent.',
+            blacklistedSkipped,
+          });
+        }
+      }
+
       // Default stage if not specified
       const stage: BidStage = data.stage ?? (type === 'general' ? 'preselection' : 'rough');
 
@@ -626,7 +644,7 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
       }
 
       const subject = buildEmailSubject(data, type);
-      const results: Array<any> = [];
+      const results: Array<any> = [...blacklistedSkipped];
       const dispatchSuppressed = !!data.skipDispatch;
 
       // Channel governance for direct (non-batched) sends — honor the admin's
