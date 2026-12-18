@@ -416,7 +416,7 @@ export function AwardBidModal({ open, bid, onClose }: Props) {
                 The bid total becomes the line's <strong>Builder Cost</strong> (internal). Choose what to put in the client-facing <strong>Owner Price</strong>.
               </p>
 
-              <div className="grid grid-cols-3 gap-2 text-sm">
+              <div className="grid grid-cols-1 min-[480px]:grid-cols-3 gap-2 text-sm">
                 <PriceModeButton
                   selected={priceMode === 'keep'}
                   onClick={() => setPriceMode('keep')}
