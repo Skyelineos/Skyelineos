@@ -14,6 +14,7 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { useToast } from '@/hooks/use-toast';
 import { apiRequest } from '@/lib/queryClient';
+import InvoiceBuilderPanel from './InvoiceBuilderPanel';
 import {
   Wallet, Send, Receipt, Calendar, Clock, CheckCircle2, Layers,
 } from 'lucide-react';
@@ -257,6 +258,8 @@ export default function DrawSchedulePanel({
           </p>
         </div>
       </div>
+
+      <InvoiceBuilderPanel projectId={projectId} />
 
       {/* ── Current draw card (expanded) ───────────────────────────────── */}
       {current && (

@@ -252,6 +252,8 @@ registerExpenseRoutes(app, db);      // /api/expenses/{capture,:id,:id/reconcile
 registerDrawRoutes(app, db);
 import { registerPaymentRoutes } from './payments/paymentRoutes';
 registerPaymentRoutes(app, db); // /api/projects/:id/client-invoices/* (incl. ACH intent, 503 until configured)
+import { registerInvoiceBuilderRoutes } from './payments/invoiceBuilderRoutes';
+registerInvoiceBuilderRoutes(app, db); // /api/projects/:id/invoice-build{,/select,/submit}
 registerFeedbackRoutes(app);         // POST /api/feedback (authenticated, with optional screenshot upload)
 registerApRoutes(app, db);          // /api/ap/{scan,invoices,:id,summary}
 import { registerInvoiceReviewRoutes } from './ap/invoiceReviewQueue';

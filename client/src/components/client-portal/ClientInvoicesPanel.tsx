@@ -63,6 +63,7 @@ export default function ClientInvoicesPanel({
   const [achEnabled, setAchEnabled] = useState<boolean | null>(null);
   const [payingId, setPayingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [build, setBuild] = useState<any>(null);
   // Guards against a slow response for a previous project overwriting the
   // current project's list (cross-project leak in the UI).
   const requestSeq = useRef(0);
@@ -73,6 +74,9 @@ export default function ClientInvoicesPanel({
     setState({ kind: 'loading' });
     setAchEnabled(null);
     try {
+      authFetch(`/api/projects/${projectId}/invoice-build`)
+        .then(async (r) => { if (r.ok) setBuild((await r.json())?.build ?? null); })
+        .catch(() => setBuild(null));
       const [listRes, configRes] = await Promise.all([
         authFetch(`/api/projects/${projectId}/client-invoices`),
         authFetch(
@@ -209,6 +213,23 @@ export default function ClientInvoicesPanel({
           </div>
         )}
       </div>
+
+      {build && build.status === 'open' && build.lines?.length > 0 && (
+        <div className="mb-4 p-4 bg-white border border-gray-200 rounded-xl">
+          <p className="text-sm font-semibold text-gray-900">Next invoice building — Draw #{build.drawNumber}</p>
+          <p className="text-xs text-gray-500 mb-2">Work invoiced so far, each with its lien waiver on file. Final total is set when we submit.</p>
+          {build.lines.map((l: any, i: number) => (
+            <div key={i} className="flex flex-wrap justify-between gap-2 text-sm py-1 border-t border-gray-100">
+              <span>{l.vendor} <span className="text-gray-400">{l.trade}</span></span>
+              <span className="font-medium">{fmtCents(l.amountCents)}</span>
+            </div>
+          ))}
+          <div className="flex justify-between text-sm font-bold pt-2 border-t border-gray-200">
+            <span>So far{build.totals?.feePct !== null && build.totals?.feePct !== undefined ? ` (incl. ${build.totals.feePct}% contract fee)` : ''}</span>
+            <span>{fmtCents(build.totals?.totalCents ?? build.totals?.subtotalCents)}</span>
+          </div>
+        </div>
+      )}
 
       {notice && (
         <div className="flex items-start gap-2 px-4 py-3 mb-3 rounded-lg bg-amber-50 border border-amber-200 text-sm text-amber-800">
