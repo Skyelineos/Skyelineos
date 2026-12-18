@@ -16,7 +16,7 @@ export default function ProjectBudget() {
   if (isLoading) {
     return (
       <ProjectLayout projectId={projectId!} projectName="Loading...">
-        <div className="p-6">
+        <div className="p-3 sm:p-6 min-w-0 max-w-full overflow-x-clip">
           <ProjectDetailSkeleton />
         </div>
       </ProjectLayout>
@@ -26,7 +26,7 @@ export default function ProjectBudget() {
   if (error || !transformedProject) {
     return (
       <ProjectLayout projectId={projectId!} projectName="Project Not Found">
-        <div className="p-6">
+        <div className="p-3 sm:p-6 min-w-0 max-w-full overflow-x-clip">
           <div className="text-center">
             <h2 className="text-2xl font-bold text-red-600 mb-2">Project Not Found</h2>
             <p className="text-gray-600 mb-4">

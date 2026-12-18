@@ -36,20 +36,20 @@ export function ProjectLayout({ children, projectId, projectName }: ProjectLayou
       </div>
       
       {/* Main content area positioned to the right of sidebar */}
-      <div className="flex-1 flex flex-col ml-0 lg:ml-0">
+      <div className="flex-1 flex flex-col ml-0 lg:ml-0 min-w-0 max-w-full">
         {/* Top ribbon */}
         <TopNavbar onMenuToggle={toggleSidebar} currentProject={projectName} />
         
         {/* Page content. Compact stage tracker shows on every project sub-page
             EXCEPT Overview (Overview renders its own larger tracker — duplicating
             here is what Tyler hit). One tracker, exactly once, anywhere. */}
-        <main className="flex-1 overflow-auto bg-gray-50">
+        <main className="flex-1 overflow-y-auto overflow-x-clip bg-gray-50 min-w-0 max-w-full pb-40 sm:pb-28">
           {!hideCompactTracker && (
-            <div className="px-4 pt-3">
+            <div className="px-3 sm:px-4 pt-3 min-w-0 max-w-full overflow-x-clip">
               <StageTrackerByProjectId projectId={projectId} compact />
             </div>
           )}
-          <div className="h-full">
+          <div className="h-full min-w-0 max-w-full">
             {children}
           </div>
         </main>

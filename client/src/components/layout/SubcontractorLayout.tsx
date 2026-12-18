@@ -17,7 +17,7 @@ export function SubcontractorLayout({ children }: SubcontractorLayoutProps) {
       <SubcontractorSidebar isOpen={sidebarOpen} onToggle={toggleSidebar} />
       
       {/* Main content */}
-      <div className="flex-1 flex flex-col h-screen lg:ml-0">
+      <div className="flex-1 flex flex-col h-screen lg:ml-0 min-w-0 max-w-full">
         {/* Mobile header with hamburger menu */}
         <div className="bg-white border-b border-gray-200 lg:hidden flex-shrink-0">
           <div className="flex items-center justify-between h-16 px-4">
@@ -37,7 +37,7 @@ export function SubcontractorLayout({ children }: SubcontractorLayoutProps) {
         </div>
 
         {/* Scrollable content area */}
-        <div className="flex-1 overflow-y-auto p-6">
+        <div className="flex-1 overflow-y-auto overflow-x-clip p-3 sm:p-6 min-w-0 max-w-full pb-40 sm:pb-28">
           {children}
         </div>
       </div>

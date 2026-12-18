@@ -136,16 +136,16 @@ export function FeedbackButton() {
         aria-label="Send feedback"
         onClick={() => setOpen(true)}
         className={cn(
-          'fixed bottom-6 right-6 z-50',
-          'flex items-center gap-2 px-4 py-2.5 rounded-full shadow-lg',
+          'fixed right-4 sm:right-6 z-50',
+          'flex items-center gap-2 px-3 py-2 sm:px-4 sm:py-2.5 rounded-full shadow-lg',
           'bg-[#C9A96E] hover:bg-[#A8864A] text-white text-sm font-medium',
           'transition-colors focus:outline-none focus:ring-2 focus:ring-[#C9A96E] focus:ring-offset-2',
         )}
         // Offset upward so it doesn't overlap the QuickExpenseFAB on mobile
-        style={{ bottom: '5.5rem' }}
+        style={{ bottom: 'calc(4.75rem + env(safe-area-inset-bottom))' }}
       >
         <MessageCircle className="w-4 h-4 shrink-0" />
-        <span>Feedback</span>
+        <span className="hidden sm:inline">Feedback</span>
       </button>
 
       {/* ── Modal ─────────────────────────────────────────────────────────── */}

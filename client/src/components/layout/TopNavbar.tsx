@@ -63,9 +63,9 @@ export function TopNavbar({ onMenuToggle, currentProject }: TopNavbarProps) {
 
   return (
     <header className="sticky top-0 z-30 safe-top" style={{ background: 'rgba(250,250,246,0.95)', backdropFilter: 'blur(12px)', borderBottom: '1px solid rgba(201,169,110,0.2)' }}>
-      <div className="flex h-16 md:h-20 items-center justify-between px-4 md:px-6">
+      <div className="flex h-14 md:h-20 items-center justify-between px-2 sm:px-4 md:px-6 min-w-0 max-w-full">
         {/* Left section */}
-        <div className="flex items-center">
+        <div className="flex items-center min-w-0">
           {/* Mobile menu button */}
           <Button
             variant="ghost"
@@ -93,7 +93,7 @@ export function TopNavbar({ onMenuToggle, currentProject }: TopNavbarProps) {
               src="/logos/logo-transparent-cropped.png"
               alt="Skyeline Homes"
               className="w-auto object-contain"
-              style={{ height: '60px', maxWidth: '260px' }}
+              style={{ height: '40px', maxWidth: '150px' }}
             />
           </Link>
 
