@@ -84,6 +84,7 @@ const TEAM_NAV: NavGroup[] = [
       { label: 'Safety', href: '/safety', icon: ShieldCheck },
       { label: 'Catalogs', href: '/catalogs', icon: BookOpen },
       { label: 'Cost Codes', href: '/cost-codes', icon: Hash },
+      { label: 'Learned Rates', href: '/learned-rates', icon: DollarSign },
     ],
   },
   {
@@ -183,6 +184,7 @@ const PORTAL_HREFS = [
 const PM_RESTRICTED_HREFS = [
   '/estimates',
   '/cost-codes',
+  '/learned-rates',
   '/financials',
   '/bills',
   '/ap',
