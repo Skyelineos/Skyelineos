@@ -41,7 +41,16 @@ function sourceLabel(source?: string, detail?: string): string {
   return detail ? `${base} — ${detail}` : base;
 }
 
-export const newLeadAlert = onDocumentCreated('clients/{clientId}', async (event) => {
+export const newLeadAlert = onDocumentCreated(
+  {
+    document: 'clients/{clientId}',
+    // 512MiB: default 256MiB container failed Cloud Run healthcheck on
+    // Dec 17 deploy (same startup-OOM class as dispatchNotification Dec 15);
+    // that failure skipped hosting for the whole push.
+    memory: '512MiB',
+    timeoutSeconds: 120,
+  },
+  async (event) => {
   const snap = event.data;
   if (!snap) return;
   const lead = snap.data() as any;
@@ -84,4 +93,5 @@ export const newLeadAlert = onDocumentCreated('clients/{clientId}', async (event
     adminsSnap.docs.map(d => d.id),
   );
   console.log(`[newLeadAlert] lead ${event.params.clientId} (${where}) → ${adminsSnap.size} admin(s) via fireTrigger`);
-});
+  },
+);
