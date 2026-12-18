@@ -215,6 +215,22 @@ export function serializeClientInvoiceForClient(
     sentAt: ts(data.sentAt),
     paidAt: ts(data.paidAt),
     achStatus: data.achStatus || 'none',
+    // Encapsulated build snapshot, client-safe projection only: what each
+    // line is for and that its lien waiver is on file, plus contract fee.
+    // PO amounts / AP ids / attachment paths stay staff-side.
+    snapshot: data.snapshot ? {
+      lines: (Array.isArray(data.snapshot.lines) ? data.snapshot.lines : []).map((l: any) => ({
+        vendor: l.vendor, trade: l.trade, invoiceNumber: l.invoiceNumber,
+        amountCents: cents(l.amountCents),
+        amount: cents(l.amountCents) === null ? null : centsToDollars(l.amountCents),
+        lienWaiverOnFile: true,
+      })),
+      subtotalCents: cents(data.snapshot.subtotalCents),
+      feePct: typeof data.snapshot.feePct === 'number' ? data.snapshot.feePct : null,
+      feeCents: cents(data.snapshot.feeCents),
+      adminCents: cents(data.snapshot.adminCents),
+      totalCents: cents(data.snapshot.totalCents),
+    } : null,
   };
 }
 

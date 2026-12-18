@@ -20,6 +20,9 @@ export interface SubmitSubInvoiceArgs {
   percentComplete: number;     // 0..100
   description?: string;
   attachment?: File;
+  poId?: string;
+  lienWaiverSignedName?: string;
+  lienWaiverType?: string;
   onProgress?: (pct: number) => void;
 }
 
@@ -29,6 +32,8 @@ export interface SubmitSubInvoiceResult {
   invoiceNumber: string;
   amount: number;
   projectName?: string;
+  builderReady?: boolean;
+  missing?: string[];
 }
 
 export const MAX_SUB_INVOICE_BYTES = 10 * 1024 * 1024; // 10MB
@@ -61,7 +66,7 @@ export async function submitSubInvoice(
 ): Promise<SubmitSubInvoiceResult> {
   const {
     subContactId, projectId, invoiceNumber, amount, percentComplete,
-    description, attachment, onProgress,
+    description, attachment, onProgress, poId, lienWaiverSignedName, lienWaiverType,
   } = args;
 
   if (!subContactId || !projectId) throw new Error('Missing project or contact');
@@ -123,6 +128,9 @@ export async function submitSubInvoice(
       fileName: attachment?.name,
       mimeType: attachment?.type,
       sizeBytes: attachment?.size,
+      poId: poId || undefined,
+      lienWaiverSignedName: lienWaiverSignedName || undefined,
+      lienWaiverType: lienWaiverType || undefined,
     }),
   });
   if (!res.ok) {
