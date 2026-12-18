@@ -75,6 +75,7 @@ const getNavigationItems = () => [
   // { label: 'Design Board',          href: '/design-board',         icon: Palette,         roles: ['Admin', 'GC', 'Designer'] as const },
   // { label: 'Social Media',          href: '/social-media',         icon: Share2,          roles: ['Admin', 'GC'] as const },
   // { label: 'Subscriptions',         href: '/subscriptions',        icon: Wallet,          roles: ['Admin'] as const },
+  { label: 'Hiring / HR', href: '/hiring', icon: Users, roles: ['Admin', 'GC'] as const },
   { label: 'Users',                 href: '/users',                icon: UserCog,         roles: ['Admin'] as const },
 ];
 
