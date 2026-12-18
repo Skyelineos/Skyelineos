@@ -79,7 +79,7 @@ describe('template seeding + signals', () => {
     const templates = computeTemplateSeedingStatus({ estimate: 1, email: 1, schedule: 2 });
     const readiness = computeInviteReadiness([{ email: 'a@x.com' }], [{ status: 'pending' }], []);
     const s = signalsFromLiveData({
-      users: [{ role: 'admin' }, { role: 'client' }], projectCount: 2, templates, invites: readiness,
+      users: [{ role: 'admin' }, { role: 'projectManager' }, { role: 'client' }], projectCount: 2, templates, invites: readiness,
     });
     expect(s).toMatchObject({
       hasStaffUser: true, hasProject: true, estimateTemplates: true,
@@ -92,5 +92,25 @@ describe('template seeding + signals', () => {
       invites: computeInviteReadiness([], [], []),
     });
     expect(Object.values(empty).every((v) => v === false)).toBe(true);
+  });
+});
+
+describe('Claude-check fixes', () => {
+  it('company checklist excludes project steps; linked project auto-done', () => {
+    const co = evaluateOnboarding({ steps: {}, kind: 'company' });
+    expect(co.steps.some((s) => s.id === 'project-created')).toBe(false);
+    const pr = evaluateOnboarding({ steps: {}, kind: 'project', projectId: 'p1' });
+    expect(pr.steps.find((s) => s.id === 'project-created')).toMatchObject({ done: true, source: 'auto' });
+  });
+  it('clients do not count as team; revoked/Timestamp invites handled', () => {
+    const s = signalsFromLiveData({ users: [{ role: 'admin' }, { role: 'client' }, { role: 'pending_gc' }],
+      projectCount: 0, templates: computeTemplateSeedingStatus({}), invites: computeInviteReadiness([], [], []) });
+    expect(s.hasTeamBeyondAdmin).toBe(false);
+    const r = computeInviteReadiness([], [
+      { status: 'revoked', expiresAt: '2027-01-01T00:00:00Z' },
+      { status: 'pending', expiresAt: { toDate: () => new Date('2026-12-01T00:00:00Z') } },
+      { status: 'pending', expiresAt: { seconds: 1893456000 } },
+    ], [], new Date('2026-12-17T12:00:00Z'));
+    expect(r).toMatchObject({ invitesPending: 1, invitesExpired: 1, invitesUsed: 0 });
   });
 });

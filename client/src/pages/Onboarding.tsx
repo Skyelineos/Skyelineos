@@ -13,7 +13,7 @@ import {
   type OnboardingChecklist, type OnboardingKind, type OnboardingSection,
 } from '@/lib/onboarding';
 import {
-  createChecklist, deleteChecklist, loadLiveOnboardingData, setStepState,
+  clearStepState, createChecklist, deleteChecklist, loadLiveOnboardingData, setStepState,
   subscribeChecklists, type LiveOnboardingData,
 } from '@/lib/onboardingStore';
 import { seedStandardEstimateTemplate } from '@/lib/seedStandardEstimateTemplate';
@@ -51,10 +51,19 @@ export default function Onboarding() {
   }, []);
 
   const selected = checklists.find((c) => c.id === selectedId) || null;
-  const signals = useMemo(() => (live ? signalsFromLiveData({
-    users: live.users, projectCount: live.projectCount,
-    templates: live.templates, invites: live.readiness,
-  }) : {}), [live]);
+  const signals = useMemo(() => {
+    if (!live) return {};
+    const base = signalsFromLiveData({
+      users: live.users, projectCount: live.projectCount ?? 0,
+      templates: live.templates ?? { estimate: 0, selections: 0, tasks: 0, styleQuiz: 0, schedule: 0, email: 0,
+        seeded: { estimate: false, selections: false, tasks: false, schedule: false, email: false }, allRequiredSeeded: false },
+      invites: live.readiness ?? { contactsTotal: 0, inviteReady: 0, missingContactInfo: 0, invitesPending: 0,
+        invitesUsed: 0, invitesExpired: 0, usersByRole: {}, pendingApprovals: 0 },
+    });
+    // Route is admin/gc-only, so a staff user is signed in by definition;
+    // users collection itself is self-or-admin readable in rules.
+    return { ...base, hasStaffUser: true, hasProject: (live.projectCount ?? 0) > 0 };
+  }, [live]);
   const evaluation = useMemo(
     () => (selected ? evaluateOnboarding(selected, signals) : null),
     [selected, signals],
@@ -109,6 +118,11 @@ export default function Onboarding() {
       </div>
 
       <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+        {live && live.errors.length > 0 && (
+          <div className="rounded border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+            Some live data could not load (shown as unavailable, not zero): {live.errors.join(' · ')}
+          </div>
+        )}
         {error && <div className="rounded border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-800">{error}</div>}
 
         <section className="rounded-lg bg-white border p-4 space-y-3">
@@ -152,7 +166,7 @@ export default function Onboarding() {
                   <div className="flex items-center justify-between gap-2">
                     <h2 className="font-semibold">{selected.name}</h2>
                     <button className="text-sm text-red-700" disabled={busy === 'delete'}
-                      onClick={async () => { setBusy('delete'); try { await deleteChecklist(selected.id); setSelectedId(''); } finally { setBusy(''); } }}>
+                      onClick={async () => { if (!window.confirm(`Delete checklist "${selected.name}"? Progress is lost.`)) return; setBusy('delete'); try { await deleteChecklist(selected.id); setSelectedId(''); } catch (e: any) { setError(e?.message || 'Delete failed.'); } finally { setBusy(''); } }}>
                       Delete
                     </button>
                   </div>
@@ -180,6 +194,12 @@ export default function Onboarding() {
                             </div>
                             <div className="text-sm text-gray-600">{step.help}</div>
                           </div>
+                          {step.source === 'manual' && (
+                            <button className="text-sm underline" disabled={busy === step.id}
+                              onClick={async () => { setBusy(step.id); try { await clearStepState(selected.id, step.id); } catch (e: any) { setError(e?.message || 'Reset failed.'); } finally { setBusy(''); } }}>
+                              Reset to auto
+                            </button>
+                          )}
                           {step.href && <Link href={step.href} className="text-sm underline">Open</Link>}
                         </li>
                       ))}
@@ -207,12 +227,12 @@ export default function Onboarding() {
 
             <section className="rounded-lg bg-white border p-4 space-y-1 text-sm">
               <h2 className="font-semibold">Invite readiness</h2>
-              {!live ? <p className="text-gray-600">Loading…</p> : (
+              {!live ? <p className="text-gray-600">Loading…</p> : !live.readiness ? <p className="text-gray-600">Invite readiness unavailable — see warning above.</p> : (
                 <>
                   <p>Contacts: {live.readiness.contactsTotal} · invite-ready: {live.readiness.inviteReady} · missing email/phone: {live.readiness.missingContactInfo}</p>
                   <p>Portal invites: {live.readiness.invitesPending} pending · {live.readiness.invitesUsed} used · {live.readiness.invitesExpired} expired</p>
-                  <p>Users: {live.users.length} · pending approvals: {live.readiness.pendingApprovals}</p>
-                  <p>Projects: {live.projectCount}</p>
+                  <p>Users: {live.usersLoaded ? live.users.length : 'unavailable for gc (admin-only read)'} · pending approvals: {live.usersLoaded ? live.readiness.pendingApprovals : '—'}</p>
+                  <p>Projects: {live.projectCount ?? 'unavailable'}</p>
                   <div className="pt-2 flex gap-3">
                     <Link href="/contacts" className="underline">Contacts & invites</Link>
                     <button onClick={refreshLive} className="underline">Refresh</button>

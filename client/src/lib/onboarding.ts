@@ -22,6 +22,8 @@ export interface OnboardingStepDef {
   href?: string;
   /** Key into OnboardingSignals for automatic detection, if any. */
   autoKey?: keyof OnboardingSignals;
+  /** Kinds this step applies to; default both. */
+  kinds?: OnboardingKind[];
 }
 
 export const ONBOARDING_STEPS: OnboardingStepDef[] = [
@@ -29,10 +31,10 @@ export const ONBOARDING_STEPS: OnboardingStepDef[] = [
     help: 'Name, branding and contact details in Settings are correct for this company.', href: '/settings' },
   { id: 'company-admin', section: 'company', label: 'Admin / GC account confirmed', required: true,
     help: 'At least one admin or GC user can sign in and manage setup.', href: '/settings', autoKey: 'hasStaffUser' },
-  { id: 'project-created', section: 'project', label: 'First project created', required: true,
+  { id: 'project-created', kinds: ['project'], section: 'project', label: 'First project created', required: true,
     help: 'Create the project with the existing setup wizard (identity, clients, team, budget).',
     href: '/projects/setup', autoKey: 'hasProject' },
-  { id: 'project-team', section: 'project', label: 'Project team assigned', required: false,
+  { id: 'project-team', kinds: ['project'], section: 'project', label: 'Project team assigned', required: false,
     help: 'Project manager and designer are assigned on the project.', href: '/projects' },
   { id: 'templates-estimate', section: 'templates', label: 'Estimate template seeded', required: true,
     help: 'Standard estimate template exists so new estimates start from a baseline.', autoKey: 'estimateTemplates' },
@@ -107,15 +109,17 @@ export interface OnboardingEvaluation {
 
 /** Manual toggle wins over auto-detection (staff can un-check a false positive). */
 export function evaluateOnboarding(
-  checklist: Pick<OnboardingChecklist, 'steps'>,
+  checklist: Pick<OnboardingChecklist, 'steps'> & Partial<Pick<OnboardingChecklist,'kind'|'projectId'>>,
   signals: Partial<OnboardingSignals> = {},
 ): OnboardingEvaluation {
-  const steps = ONBOARDING_STEPS.map((def): EvaluatedStep => {
+  const applicable = ONBOARDING_STEPS.filter((d) => !d.kinds || !checklist.kind || d.kinds.includes(checklist.kind));
+  const steps = applicable.map((def): EvaluatedStep => {
     const manual = checklist.steps?.[def.id];
     if (manual && typeof manual.done === 'boolean') {
       return { ...def, done: manual.done, source: 'manual', note: manual.note };
     }
-    const auto = def.autoKey ? signals[def.autoKey] === true : false;
+    const auto = def.id === 'project-created' && checklist.projectId ? true
+      : def.autoKey ? signals[def.autoKey] === true : false;
     return { ...def, done: auto, source: auto ? 'auto' : 'open', note: manual?.note };
   });
   const doneCount = steps.filter((s) => s.done).length;
@@ -167,8 +171,12 @@ export function computeInviteReadiness(
   let invitesPending = 0, invitesUsed = 0, invitesExpired = 0;
   for (const inv of invites) {
     const status = norm(inv.status);
-    const exp = inv.expiresAt ? new Date(String(inv.expiresAt)).getTime() : NaN;
+    const rawExp: any = inv.expiresAt;
+    const exp = rawExp?.toDate ? rawExp.toDate().getTime()
+      : typeof rawExp?.seconds === 'number' ? rawExp.seconds * 1000
+      : rawExp ? new Date(String(rawExp)).getTime() : NaN;
     if (status === 'used') invitesUsed += 1;
+    else if (status === 'revoked' || status === 'cancelled' || status === 'canceled') { /* excluded */ }
     else if (!Number.isNaN(exp) && exp < now.getTime()) invitesExpired += 1;
     else invitesPending += 1;
   }
@@ -228,7 +236,7 @@ export function signalsFromLiveData(input: {
     taskTemplates: input.templates.seeded.tasks,
     scheduleTemplates: input.templates.seeded.schedule,
     emailTemplates: input.templates.seeded.email,
-    hasTeamBeyondAdmin: input.users.length > staff.length || staff.length > 1,
+    hasTeamBeyondAdmin: input.users.filter((u) => ['admin','gc','projectmanager'].includes(norm(u.role))).length > 1,
     hasInviteReadyContact: input.invites.inviteReady > 0,
     hasPortalInvite: input.invites.invitesPending + input.invites.invitesUsed > 0,
   };
