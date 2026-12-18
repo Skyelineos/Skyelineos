@@ -2753,7 +2753,7 @@ export default function Sales() {
              cramped). Desktop (md+): equal-width columns sized to fit
              every stage on the page at once — Tyler's preference. */
           <div
-            className="flex md:grid gap-2 md:gap-3 overflow-x-auto md:overflow-x-visible flex-1 pb-4"
+            className="flex md:grid gap-2 md:gap-3 overflow-x-auto md:overflow-x-visible flex-1 pb-4 snap-x snap-mandatory scroll-px-3 md:snap-none -mx-3 px-3 md:mx-0 md:px-0"
             style={{
               gridTemplateColumns: `repeat(${stages.length}, minmax(0, 1fr))`,
             }}
@@ -2771,7 +2771,7 @@ export default function Sales() {
               return (
                 <div
                   key={stage.key}
-                  className="flex-shrink-0 w-64 md:w-auto md:min-w-0 flex flex-col"
+                  className="flex-shrink-0 w-[82vw] max-w-64 md:w-auto md:max-w-none md:min-w-0 flex flex-col snap-start"
                   onDragOver={(e) => {
                     e.preventDefault();
                     setDragOverStage(stage.key);

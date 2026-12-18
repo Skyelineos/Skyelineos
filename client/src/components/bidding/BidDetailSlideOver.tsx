@@ -299,7 +299,7 @@ export function BidDetailSlideOver({ open, projectId, bidRequestId, tradeLabel, 
                 {bid.pricing && (
                   <div>
                     <div className="text-xs uppercase tracking-wide text-gray-400 mb-2">Pricing Breakdown</div>
-                    <div className="grid grid-cols-3 gap-2">
+                    <div className="grid grid-cols-1 min-[480px]:grid-cols-3 gap-2">
                       {[
                         { label: 'Overhead', value: bid.pricing.overheadPct },
                         { label: 'Profit', value: bid.pricing.markupPct },

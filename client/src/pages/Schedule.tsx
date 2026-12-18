@@ -328,11 +328,7 @@ export default function Schedule() {
   return (
     <ErrorBoundary>
       <AppLayout>
-        <div className="mb-6">
-          <h1 className="text-3xl font-bold font-heading text-brand-black">Global Schedule</h1>
-          <p className="text-brand-dark-gray-blue">Unified calendar view across all active construction projects</p>
-        </div>
-        {scheduleContent}
+{scheduleContent}
       </AppLayout>
     </ErrorBoundary>
   );

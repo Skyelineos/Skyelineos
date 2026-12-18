@@ -12,8 +12,11 @@ const PASS = process.env.SMOKE_PASSWORD || 'SkyeTest2024!';
 const ROUTES = ['/dashboard','/sales','/estimates','/contracts','/contacts','/projects','/projects/setup','/schedule','/global-schedule','/tasks','/change-orders','/documents','/site-log','/daily','/timesheet','/safety','/catalogs','/cost-codes','/financials','/finance','/bills','/expenses','/ap','/reports','/messages','/communications','/comms-log','/design-board','/content-studio','/social-media','/templates','/playbook','/automations','/master-tasks','/task-library','/import-center','/settings','/users','/subscriptions','/tools','/tools/lumber','/tools/bid-compare','/timeline','/designer-portal','/subcontractor-portal','/client-portal','/admin/ai-inbox','/admin/link-queue'];
 const PROJ = ['','/overview','/estimates','/bids','/schedule','/budget','/documents','/photos','/tasks','/build-plan','/closeout','/change-orders','/site-log','/bills','/walkthroughs','/design','/designer','/move-in-binder','/takeoff','/rfis','/communications'];
 const SHOT = new Set(['/dashboard','/projects','/contacts','/financials','/schedule','/bids','/budget','/overview','/documents','/tasks']);
-const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || '/opt/meta-chromium/chrome', args: ['--no-sandbox'] });
-const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+const proxyUrl = process.env.AUDIT_PROXY || process.env.https_proxy || process.env.HTTPS_PROXY;
+let proxy;
+if (proxyUrl) { const u = new URL(proxyUrl); proxy = { server: `${u.protocol}//${u.host}`, ...(u.username ? { username: decodeURIComponent(u.username), password: decodeURIComponent(u.password) } : {}), bypass: 'localhost,127.0.0.1' }; }
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ['--no-sandbox'], ...(proxy ? { proxy } : {}) });
+const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 1, ignoreHTTPSErrors: !!process.env.AUDIT_PROXY });
 const page = await ctx.newPage();
 await page.goto(`${BASE}/sign-in`, { waitUntil: 'domcontentloaded' });
 await page.waitForSelector('#email', { timeout: 20000 });
@@ -28,12 +31,14 @@ const pid = await page.evaluate(() => {
   return a ? a.split('/')[2] : '';
 });
 console.log('projectId', pid || '(none)');
-const all = [...ROUTES, ...(pid ? PROJ.map(s => `/projects/${pid}${s}`) : [])];
+const pid2 = process.env.AUDIT_PID || pid;
+let all = [...ROUTES, ...(pid2 ? PROJ.map(s => `/projects/${pid2}${s}`) : [])];
+const off=parseInt(get('--offset','0')), lim=parseInt(get('--limit','999')); all=all.slice(off,off+lim);
 const results = [];
 for (const r of all) {
   try {
     await page.goto(BASE + r, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await page.waitForTimeout(1600);
+    await page.waitForTimeout(3200);
     const m = await page.evaluate(() => {
       const W = innerWidth;
       const bad = [];
@@ -47,11 +52,15 @@ for (const r of all) {
           if (!inScroll) bad.push({ tag: el.tagName, cls: (el.className.baseVal ?? el.className ?? '').toString().slice(0, 90), right: Math.round(b.right), text: (el.textContent || '').trim().slice(0, 50) });
         }
       }
-      const small = [...document.querySelectorAll('button,a,[role=button]')].filter(el => { const b = el.getBoundingClientRect(); return b.width > 0 && b.height > 0 && b.height < 36 && b.top < innerHeight && b.bottom > 0; }).length;
-      return { scrollW: document.documentElement.scrollWidth, bodyScrollW: document.body.scrollWidth, innerW: W, overflow: bad.slice(0, 6), overflowCount: bad.length, smallTap: small, title: document.title, path: location.pathname };
+      const smallEls = [...document.querySelectorAll('button,a,[role=button]')].filter(el => { const b = el.getBoundingClientRect(); return b.width > 0 && b.height > 0 && b.height < 36 && b.top < innerHeight && b.bottom > 0; });
+      const small = smallEls.length;
+      const smallSample = smallEls.slice(0,5).map(el=>({h:Math.round(el.getBoundingClientRect().height),text:(el.textContent||el.getAttribute('aria-label')||'').trim().slice(0,40),cls:(el.className.baseVal??el.className??'').toString().slice(0,70)}));
+      const tinyInputs = [...document.querySelectorAll('input,select,textarea')].filter(el=>{const b=el.getBoundingClientRect();return b.width>0&&parseFloat(getComputedStyle(el).fontSize)<16;}).length;
+      const h1 = document.querySelector('h1,h2')?.textContent?.trim().slice(0,60) || '';
+      return { scrollW: document.documentElement.scrollWidth, bodyScrollW: document.body.scrollWidth, innerW: W, overflow: bad.slice(0, 6), overflowCount: bad.length, smallTap: small, smallSample, tinyInputs, h1, title: document.title, path: location.pathname };
     });
-    const key = r.replace(`/projects/${pid}`, '') || '/project';
-    if (SHOT.has(r) || SHOT.has(key)) await page.screenshot({ path: `${OUT}/${r.replaceAll('/', '_')}.png` });
+    const key = r.replace(`/projects/${pid2}`, '') || '/project';
+    await page.screenshot({ path: `${OUT}/${r.replaceAll('/', '_')}.png` });
     results.push({ route: r, ...m });
     console.log(`${m.scrollW > 392 || m.overflowCount ? 'OVERFLOW' : 'ok      '} ${r} scrollW=${m.scrollW} bad=${m.overflowCount} smallTap=${m.smallTap} -> ${m.path}`);
     if (m.overflow.length) console.log('   ', JSON.stringify(m.overflow.slice(0, 3)));

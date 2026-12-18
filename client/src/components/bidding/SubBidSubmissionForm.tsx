@@ -1362,7 +1362,7 @@ export function SubBidSubmissionForm({
                   Everything shows as one bid total to Skyeline — your rates
                   stay private.
                 </p>
-                <div className="grid grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 min-[480px]:grid-cols-3 gap-3">
                   <div>
                     <Label htmlFor="overhead-pct" className="text-xs">
                       Overhead %
@@ -1658,7 +1658,7 @@ export function SubBidSubmissionForm({
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 min-[480px]:grid-cols-3 gap-3">
             <div className="col-span-1">
               <Label htmlFor="lic-num">
                 License #

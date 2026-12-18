@@ -13,7 +13,7 @@ import { summarizeProject } from '@/lib/communications/ai';
 import { CommThreadView } from './CommThreadView';
 import { NewThreadModal } from './NewThreadModal';
 import { LogPhoneCallModal, LogMeetingModal } from './LogActivityModals';
-import { MessageSquarePlus, Search, Loader2, Filter, Phone, Video, Sparkles, X } from 'lucide-react';
+import { MessageSquarePlus, Search, Loader2, Filter, Phone, Video, Sparkles, X, ArrowLeft } from 'lucide-react';
 
 function fmtAgo(ts: any): string {
   const d = ts?.toDate ? ts.toDate() : (ts ? new Date(ts) : null);
@@ -44,6 +44,7 @@ export function CommunicationPanel({ subjectFilter, initialThreadId, height = 'h
   const [q, setQ] = useState('');
   const [cat, setCat] = useState<CommCategory | 'all'>('all');
   const [modal, setModal] = useState<null | 'new' | 'call' | 'meeting'>(null);
+  const [mobileShowThread, setMobileShowThread] = useState(!!initialThreadId);
   const isProject = subjectFilter?.type === 'project';
   const [projSummary, setProjSummary] = useState('');
   const [projSummarizing, setProjSummarizing] = useState(false);
@@ -103,7 +104,7 @@ export function CommunicationPanel({ subjectFilter, initialThreadId, height = 'h
     )}
     <div className={`flex ${height} rounded-xl border border-gray-200 overflow-hidden bg-white`}>
       {/* Thread list */}
-      <div className="w-80 border-r border-gray-200 flex flex-col flex-shrink-0">
+      <div className={`${mobileShowThread ? "hidden" : "flex"} md:flex w-full md:w-80 border-r border-gray-200 flex-col md:flex-shrink-0 min-w-0`}>
         <div className="p-3 border-b border-gray-200 space-y-2">
           {isStaff && (
             <div className="flex items-center gap-1.5">
@@ -140,7 +141,7 @@ export function CommunicationPanel({ subjectFilter, initialThreadId, height = 'h
           ) : filtered.map(t => {
             const Glyph = KIND_GLYPH[t.kind];
             return (
-              <button key={t.id} onClick={() => setActiveId(t.id)}
+              <button key={t.id} onClick={() => { setActiveId(t.id); setMobileShowThread(true); }}
                       className={`w-full text-left px-3 py-2.5 border-b border-gray-100 ${t.id === activeId ? 'bg-[#C9A96E]/10' : 'hover:bg-gray-50'}`}>
                 <div className="flex items-center gap-2">
                   <span className={`h-2 w-2 rounded-full flex-shrink-0 ${SUBJECT_DOT[t.subjectRef?.type] || 'bg-gray-300'}`} />
@@ -160,17 +161,18 @@ export function CommunicationPanel({ subjectFilter, initialThreadId, height = 'h
       </div>
 
       {/* Thread view */}
-      <div className="flex-1 min-w-0">
+      <div className={`${mobileShowThread ? "flex" : "hidden"} md:flex flex-1 min-w-0 flex-col`}>
+        {<button onClick={() => setMobileShowThread(false)} className="md:hidden flex items-center gap-1 px-3 py-2.5 text-sm font-medium border-b border-gray-200 min-h-[44px]"><ArrowLeft className="h-4 w-4" /> Conversations</button>}
         {active
-          ? <CommThreadView thread={active} />
+          ? <div className="flex-1 min-h-0"><CommThreadView thread={active} /></div>
           : <div className="flex items-center justify-center h-full text-sm text-gray-400 px-6 text-center">
               {isStaff ? 'Select a conversation, or start a new one.' : 'No conversations yet.'}
             </div>}
       </div>
 
-      {modal === 'new' && <NewThreadModal defaultSubject={subjectFilter} onClose={() => setModal(null)} onCreated={id => { setModal(null); setActiveId(id); }} />}
-      {modal === 'call' && <LogPhoneCallModal defaultSubject={subjectFilter} onClose={() => setModal(null)} onCreated={id => { setModal(null); setActiveId(id); }} />}
-      {modal === 'meeting' && <LogMeetingModal defaultSubject={subjectFilter} onClose={() => setModal(null)} onCreated={id => { setModal(null); setActiveId(id); }} />}
+      {modal === 'new' && <NewThreadModal defaultSubject={subjectFilter} onClose={() => setModal(null)} onCreated={id => { setModal(null); setActiveId(id); setMobileShowThread(true); }} />}
+      {modal === 'call' && <LogPhoneCallModal defaultSubject={subjectFilter} onClose={() => setModal(null)} onCreated={id => { setModal(null); setActiveId(id); setMobileShowThread(true); }} />}
+      {modal === 'meeting' && <LogMeetingModal defaultSubject={subjectFilter} onClose={() => setModal(null)} onCreated={id => { setModal(null); setActiveId(id); setMobileShowThread(true); }} />}
     </div>
     </div>
   );
