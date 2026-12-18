@@ -133,6 +133,7 @@ const TEAM_NAV: NavGroup[] = [
     label: 'Management',
     items: [
       { label: 'Users', href: '/users', icon: UserCog },
+      { label: 'Hiring / HR', href: '/hiring', icon: Users },
       { label: 'Master Tasks', href: '/master-tasks', icon: ClipboardList },
       { label: 'Templates', href: '/templates', icon: Hammer },
       // MVP AUDIT: Playbook / Automations / Subscriptions / API Storage /

@@ -14,6 +14,7 @@ import { NotificationCenter } from '@/components/notifications/NotificationCente
 import { PushNotificationPrompt } from '@/components/notifications/PushNotificationPrompt';
 import { QuickExpenseFAB } from '@/components/expenses/QuickExpenseFAB';
 import { FeedbackButton } from '@/components/FeedbackButton';
+import OnboardingTour from '@/components/OnboardingTour';
 import { EnvironmentBanner } from '@/components/layout/EnvironmentBanner';
 import ProtectedRoute from '@/auth/ProtectedRoute';
 import { RoleGuard } from '@/components/auth/RoleGuard';
@@ -64,6 +65,7 @@ const QuickAuthTests = lazy(() => import('@/tests/QuickAuthTests'));
 const Sales = lazy(() => import('@/pages/Sales'));
 const EstimateBuilder = lazy(() => import('@/pages/EstimateBuilder'));
 const UserManagement = lazy(() => import('@/pages/UserManagement'));
+const HiringHR = lazy(() => import('@/pages/HiringHR'));
 const ProjectDesign = lazy(() => import('@/pages/ProjectDesign'));
 const ProjectTakeoff = lazy(() => import('@/pages/ProjectTakeoff'));
 // MVP AUDIT (2026-07-04): moved to future-features/pages/. Non-MVP for a
@@ -741,6 +743,11 @@ function Router() {
         </ProtectedRoute>
       </Route>
 
+      <Route path="/hiring">
+        <ProtectedRoute><RoleGuard allowedRoles={['admin', 'gc']} showNotAuthorized>
+          <Suspense fallback={<MinimalSpinner title="Loading Hiring" />}><HiringHR /></Suspense>
+        </RoleGuard></ProtectedRoute>
+      </Route>
       <Route path="/users">
         <ProtectedRoute>
           <RoleGuard allowedRoles={['admin']} showNotAuthorized>
@@ -1245,6 +1252,7 @@ function AppContent() {
       <PushNotificationPrompt />
       <QuickExpenseFAB />
       <FeedbackButton />
+      <OnboardingTour />
     </>
   );
 }

@@ -592,6 +592,14 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
+    // HR v1 — hiring/onboarding/training/KPI. Admin+GC only: PMs are
+    // scored here, clients/subs/designers never. No payroll/tax fields.
+    match /hrOpenings/{id} { allow read, create, update: if isGCOnly(); allow delete: if isAdmin(); }
+    match /hrApplicants/{id} { allow read, create, update: if isGCOnly(); allow delete: if isAdmin(); }
+    match /hrOnboarding/{id} { allow read, create, update: if isGCOnly(); allow delete: if isAdmin(); }
+    match /hrTraining/{id} { allow read, create, update: if isGCOnly(); allow delete: if isAdmin(); }
+    match /hrKpiAudits/{id} { allow read, create, update: if isGCOnly(); allow delete: if isAdmin(); }
+
     // Estimates — linked to clients and jobs.
     // Financial. Read-blocked for PM per D-001 ("shouldn't have the
     // financials" — Tyler 2026-06): isGCOnly() excludes projectManager.
