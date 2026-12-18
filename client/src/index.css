@@ -506,3 +506,8 @@
 .task-normal .gantt_task_progress {
   background: #0ea5e9 !important;
 }
+/* iPad portrait (768px): FullCalendar toolbar overflowed 10px (Dec 17 sim) */
+@media (max-width: 820px) {
+  .fc .fc-toolbar { flex-wrap: wrap; gap: 0.5rem; }
+  .fc .fc-toolbar-chunk { display: flex; flex-wrap: wrap; }
+}
