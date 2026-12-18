@@ -19,6 +19,11 @@ import {
   type DuplicateMatch,
 } from '@/lib/contacts/duplicateDetection';
 import {
+  isBlacklisted,
+  matchesBlacklistFilter,
+  type BlacklistFilter,
+} from '@/lib/contacts/blacklist';
+import {
   contactTrades,
   primaryTrade,
   primaryTradeKey,
@@ -68,6 +73,7 @@ import {
   MoreVertical,
   User,
   Star,
+  Ban,
 } from 'lucide-react';
 import { StarRating } from '@/components/common/StarRating';
 import PreferredCategoriesEditor from '@/components/contacts/PreferredCategoriesEditor';
@@ -112,6 +118,11 @@ interface Contact {
   contractorLicenseNumber?: string;
   licenseNumber?: string;
   compliance?: Record<string, unknown>;
+  // Sub blacklist (do-not-use): excluded from bid outreach.
+  blacklisted?: boolean;
+  blacklistReason?: string;
+  blacklistedAt?: unknown;
+  blacklistedBy?: string;
 }
 
 // contactTrades / primaryTrade / sorting live in @/lib/contacts/contactSort
@@ -153,6 +164,7 @@ export default function Contacts() {
   const [roleFilter, setRoleFilter] = useState<string>('all');
   const [companyFilter, setCompanyFilter] = useState<string>('all');
   const [tradeFilter, setTradeFilter] = useState<string>('all');
+  const [blacklistFilter, setBlacklistFilter] = useState<BlacklistFilter>('all');
   const [sortBy, setSortBy] = useState<ContactSort>('name');
   const [selectedContact, setSelectedContact] = useState<Contact | null>(null);
   const [showContactDetail, setShowContactDetail] = useState(false);
@@ -314,6 +326,38 @@ export default function Contacts() {
         description: e?.message,
         variant: 'destructive',
       });
+    }
+  };
+
+  // Blacklist toggle: blacklisted subs are do-not-use and excluded from
+  // bid outreach/candidate lists (enforced client + server).
+  const toggleBlacklist = async (contact: Contact) => {
+    const label = contact.company || contact.name;
+    try {
+      if (isBlacklisted(contact)) {
+        if (!confirm(`Remove ${label} from the blacklist? They can receive bid invitations again.`)) return;
+        await updateDoc(doc(db, 'contacts', contact.id), {
+          blacklisted: false,
+          blacklistReason: '',
+          blacklistedAt: null,
+          blacklistedBy: '',
+          updatedAt: serverTimestamp(),
+        });
+        toast({ title: 'Removed from blacklist', description: label });
+      } else {
+        if (!confirm(`Blacklist ${label}? They will be excluded from all bid invitations.`)) return;
+        const reason = prompt('Reason (optional):', '') ?? '';
+        await updateDoc(doc(db, 'contacts', contact.id), {
+          blacklisted: true,
+          blacklistReason: reason.trim(),
+          blacklistedAt: serverTimestamp(),
+          blacklistedBy: user?.email || (user as any)?.id || 'staff',
+          updatedAt: serverTimestamp(),
+        });
+        toast({ title: 'Blacklisted — do not use', description: label });
+      }
+    } catch (e: any) {
+      toast({ title: 'Could not update blacklist', description: e?.message, variant: 'destructive' });
     }
   };
 
@@ -700,11 +744,17 @@ export default function Contacts() {
             contactTrades(contact).some(
               (t) => t.toLowerCase() === tradeFilter.toLowerCase()
             );
-          return matchesSearch && matchesRole && matchesCompany && matchesTrade;
+          return (
+            matchesSearch &&
+            matchesRole &&
+            matchesCompany &&
+            matchesTrade &&
+            matchesBlacklistFilter(contact, blacklistFilter)
+          );
         }),
         sortBy
       ),
-    [contacts, searchTerm, roleFilter, companyFilter, tradeFilter, sortBy]
+    [contacts, searchTerm, roleFilter, companyFilter, tradeFilter, blacklistFilter, sortBy]
   );
 
   // Trade group sizes for the grouped (sort-by-trade) section headers.
@@ -1041,6 +1091,19 @@ export default function Contacts() {
                 </SelectContent>
               </Select>
               <Select
+                value={blacklistFilter}
+                onValueChange={(value) => setBlacklistFilter(value as BlacklistFilter)}
+              >
+                <SelectTrigger className="w-44">
+                  <SelectValue placeholder="Blacklist" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All (incl. blacklisted)</SelectItem>
+                  <SelectItem value="hide">Hide blacklisted</SelectItem>
+                  <SelectItem value="only">Blacklisted only</SelectItem>
+                </SelectContent>
+              </Select>
+              <Select
                 value={sortBy}
                 onValueChange={(value) => setSortBy(value as ContactSort)}
               >
@@ -1134,6 +1197,17 @@ export default function Contacts() {
                               >
                                 {contact.role}
                               </Badge>
+                              {isBlacklisted(contact) && (
+                                <Badge
+                                  className="text-xs bg-red-100 text-red-800 border-red-300"
+                                  variant="secondary"
+                                  title={contact.blacklistReason || 'Blacklisted — do not use'}
+                                >
+                                  <Ban className="h-3 w-3 mr-1" />
+                                  Blacklisted — do not use
+                                  {contact.blacklistReason ? `: ${contact.blacklistReason}` : ''}
+                                </Badge>
+                              )}
                             </div>
                             <div className="flex items-center space-x-4 mt-1 text-sm text-gray-600">
                               {contact.company && (
@@ -1320,6 +1394,18 @@ export default function Contacts() {
                                   Preferred Categories
                                 </DropdownMenuItem>
                               )}
+                              <DropdownMenuItem
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleBlacklist(contact);
+                                }}
+                                className="text-red-600 hover:text-red-700"
+                              >
+                                <Ban className="h-4 w-4 mr-2" />
+                                {isBlacklisted(contact)
+                                  ? 'Remove from blacklist'
+                                  : 'Blacklist — do not use'}
+                              </DropdownMenuItem>
                               <DropdownMenuItem
                                 onClick={(e) => {
                                   e.stopPropagation();

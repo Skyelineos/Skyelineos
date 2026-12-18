@@ -4,6 +4,7 @@ import { db } from '@/lib/firebase';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Input } from '@/components/ui/input';
 import { Check, Search, HardHat, X } from 'lucide-react';
+import { isBlacklisted } from '@/lib/contacts/blacklist';
 
 interface SubContact {
   id: string;
@@ -54,6 +55,8 @@ export function SubPickerButton({ assignedSubIds, trade, onChange }: Props) {
 
   const tradeKey = (trade || '').trim().toLowerCase();
   const filtered = subs
+    // Blacklisted (do-not-use) subs are never assignable.
+    .filter(s => !isBlacklisted(s as any))
     .filter(s => {
       if (!search.trim()) return true;
       const q = search.toLowerCase();

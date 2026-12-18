@@ -34,6 +34,7 @@ import { toE164, isSmsOptedOut } from '../notifications/sms';
 import { loadFlowFor, renderTemplate } from '../notifications/fireTrigger';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
 import { staffProjectAccess } from './pmAssignment';
+import { blacklistedVendorIndexes } from './blacklist';
 
 interface DispatchPayload {
   projectId: string;
@@ -387,7 +388,12 @@ export function registerBidPackageDispatchRoute(
         const trade = String(br.trade || '').trim();
         if (!trade) continue;
         const vendors = (br.vendors as VendorEntry[]) || [];
+        // Sub blacklist (Tyler, Dec 17, 2026): a sub blacklisted after
+        // the package was drafted still gets nothing — no token, no
+        // email, no SMS.
+        const blockedIdx = await blacklistedVendorIndexes(db, vendors);
         for (let i = 0; i < vendors.length; i++) {
+          if (blockedIdx.has(i)) continue;
           const v = vendors[i];
           let token = String(v.inviteToken || '').trim();
           if (!token) {
