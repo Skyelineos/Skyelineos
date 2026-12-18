@@ -107,7 +107,7 @@ export function StripeAchChecklistCard() {
     : checklist.enabled && checklist.mode === 'live'
       ? { text: 'LIVE — real money', className: 'bg-red-600 text-white' }
       : checklist.enabled && checklist.mode === 'test'
-        ? { text: 'TEST mode — no real money', className: 'bg-amber-500 text-white' }
+        ? { text: 'TEST mode — staff testing only', className: 'bg-amber-500 text-white' }
         : { text: 'OFF — disabled by default', className: 'bg-gray-500 text-white' };
 
   return (

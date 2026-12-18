@@ -91,10 +91,15 @@ Stay in **test mode** (toggle in the Stripe dashboard) for all of Step 2–4.
    → enter `true`, then redeploy functions (secret changes need a deploy
    to take effect).
 2. Checklist badge should now read **TEST mode — no real money**.
-3. On a test project with a sent invoice, pay by bank using Stripe's test
-   bank account: routing `110000000`, account `000123456789`
-   (Stripe's documented success account; `000111111116` simulates a
-   failure). Requires the Elements collection slice to be built.
+3. On a **throwaway test project with a throwaway invoice — never a real
+   client's invoice** — pay by bank using Stripe's test bank account:
+   routing `110000000`, account `000123456789` (Stripe's documented
+   success account; `000111111116` simulates a failure). Requires the
+   Elements collection slice to be built. ⚠️ A test payment marks that
+   invoice **paid in the real database** (tagged `stripe_ach_test` in the
+   payment record) even though no money moved — that is why the invoice
+   must be throwaway, and why homeowners cannot start bank payments in
+   test mode at all (their button stays "coming soon" until live).
 4. Verify all of: invoice shows processing → paid; the draw mirrors to
    paid; Stripe dashboard shows the test payment; a duplicate webhook
    delivery (Developers → Webhooks → resend) does **not** double-record.

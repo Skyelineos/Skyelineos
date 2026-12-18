@@ -274,7 +274,7 @@ describe('ach/config probe', () => {
     expect(JSON.stringify(res.body)).not.toContain('STRIPE_');
   });
 
-  test('configured: achEnabled true with publishable key only', async () => {
+  test('test mode: homeowner probe stays off (fake money must not pay real invoices); staff probe on', async () => {
     process.env.STRIPE_ACH_ENABLED = 'true';
     process.env.STRIPE_SECRET_KEY = 'sk_test_never_leak';
     process.env.STRIPE_PUBLISHABLE_KEY = 'pk_test_public';
@@ -283,9 +283,20 @@ describe('ach/config probe', () => {
     const res = await dispatch(
       routes, 'GET', '/api/projects/p1/client-invoices/ach/config', OWNER,
     );
-    expect(res.body).toEqual({ achEnabled: true, publishableKey: 'pk_test_public' });
-    expect(JSON.stringify(res.body)).not.toContain('sk_test');
-    expect(JSON.stringify(res.body)).not.toContain('whsec_');
+    expect(res.body).toEqual({ achEnabled: false, publishableKey: null });
+    const staff = await dispatch(
+      routes, 'GET', '/api/projects/p1/client-invoices/ach/config', GC,
+    );
+    expect(staff.body).toEqual({ achEnabled: true, publishableKey: 'pk_test_public' });
+    expect(JSON.stringify(staff.body)).not.toContain('sk_test');
+    expect(JSON.stringify(staff.body)).not.toContain('whsec_');
+    // Live mode is what turns the homeowner button on.
+    process.env.STRIPE_SECRET_KEY = 'sk_live_never_leak';
+    process.env.STRIPE_PUBLISHABLE_KEY = 'pk_live_public';
+    const live = await dispatch(
+      routes, 'GET', '/api/projects/p1/client-invoices/ach/config', OWNER,
+    );
+    expect(live.body).toEqual({ achEnabled: true, publishableKey: 'pk_live_public' });
   });
 
   test('other project homeowner cannot probe config', async () => {
@@ -324,10 +335,10 @@ describe('ach/payment-intent while unconfigured', () => {
     expect(res.body.missing).toContain('STRIPE_ACH_ENABLED');
   });
 
-  test('draft invoice intent: 404 homeowner / 409 staff once ACH configured', async () => {
+  test('draft invoice intent: 404 homeowner / 409 staff once ACH configured (live)', async () => {
     process.env.STRIPE_ACH_ENABLED = 'true';
-    process.env.STRIPE_SECRET_KEY = 'sk_test_x';
-    process.env.STRIPE_PUBLISHABLE_KEY = 'pk_test_x';
+    process.env.STRIPE_SECRET_KEY = 'sk_live_x';
+    process.env.STRIPE_PUBLISHABLE_KEY = 'pk_live_x';
     process.env.STRIPE_WEBHOOK_SECRET = 'whsec_x';
     const routes = makeApp(seedDb());
     const owner = await dispatch(
@@ -362,5 +373,28 @@ describe('ach/payment-intent while unconfigured', () => {
       '/api/projects/p1/client-invoices/inv-a/ach/payment-intent', OTHER_CLIENT,
     );
     expect(res.statusCode).toBe(403);
+  });
+});
+
+describe('stripe/ach/checklist (staff only)', () => {
+  test('gc gets checklist with no secret values; client/PM/sub/designer get 403', async () => {
+    process.env.STRIPE_ACH_ENABLED = 'true';
+    process.env.STRIPE_SECRET_KEY = 'sk_test_never_leak';
+    process.env.STRIPE_PUBLISHABLE_KEY = 'pk_test_public';
+    process.env.STRIPE_WEBHOOK_SECRET = 'whsec_never_leak';
+    const routes = makeApp(seedDb());
+    const gc = await dispatch(routes, 'GET', '/api/stripe/ach/checklist', GC);
+    expect(gc.statusCode).toBe(200);
+    expect(gc.body).toMatchObject({ enabled: true, mode: 'test' });
+    expect(Array.isArray(gc.body.items)).toBe(true);
+    const json = JSON.stringify(gc.body);
+    expect(json).not.toContain('never_leak');
+    expect(json).not.toContain('pk_test_public');
+    for (const role of ['client', 'projectManager', 'sub', 'designer', 'pending_gc']) {
+      const res = await dispatch(
+        routes, 'GET', '/api/stripe/ach/checklist', { uid: 'u1', role },
+      );
+      expect(res.statusCode).toBe(403);
+    }
   });
 });

@@ -153,11 +153,16 @@ export function registerPaymentRoutes(
     '/api/projects/:projectId/client-invoices/ach/config',
     requireProjectFinanceRead,
     requireProjectAccess,
-    async (_req: any, res: any) => {
+    async (req: any, res: any) => {
       const config = getStripeAchConfig();
+      // Test mode is staff-testing only: a homeowner must never be able to
+      // "pay" a real invoice with fake test money (it would mark the real
+      // invoice paid). Homeowners see bank pay as off until LIVE mode.
+      const usable =
+        config.enabled && (config.mode === 'live' || !isHomeowner(req));
       res.json({
-        achEnabled: config.enabled,
-        publishableKey: config.enabled ? config.publishableKey : null,
+        achEnabled: usable,
+        publishableKey: usable ? config.publishableKey : null,
       });
     },
   );
@@ -287,6 +292,15 @@ export function registerPaymentRoutes(
       try {
         const { projectId, invoiceId } = params(req);
         const config = getStripeAchConfig();
+        if (config.enabled && config.mode === 'test' && isHomeowner(req)) {
+          // Same test-mode guard as the config probe, enforced server-side
+          // even if a homeowner calls the route directly.
+          res.status(503).json({
+            error: 'Bank payments are not turned on yet.',
+            code: 'stripe_ach_not_configured',
+          });
+          return;
+        }
         if (!config.enabled) {
           // Staff get the missing config NAMES (never values) so they can
           // finish setup; the homeowner only learns bank pay isn't on yet.

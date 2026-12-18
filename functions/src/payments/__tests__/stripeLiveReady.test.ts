@@ -249,6 +249,28 @@ describe('webhook handling: livemode guard + idempotency', () => {
     expect(out.action).toBe('payment_recorded');
   });
 
+  test('test-mode settlement is tagged stripe_ach_test in the payment record', async () => {
+    const { db, ensured, pi } = await seeded();
+    await handleStripeWebhookEvent(db, {
+      type: 'payment_intent.succeeded', livemode: false, data: { object: pi },
+    }, { expectedLivemode: false });
+    const pay = db.store.get(
+      `projects/p1/clientInvoices/${ensured.invoiceId}/payments/pi_ach_1`,
+    );
+    expect(pay).toMatchObject({ source: 'stripe_ach_test', amountCents: 100000 });
+  });
+
+  test('metadata mode tag mismatch is ignored even without livemode field', async () => {
+    const { db, ensured, pi } = await seeded();
+    const out = await handleStripeWebhookEvent(db, {
+      type: 'payment_intent.succeeded',
+      data: { object: { ...pi, metadata: { ...pi.metadata, mode: 'test' } } },
+    }, { expectedLivemode: true });
+    expect(out.action).toBe('ignored_livemode_mismatch');
+    const stored = db.store.get(`projects/p1/clientInvoices/${ensured.invoiceId}`);
+    expect(stored.amountPaidCents).toBe(0);
+  });
+
   test('late failed/processing after succeeded never un-pays the invoice', async () => {
     const { db, ensured, pi } = await seeded();
     await handleStripeWebhookEvent(db, {

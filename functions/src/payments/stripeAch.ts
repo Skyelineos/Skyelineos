@@ -191,7 +191,9 @@ export function stripeAchChecklist(
           ? `Both keys are ${config.mode} mode.` +
             (config.mode === 'live'
               ? ' LIVE mode: real bank accounts, real money.'
-              : ' Test mode: no real money can move.')
+              : ' Test mode: no real money moves, BUT a test payment still marks its ' +
+              'invoice paid in this database — staff testing on throwaway invoices only; ' +
+              'homeowners cannot start bank payments in test mode.')
           : config.problems.find((p) => p.includes('mode mismatch')) ||
             'Cannot tell until both keys are set and correctly formatted.',
     },
@@ -307,6 +309,10 @@ export async function createAchPaymentIntent(args: {
   form.set('metadata[invoiceId]', invoice.id);
   form.set('metadata[drawPeriodId]', invoice.drawPeriodId);
   form.set('metadata[drawNumber]', String(invoice.drawNumber));
+  // Tag the mode into the PaymentIntent so its webhook can be checked
+  // against the mode configured when it settles (test PI must never
+  // settle after the live flip, or vice versa).
+  form.set('metadata[mode]', config.mode || '');
 
   const fetchImpl: FetchImpl =
     args.fetchImpl || ((url, init) => fetch(url, init) as any);
@@ -444,6 +450,18 @@ export async function handleStripeWebhookEvent(
   }
   const type = String(event?.type || '');
   const pi = event?.data?.object || {};
+  // Metadata mode tag (set at PI creation) must agree with the configured
+  // mode when both are known — belt-and-suspenders with the livemode guard
+  // for events whose livemode field is absent.
+  const metaMode = String(pi?.metadata?.mode || '');
+  if (
+    (metaMode === 'test' || metaMode === 'live') &&
+    opts.expectedLivemode !== null &&
+    opts.expectedLivemode !== undefined &&
+    (metaMode === 'live') !== opts.expectedLivemode
+  ) {
+    return { handled: false, action: 'ignored_livemode_mismatch' };
+  }
   const projectId = String(pi?.metadata?.projectId || '');
   const invoiceId = String(pi?.metadata?.invoiceId || '');
   const paymentIntentId = String(pi?.id || '');
@@ -461,7 +479,9 @@ export async function handleStripeWebhookEvent(
         // same success under multiple event ids, the money moved once.
         paymentId: paymentIntentId,
         amountCents,
-        source: 'stripe_ach',
+        // Test-mode settlements are tagged in the permanent record so a
+        // fake-money payment can never masquerade as a real one in audit.
+        source: event?.livemode === false ? 'stripe_ach_test' : 'stripe_ach',
         reference: paymentIntentId,
       });
       await setInvoiceAchState(db, projectId, invoiceId, 'succeeded', paymentIntentId);
