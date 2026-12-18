@@ -143,6 +143,7 @@ const TEAM_NAV: NavGroup[] = [
       // AI Inbox / Ingestion Lab moved to future-features/.
       // { label: 'Playbook',       href: '/playbook',       icon: Lightbulb },
       { label: 'Import Center', href: '/import-center', icon: FileSpreadsheet },
+      { label: 'Onboarding', href: '/onboarding', icon: ClipboardList },
       // { label: 'Automations',    href: '/automations',    icon: Zap },
       // { label: 'Subscriptions',  href: '/subscriptions',  icon: Wallet },
       // { label: 'API Storage',    href: '/api-storage',    icon: KeyRound },
@@ -160,6 +161,7 @@ const MANAGEMENT_HREFS = [
   '/playbook',
   '/automations',
   '/import-center',
+  '/onboarding',
   '/subscriptions',
   '/api-storage',
   '/admin/ai-inbox',
@@ -190,6 +192,7 @@ const PM_RESTRICTED_HREFS = [
   '/templates',
   '/playbook',
   '/import-center',
+  '/onboarding',
 ];
 
 // Designer sidebar — focused on their work

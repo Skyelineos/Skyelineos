@@ -34,6 +34,7 @@ const ProjectDetail = lazy(() => import('@/pages/ProjectDetail'));
 const ProjectOverview = lazy(() => import('@/pages/ProjectOverview'));
 const ProjectDesigner = lazy(() => import('@/pages/ProjectDesigner'));
 const ProjectSetup = lazy(() => import('@/pages/ProjectSetup'));
+const Onboarding = lazy(() => import('@/pages/Onboarding'));
 const ProjectEstimates = lazy(() => import('@/pages/ProjectEstimates'));
 const ProjectBids = lazy(() => import('@/pages/ProjectBids'));
 const ProjectSchedule = lazy(() => import('@/pages/ProjectSchedule'));
@@ -255,6 +256,18 @@ function Router() {
               fallback={<MinimalSpinner title="Loading Project Setup" />}
             >
               <ProjectSetup />
+            </Suspense>
+          </RoleGuard>
+        </ProtectedRoute>
+      </Route>
+
+      {/* Onboarding v1 — staff-only setup checklist (admin/gc, mirrors
+          isGCOnly() in firestore.rules). Not multi-tenancy. */}
+      <Route path="/onboarding">
+        <ProtectedRoute>
+          <RoleGuard allowedRoles={['admin', 'gc']} showNotAuthorized>
+            <Suspense fallback={<MinimalSpinner title="Loading Onboarding" />}>
+              <Onboarding />
             </Suspense>
           </RoleGuard>
         </ProtectedRoute>
