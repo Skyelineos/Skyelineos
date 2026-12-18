@@ -45,7 +45,7 @@ async function notifyDesigners(opts: {
 }
 
 export const recommendationTaskBridge = onDocumentWritten(
-  'projects/{projectId}/selectionRecommendations/{recId}',
+  { document: 'projects/{projectId}/selectionRecommendations/{recId}', memory: '512MiB' },
   async (event) => {
     const { projectId, recId } = event.params as { projectId: string; recId: string };
     const after = event.data?.after;

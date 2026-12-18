@@ -12,6 +12,7 @@ const db = admin.firestore();
 export const dueSweep = onSchedule(
   {
     schedule: '0 7 * * *', // 7am every day
+    memory: '512MiB', // 256MiB default failed healthcheck Dec 17 deploy
     timeZone: 'America/Denver',
   },
   async () => {

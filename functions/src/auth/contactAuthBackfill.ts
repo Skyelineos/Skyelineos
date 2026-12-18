@@ -41,6 +41,7 @@ function deriveUserRole(contactRole: string | undefined): string {
 export const oneShotContactAuthBackfill = onSchedule(
   {
     schedule: 'every 5 minutes',
+    memory: '512MiB',
     timeZone: 'America/Denver',
   },
   async () => {

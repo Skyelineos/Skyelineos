@@ -59,6 +59,7 @@ const PHASE_MAP: Record<string, string> = {
 export const oneShotPhaseMigration = onSchedule(
   {
     schedule: 'every 5 minutes',
+    memory: '512MiB',
     timeZone: 'America/Denver',
   },
   async () => {

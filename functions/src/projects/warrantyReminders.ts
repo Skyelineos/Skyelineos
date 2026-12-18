@@ -28,7 +28,7 @@ const WARRANTY_MILESTONES: Array<{ months: number; kind: string }> = [
 ];
 
 export const createWarrantyReminders = onDocumentWritten(
-  'projects/{projectId}',
+  { document: 'projects/{projectId}', memory: '512MiB' },
   async (event) => {
     const after = event.data?.after?.data() as any;
     const before = event.data?.before?.data() as any;

@@ -154,6 +154,7 @@ export async function runDailyDigest(db: Firestore): Promise<void> {
 export const dailyDigestSweep = onSchedule(
   {
     schedule: '30 7 * * *', // 7:30am MT daily
+    memory: '512MiB',
     timeZone: 'America/Denver',
     secrets: [TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER, APP_BASE_URL],
   },

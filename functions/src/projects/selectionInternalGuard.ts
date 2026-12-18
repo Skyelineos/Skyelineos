@@ -26,7 +26,7 @@ if (!admin.apps.length) admin.initializeApp();
 const db = admin.firestore();
 
 export const selectionInternalGuard = onDocumentWritten(
-  'projects/{projectId}/selections/{selectionId}',
+  { document: 'projects/{projectId}/selections/{selectionId}', memory: '512MiB' },
   async (event) => {
     const after = event.data?.after;
     if (!after || !after.exists) return;

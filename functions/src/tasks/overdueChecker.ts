@@ -207,6 +207,7 @@ export async function runOverdueCheck(db: Firestore): Promise<{
 export const overdueTaskSweep = onSchedule(
   {
     schedule: '0 8 * * *',
+    memory: '512MiB',
     timeZone: 'America/Denver',
     secrets: [TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER, APP_BASE_URL],
   },

@@ -42,7 +42,7 @@ async function conditionPasses(
 }
 
 export const notificationJobSweep = onSchedule(
-  { schedule: 'every 5 minutes', timeZone: 'America/Denver' },
+  { schedule: 'every 5 minutes', timeZone: 'America/Denver', memory: '512MiB' },
   async () => {
     const db = admin.firestore();
     const now = admin.firestore.Timestamp.now();
