@@ -45,7 +45,7 @@ export function parseMarketingDraft(text: string) {
 export function registerMarketingAiDraftRoute(app: Application) {
   app.post('/api/marketing/ai-draft', requireGcOnly, async (req: any, res: any) => {
     const built = buildMarketingDraftPrompt(req.body || {});
-    if (!built.ok) return res.status(400).json({ error: built.error });
+    if (built.ok === false) return res.status(400).json({ error: built.error });
     const apiKey = process.env.ANTHROPIC_API_KEY;
     if (!apiKey) return res.status(503).json({ error: 'AI draft assist is not configured.' });
     try {
