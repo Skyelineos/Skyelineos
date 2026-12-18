@@ -592,6 +592,73 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
+    // Learned rates — price book decomposed from awarded/manual bids.
+    // Staff-only admin/gc (isGCOnly excludes PM per D-001; client/sub/
+    // designer get nothing — this is GC cost intelligence). Human-approved
+    // only, enforced here too: a record can only be CREATED as 'pending'
+    // with every decision stamp null, updates may touch only the decision
+    // fields (price/provenance are immutable), and an approval/rejection
+    // stamp must name the signed-in human making the decision, with a real
+    // catalog cost code. Automation can propose; it cannot approve its own
+    // proposal. Known v1 gap: rules cannot verify the copied price against
+    // the source bid — the pending/approve gate is the control.
+    match /learnedRates/{rateId} {
+      allow read: if isGCOnly();
+      allow create: if isGCOnly()
+        && rateId.matches('lr_.*')
+        && request.resource.data.status == 'pending'
+        && request.resource.data.approvedBy == null
+        && request.resource.data.approvedAt == null
+        && request.resource.data.rejectedBy == null
+        && request.resource.data.rejectedAt == null
+        && request.resource.data.rejectionReason == null
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.sourceBidId is string
+        && request.resource.data.sourceBidId.size() > 0
+        && request.resource.data.unitRate is number
+        && request.resource.data.unitRate > 0
+        && request.resource.data.lineTotal is number
+        && request.resource.data.lineTotal > 0;
+      // Only pending records may change — an approved/rejected decision is
+      // terminal (admin delete is the escape hatch; a re-scan then
+      // re-proposes it as pending). Whitelist: only decision/mapping
+      // fields may move; qty/unit/price/vendor/provenance are frozen.
+      allow update: if isGCOnly()
+        && resource.data.status == 'pending'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+             'status', 'costCode', 'costCodeItem', 'matchMethod',
+             'matchScore', 'needsMapping', 'approvedBy', 'approvedAt',
+             'rejectedBy', 'rejectedAt', 'rejectionReason', 'updatedAt'
+           ])
+        && (
+          // pending -> pending: mapping edits only, stamps stay null
+          (request.resource.data.status == 'pending'
+            && request.resource.data.approvedBy == null
+            && request.resource.data.approvedAt == null
+            && request.resource.data.rejectedBy == null
+            && request.resource.data.rejectedAt == null)
+          // pending -> approved: this human, timestamped, real cost code
+          || (request.resource.data.status == 'approved'
+            && request.resource.data.approvedBy == request.auth.uid
+            && request.resource.data.approvedAt is string
+            && request.resource.data.approvedAt.size() > 0
+            && request.resource.data.rejectedBy == null
+            && request.resource.data.rejectedAt == null
+            && request.resource.data.rejectionReason == null
+            && request.resource.data.costCode is string
+            && request.resource.data.costCode.size() > 0
+            && exists(/databases/$(database)/documents/costCodes/$(request.resource.data.costCode)))
+          // pending -> rejected: this human, timestamped, no approval stamp
+          || (request.resource.data.status == 'rejected'
+            && request.resource.data.rejectedBy == request.auth.uid
+            && request.resource.data.rejectedAt is string
+            && request.resource.data.rejectedAt.size() > 0
+            && request.resource.data.approvedBy == null
+            && request.resource.data.approvedAt == null)
+        );
+      allow delete: if isAdmin();
+    }
+
     // Estimates — linked to clients and jobs.
     // Financial. Read-blocked for PM per D-001 ("shouldn't have the
     // financials" — Tyler 2026-06): isGCOnly() excludes projectManager.

@@ -89,6 +89,7 @@ const Safety = lazy(() => import('@/pages/Safety'));
 const GlobalDocuments = lazy(() => import('@/pages/GlobalDocuments'));
 const Catalogs = lazy(() => import('@/pages/Catalogs'));
 const CostCodes = lazy(() => import('@/pages/CostCodes'));
+const LearnedRates = lazy(() => import('@/pages/LearnedRates'));
 const Reports = lazy(() => import('@/pages/Reports'));
 const Expenses = lazy(() => import('@/pages/Expenses'));
 const CommsLog = lazy(() => import('@/pages/CommsLog'));
@@ -1096,6 +1097,19 @@ function Router() {
           <RoleGuard allowedRoles={['admin', 'gc']} showNotAuthorized>
             <Suspense fallback={<MinimalSpinner title="Loading Cost Codes" />}>
               <CostCodes />
+            </Suspense>
+          </RoleGuard>
+        </ProtectedRoute>
+      </Route>
+
+      {/* Learned rates — price book from awarded/manual bids, human-approved
+          only. Staff-only admin/gc (PM excluded, mirrors firestore.rules
+          learnedRates isGCOnly). */}
+      <Route path="/learned-rates">
+        <ProtectedRoute>
+          <RoleGuard allowedRoles={['admin', 'gc']} showNotAuthorized>
+            <Suspense fallback={<MinimalSpinner title="Loading Learned Rates" />}>
+              <LearnedRates />
             </Suspense>
           </RoleGuard>
         </ProtectedRoute>
