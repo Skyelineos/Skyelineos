@@ -1,6 +1,7 @@
 import { AppLayout } from '@/components/layout/AppLayout';
 import { PageHeader } from '@/components/common/PageHeader';
 import { QboConnectionCard } from '@/components/settings/QboConnectionCard';
+import { StripeAchChecklistCard } from '@/components/settings/StripeAchChecklistCard';
 import { CalendarConnectionCard } from '@/components/settings/CalendarConnectionCard';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -173,6 +174,8 @@ export default function Settings() {
 
           <TabsContent value="integrations" className="space-y-6">
             <QboConnectionCard />
+            {/* Staff-only (admin/gc) inside the card + server-side. */}
+            <StripeAchChecklistCard />
             <CalendarConnectionCard />
           </TabsContent>
 
