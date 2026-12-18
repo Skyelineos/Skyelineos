@@ -2403,6 +2403,17 @@ service cloud.firestore {
       allow write: if false; // Cloud Function only
     }
 
+    // In-app marketing v1 — staff-only planning records: campaigns, content
+    // calendar, post drafts. No auto-posting/external sends exist; drafts are
+    // copied and posted by hand. Lead numbers reuse `clients` (Sales).
+    // isGCOnly() = admin + gc (PM, client, sub, designer all excluded).
+    match /marketingCampaigns/{campaignId} {
+      allow read, write: if isGCOnly();
+    }
+    match /marketingContent/{contentId} {
+      allow read, write: if isGCOnly();
+    }
+
     // Deny everything else
     match /{document=**} {
       allow read, write: if false;

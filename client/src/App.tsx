@@ -62,6 +62,7 @@ const Unauthorized = lazy(() => import('@/pages/Unauthorized'));
 const AuthTestPage = lazy(() => import('@/tests/AuthTestPage'));
 const QuickAuthTests = lazy(() => import('@/tests/QuickAuthTests'));
 const Sales = lazy(() => import('@/pages/Sales'));
+const Marketing = lazy(() => import('@/pages/Marketing'));
 const EstimateBuilder = lazy(() => import('@/pages/EstimateBuilder'));
 const UserManagement = lazy(() => import('@/pages/UserManagement'));
 const ProjectDesign = lazy(() => import('@/pages/ProjectDesign'));
@@ -971,6 +972,19 @@ function Router() {
           >
             <Suspense fallback={<MinimalSpinner title="Loading Sales" />}>
               <Sales />
+            </Suspense>
+          </RoleGuard>
+        </ProtectedRoute>
+      </Route>
+
+      {/* In-app marketing v1: staff-only planning (campaigns, content
+          calendar, post drafts). Admin/GC only to match firestore.rules
+          isGCOnly() on marketingCampaigns/marketingContent — PM excluded. */}
+      <Route path="/marketing">
+        <ProtectedRoute>
+          <RoleGuard allowedRoles={['admin', 'gc']} showNotAuthorized>
+            <Suspense fallback={<MinimalSpinner title="Loading Marketing" />}>
+              <Marketing />
             </Suspense>
           </RoleGuard>
         </ProtectedRoute>

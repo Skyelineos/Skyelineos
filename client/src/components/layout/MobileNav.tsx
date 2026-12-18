@@ -21,6 +21,7 @@ import {
   HardHat,
   Palette,
   TrendingUp,
+  Megaphone,
   ClipboardList,
   GitPullRequest,
   FileText,
@@ -39,6 +40,8 @@ interface MobileNavProps {
 const getNavigationItems = () => [
   { label: 'Dashboard',             href: '/dashboard',            icon: LayoutDashboard, roles: ['Admin', 'GC', 'ProjectManager'] as const },
   { label: 'Sales & CRM',           href: '/sales',                icon: TrendingUp,      roles: ['Admin', 'GC', 'ProjectManager'] as const },
+  // /marketing RoleGuard: ['admin', 'gc'] — drop ProjectManager.
+  { label: 'Marketing',             href: '/marketing',            icon: Megaphone,       roles: ['Admin', 'GC'] as const },
   // /estimates RoleGuard: ['admin', 'gc'] — drop ProjectManager.
   { label: 'Estimates',             href: '/estimates',            icon: DollarSign,      roles: ['Admin', 'GC'] as const },
   { label: 'Contacts',              href: '/contacts',             icon: Users,           roles: ['Admin', 'GC', 'ProjectManager'] as const },
