@@ -58,6 +58,8 @@ const getNavigationItems = () => [
   { label: 'Tools',                 href: '/tools',                icon: Hammer,          roles: ['Admin', 'GC', 'ProjectManager'] as const },
   // /financials, /reports RoleGuard: ['admin', 'gc'] — drop PM.
   { label: 'Money',                 href: '/financials',           icon: DollarSign,      roles: ['Admin', 'GC'] as const },
+  // /ap/review-queue RoleGuard + API: admin/gc only (money review).
+  { label: 'Invoice Review',        href: '/ap/review-queue',      icon: ClipboardList,   roles: ['Admin', 'GC'] as const },
   // Reports lives under Money (/financials sidebar) — no separate door.
   // /templates RoleGuard: ['admin', 'gc'].
   { label: 'Templates',             href: '/templates',            icon: Hammer,          roles: ['Admin', 'GC'] as const },

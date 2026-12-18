@@ -10,6 +10,7 @@ import {
   Receipt,
   TrendingUp,
   Calculator,
+  Inbox,
   Settings,
   X,
 } from 'lucide-react';
@@ -20,6 +21,8 @@ import {
 // sidebar door; these are the working screens reached from inside it.
 // Routes unchanged — /ap, /bills, /expenses, /reports still resolve.
 const moneyTools = [
+  // AI-read invoices wait here for human approve/reject before AP.
+  { label: 'Invoice Review', path: '/ap/review-queue', icon: Inbox },
   { label: 'Accounts Payable', path: '/ap', icon: FileSpreadsheet },
   { label: 'Bills', path: '/bills', icon: Receipt },
   { label: 'Expenses', path: '/expenses', icon: Receipt },

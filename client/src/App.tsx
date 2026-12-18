@@ -81,6 +81,8 @@ const SmsPrivacy = lazy(() => import('@/pages/SmsPrivacy'));
 const SmsTerms = lazy(() => import('@/pages/SmsTerms'));
 const Bills = lazy(() => import('@/pages/Bills'));
 const AccountsPayable = lazy(() => import('@/pages/AccountsPayable'));
+const InvoiceReviewQueue = lazy(() => import('@/pages/InvoiceReviewQueue'));
+const ProposalSign = lazy(() => import('@/pages/ProposalSign'));
 // MVP AUDIT: moved to future-features/pages/ContentStudio.tsx
 // const ContentStudio = lazy(() => import('@/pages/ContentStudio'));
 const SiteLog = lazy(() => import('@/pages/SiteLog'));
@@ -146,6 +148,20 @@ function Router() {
       <Route path="/bid/respond/:token">
         <Suspense fallback={<MinimalSpinner title="Loading bid request" />}>
           <BidRespond />
+        </Suspense>
+      </Route>
+
+      {/* Public proposal e-sign — no auth wrapper; the single-use token
+          is the auth (GET/POST /api/proposals/sign/:token). /sign/:token
+          is an alias for links issued before the canonical path. */}
+      <Route path="/proposals/sign/:token">
+        <Suspense fallback={<MinimalSpinner title="Loading proposal" />}>
+          <ProposalSign />
+        </Suspense>
+      </Route>
+      <Route path="/sign/:token">
+        <Suspense fallback={<MinimalSpinner title="Loading proposal" />}>
+          <ProposalSign />
         </Suspense>
       </Route>
 
@@ -452,6 +468,18 @@ function Router() {
           <RoleGuard allowedRoles={['admin', 'gc']} showNotAuthorized>
             <Suspense fallback={<MinimalSpinner title="Loading Accounts Payable" />}>
               <AccountsPayable />
+            </Suspense>
+          </RoleGuard>
+        </ProtectedRoute>
+      </Route>
+
+      {/* AI invoice review queue — approve/reject/edit before anything
+          becomes a payable. Admin/GC only, matching the API. */}
+      <Route path="/ap/review-queue">
+        <ProtectedRoute>
+          <RoleGuard allowedRoles={['admin', 'gc']} showNotAuthorized>
+            <Suspense fallback={<MinimalSpinner title="Loading Invoice Review" />}>
+              <InvoiceReviewQueue />
             </Suspense>
           </RoleGuard>
         </ProtectedRoute>
