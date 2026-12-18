@@ -681,18 +681,18 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
     <div className="space-y-6">
       {/* Header with search and filters */}
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-        <div className="flex items-center space-x-4">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-3 sm:space-x-4 w-full sm:w-auto min-w-0">
           <div className="relative">
             <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400 h-4 w-4" />
             <Input
               placeholder="Search documents..."
-              className="pl-10 w-64"
+              className="pl-10 w-full sm:w-64"
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
             />
           </div>
           <Select value={statusFilter} onValueChange={setStatusFilter}>
-            <SelectTrigger className="w-40">
+            <SelectTrigger className="w-full sm:w-40">
               <SelectValue placeholder="Filter by status" />
             </SelectTrigger>
             <SelectContent>
@@ -852,7 +852,7 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
                     .filter((doc: ProjectDocument) => doc.documentType === 'build_plan')
                     .map((doc: ProjectDocument) => (
                       <div key={doc.id} className="flex items-center justify-between p-4 border rounded-lg hover:bg-gray-50 cursor-pointer" onClick={() => handleDocumentPreview(doc)}>
-                        <div className="flex items-center space-x-4">
+                        <div className="flex flex-col sm:flex-row sm:items-center gap-3 sm:space-x-4 w-full sm:w-auto min-w-0">
                           {getFileIcon(doc.originalFileName)}
                           <div>
                             <p className="font-medium">{doc.originalFileName}</p>
