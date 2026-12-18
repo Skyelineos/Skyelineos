@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { collection, getDocs } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { authFetch } from '@/lib/authFetch';
@@ -81,17 +81,23 @@ export default function InvoiceReviewQueue() {
   const [rejectReason, setRejectReason] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
 
+  // Sequence guard: fast tab switches must not let a slower earlier
+  // response overwrite the active tab's rows (Claude check).
+  const loadSeq = useRef(0);
   const load = useCallback(async (s: ReviewStatus) => {
+    const seq = ++loadSeq.current;
     setLoading(true);
     setLoadError(null);
     try {
       const body = await apiJson(`/api/ap/review-queue?status=${s}&limit=200`);
+      if (seq !== loadSeq.current) return;
       setItems(Array.isArray(body.items) ? body.items : []);
     } catch (e: any) {
+      if (seq !== loadSeq.current) return;
       setItems([]);
       setLoadError(e?.message || 'Could not load the review queue.');
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   }, []);
 
@@ -177,12 +183,19 @@ export default function InvoiceReviewQueue() {
       return;
     }
     const payload = buildEditPayload(f);
+    // Honest job line: with no project picked, a job name that exactly
+    // matches one project is stamped by the server; otherwise unknown.
+    const jobLine = payload.projectId
+      ? f.jobName || 'assigned'
+      : payload.jobName
+        ? `“${payload.jobName}” as read — assigned only if it exactly matches one job, otherwise unknown`
+        : 'unknown (assign later in Accounts Payable)';
     const ok = await confirm({
       title: 'Approve this invoice?',
       description:
         `${payload.vendor} — ${formatMoney(payload.amount)}` +
         `${payload.invoiceNumber ? ` · #${payload.invoiceNumber}` : ''}\n` +
-        `Job: ${payload.projectId ? f.jobName || 'assigned' : 'unknown (assign later in Accounts Payable)'}\n\n` +
+        `Job: ${jobLine}\n\n` +
         'This creates an unpaid AP invoice. It does not pay the vendor.',
       confirmText: 'Approve',
     });
@@ -442,15 +455,23 @@ export default function InvoiceReviewQueue() {
                           value={form.projectId}
                           onChange={(e) => {
                             const picked = projects.find((p) => p.id === e.target.value);
-                            setForm((f) =>
-                              f
-                                ? {
-                                    ...f,
-                                    projectId: e.target.value,
-                                    jobName: picked ? picked.name : f.jobName,
-                                  }
-                                : f,
-                            );
+                            setForm((f) => {
+                              if (!f) return f;
+                              if (picked) {
+                                return { ...f, projectId: picked.id, jobName: picked.name };
+                              }
+                              // Explicit "Unknown" must stay unknown: if the
+                              // job name came from a picked project, clear it
+                              // or the server's exact-name rule would re-stamp
+                              // the job just rejected (Claude check). An
+                              // as-read name that matches no project is kept.
+                              const fromPick = projects.some((p) => p.name === f.jobName);
+                              return {
+                                ...f,
+                                projectId: '',
+                                jobName: fromPick ? '' : f.jobName,
+                              };
+                            });
                           }}
                         >
                           <option value="">Unknown — assign later</option>

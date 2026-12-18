@@ -72,12 +72,19 @@ export interface ReviewEditForm {
 }
 
 export function itemToEditForm(item: ReviewItem): ReviewEditForm {
+  // Normalize dates to yyyy-mm-dd for <input type="date">; an unparseable
+  // AI-read date becomes '' (blank = unknown) instead of blocking approve
+  // with an error about a field that renders empty.
+  const ymd = (v: unknown) => {
+    const s = formatDateMaybe(v);
+    return s === '—' ? '' : s;
+  };
   return {
     vendor: item.vendor ?? '',
     invoiceNumber: item.invoiceNumber ?? '',
     amount: item.amount == null ? '' : String(item.amount),
-    invoiceDate: item.invoiceDate ?? '',
-    dueDate: item.dueDate ?? '',
+    invoiceDate: ymd(item.invoiceDate),
+    dueDate: ymd(item.dueDate),
     jobName: item.jobName ?? '',
     projectId: item.projectId ?? '',
     trade: item.trade ?? '',

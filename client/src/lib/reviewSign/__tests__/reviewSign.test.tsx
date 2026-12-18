@@ -93,6 +93,15 @@ describe('review edit form', () => {
   test('valid approve form passes', () => {
     expect(validateReviewForm(itemToEditForm(item), { forApprove: true })).toEqual([]);
   });
+
+  test('unparseable AI dates blank out instead of blocking approve', () => {
+    const form = itemToEditForm({
+      ...item, invoiceDate: 'sometime in Dec', dueDate: '2026-12-15T00:00:00Z',
+    });
+    expect(form.invoiceDate).toBe('');
+    expect(form.dueDate).toBe('2026-12-15');
+    expect(validateReviewForm(form, { forApprove: true })).toEqual([]);
+  });
 });
 
 describe('review labels/search', () => {

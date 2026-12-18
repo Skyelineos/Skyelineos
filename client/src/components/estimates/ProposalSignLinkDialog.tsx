@@ -11,6 +11,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { useToast } from '@/hooks/use-toast';
+import { useConfirm } from '@/hooks/use-confirm';
 import { Check, Copy, FileSignature, Link2Off } from 'lucide-react';
 import {
   SIGN_LINK_EXPIRY_OPTIONS,
@@ -48,6 +49,7 @@ export function ProposalSignLinkDialog({
   onClose: () => void;
 }) {
   const { toast } = useToast();
+  const confirm = useConfirm();
   const [recipientName, setRecipientName] = useState('');
   const [recipientEmail, setRecipientEmail] = useState('');
   const [expiresInDays, setExpiresInDays] = useState<number>(14);
@@ -57,6 +59,11 @@ export function ProposalSignLinkDialog({
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Reset only when the dialog opens for a (different) estimate. Call
+  // sites pass an inline estimate object, so depending on its identity
+  // would wipe the issued link + typed fields on every parent re-render
+  // (Claude check). estimate?.id is the stable key.
+  const estimateId = estimate?.id;
   useEffect(() => {
     if (open && estimate) {
       setRecipientName(estimate.clientName ?? '');
@@ -67,11 +74,24 @@ export function ProposalSignLinkDialog({
       setCopied(false);
       setError(null);
     }
-  }, [open, estimate]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, estimateId]);
 
   if (!estimate) return null;
 
   const create = async () => {
+    // Reissue revokes the link already shown — which staff may have
+    // already sent. Make that an explicit choice (Claude check).
+    if (signUrl) {
+      const ok = await confirm({
+        title: 'Replace the sign link?',
+        description:
+          'Creating a new link cancels the current one. If you already sent ' +
+          'it to the client, that link will stop working.',
+        confirmText: 'Create new link',
+      });
+      if (!ok) return;
+    }
     setBusy(true);
     setError(null);
     setCopied(false);
