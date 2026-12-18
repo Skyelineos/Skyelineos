@@ -1,5 +1,6 @@
-// Mobile audit 390px: every route, horizontal overflow + small tap targets.
-// Usage: node scripts/mobile-audit.mjs --url http://localhost:5173 --out /tmp/mobile-audit
+// Responsive audit: every route, horizontal overflow + small tap targets.
+// Usage: node scripts/mobile-audit.mjs --url http://localhost:5173 --out /tmp/audit --width 390 --height 844
+// iPad: --width 768 --height 1024 and --width 1024 --height 768
 import { chromium } from 'playwright';
 import fs from 'node:fs';
 const args = process.argv.slice(2);
@@ -9,14 +10,15 @@ const OUT = get('--out', '/tmp/mobile-audit');
 fs.mkdirSync(OUT, { recursive: true });
 const EMAIL = process.env.SMOKE_EMAIL || 'testgc@skyelineos.com';
 const PASS = process.env.SMOKE_PASSWORD || 'SkyeTest2024!';
-const ROUTES = ['/dashboard','/sales','/estimates','/contracts','/contacts','/projects','/projects/setup','/schedule','/global-schedule','/tasks','/change-orders','/documents','/site-log','/daily','/timesheet','/safety','/catalogs','/cost-codes','/financials','/finance','/bills','/expenses','/ap','/reports','/messages','/communications','/comms-log','/design-board','/content-studio','/social-media','/templates','/playbook','/automations','/master-tasks','/task-library','/import-center','/settings','/users','/subscriptions','/tools','/tools/lumber','/tools/bid-compare','/timeline','/designer-portal','/subcontractor-portal','/client-portal','/admin/ai-inbox','/admin/link-queue'];
+const WIDTH = parseInt(get('--width','390')), HEIGHT = parseInt(get('--height','844'));
+const ROUTES = ['/dashboard','/sales','/estimates','/contracts','/contacts','/projects','/projects/setup','/schedule','/global-schedule','/tasks','/change-orders','/documents','/site-log','/daily','/timesheet','/safety','/catalogs','/cost-codes','/financials','/finance','/bills','/expenses','/ap','/reports','/messages','/communications','/comms-log','/design-board','/content-studio','/social-media','/templates','/playbook','/automations','/master-tasks','/task-library','/import-center','/settings','/users','/subscriptions','/tools','/tools/lumber','/tools/bid-compare','/timeline','/designer-portal','/subcontractor-portal','/client-portal','/admin/ai-inbox','/admin/link-queue','/marketing','/hiring','/onboarding','/learned-rates','/ap/review-queue'];
 const PROJ = ['','/overview','/estimates','/bids','/schedule','/budget','/documents','/photos','/tasks','/build-plan','/closeout','/change-orders','/site-log','/bills','/walkthroughs','/design','/designer','/move-in-binder','/takeoff','/rfis','/communications'];
 const SHOT = new Set(['/dashboard','/projects','/contacts','/financials','/schedule','/bids','/budget','/overview','/documents','/tasks']);
 const proxyUrl = process.env.AUDIT_PROXY || process.env.https_proxy || process.env.HTTPS_PROXY;
 let proxy;
 if (proxyUrl) { const u = new URL(proxyUrl); proxy = { server: `${u.protocol}//${u.host}`, ...(u.username ? { username: decodeURIComponent(u.username), password: decodeURIComponent(u.password) } : {}), bypass: 'localhost,127.0.0.1' }; }
 const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ['--no-sandbox'], ...(proxy ? { proxy } : {}) });
-const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 1, ignoreHTTPSErrors: !!process.env.AUDIT_PROXY });
+const ctx = await browser.newContext({ viewport: { width: WIDTH, height: HEIGHT }, isMobile: true, hasTouch: true, deviceScaleFactor: 1, ignoreHTTPSErrors: !!process.env.AUDIT_PROXY });
 const page = await ctx.newPage();
 await page.goto(`${BASE}/sign-in`, { waitUntil: 'domcontentloaded' });
 await page.waitForSelector('#email', { timeout: 20000 });
@@ -62,11 +64,11 @@ for (const r of all) {
     const key = r.replace(`/projects/${pid2}`, '') || '/project';
     await page.screenshot({ path: `${OUT}/${r.replaceAll('/', '_')}.png` });
     results.push({ route: r, ...m });
-    console.log(`${m.scrollW > 392 || m.overflowCount ? 'OVERFLOW' : 'ok      '} ${r} scrollW=${m.scrollW} bad=${m.overflowCount} smallTap=${m.smallTap} -> ${m.path}`);
+    console.log(`${m.scrollW > WIDTH + 2 || m.overflowCount ? 'OVERFLOW' : 'ok      '} ${r} scrollW=${m.scrollW} bad=${m.overflowCount} smallTap=${m.smallTap} -> ${m.path}`);
     if (m.overflow.length) console.log('   ', JSON.stringify(m.overflow.slice(0, 3)));
   } catch (e) { results.push({ route: r, error: String(e).slice(0, 200) }); console.log('ERR', r, String(e).slice(0, 120)); }
 }
 fs.writeFileSync(`${OUT}/results.json`, JSON.stringify(results, null, 2));
 await browser.close();
-const bad = results.filter(r => r.scrollW > 392 || r.overflowCount > 0);
+const bad = results.filter(r => r.scrollW > WIDTH + 2 || r.overflowCount > 0);
 console.log(`\nTOTAL ${results.length} routes, overflow routes: ${bad.length}`);

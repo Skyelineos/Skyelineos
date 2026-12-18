@@ -15,8 +15,8 @@
 // until the config probe says Stripe ACH is enabled. If the probe fails we
 // assume not enabled. Clicking when enabled asks the server to start an ACH
 // intent for the invoice balance; a 503 flips the panel back to coming-soon,
-// and even a 200 is never reported as "paid" — collecting bank details
-// (Stripe Elements) is the next slice, and no money moves on intent creation.
+// A 200 opens Stripe Elements bank collection; confirming is never
+// reported as "paid" — only the server webhook can mark an invoice paid.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { authFetch } from '@/lib/authFetch';
@@ -24,6 +24,7 @@ import { Button } from '@/components/ui/button';
 import {
   AlertTriangle, Banknote, CheckCircle2, Clock, Landmark, Receipt,
 } from 'lucide-react';
+import BankPayDialog, { type BankPaySession } from './BankPayDialog';
 import {
   fmtCents,
   fmtDueDate,
@@ -61,6 +62,8 @@ export default function ClientInvoicesPanel({
   const [state, setState] = useState<LoadState>({ kind: 'loading' });
   // null = probe not answered yet; treat as not enabled for the button.
   const [achEnabled, setAchEnabled] = useState<boolean | null>(null);
+  const [publishableKey, setPublishableKey] = useState<string | null>(null);
+  const [bankPay, setBankPay] = useState<BankPaySession | null>(null);
   const [payingId, setPayingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [build, setBuild] = useState<any>(null);
@@ -73,6 +76,8 @@ export default function ClientInvoicesPanel({
     const seq = ++requestSeq.current;
     setState({ kind: 'loading' });
     setAchEnabled(null);
+    setPublishableKey(null);
+    setBankPay(null);
     try {
       authFetch(`/api/projects/${projectId}/invoice-build`)
         .then(async (r) => { if (r.ok) setBuild((await r.json())?.build ?? null); })
@@ -88,12 +93,15 @@ export default function ClientInvoicesPanel({
       // Config probe is best-effort: any failure means "not enabled", so
       // the pay button stays disabled rather than promising a payment.
       let enabled = false;
+      let key: string | null = null;
       if (configRes && configRes.ok) {
         const cfg = await configRes.json().catch(() => null);
-        enabled = cfg?.achEnabled === true;
+        enabled = cfg?.achEnabled === true && typeof cfg?.publishableKey === 'string' && cfg.publishableKey.startsWith('pk_');
+        key = enabled ? cfg.publishableKey : null;
       }
       if (seq !== requestSeq.current) return;
       setAchEnabled(enabled);
+      setPublishableKey(key);
 
       if (!listRes.ok) {
         setState({
@@ -165,13 +173,14 @@ export default function ClientInvoicesPanel({
           );
           return;
         }
-        // Intent created, but bank details are not collected in the portal
-        // yet (Stripe Elements is the next slice). Creating an intent moves
-        // no money, so say exactly that — never "paid".
-        setNotice(
-          'Bank payment is almost ready, but entering bank details here is ' +
-            'not available yet. No payment was taken and your balance is unchanged.',
-        );
+        const clientSecret = typeof body?.clientSecret === 'string' ? body.clientSecret : '';
+        const key = typeof body?.publishableKey === 'string' ? body.publishableKey : publishableKey;
+        if (!clientSecret || !key?.startsWith('pk_')) {
+          setAchEnabled(false);
+          setNotice('Bank pay is not fully configured, so no payment was started. Your balance is unchanged.');
+          return;
+        }
+        setBankPay({ invoiceId: inv.id, balanceCents: inv.balanceCents, publishableKey: key, clientSecret });
       } catch {
         setNotice(
           'We could not start a bank payment. No payment was taken — please try again later.',
@@ -180,7 +189,7 @@ export default function ClientInvoicesPanel({
         setPayingId(null);
       }
     },
-    [projectId, payingId, load],
+    [projectId, payingId, load, publishableKey],
   );
 
   const summary =
@@ -372,6 +381,11 @@ export default function ClientInvoicesPanel({
           )}
         </div>
       )}
+      <BankPayDialog
+        session={bankPay}
+        onClose={() => setBankPay(null)}
+        onDone={(msg) => { setNotice(msg); load(); }}
+      />
     </div>
   );
 }
