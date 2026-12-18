@@ -24,6 +24,7 @@ import {
   BookOpen,
   Hash,
   TrendingUp,
+  Megaphone,
   Hammer,
   UserCog,
   Home,
@@ -58,6 +59,8 @@ const TEAM_NAV: NavGroup[] = [
     label: 'Sales & Estimating',
     items: [
       { label: 'Sales & CRM', href: '/sales', icon: TrendingUp },
+      // /marketing RoleGuard: ['admin', 'gc'] (isGCOnly in rules).
+      { label: 'Marketing', href: '/marketing', icon: Megaphone },
       { label: 'Estimates', href: '/estimates', icon: DollarSign },
       { label: 'Contracts', href: '/contracts', icon: FileSignature },
       { label: 'Contacts', href: '/contacts', icon: Users },
