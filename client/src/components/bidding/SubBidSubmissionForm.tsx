@@ -72,6 +72,10 @@ interface AttachedMeasurement {
   label: string;
   value: number;
   unit: string;
+  takeoffId?: string;
+  planName?: string;
+  pageNumber?: number;
+  scaleVerified?: boolean;
 }
 
 const newId = () =>
@@ -1107,6 +1111,12 @@ export function SubBidSubmissionForm({
               projectId={request.projectId}
               projectName={request.projectName}
               scope={{ kind: 'sub', bidRequestId: request.id }}
+              seedPlans={[
+                ...(request.plans || []).map(p => ({ name: p.name, url: p.url })),
+                ...projectDocs
+                  .filter(d => /\.pdf($|\?)/i.test(d.name) || /\.pdf($|\?)/i.test(d.fileUrl))
+                  .map(d => ({ name: d.name, url: d.fileUrl })),
+              ].filter((p, i, arr) => p.url && arr.findIndex(x => x.url === p.url) === i)}
               onAttachToBid={(selected) => {
                 // De-dupe by id so attaching twice doesn't double-add.
                 setAttachedMeasurements((prev) => {

@@ -1893,14 +1893,30 @@ service cloud.firestore {
 
     // Sub-scoped takeoffs — each subcontractor builds their own takeoff against
     // a project's plans for bidding purposes. Per-doc isolation: a sub can only
-    // read/write their own takeoffs (matched on subUserId). GC can read all
-    // (to surface attached measurements when reviewing bids).
+    // read/write their own takeoffs (matched on subUserId). Project-scoped
+    // staff can read (to surface attached measurements when reviewing bids) —
+    // NOT every PM. Create requires a real bid invitation (same proof as the
+    // bidRequests read rule: trusted uid, or verified invited email), so an
+    // uninvited signed-in user cannot claim any projectId/bidRequestId.
+    // Identity fields are immutable on update.
     match /subTakeoffs/{takeoffId} {
-      allow read: if isGC()
+      allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
         || (isSignedIn() && resource.data.subUserId == request.auth.uid);
-      allow create: if isSignedIn()
-        && request.resource.data.subUserId == request.auth.uid;
-      allow update: if isSignedIn() && resource.data.subUserId == request.auth.uid;
+      allow create: if isSubOnly()
+        && request.resource.data.subUserId == request.auth.uid
+        && request.resource.data.get('projectId', '') is string
+        && request.resource.data.get('bidRequestId', '') is string
+        && exists(/databases/$(database)/documents/projects/$(request.resource.data.projectId)/bidRequests/$(request.resource.data.bidRequestId))
+        && (
+          request.auth.uid in get(/databases/$(database)/documents/projects/$(request.resource.data.projectId)/bidRequests/$(request.resource.data.bidRequestId)).data.get('trustedInvitedSubIds', [])
+          || (emailVerified()
+              && request.auth.token.email != null
+              && request.auth.token.email.lower() in get(/databases/$(database)/documents/projects/$(request.resource.data.projectId)/bidRequests/$(request.resource.data.bidRequestId)).data.get('invitedSubIds', []))
+        );
+      allow update: if isSignedIn() && resource.data.subUserId == request.auth.uid
+        && request.resource.data.subUserId == resource.data.subUserId
+        && request.resource.data.get('projectId', '') == resource.data.get('projectId', '')
+        && request.resource.data.get('bidRequestId', '') == resource.data.get('bidRequestId', '');
       allow delete: if isAdmin()
         || (isSignedIn() && resource.data.subUserId == request.auth.uid);
     }

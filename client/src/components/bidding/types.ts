@@ -106,6 +106,18 @@ export interface PortalBid {
   pricingSnapshot?: BidPricingSnapshot;
   notes?: string;
   attachments?: { name: string; url: string; storagePath: string }[];
+  // Takeoff measurements the sub attached to this bid (plan provenance incl.)
+  attachedMeasurements?: Array<{
+    id: string;
+    type: 'linear' | 'area' | 'count';
+    label: string;
+    value: number;
+    unit: string;
+    takeoffId?: string;
+    planName?: string;
+    pageNumber?: number;
+    scaleVerified?: boolean;
+  }>;
   // Compliance
   insurance: BidInsurance;
   contractorLicense?: ContractorLicense;

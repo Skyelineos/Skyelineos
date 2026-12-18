@@ -39,6 +39,7 @@ import {
 import { lazy, Suspense } from 'react';
 import { MinimalSpinner } from '@/components/layout/MinimalSpinner';
 import { buildEstimateTemplate, TEMPLATE_SECTIONS } from '@/data/estimateTemplate';
+import { pushTakeoffToEstimate } from '@/lib/takeoff/pushToEstimate';
 
 const TakeoffStudio = lazy(() => import('@/components/takeoff/TakeoffStudio'));
 const PortalBidsPanel = lazy(() =>
@@ -1257,7 +1258,18 @@ function EstimateModal({
               <TakeoffStudio
                 projectId={editing.projectId || 'default'}
                 projectName={editing.title}
-                onPushToEstimate={() => { setActiveTab('details'); }}
+                onPushToEstimate={async (items) => {
+                  const result = await pushTakeoffToEstimate({
+                    projectId: editing.projectId || 'default',
+                    projectName: editing.title,
+                    items,
+                  });
+                  toast({
+                    title: 'Pushed to estimate',
+                    description: `${result.added} line(s) added, ${result.updated} updated on "${result.estimateTitle}".`,
+                  });
+                  setActiveTab('details');
+                }}
               />
             </Suspense>
           </div>
