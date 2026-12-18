@@ -34,7 +34,8 @@ import {
 } from '@/components/ui/dialog';
 import { useToast } from '@/hooks/use-toast';
 import { useConfirm } from '@/hooks/use-confirm';
-import { Copy, Megaphone, Pencil, Plus, Trash2 } from 'lucide-react';
+import { Copy, Megaphone, Pencil, Plus, Sparkles, Trash2 } from 'lucide-react';
+import { authFetch } from '@/lib/authFetch';
 import {
   CAMPAIGN_STATUSES,
   CAMPAIGN_STATUS_LABELS,
@@ -121,6 +122,8 @@ export default function Marketing() {
   const [contentForm, setContentForm] =
     useState<Partial<MarketingContent> | null>(null);
   const [saving, setSaving] = useState(false);
+  const [aiFacts, setAiFacts] = useState('');
+  const [aiBusy, setAiBusy] = useState(false);
 
   useEffect(() => {
     const onErr = (label: string) => (err: Error) => {
@@ -258,6 +261,25 @@ export default function Marketing() {
     } finally {
       setSaving(false);
     }
+  }
+
+  async function generateAiDraft() {
+    if (!contentForm || aiBusy) return;
+    if (!aiFacts.trim()) { toast({ title: 'Add the real facts first — AI will not invent them', variant: 'destructive' }); return; }
+    setAiBusy(true);
+    try {
+      const campaign = campaigns.find((c) => c.id === contentForm.campaignId);
+      const res = await authFetch('/api/marketing/ai-draft', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ facts: aiFacts, channel: contentForm.channel, campaignName: campaign?.name, goal: campaign?.goal }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.draft) throw new Error(data?.error || 'AI draft failed');
+      setContentForm({ ...contentForm, title: data.draft.title, body: data.draft.body, hashtags: data.draft.hashtags, status: 'draft' });
+      toast({ title: 'AI draft ready — review and edit. Nothing was posted.' });
+    } catch (err: any) {
+      toast({ title: err?.message || 'AI draft failed — nothing saved or posted', variant: 'destructive' });
+    } finally { setAiBusy(false); }
   }
 
   async function remove(kind: 'marketingCampaigns' | 'marketingContent', id: string, name: string) {
@@ -529,7 +551,7 @@ export default function Marketing() {
                 <Label>Name</Label>
                 <Input value={campaignForm.name ?? ''} onChange={(e) => setCampaignForm({ ...campaignForm, name: e.target.value })} placeholder="Parade of Homes 2026" />
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <Label>Channel</Label>
                   <Select value={campaignForm.channel} onValueChange={(v) => setCampaignForm({ ...campaignForm, channel: v as MarketingChannel })}>
@@ -631,7 +653,7 @@ export default function Marketing() {
                 <Label>Title</Label>
                 <Input value={contentForm.title ?? ''} onChange={(e) => setContentForm({ ...contentForm, title: e.target.value })} placeholder="Kitchen reveal reel" />
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <Label>Channel</Label>
                   <Select value={contentForm.channel} onValueChange={(v) => setContentForm({ ...contentForm, channel: v as MarketingChannel })}>
@@ -673,6 +695,14 @@ export default function Marketing() {
                   <Label>Planned date</Label>
                   <Input type="date" value={contentForm.scheduledDate ?? ''} onChange={(e) => setContentForm({ ...contentForm, scheduledDate: e.target.value })} />
                 </div>
+              </div>
+              <div className="rounded-md border bg-muted/40 p-3 space-y-2">
+                <Label>AI draft assist (optional)</Label>
+                <Textarea rows={3} value={aiFacts} onChange={(e) => setAiFacts(e.target.value)} placeholder="Real facts only — e.g. framing finished, mountain view, Parade home. AI must not invent prices, dates, or client names." />
+                <Button type="button" variant="outline" onClick={generateAiDraft} disabled={aiBusy}>
+                  <Sparkles className="w-4 h-4 mr-1" /> {aiBusy ? 'Drafting…' : 'Generate draft for my review'}
+                </Button>
+                <p className="text-xs text-muted-foreground">Fills this form as a draft only. It never posts, sends, or schedules.</p>
               </div>
               <div>
                 <Label>Draft copy</Label>

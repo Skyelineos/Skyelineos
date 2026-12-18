@@ -1,0 +1,86 @@
+/**
+ * Multi-tenancy Phase 0 — schema + classification ONLY.
+ * No enforcement, no backfill, no provisioning yet. Existing data has no
+ * orgId; absence means legacy single-tenant, never "public" or "all orgs".
+ * Enforcement requires: classify every collection, dry-run backfill,
+ * emulator two-org tests, then rules gating collection-by-collection.
+ */
+export interface Organization {
+  id: string;
+  name: string;
+  slug: string;
+  status: 'active' | 'suspended' | 'archived';
+  createdAt?: unknown;
+  createdBy?: string | null;
+}
+
+export interface OrgMembership {
+  orgId: string;
+  uid: string;
+  role: string;
+  status: 'invited' | 'active' | 'disabled';
+}
+
+/** Optional during migration. New tenant-owned docs should set orgId. */
+export interface TenantOwned { orgId?: string | null }
+
+export type TenantScope = 'organization' | 'project' | 'user' | 'global-reference' | 'system' | 'unclassified';
+
+/**
+ * Classification inventory for top-level collections seen in rules/code.
+ * `project` collections inherit org through projects/{id}.orgId once set.
+ * Anything not listed is unclassified and blocks enforcement for that path.
+ */
+export const COLLECTION_TENANT_SCOPE: Record<string, TenantScope> = {
+  organizations: 'organization', users: 'user', projects: 'organization',
+  contacts: 'organization', clients: 'organization', estimates: 'organization',
+  bids: 'project', tasks: 'project', projectTasks: 'project', documents: 'project',
+  changeOrders: 'project', financials: 'project', invoices: 'project',
+  expenses: 'project', draws: 'project', budgetItems: 'project',
+  purchaseOrders: 'project', clientInvoices: 'project', payments: 'project',
+  communications: 'project', actionItems: 'project', decisions: 'project',
+  safetyForms: 'organization', timesheets: 'organization',
+  hrOpenings: 'organization', hrApplicants: 'organization',
+  hrOnboarding: 'organization', hrTraining: 'organization', hrKpiAudits: 'organization',
+  learnedRates: 'organization', marketingCampaigns: 'organization',
+  marketingContent: 'organization', onboardingChecklists: 'organization',
+  companySettings: 'organization', settings: 'organization',
+  emailTemplates: 'organization', scheduleTemplates: 'organization',
+  bidPackageTemplates: 'organization', masterTasks: 'organization',
+  costCodes: 'global-reference', trades: 'global-reference',
+  public_content: 'global-reference', salesPitchSections: 'organization',
+  portalInvites: 'project', bidInviteTokens: 'project',
+  reminders: 'user', notifications: 'user', fcmTokens: 'user',
+  subscriptions: 'organization', lots: 'organization', permits: 'project',
+  schedules: 'project', playbookEntries: 'organization',
+  styleLibrary: 'organization', inspiration: 'organization',
+  ai_inbox_config: 'system', ai_inbox_items: 'organization',
+  automations: 'organization', catalogs: 'organization',
+  clientActivity: 'project', commsLog: 'project', contentDrafts: 'organization',
+  contracts: 'project', databases: 'system', designSelections: 'project',
+  emailTemplates_meta: 'organization', entries: 'organization',
+  extractions: 'organization', ingestion_lab: 'system',
+  internal: 'system', invoice_review_queue: 'organization',
+  lineItems: 'project', linkReviewQueue: 'organization',
+  locationEvents: 'project', messages: 'project', notificationJobs: 'system',
+  pendingSubAssignments: 'project', pendingTrades: 'organization',
+  projectReviews: 'project', proposalSignTokens: 'project', qa_runs: 'system',
+  qbExports: 'organization', qboConnections: 'organization',
+  qboOAuthStates: 'system', siteLogs: 'project', sms_opt_outs: 'system',
+  socialPosts: 'organization', styleProfiles: 'project',
+  styleReactions: 'project', subTakeoffs: 'project', system: 'system',
+  taskImprovements: 'organization', templates: 'organization',
+};
+
+export function tenantScopeFor(collection: string): TenantScope {
+  return COLLECTION_TENANT_SCOPE[collection] ?? 'unclassified';
+}
+
+/** Fail-closed once both ids exist; legacy missing orgId is not a match. */
+export function sameOrg(a: TenantOwned | null | undefined, b: TenantOwned | null | undefined): boolean {
+  return !!a?.orgId && !!b?.orgId && a.orgId === b.orgId;
+}
+
+export function unclassifiedCollections(names: string[]): string[] {
+  return [...new Set(names)].filter((n) => tenantScopeFor(n) === 'unclassified').sort();
+}

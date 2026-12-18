@@ -98,11 +98,11 @@ export default function Onboarding() {
   }
 
   const seeders: Array<{ key: string; label: string; count?: number; run: () => Promise<unknown> }> = [
-    { key: 'estimate', label: 'Estimate template', count: live?.templates.estimate, run: () => seedStandardEstimateTemplate(email) },
-    { key: 'selections', label: 'Selections template', count: live?.templates.selections, run: () => seedStandardSelectionsTemplate(email) },
-    { key: 'tasks', label: 'Task-list template', count: live?.templates.tasks, run: () => seedStandardTaskList(email) },
-    { key: 'schedule', label: 'Schedule templates', count: live?.templates.schedule, run: () => seedStarterScheduleTemplates(email) },
-    { key: 'email', label: 'Invite email templates', count: live?.templates.email, run: () => ensureSeedTemplates() },
+    { key: 'estimate', label: 'Estimate template', count: live?.templates?.estimate, run: () => seedStandardEstimateTemplate(email) },
+    { key: 'selections', label: 'Selections template', count: live?.templates?.selections, run: () => seedStandardSelectionsTemplate(email) },
+    { key: 'tasks', label: 'Task-list template', count: live?.templates?.tasks, run: () => seedStandardTaskList(email) },
+    { key: 'schedule', label: 'Schedule templates', count: live?.templates?.schedule, run: () => seedStarterScheduleTemplates(email) },
+    { key: 'email', label: 'Invite email templates', count: live?.templates?.email, run: () => ensureSeedTemplates() },
   ];
 
   return (

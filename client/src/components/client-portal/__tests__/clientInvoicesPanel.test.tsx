@@ -12,6 +12,16 @@ const authFetchMock = jest.fn<any>();
 jest.mock('@/lib/authFetch', () => ({
   authFetch: (...args: any[]) => authFetchMock(...args),
 }));
+jest.mock('@stripe/stripe-js', () => ({ loadStripe: jest.fn(async () => ({})) }));
+jest.mock('@stripe/react-stripe-js', () => {
+  const React = require('react');
+  return {
+    Elements: ({ children }: any) => React.createElement('div', null, children),
+    PaymentElement: () => React.createElement('div', null, 'Bank details'),
+    useStripe: () => ({ confirmPayment: jest.fn(async () => ({ paymentIntent: { status: 'processing' } })) }),
+    useElements: () => ({}),
+  };
+});
 
 import ClientInvoicesPanel from '../ClientInvoicesPanel';
 import {
@@ -106,14 +116,17 @@ describe('ClientInvoicesPanel', () => {
     });
   });
 
-  test('intent 200 still never claims paid (bank details not collected yet)', async () => {
+  test('intent 200 opens Elements, requires authorization, never claims paid', async () => {
     mockApi({
       achEnabled: true,
-      intent: { status: 200, body: { paymentIntentId: 'pi_1', clientSecret: 's' } },
+      intent: { status: 200, body: { paymentIntentId: 'pi_1', clientSecret: 'pi_secret', publishableKey: 'pk_test_public' } },
     });
     render(<ClientInvoicesPanel projectId="p1" />);
     fireEvent.click(await screen.findByRole('button', { name: /Pay by bank$/ }));
-    expect(await screen.findByText(/No payment was taken/)).toBeTruthy();
+    expect(await screen.findByText('Bank details')).toBeTruthy();
+    expect(screen.getByText(/authorize this one-time ACH debit/i)).toBeTruthy();
+    const authorize = screen.getByRole('button', { name: /Authorize .* bank payment/ });
+    expect((authorize as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByText(/payment (complete|successful|received)/i)).toBeNull();
   });
 

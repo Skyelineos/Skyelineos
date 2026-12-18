@@ -234,6 +234,8 @@ registerCommunicationAiRoutes(app, db); // /api/communications/threads/:id/{anal
 
 import { registerDesignerAiActionsRoute } from './designer/aiActionsRoute';
 registerDesignerAiActionsRoute(app, db); // POST /api/designer/ai/:action
+import { registerMarketingAiDraftRoute } from './marketing/aiDraftRoute';
+registerMarketingAiDraftRoute(app); // POST /api/marketing/ai-draft (GC/admin, drafts only)
 
 // Google Places proxy — address autocomplete for the jobsite "Set pin" flow.
 // Key stays server-side (Secret Manager); see places/placesRoutes.ts.

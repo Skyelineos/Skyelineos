@@ -242,10 +242,10 @@ export default function DesignerPortal() {
             <div className="rounded-2xl border border-dashed border-gray-200 p-10 text-center">
               <Construction className="w-10 h-10 text-gray-300 mx-auto mb-3" />
               <p className="text-gray-600 font-medium">
-                {globalViewKey === 'gallery' ? 'Design gallery' : 'Designer schedule'} — coming soon
+                {globalViewKey === 'gallery' ? 'Design gallery' : 'Designer schedule'} lives inside each project
               </p>
               <p className="text-sm text-gray-400 mt-1">
-                For now, open a project below to see its design content.
+                Pick a project below — mood boards, selections, decisions, files, and schedule are project-scoped so clients never see another home.
               </p>
             </div>
           )}

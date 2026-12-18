@@ -71,7 +71,7 @@ export function TopNavbar({ onMenuToggle, currentProject }: TopNavbarProps) {
             variant="ghost"
             size="icon"
             onClick={onMenuToggle}
-            className="lg:hidden mr-2 text-brand-dark-gray-blue hover:bg-brand-light-gray-blue touch-target"
+            className="md:hidden mr-2 text-brand-dark-gray-blue hover:bg-brand-light-gray-blue touch-target"
           >
             <Menu className="h-5 w-5" />
             <span className="sr-only">Open navigation menu</span>

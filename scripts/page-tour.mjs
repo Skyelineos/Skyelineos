@@ -49,12 +49,18 @@ const ROUTES = [
   { path: '/master-tasks',      category: 'Global' },
   { path: '/import-center',     category: 'Global' },
   { path: '/settings',          category: 'Global' },
+  { path: '/marketing',         category: 'Global' },
+  { path: '/hiring',            category: 'Global' },
+  { path: '/onboarding',        category: 'Global' },
+  { path: '/learned-rates',     category: 'Global' },
+  { path: '/ap/review-queue',   category: 'Global' },
   // Tools section
   { path: '/tools',             category: 'Tools' },
   { path: '/tools/lumber',      category: 'Tools' },
   // Portals
   { path: '/designer-portal',   category: 'Portals' },
   { path: '/subcontractor-portal', category: 'Portals' },
+  { path: '/client-portal',     category: 'Portals' },
   // Per-project — {projectId} substituted at runtime
   { path: '/projects/{projectId}',                  category: 'Project' },
   { path: '/projects/{projectId}/overview',         category: 'Project' },

@@ -9,12 +9,9 @@ invoice only flips to paid when Stripe confirms success, never when the
 homeowner clicks pay.
 
 **Today: OFF, on purpose.** No Stripe account, no keys, no money can move.
-The server, webhook, invoice recording, and staff checklist are built and
-tested. One build slice remains before a homeowner can actually pay:
-**bank-detail collection in the portal (Stripe Elements)** — the "Pay by
-bank" button can create a payment but cannot yet collect bank details, so
-it honestly says so. Do the test-mode steps below in parallel with that
-slice; do not flip live until it is built and proven in test mode.
+Server, webhook, invoice recording, staff checklist, and Stripe Elements
+bank collection with explicit one-time ACH authorization are built. Do not
+flip live until proven end-to-end in test mode.
 
 Check status any time: **Settings → Integrations → "Stripe ACH" card**
 (admin/gc only). It shows OFF / TEST / LIVE and exactly which items pass.
@@ -94,8 +91,7 @@ Stay in **test mode** (toggle in the Stripe dashboard) for all of Step 2–4.
 3. On a **throwaway test project with a throwaway invoice — never a real
    client's invoice** — pay by bank using Stripe's test bank account:
    routing `110000000`, account `000123456789` (Stripe's documented
-   success account; `000111111116` simulates a failure). Requires the
-   Elements collection slice to be built. ⚠️ A test payment marks that
+   success account; `000111111116` simulates a failure). ⚠️ A test payment marks that
    invoice **paid in the real database** (tagged `stripe_ach_test` in the
    payment record) even though no money moved — that is why the invoice
    must be throwaway, and why homeowners cannot start bank payments in
@@ -155,9 +151,8 @@ Stay in **test mode** (toggle in the Stripe dashboard) for all of Step 2–4.
 
 ## Known gaps / manual processes (read before live)
 
-1. **Bank-detail collection UI (Elements) is not built yet.** Until it
-   ships and passes Step 3, homeowners cannot complete a bank payment
-   even with live keys. This is the remaining build slice.
+1. **Elements is built but not yet proven with real Stripe test keys.**
+   Step 3 remains mandatory before live.
 2. **ACH returns/disputes after success are manual.** A homeowner can
    dispute a debit through their bank for up to 60 days (consumer
    accounts). Stripe emails you and charges $15; the invoice will still
@@ -173,6 +168,5 @@ Stay in **test mode** (toggle in the Stripe dashboard) for all of Step 2–4.
    a real invoice, it stays marked paid (tagged `stripe_ach_test`) until
    a reversal tool is built. Prevention is the gate: throwaway invoices
    only, homeowners blocked in test mode.
-6. **Mandate/authorization language** shown to the homeowner at bank
-   collection time comes with the Elements slice — have it reviewed
-   before live (Nacha authorization requirements).
+6. **Mandate/authorization language** is shown before confirming; have it
+   reviewed before live (Nacha authorization requirements).
