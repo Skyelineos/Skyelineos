@@ -13,7 +13,7 @@ export default function ProjectChangeOrders() {
   if (isLoading) {
     return (
       <ProjectLayout projectId={projectId} projectName="Loading...">
-        <div className="p-6"><ProjectDetailSkeleton /></div>
+        <div className="p-3 sm:p-6 min-w-0 max-w-full overflow-x-clip"><ProjectDetailSkeleton /></div>
       </ProjectLayout>
     );
   }

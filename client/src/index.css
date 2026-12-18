@@ -206,10 +206,17 @@
 
   /* Mobile specific fixes */
   @media (max-width: 768px) {
+    html, body, #root {
+      max-width: 100%;
+      overflow-x: clip;
+    }
     body {
-      overflow: auto;
+      overflow-y: auto;
       -webkit-overflow-scrolling: touch;
     }
+    /* Wide tables scroll inside their wrapper, never widen the page */
+    table { max-width: 100%; }
+    pre, code { max-width: 100%; overflow-x: auto; }
   }
 
   .container {

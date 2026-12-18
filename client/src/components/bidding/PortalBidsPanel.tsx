@@ -156,15 +156,15 @@ export function PortalBidsPanel({ projectId, projectName }: Props) {
   const trades = Object.keys(bidsByTrade);
 
   return (
-    <div className="space-y-4">
-      <Card>
+    <div className="space-y-4 min-w-0 max-w-full">
+      <Card className="w-full min-w-0 max-w-full overflow-hidden">
         <CardHeader className="flex flex-row items-start justify-between gap-3 space-y-0">
           <div className="min-w-0 flex-1">
             <CardTitle className="flex items-center gap-2">
               <Hammer className="w-5 h-5 text-[#C9A96E]" />
               Bid Packages
             </CardTitle>
-            <CardDescription>
+            <CardDescription className="break-words">
               Open packages, sub responses, and reminders — click a tile to see who's been invited and who's submitted.
             </CardDescription>
           </div>
@@ -191,7 +191,7 @@ export function PortalBidsPanel({ projectId, projectName }: Props) {
           {requests.length > 0 && (
             <div className="mb-4">
               <p className="text-xs uppercase tracking-wide text-gray-500 mb-2">Open Packages</p>
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2 min-w-0">
                 {requests.filter(r => r.status === 'open').map(r => {
                   const reqDate = (r.createdAt as any)?.toDate?.()?.toLocaleDateString?.() || '—';
                   const submittedCount = bids.filter(b => (b as any).bidRequestId === r.id).length;
@@ -203,22 +203,22 @@ export function PortalBidsPanel({ projectId, projectName }: Props) {
                   return (
                     <div
                       key={r.id}
-                      className={`relative border rounded-lg bg-gray-50 hover:bg-amber-50/40 hover:border-[#C9A96E] transition-colors ${isDeleting ? 'opacity-50 pointer-events-none' : ''}`}
+                      className={`relative border rounded-lg bg-gray-50 min-w-0 max-w-full overflow-hidden hover:bg-amber-50/40 hover:border-[#C9A96E] transition-colors ${isDeleting ? 'opacity-50 pointer-events-none' : ''}`}
                     >
                       <button
                         type="button"
                         onClick={() => setViewingRequest(r)}
-                        className="w-full p-2.5 pr-9 text-left"
+                        className="block w-full min-w-0 p-3 pr-10 text-left"
                       >
-                        <div className="flex items-center justify-between mb-1">
-                          <span className="font-medium text-sm">{r.trade}</span>
+                        <div className="flex items-start justify-between gap-2 mb-1 min-w-0">
+                          <span className="font-medium text-sm break-words min-w-0">{r.trade}</span>
                           <Badge variant="outline" className="text-[10px]">
                             {submittedCount} / {r.invitedSubIds.length}
                           </Badge>
                         </div>
-                        <div className="text-xs text-gray-500 flex items-center justify-between">
-                          <span>Sent {reqDate}</span>
-                          <span>Due {r.dueDate}</span>
+                        <div className="text-xs text-gray-500 flex flex-col gap-0.5 min-w-0">
+                          <span className="break-words">Sent {reqDate}</span>
+                          {r.dueDate && <span className="break-words">Due {r.dueDate}</span>}
                         </div>
                       </button>
                       {canRecordManually && hasPending && (
@@ -228,7 +228,7 @@ export function PortalBidsPanel({ projectId, projectName }: Props) {
                             e.stopPropagation();
                             setViewingRequest(r);
                           }}
-                          className="absolute bottom-1 left-2.5 inline-flex items-center gap-1 text-[10px] text-[#C9A96E] hover:text-[#A8864A] hover:underline"
+                          className="mx-3 mb-3 inline-flex min-h-[44px] items-center gap-1 text-xs text-[#A8864A] hover:underline"
                           title="Open this request to record an email-received quote"
                         >
                           <FileUp className="w-2.5 h-2.5" />
@@ -257,7 +257,7 @@ export function PortalBidsPanel({ projectId, projectName }: Props) {
 
           {/* Bids comparison grouped by trade */}
           {trades.length === 0 ? (
-            <div className="text-center py-8 text-sm text-gray-400">
+            <div className="text-center py-8 px-2 text-sm text-gray-400 break-words">
               No portal bids yet. Click <strong>Create new bid package</strong> to invite subs.
             </div>
           ) : (
@@ -297,8 +297,8 @@ export function PortalBidsPanel({ projectId, projectName }: Props) {
                 return (
                   <div key={trade}>
                     <h3 className="font-semibold text-sm text-gray-900 mb-2">{trade}</h3>
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-sm">
+                    <div className="overflow-x-auto max-w-full">
+                      <table className="w-full min-w-[560px] text-sm">
                         <thead className="text-xs text-gray-500 uppercase border-b">
                           <tr>
                             <th className="text-left py-1.5">Sub</th>
@@ -420,7 +420,7 @@ import {
 function BidDetailViewer({ bid, onClose }: { bid: PortalBid; onClose: () => void }) {
   return (
     <Dialog open={true} onOpenChange={o => { if (!o) onClose(); }}>
-      <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
+      <DialogContent className="w-[calc(100vw-2rem)] max-w-2xl max-h-[90vh] overflow-y-auto overflow-x-hidden">
         <DialogHeader>
           <DialogTitle>{bid.trade} bid · {bid.subName}</DialogTitle>
           <DialogDescription>

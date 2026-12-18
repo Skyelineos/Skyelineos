@@ -61,13 +61,13 @@ export function SsotCurationPanel({ projectId }: { projectId: string }) {
   const inCount = candidates.filter(c => c.inSsot).length;
 
   return (
-    <Card>
+    <Card className="w-full min-w-0 max-w-full overflow-hidden">
       <CardHeader className="pb-2">
-        <CardTitle className="text-base flex items-center gap-2">
+        <CardTitle className="text-base leading-snug flex flex-wrap items-center gap-2 break-words">
           <Check className="w-4 h-4 text-[#C9A96E]" />
           Single Source of Truth — {inCount} item{inCount === 1 ? '' : 's'} shared
         </CardTitle>
-        <CardDescription>
+        <CardDescription className="break-words">
           Promote the plans, selections, and approved design that define this build. Only
           promoted items are visible to subs bidding the job.
         </CardDescription>
@@ -89,8 +89,8 @@ export function SsotCurationPanel({ projectId }: { projectId: string }) {
                 </div>
                 <div className="space-y-1.5">
                   {items.map(c => (
-                    <div key={c.id} className="flex items-center gap-2 border rounded-lg px-3 py-2">
-                      <span className="text-sm text-gray-900 flex-1 truncate">{c.title}</span>
+                    <div key={c.id} className="flex items-center gap-2 border rounded-lg px-3 py-2 min-w-0 max-w-full">
+                      <span className="text-sm text-gray-900 flex-1 min-w-0 break-words">{c.title}</span>
                       {c.note && <span className="text-[11px] text-gray-400 flex items-center gap-1"><Lock className="w-3 h-3" />{c.note}</span>}
                       <button
                         type="button"
