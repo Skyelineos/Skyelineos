@@ -309,6 +309,8 @@ jobs:
           firebase deploy --only firestore:indexes --project skyelineos --force --non-interactive 2>&1 | tee deploy-indexes.log
 
       - name: Deploy Functions
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         run: |
           set -euo pipefail
           firebase deploy --only functions --project skyelineos --force --non-interactive 2>&1 | tee deploy-functions.log
