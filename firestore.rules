@@ -2081,6 +2081,15 @@ service cloud.firestore {
       allow delete: if isGCOnly();
     }
 
+    // Onboarding v1 checklists — staff-only setup records (new company/
+    // project). Internal notes + progress; never client/sub/designer/PM
+    // visible, hence isGCOnly() (admin + gc), not isGC().
+    match /onboardingChecklists/{checklistId} {
+      allow read: if isGCOnly();
+      allow create, update: if isGCOnly();
+      allow delete: if isGCOnly();
+    }
+
     // Subscriptions — paid services tracker. Contains API keys → admin-only access.
     match /subscriptions/{subId} {
       allow read, write: if isAdmin();
