@@ -1,6 +1,8 @@
 // Client-invoice + Stripe ACH routes.
 //
 // Authenticated (registered AFTER the /api authMiddleware gate in index.ts):
+//   GET  /api/stripe/ach/checklist  (admin/gc ONLY: go-live config checklist,
+//        names/status/mode only — never secret values; see stripeAch.ts)
 //   GET  /api/projects/:projectId/client-invoices
 //   GET  /api/projects/:projectId/client-invoices/ach/config
 //        (probe for the portal pay button: { achEnabled, publishableKey }.
@@ -40,6 +42,7 @@ import {
   createAchPaymentIntent,
   getStripeAchConfig,
   handleStripeWebhookEvent,
+  stripeAchChecklist,
   verifyStripeWebhook,
 } from './stripeAch';
 
@@ -101,6 +104,15 @@ export function registerPaymentRoutes(
   app: Express,
   db: admin.firestore.Firestore,
 ): void {
+  // GET stripe/ach/checklist — STAFF ONLY (admin/gc, the finance roles).
+  // PM/client/sub/designer get 403 from requireFinance; the homeowner-facing
+  // ach/config probe below stays the only config surface they can reach,
+  // and it reveals nothing but on/off. Response is names/status/mode only
+  // (stripeAchChecklist is value-free by construction).
+  app.get('/api/stripe/ach/checklist', requireFinance, (_req: any, res: any) => {
+    res.json(stripeAchChecklist());
+  });
+
   // GET list — GC/admin + owning homeowner.
   app.get(
     '/api/projects/:projectId/client-invoices',
@@ -283,9 +295,18 @@ export function registerPaymentRoutes(
             error: homeowner
               ? 'Bank payments are not turned on yet.'
               : 'Stripe ACH payments are not configured yet. ' +
-                `Missing: ${config.missing.join(', ')}.`,
+                [
+                  config.missing.length
+                    ? `Missing: ${config.missing.join(', ')}.`
+                    : '',
+                  ...config.problems.map((p) => `${p}.`),
+                ]
+                  .filter(Boolean)
+                  .join(' '),
             code: 'stripe_ach_not_configured',
-            ...(homeowner ? {} : { missing: config.missing }),
+            ...(homeowner
+              ? {}
+              : { missing: config.missing, problems: config.problems }),
           });
           return;
         }
@@ -387,7 +408,10 @@ export function registerStripeWebhookRoute(
       return;
     }
     try {
-      const result = await handleStripeWebhookEvent(db, verified.event);
+      const result = await handleStripeWebhookEvent(db, verified.event, {
+        // Test events must never settle live invoices (and vice versa).
+        expectedLivemode: config.mode ? config.mode === 'live' : null,
+      });
       // After a settled ACH payment the draw mirrors to paid, same as manual.
       // Sync on already-recorded too: if the first delivery recorded the
       // payment but died before the draw sync, the Stripe retry lands here

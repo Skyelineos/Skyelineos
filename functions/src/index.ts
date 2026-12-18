@@ -2512,13 +2512,14 @@ exports.api = onRequest(
       // and the shared bearer the workflow uses to post results back.
       'GH_DISPATCH_TOKEN',
       'QA_REPORT_TOKEN',
-      // Stripe ACH (payments/stripeAch.ts) is build-only and NOT bound yet:
-      // binding a secret that does not exist in Secret Manager breaks the
-      // deploy. When Tyler creates the Stripe account, create these secrets,
-      // add the names here, and set STRIPE_ACH_ENABLED=true:
+      // Stripe ACH (payments/stripeAch.ts) is disabled by default and NOT
+      // bound yet: binding a secret that does not exist in Secret Manager
+      // breaks the deploy. Tyler's exact go-live steps (create secrets in
+      // test mode first, THEN uncomment these names, flip the flag last):
+      // docs/STRIPE_ACH_GO_LIVE.md. Staff checklist: Settings →
+      // Integrations (GET /api/stripe/ach/checklist, admin/gc only).
       //   'STRIPE_SECRET_KEY', 'STRIPE_PUBLISHABLE_KEY',
       //   'STRIPE_WEBHOOK_SECRET', 'STRIPE_ACH_ENABLED',
-      // Catalogued (names only) in the ApiStorage page per CLAUDE.md.
     ],
     memory: '512MiB',
     timeoutSeconds: 540, // Reels can take 30-90s to process
