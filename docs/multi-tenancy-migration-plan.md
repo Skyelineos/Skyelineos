@@ -46,4 +46,15 @@ not correct ownership — ownership + financial reconciliation required.
 ## Prep shipped Dec 19 (safe slices)
 tenantAuth helper + tests, stampOrgId/assertOrgIdImmutable +
 sensitive list + tests, endpoint inventory + backup rehearsal scripts.
-Not wired into routes; no data touched; no enforcement changed.
+Wave 1 (night): two-org proof expanded (tamper, shared sub, removed
+member, list queries, Storage guessed paths; contacts/projects orgId
+cases join with their enforcement wave — known gap, not fake-passed);
+resolveOrgIdForWrite stamps new server token docs (bidInviteTokens x2,
+proposalSignTokens) + POST /api/projects strips forged body orgId —
+stamp only when provable (parent orgId / single membership), else omit
+legacy shape; portalInvites reclassified organization-scoped (no
+projectId on doc). Staging seed script + manual workflow ready
+(skyelineos-staging hard guard, dry-run default); seed execution waits
+on staging Firestore write for the GitHub identity (one Tyler IAM grant
+if 403). Backup rehearsal: read-only PITR/budget checks listed;
+execution Tyler-gated. No prod data touched; no enforcement changed.

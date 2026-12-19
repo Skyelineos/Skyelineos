@@ -35,6 +35,7 @@ import { loadFlowFor, renderTemplate } from '../notifications/fireTrigger';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
 import { staffProjectAccess } from './pmAssignment';
 import { blacklistedVendorIndexes } from './blacklist';
+import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 
 interface DispatchPayload {
   projectId: string;
@@ -381,6 +382,7 @@ export function registerBidPackageDispatchRoute(
       // token each time; earlier tokens stay valid via their lookup
       // docs until expiry (90 days).
       const tokenExpiresAt = admin.firestore.Timestamp.fromDate(new Date(Date.now() + 90 * 86_400_000));
+      const tokenOrgId = await resolveOrgIdForWrite(db as any, { projectId: data.projectId, uid: senderUid });
       const tokenWrites: Promise<any>[] = [];
       const bundles = new Map<string, VendorBundle>();
       for (const doc of reqSnap.docs) {
@@ -400,6 +402,7 @@ export function registerBidPackageDispatchRoute(
             token = generateInviteToken();
             tokenWrites.push(
               db.collection('bidInviteTokens').doc(token).set({
+                ...(tokenOrgId ? { orgId: tokenOrgId } : {}),
                 token,
                 projectId: data.projectId,
                 bidRequestId: doc.id,

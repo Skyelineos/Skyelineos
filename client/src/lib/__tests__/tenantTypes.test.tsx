@@ -20,3 +20,21 @@ describe('tenant Phase 0', () => {
     expect(SENSITIVE_TENANT_COLLECTIONS).toContain('contacts');
   });
 });
+
+import { dualReadVisible, tenantQueryPlan } from '../../../../shared/tenant-types';
+describe('dual-read + query plan prep', () => {
+  test('legacy visible only to the legacy org, only in window', () => {
+    expect(dualReadVisible({}, 'orgA', { legacyOrgId: 'orgA' })).toBe(true);
+    expect(dualReadVisible({}, 'orgB', { legacyOrgId: 'orgA' })).toBe(false);
+    expect(dualReadVisible({}, 'orgA')).toBe(false);
+    expect(dualReadVisible({ orgId: 'orgB' }, 'orgA', { legacyOrgId: 'orgA' })).toBe(false);
+    expect(dualReadVisible({ orgId: 'orgA' }, 'orgA')).toBe(true);
+  });
+  test('query plan filters tenant collections, leaves global alone', () => {
+    expect(tenantQueryPlan('contacts', 'orgA', { dualRead: true }).filters)
+      .toEqual([{ field: 'orgId', op: '==', value: 'orgA' }]);
+    expect(tenantQueryPlan('contacts', 'orgA').dualReadMerge).toBe(false);
+    expect(tenantQueryPlan('costCodes', 'orgA').filters).toEqual([]);
+    expect(() => tenantQueryPlan('projects', '')).toThrow();
+  });
+});

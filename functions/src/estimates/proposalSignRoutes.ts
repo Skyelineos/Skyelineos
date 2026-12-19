@@ -29,6 +29,7 @@ import type { Express } from 'express';
 import * as admin from 'firebase-admin';
 import { createHash, randomBytes } from 'crypto';
 import { parseExpiryMs } from '../lib/expiry';
+import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 
 export const SIGN_TOKEN_COLLECTION = 'proposalSignTokens';
 const STAFF_ROLES = new Set(['admin', 'gc', 'projectmanager']);
@@ -126,7 +127,11 @@ export function registerProposalSignStaffRoutes(app: Express, db: admin.firestor
       const token = randomBytes(32).toString('base64url');
       const tokenHash = hashSignToken(token);
       const now = admin.firestore.FieldValue.serverTimestamp();
+      const tokenOrgId = await resolveOrgIdForWrite(db as any, {
+        parentOrgId: estimate.orgId, projectId: estimate.projectId || null, uid,
+      });
       await db.collection(SIGN_TOKEN_COLLECTION).doc(tokenHash).set({
+        ...(tokenOrgId ? { orgId: tokenOrgId } : {}),
         estimateId: id,
         projectId: estimate.projectId || null,
         status: 'pending',

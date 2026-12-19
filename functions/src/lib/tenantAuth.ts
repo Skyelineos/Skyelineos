@@ -69,7 +69,7 @@ export async function requireOrgAccess(
 
 /** Fail-closed doc check. Legacy missing orgId needs explicit allowLegacy. */
 export function assertDocInOrg(
-  doc: { orgId?: string | null } | null | undefined,
+  doc: ({ orgId?: string | null } & Record<string, unknown>) | null | undefined,
   orgId: string,
   opts: { legacyOrgId?: string } = {},
 ): void {
@@ -85,4 +85,32 @@ export function assertDocInOrg(
 /** Role gate: requireOrgAccess alone grants any active role, incl. sub. */
 export function requireRole(membership: Membership, roles: string[]): void {
   if (!roles.includes(membership.role)) throw new TenantAuthError('role not allowed for this action');
+}
+
+/**
+ * Prep-mode orgId for a NEW server write (Dec 19). Stamp only when provably
+ * known: parent doc's orgId first, else caller's exactly-one active
+ * membership. Otherwise undefined = omit the field (legacy shape, dual-read
+ * covers it). Never throws, never trusts a body orgId, never invents a
+ * legacy constant before organizations/{id} + memberships exist.
+ * Callers conditional-spread: `...(orgId ? { orgId } : {})` (Admin SDK
+ * rejects undefined values).
+ */
+export async function resolveOrgIdForWrite(
+  db: TenantDb,
+  opts: { parentOrgId?: unknown; projectId?: string | null; uid?: string | null },
+): Promise<string | undefined> {
+  try {
+    if (typeof opts.parentOrgId === 'string' && opts.parentOrgId) return opts.parentOrgId;
+    if (opts.projectId) {
+      const snap = await db.collection('projects').doc(opts.projectId).get();
+      const orgId = snap.exists ? snap.data()?.orgId : undefined;
+      if (typeof orgId === 'string' && orgId) return orgId;
+    }
+    if (opts.uid) {
+      const memberships = await activeMemberships(db, opts.uid);
+      if (memberships.length === 1) return memberships[0].orgId;
+    }
+  } catch { /* prep-mode: a failed lookup must never break the write */ }
+  return undefined;
 }

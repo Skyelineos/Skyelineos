@@ -27,6 +27,7 @@ import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance
 import { redactToken } from './bidTokenEndpoint';
 import { staffProjectAccess } from './pmAssignment';
 import { blacklistedVendorIndexes } from './blacklist';
+import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 
 // SKY-003 round 11 (Fix 2): the trusted linkedVia values — the same set
 // submitBidRoute / awardBidRoute / the migration use. A contact's
@@ -869,8 +870,10 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
       // Write root-level token lookup docs for O(1) public resolution.
       // /bidInviteTokens/{token} → { projectId, bidRequestId, vendorIndex, expiresAt }
       // Used by GET /api/bid-requests/by-token/:token (public, no auth).
+      const tokenOrgId = await resolveOrgIdForWrite(db as any, { projectId: data.projectId, uid });
       const tokenWrites = augmentedVendors.map((v, i) =>
         db.collection('bidInviteTokens').doc(v.inviteToken).set({
+          ...(tokenOrgId ? { orgId: tokenOrgId } : {}),
           token: v.inviteToken,
           projectId: data.projectId,
           bidRequestId: docRef.id,
