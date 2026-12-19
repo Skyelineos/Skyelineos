@@ -250,3 +250,16 @@ describe('Firestore-safe output', () => {
     }
   });
 });
+
+describe('unit normalization + staleness', () => {
+  test('SF and sq ft group together; old rates flagged stale', () => {
+    const recs = decomposeBids([awarded], CATALOG).records.map((r, i) => ({
+      ...r, status: 'approved' as const, costCode: '06-100',
+      unit: i === 0 ? 'SF' : 'sq ft', approvedAt: '2025-01-01',
+    }));
+    const out = summarizeApprovedRates(recs as any, new Date('2026-12-18'));
+    expect(out).toHaveLength(1);
+    expect(out[0].unit).toBe('sq ft');
+    expect(out[0].stale).toBe(true);
+  });
+});

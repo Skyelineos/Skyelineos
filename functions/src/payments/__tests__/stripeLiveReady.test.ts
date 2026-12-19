@@ -40,6 +40,7 @@ function makeDb(seed: Record<string, any> = {}) {
       store.set(path, data);
     },
     update: async (data: any) => store.set(path, { ...store.get(path), ...data }),
+    set: async (data: any) => store.set(path, data),
     collection: (n: string) => colRef(`${path}/${n}`),
   });
   const colRef = (path: string): any => ({
@@ -300,5 +301,18 @@ describe('webhook handling: livemode guard + idempotency', () => {
     });
     const stored = db.store.get(`projects/p1/clientInvoices/${ensured.invoiceId}`);
     expect(stored).toMatchObject({ status: 'paid', achStatus: 'succeeded', amountPaidCents: 100000 });
+  });
+  test('dispute recorded once, needs reconciliation, invoice untouched', async () => {
+    const { db, ensured, pi } = await seeded();
+    await handleStripeWebhookEvent(db, { type: 'payment_intent.succeeded', livemode: false, data: { object: pi } });
+    const evt = { id: 'evt_dispute_1', type: 'charge.dispute.created', livemode: false,
+      data: { object: { id: 'dp_1', payment_intent: pi.id, charge: 'ch_1', amount: 100000, reason: 'fraudulent', status: 'needs_response' } } };
+    const out = await handleStripeWebhookEvent(db, evt);
+    expect(out.action).toBe('dispute_recorded_needs_reconciliation');
+    const again = await handleStripeWebhookEvent(db, evt);
+    expect(again.action).toBe('dispute_already_recorded');
+    expect(db.store.get('stripeDisputes/evt_dispute_1')).toMatchObject({ needsReconciliation: true, amountCents: 100000 });
+    const stored = db.store.get(`projects/p1/clientInvoices/${ensured.invoiceId}`);
+    expect(stored).toMatchObject({ status: 'paid', achStatus: 'succeeded' });
   });
 });

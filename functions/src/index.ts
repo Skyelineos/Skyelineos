@@ -350,53 +350,9 @@ app.get('/api/projects/:projectId/client-summary', requireStaff, requireProjectA
   }
 });
 
-app.get('/api/project-managers', (req: any, res: any) => {
-  res.json([
-    {
-      id: 1,
-      name: "David Wilson",
-      role: "Senior Project Manager",
-      email: "david.wilson@skylinehomes.com",
-      phone: "(555) 111-2222",
-      projects: ["Modern Lakehouse", "Suburban Estate"]
-    },
-    {
-      id: 2,
-      name: "Lisa Martinez",
-      role: "Project Manager", 
-      email: "lisa.martinez@skylinehomes.com",
-      phone: "(555) 333-4444",
-      projects: ["Downtown Condo"]
-    },
-    {
-      id: 3,
-      name: "Tom Anderson",
-      role: "Junior Project Manager",
-      email: "tom.anderson@skylinehomes.com",
-      phone: "(555) 555-6666", 
-      projects: []
-    }
-  ]);
-});
+app.get('/api/project-managers', requireStaff, (req: any, res: any) => { res.json([]); });
 
-app.get('/api/notifications', (req: any, res: any) => {
-  res.json([
-    {
-      id: 1,
-      message: "Welcome to your Firebase-deployed app!",
-      type: "info",
-      timestamp: new Date().toISOString(),
-      read: false
-    },
-    {
-      id: 2,
-      message: "Project 'Modern Lakehouse' updated",
-      type: "update", 
-      timestamp: new Date(Date.now() - 3600000).toISOString(),
-      read: true
-    }
-  ]);
-});
+app.get('/api/notifications', (req: any, res: any) => { res.json([]); });
 
 // Individual project endpoints
 // requireProjectAccess: audit §5 — previously any signed-in user could read any project.
@@ -708,7 +664,7 @@ app.get('/api/bids/:projectId', requireBidsStaff, requireProjectAccess, async (r
 });
 
 // Real Firestore trades endpoints
-app.get('/api/trades', async (req: any, res: any) => {
+app.get('/api/trades', requireRole('admin','gc','projectManager','designer'), async (req: any, res: any) => {
   try {
     const tradesSnapshot = await db.collection('trades').get();
     
@@ -1415,7 +1371,7 @@ registerPoBudgetRoutes(app, db);
 
 // ── AI Rendering ──────────────────────────────────────────────────────────────
 
-app.post('/api/ai/render', async (req: any, res: any) => {
+app.post('/api/ai/render', requireRole('admin','gc','projectManager','designer'), async (req: any, res: any) => {
   try {
     const { selections, roomType, style, projectName, provider = 'dalle' } = req.body;
     const openaiKey = process.env.OPENAI_API_KEY;

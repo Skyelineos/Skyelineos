@@ -284,6 +284,7 @@ export function approvedImportPayloads(
     rooms.map((r) => [r.name.trim().toLowerCase(), r.id])
   );
   const out: ImportPayload[] = [];
+  const seenKeys = new Map<string, number>();
   for (const entry of queue) {
     if (!approvedRowNumbers.has(entry.row.rowNumber)) continue;
     if (entry.match === 'error') continue;
@@ -311,7 +312,12 @@ export function approvedImportPayloads(
     } else {
       out.push({
         action: 'create',
-        selectionId: null,
+        selectionId: (() => {
+          const k = materioImportId(r);
+          const n = seenKeys.get(k) || 0;
+          seenKeys.set(k, n + 1);
+          return n === 0 ? k : materioImportId(r, n);
+        })(),
         fields: {
           ...spec,
           pipelineStatus: 'proposed',
@@ -323,4 +329,38 @@ export function approvedImportPayloads(
     }
   }
   return out;
+}
+
+/** Deterministic doc id for an imported row — retrying a partial import
+ *  targets the same doc instead of duplicating. */
+export function materioImportId(row: MaterioRow, occurrence = 0): string {
+  const key = [row.room, row.category, row.itemName, row.sku, row.vendor, String(occurrence)]
+    .map((v) => normKey(v)).join('|');
+  let h = 5381;
+  for (let i = 0; i < key.length; i++) h = ((h << 5) + h + key.charCodeAt(i)) >>> 0;
+  return `materio-${h.toString(36)}`;
+}
+
+export interface MaterioReconciliation {
+  rows: number; creates: number; updates: number; errors: number;
+  csvTotal: number; payloadTotal: number; totalMatches: boolean;
+}
+
+/** Counts + dollar reconciliation of approved payloads vs the CSV rows. */
+export function reconcileMaterioImport(
+  queue: ReviewQueueEntry[],
+  approvedRowNumbers: ReadonlySet<number>,
+): MaterioReconciliation {
+  const payloads = approvedImportPayloads(queue, approvedRowNumbers);
+  const approvedRows = queue.filter((e) => approvedRowNumbers.has(e.row.rowNumber) && e.match !== 'error');
+  const csvTotal = approvedRows.reduce((sum, e) => sum + (e.row.selectedAmount ?? ((e.row.unitPrice ?? 0) * (e.row.quantity ?? 0))), 0);
+  const payloadTotal = payloads.reduce((sum, p) => sum + (Number(p.fields.selectedAmount) || 0), 0);
+  return {
+    rows: queue.length,
+    creates: payloads.filter((p) => p.action === 'create').length,
+    updates: payloads.filter((p) => p.action === 'update').length,
+    errors: queue.filter((e) => e.match === 'error').length,
+    csvTotal, payloadTotal,
+    totalMatches: Math.abs(csvTotal - payloadTotal) < 0.01,
+  };
 }

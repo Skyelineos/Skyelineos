@@ -21,7 +21,7 @@ page.on('requestfailed', r => {
 await page.goto('https://skyelineos.web.app/sign-in', { waitUntil: 'domcontentloaded' });
 await page.waitForTimeout(2500);
 await page.locator('input[type=email]').first().fill('testgc@skyelineos.com');
-await page.locator('input[type=password]').first().fill('SkyeTest2024!');
+await page.locator('input[type=password]').first().fill(process.env.SMOKE_PASSWORD || (()=>{throw new Error('SMOKE_PASSWORD env required')})());
 await page.getByRole('button', { name: /sign in/i }).click();
 await page.waitForTimeout(5000);
 

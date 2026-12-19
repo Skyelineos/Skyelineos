@@ -1,4 +1,4 @@
-import { buildMarketingDraftPrompt, parseMarketingDraft } from '../aiDraftRoute';
+import { buildMarketingDraftPrompt, parseMarketingDraft, scanDraftClaims } from '../aiDraftRoute';
 
 describe('marketing AI draft (drafts only)', () => {
   test('requires staff facts, forbids invention', () => {
@@ -12,5 +12,11 @@ describe('marketing AI draft (drafts only)', () => {
       title: 'Framing day', body: 'Walls up.', hashtags: '#customhome', status: 'draft',
     });
     expect(parseMarketingDraft('no labels')).toBeNull();
+  });
+  test('claim scanner flags invented price/date, passes fact-backed', () => {
+    const flags = scanDraftClaims('Only $500,000 in June 2027!', 'Framing finished.');
+    expect(flags.some((f) => f.startsWith('price'))).toBe(true);
+    expect(flags.some((f) => f.startsWith('date'))).toBe(true);
+    expect(scanDraftClaims('Sold for $500,000', 'Price was $500,000 per staff.')).toEqual([]);
   });
 });

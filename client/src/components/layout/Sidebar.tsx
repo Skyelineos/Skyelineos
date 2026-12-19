@@ -182,6 +182,10 @@ const PORTAL_HREFS = [
 // Hrefs whose route's RoleGuard excludes projectManager. We hide these in the
 // PM sidebar instead of regressing them to /not-authorized.
 const PM_RESTRICTED_HREFS = [
+  '/marketing',
+  '/hiring',
+  '/sales',
+  '/contacts',
   '/estimates',
   '/cost-codes',
   '/learned-rates',
@@ -230,6 +234,7 @@ const SUB_NAV: NavGroup[] = [
         href: '/subcontractor-portal/schedule',
         icon: Calendar,
       },
+      { label: 'Plans & Documents', href: '/documents', icon: FileText },
     ],
   },
   {
@@ -287,7 +292,7 @@ function getNavForRole(role: string, navDisabled: string[]): NavGroup[] {
       base = base
         .map((g) => ({
           ...g,
-          items: g.items.filter((i) => !PORTAL_HREFS.includes(i.href)),
+          items: g.items.filter((i) => !PORTAL_HREFS.includes(i.href) && !MANAGEMENT_HREFS.includes(i.href)),
         }))
         .filter((g) => g.items.length > 0)
         .filter(

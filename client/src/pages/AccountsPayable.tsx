@@ -11,6 +11,7 @@ import { storage } from '@/lib/firebase';
 import { getAuth } from 'firebase/auth';
 import { Link } from 'wouter';
 import { AppLayout } from '@/components/layout/AppLayout';
+import { LienWaiverPDFService } from '@/components/pdf/LienWaiverPDFService';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -1009,6 +1010,28 @@ export default function AccountsPayable() {
                                     ✓ Mark Paid
                                   </button>
                                 )}
+                                <button
+                                  className="text-xs text-gray-500 hover:text-gray-800 transition-colors"
+                                  onClick={() => {
+                                    try {
+                                      if (!inv.amount || inv.amount <= 0) throw new Error('Invoice amount missing');
+                                      if (!inv.invoiceDate) throw new Error('Invoice date missing — set it before generating a waiver');
+                                      // Conditional only from AP: unconditional needs proof payment cleared, not an internal flag.
+                                      LienWaiverPDFService.download({
+                                        type: 'conditional',
+                                        subName: inv.vendor,
+                                        projectName: inv.jobName || 'Project',
+                                        invoiceId: inv.id,
+                                        amount: inv.amount,
+                                        throughDate: inv.invoiceDate,
+                                      });
+                                    } catch (e: any) {
+                                      toast({ title: 'Waiver not generated', description: e?.message || 'Missing invoice data', variant: 'destructive' });
+                                    }
+                                  }}
+                                >
+                                  Lien waiver PDF
+                                </button>
                                 {(inv.paymentStatus === 'paid') && (
                                   <button
                                     className="text-xs text-gray-400 hover:text-red-500 transition-colors"

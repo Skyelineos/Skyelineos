@@ -462,6 +462,28 @@ export async function handleStripeWebhookEvent(
   ) {
     return { handled: false, action: 'ignored_livemode_mismatch' };
   }
+  // Disputes / ACH returns: record-only. Never auto-unpay an invoice —
+  // a human reconciles. Deduped by Stripe event id.
+  if (type.startsWith('charge.dispute.') || type === 'charge.refunded') {
+    const eventId = String(event?.id || '');
+    if (!eventId) return { handled: false, action: 'ignored_no_event_id' };
+    const ref = db.collection('stripeDisputes').doc(eventId);
+    const existing = await ref.get();
+    if (existing.exists) return { handled: true, action: 'dispute_already_recorded' };
+    await ref.set({
+      type,
+      disputeId: String(pi?.id || ''),
+      paymentIntentId: String(pi?.payment_intent || ''),
+      chargeId: String(pi?.charge || pi?.id || ''),
+      amountCents: Math.round(Number(pi?.amount) || 0),
+      reason: String(pi?.reason || ''),
+      status: String(pi?.status || ''),
+      livemode: event?.livemode === true,
+      needsReconciliation: true,
+      recordedAt: new Date().toISOString(),
+    });
+    return { handled: true, action: 'dispute_recorded_needs_reconciliation' };
+  }
   const projectId = String(pi?.metadata?.projectId || '');
   const invoiceId = String(pi?.metadata?.invoiceId || '');
   const paymentIntentId = String(pi?.id || '');

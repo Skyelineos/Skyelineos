@@ -495,6 +495,26 @@ function buildEmailSubject(data: RequestPayload, type: BidRequestType): string {
 // ───────────────────────────────────────────────────────────────────────────
 
 export function registerBidRequestRoute(app: Express, db: admin.firestore.Firestore) {
+  // First-invite visibility WITHOUT project membership: project ids where
+  // the signed-in sub is in the server-maintained trusted invite set.
+  // Grants nothing by itself — bidRequests rules still gate each doc.
+  if (typeof (app as any).get === 'function') app.get('/api/bids/my-invite-projects', async (req: any, res: any) => {
+    try {
+      const authHeader = req.headers.authorization;
+      if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'Sign in required' });
+      const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+      if (!isSessionAfterCutoff(decoded)) return res.status(401).json({ error: 'Session expired' });
+      const snap = await db.collectionGroup('bidRequests')
+        .where('trustedInvitedSubIds', 'array-contains', decoded.uid)
+        .select('projectId').get();
+      const projectIds = [...new Set(snap.docs.map((d) => String(d.data().projectId || d.ref.parent.parent?.id || '')).filter(Boolean))];
+      return res.json({ projectIds });
+    } catch (err: any) {
+      console.error('[my-invite-projects]', err?.message || err);
+      return res.status(500).json({ error: 'Failed to load invited projects' });
+    }
+  });
+
   app.post('/api/bid-requests/send', async (req: any, res: any) => {
     try {
       const authHeader = req.headers.authorization;

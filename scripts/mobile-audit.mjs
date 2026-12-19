@@ -9,7 +9,7 @@ const BASE = get('--url', 'https://skyelineos.web.app');
 const OUT = get('--out', '/tmp/mobile-audit');
 fs.mkdirSync(OUT, { recursive: true });
 const EMAIL = process.env.SMOKE_EMAIL || 'testgc@skyelineos.com';
-const PASS = process.env.SMOKE_PASSWORD || 'SkyeTest2024!';
+const PASS = process.env.SMOKE_PASSWORD; if (!PASS) { console.error('SMOKE_PASSWORD env required'); process.exit(1); }
 const WIDTH = parseInt(get('--width','390')), HEIGHT = parseInt(get('--height','844'));
 const ROUTES = ['/dashboard','/sales','/estimates','/contracts','/contacts','/projects','/projects/setup','/schedule','/global-schedule','/tasks','/change-orders','/documents','/site-log','/daily','/timesheet','/safety','/catalogs','/cost-codes','/financials','/finance','/bills','/expenses','/ap','/reports','/messages','/communications','/comms-log','/design-board','/content-studio','/social-media','/templates','/playbook','/automations','/master-tasks','/task-library','/import-center','/settings','/users','/subscriptions','/tools','/tools/lumber','/tools/bid-compare','/timeline','/designer-portal','/subcontractor-portal','/client-portal','/admin/ai-inbox','/admin/link-queue','/marketing','/hiring','/onboarding','/learned-rates','/ap/review-queue'];
 const PROJ = ['','/overview','/estimates','/bids','/schedule','/budget','/documents','/photos','/tasks','/build-plan','/closeout','/change-orders','/site-log','/bills','/walkthroughs','/design','/designer','/move-in-binder','/takeoff','/rfis','/communications'];
