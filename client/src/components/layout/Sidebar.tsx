@@ -234,6 +234,7 @@ const SUB_NAV: NavGroup[] = [
         href: '/subcontractor-portal/schedule',
         icon: Calendar,
       },
+      { label: 'Plans & Documents', href: '/documents', icon: FileText },
     ],
   },
   {
