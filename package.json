@@ -31,7 +31,7 @@
     "test:role-normalize": "jest client/src/lib/__tests__/roleNormalize.test.tsx --runInBand",
     "verify:indexes": "node scripts/verify-firestore-indexes.mjs --project skyelineos",
     "test:verify-indexes": "node --test scripts/verify-firestore-indexes.test.mjs",
-    "test:two-org-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore \"jest client/src/__tests__/twoOrgRules.test.tsx --runInBand\""
+    "test:two-org-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore,storage \"jest client/src/__tests__/twoOrgRules.test.tsx --runInBand\""
   },
   "dependencies": {
     "@axe-core/react": "^4.10.2",

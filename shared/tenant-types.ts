@@ -50,7 +50,8 @@ export const COLLECTION_TENANT_SCOPE: Record<string, TenantScope> = {
   bidPackageTemplates: 'organization', masterTasks: 'organization',
   costCodes: 'global-reference', trades: 'global-reference',
   public_content: 'global-reference', salesPitchSections: 'organization',
-  portalInvites: 'project', bidInviteTokens: 'project',
+  // portalInvites carries no projectId (contact/org-scoped) — Dec 19 audit.
+  portalInvites: 'organization', bidInviteTokens: 'project',
   reminders: 'user', notifications: 'user', fcmTokens: 'user',
   subscriptions: 'organization', lots: 'organization', permits: 'project',
   schedules: 'project', playbookEntries: 'organization',

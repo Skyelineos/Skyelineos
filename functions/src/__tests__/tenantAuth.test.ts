@@ -1,5 +1,5 @@
 import { describe, test, expect } from '@jest/globals';
-import { assertDocInOrg, requireOrgAccess, requireRole, TenantAuthError, TenantDb } from '../lib/tenantAuth';
+import { assertDocInOrg, requireOrgAccess, requireRole, resolveOrgIdForWrite, TenantAuthError, TenantDb } from '../lib/tenantAuth';
 
 function mockDb(memberships: Array<Record<string, unknown>>): TenantDb {
   return {
@@ -39,5 +39,60 @@ describe('tenantAuth (two-org prep)', () => {
     await expect(requireOrgAccess(mockDb([A]), 'u1', { orgId: 'orgA' })).rejects.toBeInstanceOf(TenantAuthError);
     expect(() => requireRole(A, ['gc', 'admin'])).not.toThrow();
     expect(() => requireRole(B, ['gc', 'admin'])).toThrow(TenantAuthError);
+  });
+  // Wave 1 (Dec 19): removed member, forged membership doc, token binding.
+  test('removed member (no membership docs) denied next request', async () => {
+    await expect(requireOrgAccess(mockDb([]), 'u1', 'orgA')).rejects.toBeInstanceOf(TenantAuthError);
+    await expect(requireOrgAccess(mockDb([]), 'u1')).rejects.toBeInstanceOf(TenantAuthError);
+  });
+  test('forged membership doc (id/field mismatch) ignored', async () => {
+    const db: TenantDb = {
+      collection: () => ({
+        doc: () => ({ get: async () => ({ exists: false, data: () => undefined }) }),
+        where: () => ({ get: async () => ({ docs: [
+          { id: 'orgB_someoneElse', data: () => ({ orgId: 'orgB', userId: 'u1', role: 'gc', status: 'active' }) },
+          { id: 'orgA_u1', data: () => ({ orgId: 'orgA', userId: 'u2', role: 'gc', status: 'active' }) },
+        ] }) }),
+      }),
+    };
+    await expect(requireOrgAccess(db, 'u1', 'orgB')).rejects.toBeInstanceOf(TenantAuthError);
+    await expect(requireOrgAccess(db, 'u1', 'orgA')).rejects.toBeInstanceOf(TenantAuthError);
+  });
+  test('shared sub: role is per-org, org B role never leaks into org A', async () => {
+    const inA = await requireOrgAccess(mockDb([A, B]), 'u1', 'orgA');
+    const inB = await requireOrgAccess(mockDb([A, B]), 'u1', 'orgB');
+    expect(() => requireRole(inA, ['gc'])).not.toThrow();
+    expect(() => requireRole(inB, ['gc'])).toThrow(TenantAuthError);
+  });
+  test('token doc bound to its org: A token never opens B doc', () => {
+    const token = { orgId: 'orgA', projectId: 'pA' };
+    expect(() => assertDocInOrg(token, 'orgA')).not.toThrow();
+    expect(() => assertDocInOrg(token, 'orgB')).toThrow(TenantAuthError);
+    // Legacy token (no orgId) only inside dual-read for the legacy org.
+    expect(() => assertDocInOrg({ projectId: 'pA' }, 'orgB', { legacyOrgId: 'orgA' })).toThrow(TenantAuthError);
+  });
+});
+
+describe('resolveOrgIdForWrite (prep stamping)', () => {
+  const dbWith = (projectOrgId: unknown, memberships: Array<Record<string, unknown>>): TenantDb => ({
+    collection: (name: string) => ({
+      doc: () => ({ get: async () => name === 'projects'
+        ? { exists: true, data: () => ({ orgId: projectOrgId }) }
+        : { exists: false, data: () => undefined } }),
+      where: () => ({ get: async () => ({ docs: memberships.map((m) => ({ id: `${m.orgId}_u1`, data: () => m })) }) }),
+    }),
+  });
+  test('parent orgId wins; project orgId next', async () => {
+    await expect(resolveOrgIdForWrite(dbWith('orgP', [A]), { parentOrgId: 'orgParent', projectId: 'p1', uid: 'u1' })).resolves.toBe('orgParent');
+    await expect(resolveOrgIdForWrite(dbWith('orgP', [A]), { projectId: 'p1', uid: 'u1' })).resolves.toBe('orgP');
+  });
+  test('single membership stamps; zero or many omit (legacy shape)', async () => {
+    await expect(resolveOrgIdForWrite(dbWith(undefined, [A]), { projectId: 'p1', uid: 'u1' })).resolves.toBe('orgA');
+    await expect(resolveOrgIdForWrite(dbWith(undefined, []), { uid: 'u1' })).resolves.toBeUndefined();
+    await expect(resolveOrgIdForWrite(dbWith(undefined, [A, B]), { uid: 'u1' })).resolves.toBeUndefined();
+    await expect(resolveOrgIdForWrite(dbWith(undefined, [A]), {})).resolves.toBeUndefined();
+  });
+  test('non-string parent orgId ignored, never throws', async () => {
+    await expect(resolveOrgIdForWrite(dbWith(undefined, [A]), { parentOrgId: { orgId: 'orgB' }, uid: 'u1' })).resolves.toBe('orgA');
   });
 });

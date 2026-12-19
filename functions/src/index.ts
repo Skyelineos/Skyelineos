@@ -59,6 +59,7 @@ import { callerCanAccessProject as callerCanAccessProjectP0 } from './middleware
 import { loadProjectContacts } from './contacts/projectContacts';
 // P0 round 3 — PM project DTO, contact scoping, social publish routes.
 import { sanitizeProjectForRole } from './projects/projectDto';
+import { resolveOrgIdForWrite } from './lib/tenantAuth';
 import { sanitizeSelectionForRole } from './projects/selectionDto';
 import {
   splitSelectionInternal, mergeSelectionInternal, selectionInternalRef,
@@ -969,8 +970,13 @@ app.post('/api/projects', requireGcOnly, async (req: any, res: any) => {
       return res.status(400).json({ error: 'Project name is required' });
     }
     
+    // Tenancy prep: body orgId is never trusted (forge hole); stamp only
+    // the caller's provable org, else omit (legacy dual-read shape).
+    const { orgId: _forgedOrgId, ...safeProjectData } = projectData || {};
+    const projectOrgId = await resolveOrgIdForWrite(db as any, { uid: (req as any).user?.uid });
     const docRef = await db.collection('projects').add({
-      ...projectData,
+      ...safeProjectData,
+      ...(projectOrgId ? { orgId: projectOrgId } : {}),
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
     });

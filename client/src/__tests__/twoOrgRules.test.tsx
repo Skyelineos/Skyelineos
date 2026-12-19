@@ -1,36 +1,53 @@
 /**
  * @jest-environment node
  *
- * Two-org proof suite, wave 0 (Dec 19, 2026): organizations/orgMemberships
- * isolation in the REAL firestore.rules. Later waves add collection-by-
- * collection orgId enforcement; one failure blocks Builder 2 onboarding.
- * RUN: firebase emulators:exec --project demo-skyelineos-test --only firestore
- *   "jest client/src/__tests__/twoOrgRules.test.tsx --runInBand"
+ * Two-org proof suite (Dec 19, 2026, A careful): organizations/
+ * orgMemberships isolation in the REAL firestore.rules + storage.rules.
+ * Wave 0: own-org read, cross-org deny, self-grant deny.
+ * Wave 1: tamper (update/delete/create org + membership), shared sub in
+ * both orgs (never a third), removed member loses access next request,
+ * membership list queries (own-filtered ok, unfiltered fails whole),
+ * guessed Storage org paths denied (orgs/** has no rule = default deny
+ * until the Storage enforcement wave adds org-scoped paths).
+ * KNOWN GAPS (enforcement waves, Tyler-gated; do not fake-pass here):
+ * contacts/projects/financials have no orgId rule yet — a GC of org B
+ * would still read org A contacts today. Those cases join this suite in
+ * the same PR that tightens each collection; one failure blocks Builder 2.
+ * RUN: firebase emulators:exec --project demo-skyelineos-test
+ *   --only firestore,storage "jest client/src/__tests__/twoOrgRules.test.tsx --runInBand"
  */
 import { describe, test, beforeAll, afterAll, jest, expect } from '@jest/globals';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { assertFails, assertSucceeds, initializeTestEnvironment, type RulesTestEnvironment } from '@firebase/rules-unit-testing';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { collection, deleteDoc, doc, getDoc, getDocs, query, setDoc, updateDoc, where } from 'firebase/firestore';
 
 jest.setTimeout(120000);
 const FRESH = Math.max(Math.floor(Date.now() / 1000), 1796582400 + 3600);
 let env: RulesTestEnvironment;
-const as = (uid: string) => env.authenticatedContext(uid, { auth_time: FRESH, email: `${uid}@skyelineos.test`, email_verified: true }).firestore();
+const ctx = (uid: string) => env.authenticatedContext(uid, { auth_time: FRESH, email: `${uid}@skyelineos.test`, email_verified: true });
+const as = (uid: string) => ctx(uid).firestore();
 
 beforeAll(async () => {
   env = await initializeTestEnvironment({
     projectId: 'demo-skyelineos-test',
     firestore: { rules: readFileSync(resolve(__dirname, '../../../firestore.rules'), 'utf8'), host: '127.0.0.1', port: 8080 },
+    storage: { rules: readFileSync(resolve(__dirname, '../../../storage.rules'), 'utf8'), host: '127.0.0.1', port: 9199 },
   });
-  await env.withSecurityRulesDisabled(async (ctx) => {
-    const db = ctx.firestore();
+  await env.withSecurityRulesDisabled(async (c) => {
+    const db = c.firestore();
     await setDoc(doc(db, 'organizations/orgA'), { name: 'A', slug: 'a', status: 'active' });
     await setDoc(doc(db, 'organizations/orgB'), { name: 'B', slug: 'b', status: 'active' });
-    await setDoc(doc(db, 'orgMemberships/orgA_uA'), { orgId: 'orgA', userId: 'uA', role: 'gc', status: 'active' });
-    await setDoc(doc(db, 'orgMemberships/orgB_uB'), { orgId: 'orgB', userId: 'uB', role: 'gc', status: 'active' });
-    await setDoc(doc(db, 'users/uA'), { role: 'sub' });
-    await setDoc(doc(db, 'users/uB'), { role: 'sub' });
+    await setDoc(doc(db, 'organizations/orgC'), { name: 'C', slug: 'c', status: 'active' });
+    await setDoc(doc(db, 'orgMemberships/orgA_uA'), { orgId: 'orgA', userId: 'uA', role: 'sub', status: 'active' });
+    await setDoc(doc(db, 'orgMemberships/orgB_uB'), { orgId: 'orgB', userId: 'uB', role: 'sub', status: 'active' });
+    await setDoc(doc(db, 'orgMemberships/orgA_uShared'), { orgId: 'orgA', userId: 'uShared', role: 'sub', status: 'active' });
+    await setDoc(doc(db, 'orgMemberships/orgB_uShared'), { orgId: 'orgB', userId: 'uShared', role: 'sub', status: 'active' });
+    await setDoc(doc(db, 'orgMemberships/orgA_uRemoved'), { orgId: 'orgA', userId: 'uRemoved', role: 'sub', status: 'active' });
+    for (const uid of ['uA', 'uB', 'uShared', 'uRemoved', 'uNone']) {
+      await setDoc(doc(db, `users/${uid}`), { role: 'sub' });
+    }
+    await c.storage().ref('orgs/orgB/projects/p1/plan.pdf').put(new Uint8Array([37, 80, 68, 70])).then((s) => s);
   });
 });
 afterAll(async () => { await env.cleanup(); });
@@ -40,6 +57,7 @@ describe('two-org wave 0', () => {
     await assertSucceeds(getDoc(doc(as('uA'), 'organizations/orgA')));
     await assertFails(getDoc(doc(as('uA'), 'organizations/orgB')));
     await assertFails(getDoc(doc(as('uB'), 'organizations/orgA')));
+    await assertFails(getDoc(doc(as('uNone'), 'organizations/orgA')));
   });
   test('member reads own membership, denied other', async () => {
     await assertSucceeds(getDoc(doc(as('uA'), 'orgMemberships/orgA_uA')));
@@ -49,5 +67,48 @@ describe('two-org wave 0', () => {
     await assertFails(setDoc(doc(as('uA'), 'orgMemberships/orgB_uA'),
       { orgId: 'orgB', userId: 'uA', role: 'gc', status: 'active' }));
     expect(true).toBe(true);
+  });
+});
+
+describe('two-org wave 1: tamper', () => {
+  test('member cannot tamper org or membership docs', async () => {
+    await assertFails(updateDoc(doc(as('uA'), 'organizations/orgA'), { name: 'hacked' }));
+    await assertFails(updateDoc(doc(as('uA'), 'orgMemberships/orgA_uA'), { role: 'gc' }));
+    await assertFails(updateDoc(doc(as('uA'), 'orgMemberships/orgA_uA'), { orgId: 'orgB' }));
+    await assertFails(deleteDoc(doc(as('uA'), 'orgMemberships/orgA_uA')));
+    await assertFails(setDoc(doc(as('uA'), 'organizations/orgEvil'), { name: 'E', slug: 'e', status: 'active' }));
+    await assertFails(setDoc(doc(as('uA'), 'orgMemberships/orgA_uB'),
+      { orgId: 'orgA', userId: 'uB', role: 'sub', status: 'active' }));
+  });
+  test('membership list: own-filtered ok, unfiltered and other-user fail whole', async () => {
+    const mine = await assertSucceeds(getDocs(query(collection(as('uShared'), 'orgMemberships'), where('userId', '==', 'uShared'))));
+    expect(mine.size).toBe(2);
+    await assertFails(getDocs(collection(as('uA'), 'orgMemberships')));
+    await assertFails(getDocs(query(collection(as('uA'), 'orgMemberships'), where('userId', '==', 'uB'))));
+    await assertFails(getDocs(collection(as('uA'), 'organizations')));
+  });
+});
+
+describe('two-org wave 1: shared sub + removed member', () => {
+  test('shared sub reads both own orgs, never a third', async () => {
+    await assertSucceeds(getDoc(doc(as('uShared'), 'organizations/orgA')));
+    await assertSucceeds(getDoc(doc(as('uShared'), 'organizations/orgB')));
+    await assertFails(getDoc(doc(as('uShared'), 'organizations/orgC')));
+  });
+  test('removed member loses access on next request', async () => {
+    await assertSucceeds(getDoc(doc(as('uRemoved'), 'organizations/orgA')));
+    await env.withSecurityRulesDisabled(async (c) => {
+      await deleteDoc(doc(c.firestore(), 'orgMemberships/orgA_uRemoved'));
+    });
+    await assertFails(getDoc(doc(as('uRemoved'), 'organizations/orgA')));
+  });
+});
+
+describe('two-org wave 1: storage guessed org paths', () => {
+  test('orgs/** paths are default-deny until Storage wave (no guessed-path leak)', async () => {
+    await assertFails(ctx('uA').storage().ref('orgs/orgB/projects/p1/plan.pdf').getMetadata());
+    await assertFails(ctx('uB').storage().ref('orgs/orgB/projects/p1/plan.pdf').getMetadata());
+    await assertFails(ctx('uA').storage().ref('orgs/orgA/projects/p1/x.pdf')
+      .put(new Uint8Array([1])).then((s) => s));
   });
 });
