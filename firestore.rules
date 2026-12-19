@@ -446,8 +446,7 @@ service cloud.firestore {
 
     // Contacts (subs, employees, vendors)
     match /contacts/{contactId} {
-      // PM excluded: full contact directory (emails/phones) is GC/admin.
-      allow read: if isGCOnly();
+      allow read: if isGC();
       // SKY-003 round 5 (Finding 10): first-sign-in role lookup. A new
       // user has no users/{uid} doc yet, so AuthContext resolves their
       // portal role from the contact card matching their email — but
@@ -466,7 +465,7 @@ service cloud.firestore {
         && request.auth.token.email is string
         && resource.data.get('email', '') is string
         && resource.data.get('email', '').lower() == request.auth.token.email.lower();
-      allow create, update: if isGCOnly();
+      allow create, update: if isGC();
       allow delete: if isAdmin();
       // Self-link (auto): signed-in user can stamp linkedUserId + linkedAt
       // on a contact whose email matches their auth email — covers the

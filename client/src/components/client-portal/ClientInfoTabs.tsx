@@ -31,7 +31,7 @@ export function ClientContractTab({ projectId }: { projectId: string }) {
               <p className="text-sm text-gray-500">
                 Status: {r.status || '—'}
                 {r.contractAmount ? ` · $${Number(r.contractAmount).toLocaleString()}` : ''}
-                {r.signedAt ? ` · Signed ${String(r.signedAt).slice(0, 10)}` : ''}
+                {r.signedAt ? ` · Signed ${String(r.signedAt?.toDate ? r.signedAt.toDate().toISOString() : r.signedAt).slice(0, 10)}` : ''}
               </p>
             </li>
           ))}
@@ -66,14 +66,16 @@ export function ClientPunchTab({ projectId }: { projectId: string }) {
 }
 
 export function ClientWarrantyTab({ project }: { project: any }) {
-  const coo = project?.certificateOfOccupancyDate || project?.completionDate || null;
-  const end = coo ? new Date(new Date(coo).getTime() + 365 * 24 * 3600 * 1000) : null;
+  const raw = project?.certificateOfOccupancyDate || null;
+  const cooDate = raw?.toDate ? raw.toDate() : raw ? new Date(raw) : null;
+  const coo = cooDate && !isNaN(cooDate.getTime()) ? cooDate.toISOString().slice(0, 10) : null;
+  const end = cooDate && coo ? new Date(cooDate.getTime() + 365 * 24 * 3600 * 1000) : null;
   return (
     <Shell title="Warranty">
       <div className="rounded-xl border border-gray-200 p-4 space-y-2 text-sm text-gray-700">
         <p>Your home includes a <strong>1-year warranty from the certificate of occupancy</strong>.</p>
         {coo ? (
-          <p>Certificate of occupancy: {String(coo).slice(0, 10)} · Warranty through {end?.toISOString().slice(0, 10)}.</p>
+          <p>Certificate of occupancy: {coo} · Warranty through {end?.toISOString().slice(0, 10)}.</p>
         ) : (
           <p>Warranty start date will appear here once the certificate of occupancy is issued.</p>
         )}

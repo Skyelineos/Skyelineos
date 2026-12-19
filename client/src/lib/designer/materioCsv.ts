@@ -284,6 +284,7 @@ export function approvedImportPayloads(
     rooms.map((r) => [r.name.trim().toLowerCase(), r.id])
   );
   const out: ImportPayload[] = [];
+  const seenKeys = new Map<string, number>();
   for (const entry of queue) {
     if (!approvedRowNumbers.has(entry.row.rowNumber)) continue;
     if (entry.match === 'error') continue;
@@ -311,7 +312,12 @@ export function approvedImportPayloads(
     } else {
       out.push({
         action: 'create',
-        selectionId: materioImportId(r),
+        selectionId: (() => {
+          const k = materioImportId(r);
+          const n = seenKeys.get(k) || 0;
+          seenKeys.set(k, n + 1);
+          return n === 0 ? k : materioImportId(r, n);
+        })(),
         fields: {
           ...spec,
           pipelineStatus: 'proposed',
@@ -327,8 +333,8 @@ export function approvedImportPayloads(
 
 /** Deterministic doc id for an imported row — retrying a partial import
  *  targets the same doc instead of duplicating. */
-export function materioImportId(row: MaterioRow): string {
-  const key = [row.room, row.category, row.itemName, row.sku, row.vendor]
+export function materioImportId(row: MaterioRow, occurrence = 0): string {
+  const key = [row.room, row.category, row.itemName, row.sku, row.vendor, String(occurrence)]
     .map((v) => normKey(v)).join('|');
   let h = 5381;
   for (let i = 0; i < key.length; i++) h = ((h << 5) + h + key.charCodeAt(i)) >>> 0;
