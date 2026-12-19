@@ -359,10 +359,15 @@ export function listenSelections(
 
 export async function createSelection(
   pid: string,
-  input: Partial<DesignSelection>
+  input: Partial<DesignSelection>,
+  deterministicId?: string
 ): Promise<string> {
   const variance = computeVariance(input);
-  const ref = await addDoc(selectionsCol(pid), {
+  if (deterministicId) {
+    const existing = await getDoc(doc(db, 'projects', pid, 'selections', deterministicId));
+    if (existing.exists()) return deterministicId; // idempotent retry
+  }
+  const data = {
     projectId: pid,
     roomId: input.roomId ?? null,
     room: input.room ?? null,
@@ -410,7 +415,11 @@ export async function createSelection(
     designerFiles: [],
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
-  });
+  };
+  const ref = deterministicId
+    ? doc(db, 'projects', pid, 'selections', deterministicId)
+    : doc(selectionsCol(pid));
+  await setDoc(ref, data);
   if (input.linkedEstimateId || input.linkedEstimateLineId) {
     await setDoc(
       doc(db, 'projects', pid, 'selections', ref.id, 'internal', 'data'),

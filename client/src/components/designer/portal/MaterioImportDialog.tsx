@@ -101,7 +101,7 @@ export function MaterioImportDialog({
     for (const payload of payloads) {
       try {
         if (payload.action === 'create') {
-          await createSelection(projectId, payload.fields as any);
+          await createSelection(projectId, payload.fields as any, payload.selectionId || undefined);
           created += 1;
         } else if (payload.selectionId) {
           await updateSelection(projectId, payload.selectionId, payload.fields as any);
