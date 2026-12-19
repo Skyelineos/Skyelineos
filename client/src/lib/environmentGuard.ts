@@ -1,13 +1,11 @@
 /**
  * Staging-vs-production environment guard (QA wave 2C, Dec 17 2026).
  *
- * The staging hosting site (firebase.staging.json → skyelineos-staging)
- * lives in the SAME Firebase project as production, rewrites /api/**
- * to the same `api` function, and client/src/lib/firebase.ts silently
- * defaults projectId to the production project when build env vars are
- * absent. So a staging deploy can look like a safe sandbox while every
- * read and write hits production data. There is no separate staging
- * backend to point at yet — until one exists, the honest guard is a
+ * skyelineos-staging is a SEPARATE Firebase project (Dec 13, 2026;
+ * Blaze on the same billing account, staging-only deploy identities).
+ * But client/src/lib/firebase.ts defaults projectId to production
+ * when build env vars are absent, so a misbuilt staging bundle can
+ * still hit production data. The honest guard is a
  * loud, persistent banner whenever a non-production host is wired to
  * the production Firebase project, so nobody write-tests there
  * believing it is isolated.

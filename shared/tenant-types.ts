@@ -16,7 +16,8 @@ export interface Organization {
 
 export interface OrgMembership {
   orgId: string;
-  uid: string;
+  /** Field name matches firestore.rules (resource.data.userId). */
+  userId: string;
   role: string;
   status: 'invited' | 'active' | 'disabled';
 }
@@ -104,4 +105,44 @@ export function sameOrg(a: TenantOwned | null | undefined, b: TenantOwned | null
 
 export function unclassifiedCollections(names: string[]): string[] {
   return [...new Set(names)].filter((n) => tenantScopeFor(n) === 'unclassified').sort();
+}
+
+/** Sensitive collections: protect early in enforcement waves (ChatGPT Dec 19). */
+export const SENSITIVE_TENANT_COLLECTIONS = [
+  'contacts', 'clients', 'financials', 'invoices', 'clientInvoices', 'draws',
+  'payments', 'expenses', 'purchaseOrders', 'changeOrders', 'contracts',
+  'orgMemberships', 'organizations', 'portalInvites', 'bidInviteTokens',
+  'proposalSignTokens', 'qboConnections', 'subscriptions', 'stripeDisputes',
+] as const;
+
+export function orgMembershipId(orgId: string, uid: string): string {
+  if (!orgId || !uid) throw new Error('orgId and uid are required');
+  return `${orgId}_${uid}`;
+}
+
+export function isTenantOwnedCollection(collection: string): boolean {
+  const scope = tenantScopeFor(collection);
+  return scope === 'organization' || scope === 'project';
+}
+
+/**
+ * Stamp orgId on a NEW tenant-owned write. Fail closed: no orgId, no write;
+ * a mismatched preset orgId is a forgery attempt, never silently overwritten.
+ * Membership resolution (who may use which orgId) lives server-side.
+ */
+export function stampOrgId<T extends TenantOwned>(data: T, orgId: string): T & { orgId: string } {
+  if (!orgId) throw new Error('orgId is required for tenant-owned writes');
+  if (data.orgId != null && data.orgId !== orgId) throw new Error('orgId mismatch: refusing to restamp');
+  return { ...data, orgId };
+}
+
+/** orgId is immutable once set. */
+export function assertOrgIdImmutable(
+  before: TenantOwned, after: TenantOwned, opts: { allowBackfill?: boolean } = {},
+): void {
+  if (before.orgId && after.orgId !== before.orgId) throw new Error('orgId is immutable');
+  // Legacy doc claiming an org is backfill-only, never a user update.
+  if (!before.orgId && after.orgId && !opts.allowBackfill) {
+    throw new Error('setting orgId on a legacy doc is backfill-only');
+  }
 }
