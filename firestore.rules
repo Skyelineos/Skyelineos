@@ -2520,6 +2520,18 @@ service cloud.firestore {
       allow read, write: if isGCOnly();
     }
 
+    // Multi-tenancy Phase 0: organizations + memberships. A member reads
+    // their own org/membership; only GC/admin writes (provisioning is a
+    // server/admin act). No orgId enforcement elsewhere yet.
+    match /organizations/{orgId} {
+      allow read: if isGCOnly() || (isSignedIn() && exists(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)));
+      allow write: if isGCOnly();
+    }
+    match /orgMemberships/{membershipId} {
+      allow read: if isGCOnly() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow write: if isGCOnly();
+    }
+
     // Deny everything else
     match /{document=**} {
       allow read, write: if false;
