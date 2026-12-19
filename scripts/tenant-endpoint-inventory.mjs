@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Read-only: count Admin SDK collection access by file in functions/src.
+// Read-only: count literal Admin SDK collection/collectionGroup access.
+// Underreports variable/template/doc() paths — floor, not ceiling.
 // Admin SDK bypasses rules, so each hit is a server path that must scope
 // by org itself (functions/src/lib/tenantAuth.ts) before enforcement.
 import fs from 'node:fs';
@@ -18,7 +19,7 @@ function walk(dir, out = []) {
 const byFile = {}; const byCollection = {};
 for (const file of walk(path.join(root, 'functions/src'))) {
   const text = fs.readFileSync(file, 'utf8');
-  const hits = [...text.matchAll(/\.collection\(\s*['"]([A-Za-z0-9_]+)['"]/g)];
+  const hits = [...text.matchAll(/\.(?:collection|collectionGroup)\(\s*['"]([A-Za-z0-9_]+)['"]/g)];
   if (!hits.length) continue;
   byFile[path.relative(root, file)] = hits.length;
   for (const h of hits) byCollection[h[1]] = (byCollection[h[1]] || 0) + 1;

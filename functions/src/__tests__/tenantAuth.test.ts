@@ -1,16 +1,16 @@
 import { describe, test, expect } from '@jest/globals';
-import { assertDocInOrg, requireOrgAccess, TenantAuthError, TenantDb } from '../lib/tenantAuth';
+import { assertDocInOrg, requireOrgAccess, requireRole, TenantAuthError, TenantDb } from '../lib/tenantAuth';
 
 function mockDb(memberships: Array<Record<string, unknown>>): TenantDb {
   return {
     collection: () => ({
       doc: () => ({ get: async () => ({ exists: false, data: () => undefined }) }),
-      where: () => ({ get: async () => ({ docs: memberships.map((m) => ({ data: () => m })) }) }),
+      where: (field: string) => ({ get: async () => { if (field !== 'userId') throw new Error('wrong field'); return { docs: memberships.map((m) => ({ id: `${m.orgId}_u1`, data: () => m })) }; } }),
     }),
   };
 }
-const A = { orgId: 'orgA', uid: 'u1', role: 'gc', status: 'active' };
-const B = { orgId: 'orgB', uid: 'u1', role: 'sub', status: 'active' };
+const A = { orgId: 'orgA', userId: 'u1', role: 'gc', status: 'active' };
+const B = { orgId: 'orgB', userId: 'u1', role: 'sub', status: 'active' };
 
 describe('tenantAuth (two-org prep)', () => {
   test('single membership resolves without request', async () => {
@@ -30,7 +30,14 @@ describe('tenantAuth (two-org prep)', () => {
   test('cross-org doc denied; legacy denied unless dual-read explicit', () => {
     expect(() => assertDocInOrg({ orgId: 'orgB' }, 'orgA')).toThrow(TenantAuthError);
     expect(() => assertDocInOrg({}, 'orgA')).toThrow(TenantAuthError);
-    expect(() => assertDocInOrg({}, 'orgA', { allowLegacy: true })).not.toThrow();
+    expect(() => assertDocInOrg({}, 'orgA', { legacyOrgId: 'orgA' })).not.toThrow();
+    expect(() => assertDocInOrg({}, 'orgB', { legacyOrgId: 'orgA' })).toThrow(TenantAuthError);
+    expect(() => assertDocInOrg({ orgId: '' }, 'orgA')).toThrow(TenantAuthError);
     expect(() => assertDocInOrg({ orgId: 'orgA' }, 'orgA')).not.toThrow();
+  });
+  test('non-string body orgId and role gate', async () => {
+    await expect(requireOrgAccess(mockDb([A]), 'u1', { orgId: 'orgA' })).rejects.toBeInstanceOf(TenantAuthError);
+    expect(() => requireRole(A, ['gc', 'admin'])).not.toThrow();
+    expect(() => requireRole(B, ['gc', 'admin'])).toThrow(TenantAuthError);
   });
 });

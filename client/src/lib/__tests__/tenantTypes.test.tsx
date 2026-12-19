@@ -15,6 +15,7 @@ describe('tenant Phase 0', () => {
     expect(() => stampOrgId({}, '')).toThrow();
     expect(() => stampOrgId({ orgId: 'orgB' }, 'orgA')).toThrow();
     expect(() => assertOrgIdImmutable({ orgId: 'orgA' }, { orgId: 'orgB' })).toThrow();
+    expect(() => assertOrgIdImmutable({}, { orgId: 'orgB' })).toThrow();
     expect(orgMembershipId('orgA', 'u1')).toBe('orgA_u1');
     expect(SENSITIVE_TENANT_COLLECTIONS).toContain('contacts');
   });

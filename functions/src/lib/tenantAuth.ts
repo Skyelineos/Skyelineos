@@ -17,24 +17,31 @@ export class TenantAuthError extends Error {
   constructor(message: string) { super(message); this.name = 'TenantAuthError'; }
 }
 
-export interface Membership { orgId: string; uid: string; role: string; status: string }
+export interface Membership { orgId: string; userId: string; role: string; status: string }
 
 /** Minimal Firestore shape so unit tests can mock without Admin SDK. */
 export interface TenantDb {
   collection(name: string): {
     doc(id: string): { get(): Promise<{ exists: boolean; data(): Record<string, unknown> | undefined }> };
     where(field: string, op: string, value: unknown): {
-      get(): Promise<{ docs: Array<{ data(): Record<string, unknown> }> }>;
+      get(): Promise<{ docs: Array<{ id: string; data(): Record<string, unknown> }> }>;
     };
   };
 }
 
 export async function activeMemberships(db: TenantDb, uid: string): Promise<Membership[]> {
   if (!uid) throw new TenantAuthError('not signed in');
-  const snap = await db.collection('orgMemberships').where('uid', '==', uid).get();
-  return snap.docs
-    .map((d) => d.data() as unknown as Membership)
-    .filter((m) => m.status === 'active' && !!m.orgId);
+  // Field is userId in firestore.rules. Doc id must be orgId_uid and writes
+  // are GC/server-only in rules, so a self-granted membership cannot exist.
+  const snap = await db.collection('orgMemberships').where('userId', '==', uid).get();
+  const byOrg = new Map<string, Membership>();
+  for (const d of snap.docs) {
+    const m = d.data() as unknown as Membership;
+    if (m.status !== 'active' || !m.orgId || m.userId !== uid) continue;
+    if (d.id !== `${m.orgId}_${uid}`) continue;
+    if (!byOrg.has(m.orgId)) byOrg.set(m.orgId, m);
+  }
+  return [...byOrg.values()];
 }
 
 /**
@@ -43,8 +50,11 @@ export async function activeMemberships(db: TenantDb, uid: string): Promise<Memb
  * membership, that org wins; zero or many is a deny (caller must pick).
  */
 export async function requireOrgAccess(
-  db: TenantDb, uid: string, requestedOrgId?: string | null,
+  db: TenantDb, uid: string, requestedOrgId?: unknown,
 ): Promise<Membership> {
+  if (requestedOrgId != null && typeof requestedOrgId !== 'string') {
+    throw new TenantAuthError('orgId must be a string');
+  }
   const memberships = await activeMemberships(db, uid);
   if (requestedOrgId) {
     const match = memberships.find((m) => m.orgId === requestedOrgId);
@@ -61,12 +71,18 @@ export async function requireOrgAccess(
 export function assertDocInOrg(
   doc: { orgId?: string | null } | null | undefined,
   orgId: string,
-  opts: { allowLegacy?: boolean } = {},
+  opts: { legacyOrgId?: string } = {},
 ): void {
   if (!doc) throw new TenantAuthError('document not found');
-  if (!doc.orgId) {
-    if (opts.allowLegacy) return;
+  if (typeof doc.orgId !== 'string' || doc.orgId.length === 0) {
+    // Dual-read: legacy docs belong to ONE org, never to every org.
+    if (opts.legacyOrgId && orgId === opts.legacyOrgId) return;
     throw new TenantAuthError('document has no orgId (legacy): denied outside dual-read window');
   }
   if (doc.orgId !== orgId) throw new TenantAuthError('document belongs to another organization');
+}
+
+/** Role gate: requireOrgAccess alone grants any active role, incl. sub. */
+export function requireRole(membership: Membership, roles: string[]): void {
+  if (!roles.includes(membership.role)) throw new TenantAuthError('role not allowed for this action');
 }
