@@ -1,5 +1,6 @@
 /**
  * @jest-environment node
+ *
  * Two-org proof suite, wave 0 (Dec 19, 2026): organizations/orgMemberships
  * isolation in the REAL firestore.rules. Later waves add collection-by-
  * collection orgId enforcement; one failure blocks Builder 2 onboarding.
