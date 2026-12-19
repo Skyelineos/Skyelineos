@@ -54,7 +54,6 @@ const AdminPortal = lazy(() => import('@/pages/AdminPortal'));
 const SkyelineClientPortal = lazy(() => import('@/pages/SkyelineClientPortal'));
 const SubcontractorPortal = lazy(() => import('@/pages/SubcontractorPortal'));
 const DesignerPortal = lazy(() => import('@/pages/DesignerPortal'));
-const PortalLogin = lazy(() => import('@/pages/PortalLogin'));
 const SignIn = lazy(() => import('@/pages/SignIn'));
 const BidRespond = lazy(() => import('@/pages/BidRespond'));
 const AdminLinkQueue = lazy(() => import('@/pages/AdminLinkQueue'));
@@ -983,23 +982,26 @@ function Router() {
         </ProtectedRoute>
       </Route>
 
+      {/* Legacy portal login called dead /api/portal-login; real auth is /sign-in */}
       <Route path="/portal-login">
-        <Suspense fallback={<MinimalSpinner title="Loading Portal Login" />}>
-          <PortalLogin />
-        </Suspense>
+        <Redirect to="/sign-in" />
       </Route>
 
-      <Route path="/auth-test">
-        <Suspense fallback={<MinimalSpinner title="Loading Auth Tests" />}>
-          <AuthTestPage />
-        </Suspense>
-      </Route>
+      {import.meta.env.DEV && (
+        <Route path="/auth-test">
+          <Suspense fallback={<MinimalSpinner title="Loading Auth Tests" />}>
+            <AuthTestPage />
+          </Suspense>
+        </Route>
+      )}
 
-      <Route path="/quick-tests">
-        <Suspense fallback={<MinimalSpinner title="Loading Quick Tests" />}>
-          <QuickAuthTests />
-        </Suspense>
-      </Route>
+      {import.meta.env.DEV && (
+        <Route path="/quick-tests">
+          <Suspense fallback={<MinimalSpinner title="Loading Quick Tests" />}>
+            <QuickAuthTests />
+          </Suspense>
+        </Route>
+      )}
 
       <Route path="/unauthorized">
         <Suspense fallback={<MinimalSpinner title="Loading" />}>

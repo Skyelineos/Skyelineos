@@ -15,7 +15,7 @@ const BASE_URL = urlIndex >= 0 ? args[urlIndex + 1] : 'https://skyelineos.web.ap
 const SETTLE_MS = args.includes('--slow') ? 5000 : 2000;
 
 const EMAIL = process.env.SMOKE_EMAIL    || 'testgc@skyelineos.com';
-const PASS  = process.env.SMOKE_PASSWORD || 'SkyeTest2024!';
+const PASS  = process.env.SMOKE_PASSWORD; if (!PASS) { console.error('SMOKE_PASSWORD env required'); process.exit(1); }
 
 // Routes to tour. Project-scoped routes use a placeholder {projectId} that
 // gets filled in with the first project we find after sign-in.
