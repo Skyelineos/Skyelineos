@@ -14,6 +14,7 @@ import {
   rejectRecord,
   assignCostCode,
   summarizeApprovedRates,
+  findRateReference,
   type BidLike,
   type CostCodeLike,
 } from '../learnedRates';
@@ -261,5 +262,14 @@ describe('unit normalization + staleness', () => {
     expect(out).toHaveLength(1);
     expect(out[0].unit).toBe('sq ft');
     expect(out[0].stale).toBe(true);
+  });
+});
+
+describe('findRateReference', () => {
+  test('matches cost code + normalized unit, null otherwise', () => {
+    const refs = [{ costCode: '06-100', costCodeItem: 'Framing', unit: 'sq ft', count: 3, min: 4, median: 5, max: 6, latestApprovedAt: null, stale: false }];
+    expect(findRateReference(refs as any, '06-100', 'SF')?.median).toBe(5);
+    expect(findRateReference(refs as any, '06-100', 'each')).toBeNull();
+    expect(findRateReference(refs as any, null, 'SF')).toBeNull();
   });
 });

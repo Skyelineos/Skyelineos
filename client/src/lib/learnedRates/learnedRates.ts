@@ -507,3 +507,14 @@ export function summarizeApprovedRates(records: LearnedRateRecord[], now: Date =
   }
   return out.sort((a, b) => a.costCode.localeCompare(b.costCode));
 }
+
+/** Lookup for EstimateBuilder: reference range for a cost code + unit.
+ * Returns null when no approved rate exists — caller shows nothing,
+ * never a guessed price. */
+export function findRateReference(
+  refs: RateReference[], costCode: string | null | undefined, unit: string,
+): RateReference | null {
+  if (!costCode) return null;
+  const u = normalizeUnit(unit);
+  return refs.find((r) => r.costCode === costCode && r.unit === u) || null;
+}
