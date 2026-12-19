@@ -1,6 +1,8 @@
 {
   "projects": {
-    "default": "skyelineos"
+    "default": "skyelineos",
+    "staging": "skyelineos-staging",
+    "production": "skyelineos"
   },
   "targets": {},
   "etags": {}

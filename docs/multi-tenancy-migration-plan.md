@@ -12,8 +12,12 @@ unresolved on two checks 24h+ apart. Zero-missing proves completeness,
 not correct ownership — ownership + financial reconciliation required.
 
 ## Sequence
-1. Separate staging fully (project, DB, Auth, buckets, credentials, no live
-   integrations) + manual deploy gate for rules/functions during migration.
+1. Separate staging: DONE Dec 13 (skyelineos-staging project, Blaze same
+   billing account, staging-only deploy identities, health 200 Dec 19).
+   Gap: prod robot has no staging access (by design); seed via staging
+   GitHub Actions identity, confirm its Firestore/Auth rights or one Tyler
+   IAM grant. Verify staging budget alert exists. Manual deploy gate for
+   rules/functions during migration.
 2. Ownership/auth architecture: classify every collection, endpoint, role
    (`shared/tenant-types.ts`, `scripts/tenant-inventory.mjs --strict`,
    `scripts/tenant-endpoint-inventory.mjs`). Membership docs authoritative,
