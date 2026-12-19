@@ -11,6 +11,7 @@ import { storage } from '@/lib/firebase';
 import { getAuth } from 'firebase/auth';
 import { Link } from 'wouter';
 import { AppLayout } from '@/components/layout/AppLayout';
+import { LienWaiverPDFService } from '@/components/pdf/LienWaiverPDFService';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -1009,6 +1010,22 @@ export default function AccountsPayable() {
                                     ✓ Mark Paid
                                   </button>
                                 )}
+                                <button
+                                  className="text-xs text-gray-500 hover:text-gray-800 transition-colors"
+                                  onClick={() => {
+                                    if (!inv.amount) return;
+                                    LienWaiverPDFService.download({
+                                      type: inv.paymentStatus === 'paid' ? 'unconditional' : 'conditional',
+                                      subName: inv.vendor,
+                                      projectName: inv.jobName || 'Project',
+                                      invoiceId: inv.id,
+                                      amount: inv.amount,
+                                      throughDate: inv.paidDate || inv.invoiceDate || new Date().toISOString().slice(0, 10),
+                                    });
+                                  }}
+                                >
+                                  Lien waiver PDF
+                                </button>
                                 {(inv.paymentStatus === 'paid') && (
                                   <button
                                     className="text-xs text-gray-400 hover:text-red-500 transition-colors"
