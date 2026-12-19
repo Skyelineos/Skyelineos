@@ -87,7 +87,10 @@ export const COLLECTION_TENANT_SCOPE: Record<string, TenantScope> = {
   sms_contacts: 'organization', sms_drafts: 'organization',
   sms_escalations: 'organization', stripeDisputes: 'organization',
   tradeBudgets: 'project', walkthroughIssues: 'project',
-  orgMemberships: 'organization',
+  orgMemberships: 'organization', acq_actions: 'organization',
+  acq_deals: 'organization', acq_raw: 'system', call_logs: 'organization',
+  migrationRuns: 'system', sms_messages: 'organization',
+  sms_rate_limits: 'system', sms_threads: 'organization',
 };
 
 export function tenantScopeFor(collection: string): TenantScope {
