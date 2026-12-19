@@ -846,6 +846,19 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
           updatedAt: admin.firestore.FieldValue.serverTimestamp(),
         });
 
+      // First-invite visibility: assign trusted invited subs to the project
+      // so their portal project query surfaces this request. Only the
+      // proof-backed trusted set is assigned — never an untrusted uid.
+      if (trustedInvitedSubIds.length > 0) {
+        try {
+          await db.collection('projects').doc(data.projectId).update({
+            assignedUserIds: admin.firestore.FieldValue.arrayUnion(...trustedInvitedSubIds),
+          });
+        } catch (assignErr: any) {
+          console.warn('[sendBidRequest] sub project assignment failed:', assignErr?.message || assignErr);
+        }
+      }
+
       // Write root-level token lookup docs for O(1) public resolution.
       // /bidInviteTokens/{token} → { projectId, bidRequestId, vendorIndex, expiresAt }
       // Used by GET /api/bid-requests/by-token/:token (public, no auth).
