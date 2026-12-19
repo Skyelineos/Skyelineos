@@ -42,6 +42,7 @@ import StyleDiscovery from '@/components/client-portal/StyleDiscovery';
 import ClientSelectionsTimeline from '@/components/client/ClientSelectionsTimeline';
 import ChangeOrdersTab from '@/components/client-portal/ChangeOrdersTab';
 import EstimatesTab from '@/components/client-portal/EstimatesTab';
+import { ClientContractTab, ClientPunchTab, ClientWarrantyTab } from '@/components/client-portal/ClientInfoTabs';
 import ClientFinancials from '@/components/client-portal/ClientFinancials';
 import ClientTimeline from '@/components/client-portal/ClientTimeline';
 import ClientDecisions from '@/components/client-portal/ClientDecisions';
@@ -494,16 +495,16 @@ export default function SkyelineClientPortal() {
         // project exists. Putting the cases here keeps the no-project state
         // from silently bouncing back to the welcome screen.
         case 'contracts':
-          return <ComingSoonTab feature="Your contract" />;
+          return <ClientContractTab projectId={selectedProjectId} />;
         case 'estimates':
           // Real EstimatesTab — subscribes to estimates the GC has sent on
           // this project, with Approve/Decline/Request changes. Replaces the
           // ComingSoonTab stub.
           return <EstimatesTab projectId={selectedProjectId} />;
         case 'punch-list':
-          return <ComingSoonTab feature="Punch list" />;
+          return <ClientPunchTab projectId={selectedProjectId} />;
         case 'warranty':
-          return <ComingSoonTab feature="Warranty" />;
+          return <ClientWarrantyTab project={selectedProject} />;
         case 'dashboard':
         default:
           return (
@@ -763,13 +764,13 @@ export default function SkyelineClientPortal() {
       // the ComingSoonTab card so the navigation feels coherent instead of
       // silently bouncing to dashboard. See TABS comment for context.
       case 'contracts':
-        return <ComingSoonTab feature="Your contract" />;
+        return <ClientContractTab projectId={selectedProjectId} />;
       case 'estimates':
         return <EstimatesTab projectId={selectedProjectId} />;
       case 'punch-list':
-        return <ComingSoonTab feature="Punch list" />;
+        return <ClientPunchTab projectId={selectedProjectId} />;
       case 'warranty':
-        return <ComingSoonTab feature="Warranty" />;
+        return <ClientWarrantyTab project={selectedProject} />;
 
       default:
         return (

@@ -2331,6 +2331,13 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
+    match /walkthroughIssues/{issueId} {
+      allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
+        || (isClient() && clientOwnsProjectId(resource.data.get('projectId', '')));
+      allow create, update: if isProjectScopedStaff(request.resource.data.get('projectId', ''));
+      allow delete: if isAdmin();
+    }
+
     // Move-in binder docs — owned by the project.
     match /projects/{projectId}/moveInBinder/{itemId} {
       allow read: if isProjectScopedStaff(projectId)
