@@ -1,9 +1,11 @@
 # Manual staging org seed (gate 1, A careful Dec 19 2026).
 # workflow_dispatch ONLY — never runs on push, never touches prod.
-# Auth: same WIF identity as deploy-staging-hosting.yml
-# (github-actions-deployer@skyelineos.iam.gserviceaccount.com).
+# Auth: staging-only SA (Dec 15 review: no prod SA reuse in staging).
+# WIF subject is restricted to environment:staging, hence the job env.
 # PREREQUISITE: that identity needs Firestore write on skyelineos-staging
-# (roles/datastore.user on the staging project). If the run 403s, that one
+# (roles/datastore.user on skyelineos-staging, granted to the staging SA).
+# Note: workflow_dispatch registers from main; dispatch selecting this
+# branch after merge. If the run 403s, that one
 # IAM grant is Tyler's click — do not widen prod rights to work around it.
 name: Seed staging org (manual)
 on:
@@ -26,13 +28,14 @@ permissions:
 jobs:
   seed:
     runs-on: ubuntu-latest
+    environment: staging
     if: github.ref != 'refs/heads/main'
     steps:
       - uses: actions/checkout@v4
       - uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: projects/1062333414392/locations/global/workloadIdentityPools/github-actions/providers/github
-          service_account: github-actions-deployer@skyelineos.iam.gserviceaccount.com
+          service_account: github-staging-hosting@skyelineos-staging.iam.gserviceaccount.com
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
