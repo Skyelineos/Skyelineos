@@ -147,3 +147,48 @@ export function assertOrgIdImmutable(
     throw new Error('setting orgId on a legacy doc is backfill-only');
   }
 }
+
+/**
+ * Dual-read visibility (prep, unwired): a doc is visible to orgId when it
+ * carries that orgId, or — only during the dual-read window — when it is
+ * legacy (no orgId) and orgId is THE legacy org. Legacy never means all
+ * orgs. Dual-read expires before Builder 2 (zero missing x2 checks, 24h+).
+ */
+export function dualReadVisible(
+  doc: TenantOwned, orgId: string, opts: { legacyOrgId?: string } = {},
+): boolean {
+  if (!orgId) return false;
+  if (doc.orgId) return doc.orgId === orgId;
+  return !!opts.legacyOrgId && orgId === opts.legacyOrgId;
+}
+
+/**
+ * Tenant-filtered query plan (prep, unwired). Rules are not filters: list
+ * queries must carry where(orgId == mine) or fail whole once enforcement
+ * lands. During dual-read, legacy docs need a second unfiltered-by-org
+ * read merged client-side (Firestore has no OR across missing fields) —
+ * that merge is exactly what expiry removes. requiredIndexFields lists
+ * the composite index to add WITH the enforcement wave, not before.
+ */
+export interface TenantQueryPlan {
+  collection: string;
+  scope: TenantScope;
+  filters: Array<{ field: string; op: '=='; value: string }>;
+  dualReadMerge: boolean;
+  requiredIndexFields: string[];
+}
+export function tenantQueryPlan(
+  collection: string, orgId: string, opts: { dualRead?: boolean } = {},
+): TenantQueryPlan {
+  const scope = tenantScopeFor(collection);
+  if (!isTenantOwnedCollection(collection)) {
+    return { collection, scope, filters: [], dualReadMerge: false, requiredIndexFields: [] };
+  }
+  if (!orgId) throw new Error('orgId is required for tenant-owned queries');
+  return {
+    collection, scope,
+    filters: [{ field: 'orgId', op: '==', value: orgId }],
+    dualReadMerge: !!opts.dualRead,
+    requiredIndexFields: ['orgId', 'createdAt'],
+  };
+}
