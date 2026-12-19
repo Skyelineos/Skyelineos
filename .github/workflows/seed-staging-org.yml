@@ -4,8 +4,8 @@
 # WIF subject is restricted to environment:staging, hence the job env.
 # PREREQUISITE: that identity needs Firestore write on skyelineos-staging
 # (roles/datastore.user on skyelineos-staging, granted to the staging SA).
-# Note: workflow_dispatch registers from main; dispatch selecting this
-# branch after merge. If the run 403s, that one
+# Note: workflow_dispatch registers from main; dispatch from main after
+# merge so only reviewed code runs with the staging SA. If the run 403s, that one
 # IAM grant is Tyler's click — do not widen prod rights to work around it.
 name: Seed staging org (manual)
 on:
@@ -29,7 +29,7 @@ jobs:
   seed:
     runs-on: ubuntu-latest
     environment: staging
-    if: github.ref != 'refs/heads/main'
+    if: github.ref == 'refs/heads/main'
     steps:
       - uses: actions/checkout@v4
       - uses: google-github-actions/auth@v2
@@ -45,9 +45,10 @@ jobs:
         env:
           GOOGLE_CLOUD_PROJECT: skyelineos-staging
           SEED_MEMBERSHIPS_JSON: ${{ inputs.memberships_json }}
+          SEED_EXECUTE: ${{ inputs.execute }}
         run: |
           set -euo pipefail
-          if [ "${{ inputs.execute }}" = "EXECUTE" ]; then
+          if [ "$SEED_EXECUTE" = "EXECUTE" ]; then
             node scripts/seed-staging-org.mjs --execute
           else
             node scripts/seed-staging-org.mjs
