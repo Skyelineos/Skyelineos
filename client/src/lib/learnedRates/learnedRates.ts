@@ -441,6 +441,19 @@ export function assignCostCode(
 
 // ── Price-book reference stats (approved only; reference, never auto-price) ─
 
+const UNIT_ALIASES: Record<string, string> = {
+  sf: 'sq ft', sqft: 'sq ft', 'sq. ft.': 'sq ft', 'square foot': 'sq ft', 'square feet': 'sq ft',
+  lf: 'lin ft', lnft: 'lin ft', 'linear foot': 'lin ft', 'linear feet': 'lin ft',
+  ea: 'each', unit: 'each', pc: 'each', pcs: 'each',
+  hr: 'hour', hrs: 'hour', cy: 'cu yd', 'cubic yard': 'cu yd', 'cubic yards': 'cu yd',
+  ls: 'lump sum', 'lump-sum': 'lump sum', lot: 'lump sum',
+};
+
+export function normalizeUnit(unit: string): string {
+  const u = (unit || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  return UNIT_ALIASES[u] || u;
+}
+
 export interface RateReference {
   costCode: string;
   costCodeItem: string | null;
@@ -450,6 +463,8 @@ export interface RateReference {
   median: number;
   max: number;
   latestApprovedAt: string | null;
+  /** True when the newest approved rate is over 180 days old. */
+  stale: boolean;
 }
 
 /**
@@ -458,11 +473,11 @@ export interface RateReference {
  * a range with a sample count, not a single "the price", and nothing here
  * writes into an estimate.
  */
-export function summarizeApprovedRates(records: LearnedRateRecord[]): RateReference[] {
+export function summarizeApprovedRates(records: LearnedRateRecord[], now: Date = new Date()): RateReference[] {
   const groups = new Map<string, LearnedRateRecord[]>();
   for (const r of records) {
     if (r.status !== 'approved' || !r.costCode) continue;
-    const key = `${r.costCode}|${r.unit.trim().toLowerCase().replace(/\s+/g, ' ')}`;
+    const key = `${r.costCode}|${normalizeUnit(r.unit)}`;
     const arr = groups.get(key) || [];
     arr.push(r);
     groups.set(key, arr);
@@ -476,13 +491,18 @@ export function summarizeApprovedRates(records: LearnedRateRecord[]): RateRefere
     out.push({
       costCode: arr[0].costCode!,
       costCodeItem: arr[0].costCodeItem,
-      unit: arr[0].unit,
+      unit: normalizeUnit(arr[0].unit),
       count: arr.length,
       min: rates[0],
       median,
       max: rates[rates.length - 1],
       latestApprovedAt:
         arr.map((r) => r.approvedAt).filter(Boolean).sort().pop() || null,
+      stale: (() => {
+        const latest = arr.map((r) => r.approvedAt).filter(Boolean).sort().pop();
+        if (!latest) return true;
+        return now.getTime() - new Date(latest).getTime() > 180 * 24 * 3600 * 1000;
+      })(),
     });
   }
   return out.sort((a, b) => a.costCode.localeCompare(b.costCode));
