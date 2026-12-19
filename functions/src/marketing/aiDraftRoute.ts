@@ -42,6 +42,26 @@ export function parseMarketingDraft(text: string) {
   return { title: title || 'AI draft — review before posting', body, hashtags, status: 'draft' as const };
 }
 
+/** Flag prices/dates/awards in the draft that are not in staff facts. */
+export function scanDraftClaims(draftText: string, facts: string): string[] {
+  const flags: string[] = [];
+  const norm = (v: string) => v.toLowerCase().replace(/[,\s]+/g, '');
+  const factsNorm = norm(facts);
+  const patterns: Array<[RegExp, string]> = [
+    [/\$[\d,]+(?:\.\d+)?[kKmM]?/g, 'price'],
+    [/\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{4})?/gi, 'date'],
+    [/\b\d{4}\b/g, 'year'],
+    [/\b(?:award[- ]winning|best of|#1|number one|parade of homes winner)\b/gi, 'award claim'],
+    [/\b\d+(?:\.\d+)?%\b/g, 'percent claim'],
+  ];
+  for (const [re, label] of patterns) {
+    for (const m of draftText.matchAll(re)) {
+      if (!factsNorm.includes(norm(m[0]))) flags.push(`${label}: ${m[0]}`);
+    }
+  }
+  return [...new Set(flags)];
+}
+
 export function registerMarketingAiDraftRoute(app: Application) {
   app.post('/api/marketing/ai-draft', requireGcOnly, async (req: any, res: any) => {
     const built = buildMarketingDraftPrompt(req.body || {});
@@ -58,7 +78,8 @@ export function registerMarketingAiDraftRoute(app: Application) {
       const text = message.content?.find((c: any) => c.type === 'text')?.text || '';
       const draft = parseMarketingDraft(text);
       if (!draft) return res.status(502).json({ error: 'AI returned no usable draft. Nothing was saved or posted.' });
-      return res.json({ ok: true, draft, autoPosted: false });
+      const claimFlags = scanDraftClaims(`${draft.title} ${draft.body}`, clean(req.body?.facts, 3000));
+      return res.json({ ok: true, draft, autoPosted: false, claimFlags, provenance: { factsSupplied: true, model: 'claude-sonnet-4-6' } });
     } catch (err: any) {
       console.error('Marketing AI draft error:', err?.message || err);
       return res.status(502).json({ error: 'AI draft failed. Nothing was saved or posted.' });
