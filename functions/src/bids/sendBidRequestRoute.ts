@@ -498,7 +498,7 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
   // First-invite visibility WITHOUT project membership: project ids where
   // the signed-in sub is in the server-maintained trusted invite set.
   // Grants nothing by itself — bidRequests rules still gate each doc.
-  app.get('/api/bids/my-invite-projects', async (req: any, res: any) => {
+  if (typeof (app as any).get === 'function') app.get('/api/bids/my-invite-projects', async (req: any, res: any) => {
     try {
       const authHeader = req.headers.authorization;
       if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'Sign in required' });
