@@ -184,6 +184,8 @@ const PORTAL_HREFS = [
 const PM_RESTRICTED_HREFS = [
   '/marketing',
   '/hiring',
+  '/sales',
+  '/contacts',
   '/estimates',
   '/cost-codes',
   '/learned-rates',
