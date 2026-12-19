@@ -373,6 +373,29 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
       // award flow may set it (SKY-006b).
       delete bidPayload.visibleToClient;
 
+      // Sanitize sub-attached takeoff measurements: cap count, enum type,
+      // finite value, bounded strings. Anything else is dropped, never stored raw.
+      if (Array.isArray(bidPayload.attachedMeasurements)) {
+        bidPayload.attachedMeasurements = bidPayload.attachedMeasurements
+          .slice(0, 200)
+          .filter((m: any) => m && ['linear', 'area', 'count'].includes(m.type)
+            && typeof m.value === 'number' && Number.isFinite(m.value)
+            && m.value >= 0 && m.value <= 1e9)
+          .map((m: any) => ({
+            id: String(m.id || '').slice(0, 64) || `m-${Math.random().toString(36).slice(2, 10)}`,
+            type: m.type,
+            label: String(m.label || `${m.type} measurement`).slice(0, 200),
+            value: Number(m.value),
+            unit: String(m.unit || '').slice(0, 16),
+            ...(m.takeoffId ? { takeoffId: String(m.takeoffId).slice(0, 64) } : {}),
+            ...(m.planName ? { planName: String(m.planName).slice(0, 200) } : {}),
+            ...(Number.isInteger(m.pageNumber) && m.pageNumber > 0 ? { pageNumber: m.pageNumber } : {}),
+            ...(typeof m.scaleVerified === 'boolean' ? { scaleVerified: m.scaleVerified } : {}),
+          }));
+      } else {
+        delete bidPayload.attachedMeasurements;
+      }
+
       // SKY-003 round 4 (P0-2/P0-3): canonicalize ownership from the
       // RESOLVED vendor row — never trust the payload's ownership
       // identifiers. The row is the invitation the caller was

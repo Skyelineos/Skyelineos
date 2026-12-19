@@ -71,7 +71,15 @@ interface Props {
     label: string;
     value: number;
     unit: string;
+    takeoffId?: string;
+    planName?: string;
+    pageNumber?: number;
+    scaleVerified?: boolean;
   }>) => void;
+  // Plans already shared with this user (e.g. bid-package plans for a sub).
+  // Opening one creates the user's own takeoff doc pointing at the existing
+  // fileUrl — no re-upload, measurements stay in the user's scope.
+  seedPlans?: Array<{ name: string; url: string }>;
 }
 
 const TRADES = [
@@ -84,7 +92,7 @@ function newId() {
   return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 }
 
-export default function TakeoffStudio({ projectId, projectName, scope, estimateId, onPushToEstimate, onAttachToBid }: Props) {
+export default function TakeoffStudio({ projectId, projectName, scope, estimateId, onPushToEstimate, onAttachToBid, seedPlans }: Props) {
   const { user } = useAuth();
   const { toast } = useToast();
   const canvasRef = useRef<PdfCanvasHandle>(null);
@@ -411,6 +419,58 @@ export default function TakeoffStudio({ projectId, projectName, scope, estimateI
     }
   };
 
+  // Open a plan already shared with this user (bid-package plan) directly in
+  // the studio: create this user's takeoff doc referencing the existing
+  // fileUrl. Dedupe by fileUrl so reopening returns to prior measurements.
+  const [openingSeed, setOpeningSeed] = useState<string | null>(null);
+  const openSeedPlan = async (plan: { name: string; url: string }) => {
+    if (!user || !plan.url) return;
+    const existing = takeoffs.find(t => t.fileUrl === plan.url);
+    if (existing) {
+      setActiveTakeoffId(existing.id);
+      setPageNumber(1);
+      return;
+    }
+    setOpeningSeed(plan.url);
+    try {
+      const takeoffId = newId();
+      const now = new Date().toISOString();
+      const baseData: Omit<Takeoff, 'id'> = {
+        projectId,
+        name: plan.name.replace(/\.pdf$/i, ''),
+        fileUrl: plan.url,
+        fileName: plan.name,
+        fileSize: 0,
+        pageCount: 1,
+        calibrations: {},
+        measurements: [],
+        createdAt: now,
+        createdBy: user.id?.toString() || user.email || 'unknown',
+        updatedAt: now,
+        updatedBy: user.id?.toString() || user.email || 'unknown',
+      };
+      const takeoffData: any = isSub
+        ? { ...baseData, subUserId, subUserName, bidRequestId: scope?.bidRequestId || null, seedPlan: true }
+        : { ...baseData, seedPlan: true };
+      await setDoc(newTakeoffRef(takeoffId), takeoffData);
+      setActiveTakeoffId(takeoffId);
+      setPageNumber(1);
+      toast({ title: 'Plan opened', description: 'Set the scale, then measure or count.' });
+    } catch (e: any) {
+      console.error('[TakeoffStudio] open seed plan failed:', e);
+      toast({
+        title: 'Could not open plan',
+        description: e?.message || 'Something went wrong.',
+        variant: 'destructive',
+      });
+    } finally {
+      setOpeningSeed(null);
+    }
+  };
+  const unopenedSeedPlans = (seedPlans || []).filter(
+    p => p.url && !takeoffs.some(t => t.fileUrl === p.url),
+  );
+
   // ─── Persist helpers ────────────────────────────────────────────────────
   const persistTakeoff = useCallback(async (patch: Partial<Takeoff>) => {
     if (!activeTakeoff || !user) return;
@@ -463,11 +523,15 @@ export default function TakeoffStudio({ projectId, projectName, scope, estimateI
   //   measurements reuse color + label).
   // - Otherwise open the picker; on confirm it enters the tool.
   const enterMeasurementTool = (newTool: 'linear' | 'area' | 'count') => {
-    requireVerified(() => {
+    const proceed = () => {
       if (tool === newTool && pendingColor) return;
       setColorPickerTool(newTool);
       setColorPickerOpen(true);
-    });
+    };
+    // Count needs no scale — counting fixtures/windows must not wait on
+    // calibration + verify.
+    if (newTool === 'count') proceed();
+    else requireVerified(proceed);
   };
 
   // Picker confirm — atomically set pendingColor, pendingLabel + tool.
@@ -825,11 +889,18 @@ export default function TakeoffStudio({ projectId, projectName, scope, estimateI
     return (
       <div className="flex flex-col items-center justify-center h-full p-12 space-y-4 bg-gray-50 rounded-lg">
         <Upload className="w-12 h-12 text-gray-400" />
-        <h3 className="text-lg font-medium">No plans uploaded yet</h3>
+        <h3 className="text-lg font-medium">Measure the plans</h3>
         <p className="text-sm text-gray-500 text-center max-w-md">
-          Upload a PDF plan set for {projectName || 'this project'} to start measuring. Set the scale once per page,
-          then take linear, area, and count measurements that push directly to your estimates.
+          {unopenedSeedPlans.length > 0
+            ? 'Open a plan shared with you, set the scale once per page, then take linear, area, and count measurements for your estimate.'
+            : `Upload a PDF plan set for ${projectName || 'this project'} to start measuring. Set the scale once per page, then take linear, area, and count measurements that push directly to your estimates.`}
         </p>
+        {unopenedSeedPlans.map(p => (
+          <Button key={p.url} onClick={() => openSeedPlan(p)} disabled={openingSeed === p.url}>
+            <FileText className="w-4 h-4 mr-2" />
+            {openingSeed === p.url ? 'Opening…' : `Open ${p.name}`}
+          </Button>
+        ))}
         <input
           ref={fileInputRef}
           type="file"
@@ -877,6 +948,19 @@ export default function TakeoffStudio({ projectId, projectName, scope, estimateI
           <Plus className="w-3.5 h-3.5 mr-1" />
           {uploading ? `${Math.round(uploadProgress)}%` : 'Upload'}
         </Button>
+        {unopenedSeedPlans.map(p => (
+          <Button
+            key={p.url}
+            size="sm"
+            variant="outline"
+            onClick={() => openSeedPlan(p)}
+            disabled={openingSeed === p.url}
+            title={`Open shared plan ${p.name}`}
+          >
+            <FileText className="w-3.5 h-3.5 mr-1" />
+            {openingSeed === p.url ? 'Opening…' : p.name}
+          </Button>
+        ))}
 
         <div className="ml-auto flex items-center gap-2">
           {currentCalibration ? (() => {
@@ -1231,6 +1315,10 @@ export default function TakeoffStudio({ projectId, projectName, scope, estimateI
                         label: m.label || `${m.type} measurement`,
                         value: Math.round(value * 100) / 100,
                         unit,
+                        takeoffId: activeTakeoff?.id,
+                        planName: activeTakeoff?.name,
+                        pageNumber: m.pageNumber,
+                        scaleVerified: m.type === 'count' ? undefined : !!(cal as any)?.verified,
                       };
                     });
                   onAttachToBid(selected);

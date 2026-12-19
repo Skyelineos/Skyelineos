@@ -429,6 +429,30 @@ export function BidDetailSlideOver({ open, projectId, bidRequestId, tradeLabel, 
                   </div>
                 )}
 
+                {/* ── Takeoff measurements attached by sub ─────── */}
+                {bid.attachedMeasurements && bid.attachedMeasurements.length > 0 && (
+                  <div>
+                    <div className="text-xs uppercase tracking-wide text-gray-400 mb-2">Takeoff Measurements</div>
+                    <div className="rounded-lg border border-gray-100 bg-white divide-y">
+                      {bid.attachedMeasurements.map(m => (
+                        <div key={m.id} className="flex items-center justify-between gap-2 px-3 py-2 text-sm">
+                          <span className="min-w-0">
+                            <span className="block truncate text-[#141414]">{m.label}</span>
+                            <span className="block text-xs text-gray-400 truncate">
+                              {[m.planName, m.pageNumber ? `p.${m.pageNumber}` : null,
+                                m.type !== 'count' && m.scaleVerified !== undefined ? (m.scaleVerified ? 'scale verified (sub-reported)' : 'scale NOT verified') : null,
+                              ].filter(Boolean).join(' · ')}
+                            </span>
+                          </span>
+                          <span className="font-mono text-xs flex-shrink-0">
+                            {Number(m.value).toLocaleString()} {m.unit}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {/* ── Attachments ───────────────────────────────── */}
                 {bid.attachments && bid.attachments.length > 0 && (
                   <div>

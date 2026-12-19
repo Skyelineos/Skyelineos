@@ -95,6 +95,14 @@
  *     and try/finally clears it so no later test sees a suspended
  *     emulator. This suite cannot run locally (no Java) — CI is the
  *     gate, like every emulator test in this file.
+ * 16. (Facet verify, Dec 18 2026) subTakeoffs isolation: a sub trusted
+ *     on a bid request CAN create their own takeoff against it (the
+ *     TakeoffStudio openSeedPlan shape); an uninvited sub cannot; the
+ *     invited sub cannot claim another project, an empty
+ *     projectId/bidRequestId, or a null bidRequestId; another sub and
+ *     an unassigned PM cannot read the takeoff (assigned PM and GC
+ *     can); the owner can update measurements but cannot change
+ *     projectId, bidRequestId, or subUserId.
  *
  * RUN: `npm run test:bids-rules`
  * (firebase emulators:exec --project demo-skyelineos-test --only
@@ -315,6 +323,62 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
       trade: { stringValue: 'Electrical' },
       totalAmount: { integerValue: '1000' },
       ownerDisputed: { booleanValue: false },
+    });
+  }
+
+  // Facet verify (Dec 18, 2026): the subTakeoffs create payload mirrors
+  // TakeoffStudio's openSeedPlan exactly — a sub opening a shared seed
+  // plan writes their own doc (setDoc on a client-generated id) tagged
+  // with subUserId + bidRequestId. The create rule requires the named
+  // bid request to exist under the named project AND the writer to be
+  // trusted on it (trustedInvitedSubIds) or a verified invited email.
+  function takeoffPayload(overrides: Record<string, unknown> = {}) {
+    const now = '2026-12-18T00:00:00.000Z';
+    return {
+      projectId: 'proj-1',
+      name: 'Rules Test Plans',
+      fileUrl: 'https://example.test/plans/rules-test-plans.pdf',
+      fileName: 'rules-test-plans.pdf',
+      fileSize: 0,
+      pageCount: 1,
+      calibrations: {},
+      measurements: [],
+      createdAt: now,
+      createdBy: subUid,
+      updatedAt: now,
+      updatedBy: subUid,
+      subUserId: subUid,
+      subUserName: 'Rules Test sub',
+      bidRequestId: 'br-1',
+      seedPlan: true,
+      ...overrides,
+    };
+  }
+
+  // Read/update tests seed the owner's takeoff through the REST admin
+  // path (same pattern as seedSubReceivedBid) so each test starts from
+  // a known doc and a denied write in one test cannot pollute another.
+  async function seedSubTakeoff(
+    id: string,
+    overrides: { projectId?: string; bidRequestId?: string; subUserId?: string } = {},
+  ) {
+    await emulatorCreateDoc(FIRESTORE_REST, 'subTakeoffs', id, {
+      projectId: { stringValue: overrides.projectId ?? 'proj-1' },
+      name: { stringValue: 'Rules Test Plans' },
+      fileUrl: { stringValue: 'https://example.test/plans/rules-test-plans.pdf' },
+      fileName: { stringValue: 'rules-test-plans.pdf' },
+      fileSize: { integerValue: '0' },
+      pageCount: { integerValue: '1' },
+      calibrations: { mapValue: { fields: {} } },
+      measurements: { arrayValue: { values: [] } },
+      createdAt: { stringValue: '2026-12-18T00:00:00.000Z' },
+      createdBy: { stringValue: overrides.subUserId ?? subUid },
+      updatedAt: { stringValue: '2026-12-18T00:00:00.000Z' },
+      updatedBy: { stringValue: overrides.subUserId ?? subUid },
+      subUserId: { stringValue: overrides.subUserId ?? subUid },
+      subUserName: { stringValue: 'Rules Test sub' },
+      bidRequestId: { stringValue: overrides.bidRequestId ?? 'br-1' },
+      seedPlan: { booleanValue: true },
     });
   }
 
@@ -2018,6 +2082,184 @@ describe('SKY-003 bid rules: direct Firestore writes vs the real rules', () => {
       code: 'permission-denied',
     });
     expect(clientUid).toBeTruthy();
+  });
+
+  // ── Facet verify (Dec 18, 2026): subTakeoffs rules ──────────────────
+  // ChatGPT's conditional NO-GO asked for targeted proof that a TEST
+  // invite cannot expose another project's plans/measurements/
+  // takeoffs: (1) authorized create/read succeeds, cross-project and
+  // uninvited access fails; (2) identity fields are immutable. Seeds:
+  // br-1 (proj-1) trusts subUid via trustedInvitedSubIds; sub2 is
+  // invited nowhere on proj-1; the PM is assigned to proj-1 only
+  // (proj-2 lists sub2, proj-3 the designer).
+
+  test('invited sub CAN create their own subTakeoff against br-1/proj-1 (facet verify)', async () => {
+    // Positive control, TakeoffStudio openSeedPlan shape: the writer
+    // is on br-1's trustedInvitedSubIds, so the create must succeed
+    // and the owner must be able to read the doc back.
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await setDoc(doc(db, 'subTakeoffs', 'takeoff-invited-create-1'), takeoffPayload());
+    const snap = await getDoc(doc(db, 'subTakeoffs', 'takeoff-invited-create-1'));
+    expect(snap.exists()).toBe(true);
+    expect(snap.data()?.subUserId).toBe(subUid);
+    expect(snap.data()?.projectId).toBe('proj-1');
+    expect(snap.data()?.bidRequestId).toBe('br-1');
+    expect(snap.data()?.measurements).toEqual([]);
+  });
+
+  test('uninvited sub cannot create a subTakeoff against br-1/proj-1 (facet verify)', async () => {
+    // sub2 is a real sub with a well-formed payload naming themselves,
+    // but br-1 never invited them: their uid is not in
+    // trustedInvitedSubIds and their email is not in invitedSubIds.
+    await signIn(SUB2_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      setDoc(
+        doc(db, 'subTakeoffs', 'takeoff-uninvited-create-1'),
+        takeoffPayload({ subUserId: sub2Uid, createdBy: sub2Uid, updatedBy: sub2Uid }),
+      ),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('invited sub cannot create a subTakeoff claiming a different project (facet verify)', async () => {
+    // The invitation is scoped to (proj-1, br-1). Naming proj-2 with
+    // br-1 fails because no br-1 exists under proj-2; naming proj-2
+    // with br-2 — a request that DOES exist there — still fails
+    // because the writer is not trusted/invited on br-2. The second
+    // case is the one that proves the check is invitation-scoped,
+    // not just existence-scoped.
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      setDoc(doc(db, 'subTakeoffs', 'takeoff-cross-project-1'), takeoffPayload({ projectId: 'proj-2' })),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    await expect(
+      setDoc(
+        doc(db, 'subTakeoffs', 'takeoff-cross-project-2'),
+        takeoffPayload({ projectId: 'proj-2', bidRequestId: 'br-2' }),
+      ),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('invited sub cannot create a subTakeoff with empty or null identifiers (facet verify)', async () => {
+    // An empty projectId/bidRequestId names no real invitation, and
+    // a null bidRequestId is what TakeoffStudio stamps when no bid
+    // context is passed (scope?.bidRequestId || null) — under the
+    // new rule that shape must not create an unscoped takeoff.
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      setDoc(doc(db, 'subTakeoffs', 'takeoff-empty-project-1'), takeoffPayload({ projectId: '' })),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    await expect(
+      setDoc(doc(db, 'subTakeoffs', 'takeoff-empty-request-1'), takeoffPayload({ bidRequestId: '' })),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    await expect(
+      setDoc(doc(db, 'subTakeoffs', 'takeoff-null-request-1'), takeoffPayload({ bidRequestId: null })),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  test('another sub cannot read the owner subTakeoff (facet verify)', async () => {
+    await seedSubTakeoff('takeoff-read-owner-1');
+    // Positive control first: the doc exists and its owner reads it,
+    // so sub2's denial below is isolation, not a missing doc.
+    await signIn(SUB_EMAIL);
+    const ownerSnap = await getDoc(doc(getTestFirebase().db, 'subTakeoffs', 'takeoff-read-owner-1'));
+    expect(ownerSnap.exists()).toBe(true);
+    await signIn(SUB2_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(getDoc(doc(db, 'subTakeoffs', 'takeoff-read-owner-1'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+  });
+
+  test('unassigned PM cannot read a subTakeoff; assigned PM and GC can (facet verify)', async () => {
+    // The PM IS assigned to proj-1, so the unassigned case needs a
+    // takeoff on proj-2 (seeded via REST admin; its assignedUserIds
+    // lists sub2 only). Staff read is project-scoped: assigned PM
+    // reads proj-1's takeoff, the same PM is denied proj-2's, and
+    // the GC (isGCOnly) reads proj-2's.
+    await seedSubTakeoff('takeoff-read-pm-assigned-1');
+    await seedSubTakeoff('takeoff-read-pm-unassigned-1', { projectId: 'proj-2', bidRequestId: 'br-2' });
+    await signIn(PM_EMAIL);
+    const { db } = getTestFirebase();
+    const assignedSnap = await getDoc(doc(db, 'subTakeoffs', 'takeoff-read-pm-assigned-1'));
+    expect(assignedSnap.exists()).toBe(true);
+    await expect(getDoc(doc(db, 'subTakeoffs', 'takeoff-read-pm-unassigned-1'))).rejects.toMatchObject({
+      code: 'permission-denied',
+    });
+    await signIn(GC_EMAIL);
+    const gcSnap = await getDoc(doc(getTestFirebase().db, 'subTakeoffs', 'takeoff-read-pm-unassigned-1'));
+    expect(gcSnap.exists()).toBe(true);
+    expect(gcSnap.data()?.projectId).toBe('proj-2');
+  });
+
+  test('owner CAN update subTakeoff measurements (facet verify)', async () => {
+    await seedSubTakeoff('takeoff-update-measurements-1');
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    const measurements = [
+      {
+        id: 'm-1',
+        type: 'linear',
+        label: 'Kitchen wall',
+        pageNumber: 1,
+        points: [
+          { x: 10, y: 20 },
+          { x: 110, y: 20 },
+        ],
+        value: 12.5,
+        unit: 'ft',
+      },
+    ];
+    await updateDoc(doc(db, 'subTakeoffs', 'takeoff-update-measurements-1'), {
+      measurements,
+      updatedAt: '2026-12-18T01:00:00.000Z',
+    });
+    const snap = await getDoc(doc(db, 'subTakeoffs', 'takeoff-update-measurements-1'));
+    expect(snap.data()?.measurements).toEqual(measurements);
+    // Identity untouched by the legitimate update.
+    expect(snap.data()?.projectId).toBe('proj-1');
+    expect(snap.data()?.bidRequestId).toBe('br-1');
+    expect(snap.data()?.subUserId).toBe(subUid);
+  });
+
+  test('owner cannot change subTakeoff projectId (facet verify)', async () => {
+    // Re-pointing the doc at proj-2 would move the measurements
+    // under another project's staff read scope — identity is locked.
+    await seedSubTakeoff('takeoff-update-project-1');
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      updateDoc(doc(db, 'subTakeoffs', 'takeoff-update-project-1'), { projectId: 'proj-2' }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    const snap = await getDoc(doc(db, 'subTakeoffs', 'takeoff-update-project-1'));
+    expect(snap.data()?.projectId).toBe('proj-1');
+  });
+
+  test('owner cannot change subTakeoff bidRequestId (facet verify)', async () => {
+    await seedSubTakeoff('takeoff-update-request-1');
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      updateDoc(doc(db, 'subTakeoffs', 'takeoff-update-request-1'), { bidRequestId: 'br-stale' }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    const snap = await getDoc(doc(db, 'subTakeoffs', 'takeoff-update-request-1'));
+    expect(snap.data()?.bidRequestId).toBe('br-1');
+  });
+
+  test('owner cannot change subTakeoff subUserId (facet verify)', async () => {
+    // Handing the doc to sub2 would expose the measurements to
+    // another sub — subUserId is locked to the creator.
+    await seedSubTakeoff('takeoff-update-owner-1');
+    await signIn(SUB_EMAIL);
+    const { db } = getTestFirebase();
+    await expect(
+      updateDoc(doc(db, 'subTakeoffs', 'takeoff-update-owner-1'), { subUserId: sub2Uid }),
+    ).rejects.toMatchObject({ code: 'permission-denied' });
+    const snap = await getDoc(doc(db, 'subTakeoffs', 'takeoff-update-owner-1'));
+    expect(snap.data()?.subUserId).toBe(subUid);
   });
 });
 
