@@ -1013,15 +1013,21 @@ export default function AccountsPayable() {
                                 <button
                                   className="text-xs text-gray-500 hover:text-gray-800 transition-colors"
                                   onClick={() => {
-                                    if (!inv.amount) return;
-                                    LienWaiverPDFService.download({
-                                      type: inv.paymentStatus === 'paid' ? 'unconditional' : 'conditional',
-                                      subName: inv.vendor,
-                                      projectName: inv.jobName || 'Project',
-                                      invoiceId: inv.id,
-                                      amount: inv.amount,
-                                      throughDate: inv.paidDate || inv.invoiceDate || new Date().toISOString().slice(0, 10),
-                                    });
+                                    try {
+                                      if (!inv.amount || inv.amount <= 0) throw new Error('Invoice amount missing');
+                                      if (!inv.invoiceDate) throw new Error('Invoice date missing — set it before generating a waiver');
+                                      // Conditional only from AP: unconditional needs proof payment cleared, not an internal flag.
+                                      LienWaiverPDFService.download({
+                                        type: 'conditional',
+                                        subName: inv.vendor,
+                                        projectName: inv.jobName || 'Project',
+                                        invoiceId: inv.id,
+                                        amount: inv.amount,
+                                        throughDate: inv.invoiceDate,
+                                      });
+                                    } catch (e: any) {
+                                      toast({ title: 'Waiver not generated', description: e?.message || 'Missing invoice data', variant: 'destructive' });
+                                    }
                                   }}
                                 >
                                   Lien waiver PDF

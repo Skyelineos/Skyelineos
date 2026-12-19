@@ -32,7 +32,7 @@ export function buildLienWaiverText(d: LienWaiverData): string[] {
     `Amount: ${amt}`,
     `Through date: ${d.throughDate}`,
     '',
-  ].filter(Boolean);
+  ];
   if (d.type === 'conditional') {
     lines.push(
       `Upon receipt by ${who} of payment in the amount of ${amt} for labor, services, equipment, or materials furnished to the project through ${d.throughDate}, ${who} waives and releases any mechanic's lien, stop payment notice, or bond right it may have for the work covered by this payment.`,
@@ -73,7 +73,7 @@ export class LienWaiverPDFService {
   }
 
   static download(d: LienWaiverData): void {
-    const safe = (d.invoiceId || d.projectName).replace(/[^a-z0-9-_]+/gi, '-');
+    const safe = (d.invoiceId || d.projectName).replace(/[^a-z0-9_-]+/gi, '-');
     LienWaiverPDFService.generatePDF(d).save(`lien-waiver-${d.type}-${safe}.pdf`);
   }
 }

@@ -370,7 +370,7 @@ export default function GlobalDocuments() {
   // Isolation round (Dec 14 2026): projects + documents are read per
   // assigned project for a PM (rules reject unfiltered PM lists).
   const scopedProjects = useScopedProjectList();
-  useEffect(() => { setProjects(scopedProjects); }, [scopedProjects]);
+  useEffect(() => { if (scopedProjects.length > 0) setProjects(scopedProjects); }, [scopedProjects]);
 
   const scope = useProjectScope();
   const role = canonicalRole(user?.role);
