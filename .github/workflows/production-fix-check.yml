@@ -88,6 +88,12 @@ jobs:
         # was added. Same no-emulator, no-network, fake-Firestore shape
         # as the migration driver tests above.
         run: node --test scripts/set-maintenance-flag.test.mjs
+      - name: Client unit tests (non-emulator)
+        run: npm run test:client-unit
+      - name: Script + staging guard tests
+        run: node --test scripts/mobile-audit.test.mjs scripts/verify-firestore-indexes.test.mjs scripts/staging-guards.test.mjs
+      - name: Tenant inventory strict (gate-2 completeness)
+        run: node scripts/tenant-inventory.mjs --strict
       - name: Realtime transport usage audit
         run: |
           echo "=== Event socket consumers ==="
