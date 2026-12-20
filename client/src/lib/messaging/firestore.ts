@@ -11,6 +11,7 @@ import {
   updateDoc, getDocs, getDoc, arrayUnion,
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { loadContacts } from '@/lib/contacts/loadContacts';
 
 export type ChannelKind = 'general' | 'design' | 'budget' | 'field' | 'trade' | 'custom';
 
@@ -172,9 +173,8 @@ export async function loadProjectMembers(projectId: string): Promise<Member[]> {
   const members: Member[] = [];
   const seen = new Set<string>();
   try {
-    const contacts = await getDocs(collection(db, 'contacts'));
-    contacts.forEach(d => {
-      const c = d.data() as any;
+    const contacts = await loadContacts();
+    contacts.forEach((c: any) => {
       const uid = c.linkedUserId;
       if (uid && uids.has(uid) && !seen.has(uid)) {
         seen.add(uid);

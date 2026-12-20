@@ -14,6 +14,7 @@ import * as admin from 'firebase-admin';
 import { requireFinance } from '../middleware/rbac';
 import { todayYmd } from '../payments/clientInvoice';
 import { computeCashflowForecast } from './cashflowForecast';
+import { financialOrgScope, financialRowInOrg } from '../lib/tenantAuth';
 
 export function registerCashflowForecastRoutes(
   app: Express,
@@ -43,10 +44,12 @@ export function registerCashflowForecastRoutes(
         res.status(400).json({ error: 'openingBalanceCents must be a number of cents' });
         return;
       }
+      const scope = await financialOrgScope(db as any, req.user.uid);
+      const inOrg = (r: any) => financialRowInOrg(r, scope.orgId, scope.projectOrgById);
       res.json(computeCashflowForecast({
-        clientInvoices: invoicesSnap.docs.filter(underProjects).map(withProjectId),
-        drawPeriods: drawsSnap.docs.filter(underProjects).map(withProjectId),
-        apInvoices: apSnap.docs.map((d) => ({ ...d.data(), id: d.id })),
+        clientInvoices: invoicesSnap.docs.filter(underProjects).map(withProjectId).filter(inOrg),
+        drawPeriods: drawsSnap.docs.filter(underProjects).map(withProjectId).filter(inOrg),
+        apInvoices: apSnap.docs.map((d) => ({ ...d.data(), id: d.id })).filter(inOrg),
         today: todayYmd(),
         weeks: Number.isFinite(weeksRaw) ? weeksRaw : 12,
         openingBalanceCents: opening,

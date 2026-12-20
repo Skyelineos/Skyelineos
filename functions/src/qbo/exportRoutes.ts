@@ -34,10 +34,12 @@ import {
   type QbExportInput,
   type QbExportResult,
 } from './oneWayExport';
+import { financialOrgScope, financialRowInOrg, filterDocsForOrg, resolveCallerOrgId } from '../lib/tenantAuth';
 
 async function loadExportInput(
   db: admin.firestore.Firestore,
   includeAlreadyExported: boolean,
+  uid: string,
 ): Promise<QbExportInput> {
   const [projectsSnap, apSnap, expensesSnap, invoicesSnap, paymentsSnap] =
     await Promise.all([
@@ -50,25 +52,28 @@ async function loadExportInput(
   // Only projects/{id}/… paths belong in the export — a same-named
   // subcollection elsewhere must not leak money into the books.
   const segs = (path: string) => path.split('/');
+  const scope = await financialOrgScope(db as any, uid);
+  const inOrg = (r: any) => financialRowInOrg(r, scope.orgId, scope.projectOrgById);
+  const projectRows = projectsSnap.docs.map((d) => ({ id: d.id, name: d.data()?.name, orgId: d.data()?.orgId }));
   return {
-    projects: projectsSnap.docs.map((d) => ({ id: d.id, name: d.data()?.name })),
-    apInvoices: apSnap.docs.map((d) => ({ id: d.id, data: d.data() })),
+    projects: filterDocsForOrg(projectRows, scope.orgId),
+    apInvoices: apSnap.docs.map((d) => ({ id: d.id, data: d.data() })).filter(inOrg),
     expenses: expensesSnap.docs.flatMap((d) => {
       const s = segs(d.ref.path);
       return s.length === 4 && s[0] === 'projects' && s[2] === 'expenses'
         ? [{ id: d.id, projectId: s[1], data: d.data() }] : [];
-    }),
+    }).filter(inOrg),
     clientInvoices: invoicesSnap.docs.flatMap((d) => {
       const s = segs(d.ref.path);
       return s.length === 4 && s[0] === 'projects' && s[2] === 'clientInvoices'
         ? [{ id: d.id, projectId: s[1], data: d.data() }] : [];
-    }),
+    }).filter(inOrg),
     clientPayments: paymentsSnap.docs.flatMap((d) => {
       const s = segs(d.ref.path);
       return s.length === 6 && s[0] === 'projects' && s[2] === 'clientInvoices'
         && s[4] === 'payments'
         ? [{ id: d.id, projectId: s[1], invoiceId: s[3], data: d.data() }] : [];
-    }),
+    }).filter(inOrg),
     includeAlreadyExported,
   };
 }
@@ -138,7 +143,7 @@ export function registerQbExportRoutes(
   app.get('/api/financial/qb-export/preview', requireFinance, async (req: any, res: any) => {
     try {
       const include = String(req.query?.includeAlreadyExported || '') === '1';
-      const result = buildQbExport(await loadExportInput(db, include));
+      const result = buildQbExport(await loadExportInput(db, include, req.user.uid));
       res.json({ includeAlreadyExported: include, ...summarize(result) });
     } catch (err: any) {
       console.error('[qb-export/preview] error:', err);
@@ -163,7 +168,8 @@ export function registerQbExportRoutes(
         });
         return;
       }
-      const result = buildQbExport(await loadExportInput(db, include));
+      const result = buildQbExport(await loadExportInput(db, include, uid));
+      const batchOrgId = await resolveCallerOrgId(db as any, uid);
       const batchId = `qbexp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
       const exportedAt = admin.firestore.FieldValue.serverTimestamp();
       const body = format === 'csv' ? renderQbCsv(result.rows) : renderQbIif(result.rows);
@@ -179,6 +185,7 @@ export function registerQbExportRoutes(
         refNumbers: result.rows.map((r) => r.refNumber).slice(0, 1000),
         content: Buffer.byteLength(body, 'utf8') < 900_000 ? body : null,
         exportedByUid: uid || null,
+        ...(batchOrgId ? { orgId: batchOrgId } : {}),
         exportedAt,
       });
 

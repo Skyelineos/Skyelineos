@@ -178,13 +178,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       if (userDoc.exists()) {
         const data = userDoc.data();
-        const role = data.role || 'client';
+        const deactivated = data.active === false || data.isActive === false || String(data.status || '').toLowerCase() === 'deactivated';
+        const role = deactivated ? 'deactivated' : (data.role || 'client');
         setUser({
           id: 0,
           email: data.email || firebaseUser.email || '',
           name: data.name || data.fullName || firebaseUser.displayName || '',
           role,
-          permissions: data.permissions || [],
+          permissions: deactivated ? [] : (data.permissions || []),
           firebaseUid: firebaseUser.uid,
           navDisabled: data.navDisabled || [],
         });

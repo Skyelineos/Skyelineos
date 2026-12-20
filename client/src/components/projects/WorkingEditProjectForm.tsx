@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { loadContacts } from '@/lib/contacts/loadContacts';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { collection, doc, getDocs, onSnapshot, query, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
@@ -42,11 +43,9 @@ export function WorkingEditProjectForm({ project, open, onOpenChange }: EditProj
   // and project-manager picker — replaces the broken /api/contacts route.
   const [allContacts, setAllContacts] = useState<any[]>([]);
   useEffect(() => {
-    const q = query(collection(db, 'contacts'));
-    const unsub = onSnapshot(q, snap => {
-      setAllContacts(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) })));
-    }, () => {});
-    return () => unsub();
+    let cancelled = false;
+    loadContacts().then(rows => { if (!cancelled) setAllContacts(rows); }).catch(() => {});
+    return () => { cancelled = true; };
   }, []);
   const clientContacts = allContacts.filter(c => String(c.role || '').toLowerCase() === 'client');
   const designerContacts = allContacts.filter(c => String(c.role || '').toLowerCase() === 'designer');

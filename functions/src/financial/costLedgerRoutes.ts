@@ -27,8 +27,9 @@ import { requireFinance } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
 import { todayYmd } from '../payments/clientInvoice';
 import { buildCostLedger, type CostLedger } from './costLedger';
+import { financialOrgScope, financialRowInOrg, filterDocsForOrg } from '../lib/tenantAuth';
 
-async function loadLedger(db: admin.firestore.Firestore): Promise<CostLedger> {
+async function loadLedger(db: admin.firestore.Firestore, uid: string): Promise<CostLedger> {
   const [projectsSnap, apSnap, expensesSnap, clientInvoicesSnap] =
     await Promise.all([
       db.collection('projects').get(),
@@ -46,17 +47,20 @@ async function loadLedger(db: admin.firestore.Firestore): Promise<CostLedger> {
       : null;
   };
 
+  const scope = await financialOrgScope(db as any, uid);
+  const inOrg = (r: any) => financialRowInOrg(r, scope.orgId, scope.projectOrgById);
+  const projectRows = projectsSnap.docs.map((d) => ({ id: d.id, name: d.data()?.name, orgId: d.data()?.orgId }));
   return buildCostLedger({
-    projects: projectsSnap.docs.map((d) => ({ id: d.id, name: d.data()?.name })),
-    apInvoices: apSnap.docs.map((d) => ({ id: d.id, data: d.data() })),
+    projects: filterDocsForOrg(projectRows, scope.orgId),
+    apInvoices: apSnap.docs.map((d) => ({ id: d.id, data: d.data() })).filter(inOrg),
     expenses: expensesSnap.docs.flatMap((d) => {
       const projectId = underProject(d.ref.path, 'expenses');
       return projectId ? [{ id: d.id, projectId, data: d.data() }] : [];
-    }),
+    }).filter(inOrg),
     clientInvoices: clientInvoicesSnap.docs.flatMap((d) => {
       const projectId = underProject(d.ref.path, 'clientInvoices');
       return projectId ? [{ id: d.id, projectId, data: d.data() }] : [];
-    }),
+    }).filter(inOrg),
     today: todayYmd(),
   });
 }
@@ -80,7 +84,7 @@ export function registerCostLedgerRoutes(
 ): void {
   app.get('/api/financial/cost-ledger', requireFinance, async (req: any, res: any) => {
     try {
-      const ledger = await loadLedger(db);
+      const ledger = await loadLedger(db, req.user.uid);
       const projectId = String(req.query?.projectId || '').trim();
       if (projectId) {
         const project = ledger.projects.find((p) => p.projectId === projectId);
@@ -116,7 +120,7 @@ export function registerCostLedgerRoutes(
     async (req: any, res: any) => {
       try {
         const projectId = String(req.params.projectId || '').trim();
-        const ledger = await loadLedger(db);
+        const ledger = await loadLedger(db, req.user.uid);
         const project = ledger.projects.find((p) => p.projectId === projectId);
         if (!project) {
           res.status(404).json({ error: 'Project not found' });

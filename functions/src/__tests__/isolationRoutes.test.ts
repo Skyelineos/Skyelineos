@@ -97,7 +97,7 @@ describe('P0 #3 — project-scoped contacts', () => {
       complianceStatus: 'verified', bankAccount: '0000',
     });
     expect(out).toEqual({
-      id: 'c-sub-a', name: 'Sub A', company: 'A Framing', email: 'a@x.test', phone: '555', trade: 'framing',
+      id: 'c-sub-a', name: 'Sub A', company: 'A Framing', email: 'a@x.test', phone: '555', trade: 'framing', linkedUserId: 'uid-sub-a',
     });
   });
 

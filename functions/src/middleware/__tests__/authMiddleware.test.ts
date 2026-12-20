@@ -245,3 +245,19 @@ describe('resolveUserProfile', () => {
     expect(missing.permissions).toEqual(['read']);
   });
 });
+
+describe('wave11 deactivation revocation', () => {
+  test('explicit deactivation strips role/permissions; legacy missing fields stay active', async () => {
+    const db = makeDb({
+      'users/designer-off': { role: 'designer', active: false, status: 'deactivated', permissions: ['all'] },
+      'users/designer-legacy': { role: 'designer' },
+    });
+    const off = await resolveUserProfile(db as any, { uid: 'designer-off', email: 'd@test.local' });
+    expect(off.role).toBe('deactivated');
+    expect(off.permissions).toEqual([]);
+    expect(off.active).toBe(false);
+    const legacy = await resolveUserProfile(db as any, { uid: 'designer-legacy', email: 'd2@test.local' });
+    expect(legacy.role).toBe('designer');
+    expect(legacy.active).toBe(true);
+  });
+});

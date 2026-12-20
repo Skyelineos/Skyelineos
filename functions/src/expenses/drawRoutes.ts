@@ -37,6 +37,7 @@ import {
 } from '../payments/clientInvoice';
 import { requireFinance, requireProjectFinanceRead } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
+import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -53,6 +54,7 @@ export interface DrawTradeItem {
 
 export interface DrawPeriod {
   id: string;
+  orgId?: string;
   projectId: string;
   projectName: string;
   drawNumber: number;     // sequential: 1, 2, 3... per project
@@ -238,7 +240,9 @@ export async function getOrCreateDrawPeriod(
     console.warn('[getOrCreateDrawPeriod] drawNumber count failed:', e);
   }
   const now = admin.firestore.FieldValue.serverTimestamp();
+  const drawOrgId = await resolveOrgIdForWrite(db as any, { projectId });
   const doc: Omit<DrawPeriod, 'id'> = {
+    ...(drawOrgId ? { orgId: drawOrgId } : {}),
     projectId,
     projectName: resolvedName,
     drawNumber,

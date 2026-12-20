@@ -21,6 +21,7 @@ import {
   serverTimestamp, updateDoc, getDoc, getDocs, arrayUnion, type Unsubscribe,
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { loadContacts } from '@/lib/contacts/loadContacts';
 
 // ── Taxonomy ─────────────────────────────────────────────────────────────────
 
@@ -325,8 +326,8 @@ const _membersCache = new Map<string, { at: number; rows: CommMember[] }>();
 
 async function cachedContacts(): Promise<{ id: string; data: any }[]> {
   if (_contactsCache && Date.now() - _contactsCache.at < DIR_TTL_MS) return _contactsCache.rows;
-  const snap = await getDocs(collection(db, 'contacts'));
-  _contactsCache = { at: Date.now(), rows: snap.docs.map(d => ({ id: d.id, data: d.data() })) };
+  const rows = await loadContacts();
+  _contactsCache = { at: Date.now(), rows: rows.map((c: any) => ({ id: c.id, data: c })) };
   return _contactsCache.rows;
 }
 

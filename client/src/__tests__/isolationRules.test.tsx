@@ -949,6 +949,29 @@ describe('P0 round 4', () => {
     await assertFails(fs('gc').collection('purchaseOrders').add({ projectId: 'projA', orgId: 'orgB' }));
     await assertFails(fs('gc').collection('projects/projA/expenses').add({ orgId: 'orgB' }));
   });
+  test('wave11 PM contacts direct denied, GC ok; deactivated designer denied', async () => {
+    const c = await fs('gc').collection('contacts').add({ name: 'W11', email: 'w11@test', role: 'sub' });
+    await assertFails(fs('pmA').doc(`contacts/${c.id}`).get());
+    await assertFails(fs('pmA').collection('contacts').get());
+    await assertFails(fs('pmA').doc(`contacts/${c.id}`).update({ rating: 5 }));
+    await assertFails(fs('pmA').collection('contacts').add({ name: 'PM direct' }));
+    await assertSucceeds(fs('gc').doc(`contacts/${c.id}`).get());
+    // Deactivated designer: assigned to projA but active:false revokes.
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      await ctx.firestore().doc('users/iso-designer-dead').set({ role: 'designer', active: false, status: 'deactivated', email: 'dead@skyelineos.test' });
+      await ctx.firestore().doc('projects/projA').update({ assignedUserIds: [UID.pmA, UID.designerA, UID.subA, 'iso-designer-dead'] });
+    });
+    const dead = env.authenticatedContext('iso-designer-dead', { auth_time: FRESH_AUTH_TIME, email: 'dead@skyelineos.test', email_verified: true }).firestore();
+    await assertFails(dead.doc('projects/projA').get());
+    await assertFails(dead.collection('documents').add({ projectId: 'projA', name: 'x' }));
+    // Ratchet precedence: staff branch cannot forge/move orgId either.
+    await assertFails(fs('gc').collection('tasks').add({ projectId: 'projA', title: 'x', orgId: 'orgB' }));
+    const docRef = await fs('gc').collection('documents').add({ projectId: 'projA', name: 'ratchet' });
+    await assertFails(fs('gc').doc(`documents/${docRef.id}`).update({ orgId: 'orgB' }));
+    await assertFails(fs('gc').collection('documents').add({ projectId: 'projA', name: 'y', orgId: 'orgB' }));
+    // Legacy designer (no active field) still works.
+    await assertSucceeds(fs('designerA').doc('projects/projA').get());
+  });
   test('wave9 comms revocation: removed designer memberUids no longer grants', async () => {
     // designerA is on projA; thread on projB listing designerA as member.
     const t = await fs('gc').collection('communications').add({

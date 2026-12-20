@@ -5,6 +5,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Input } from '@/components/ui/input';
 import { Check, Search, HardHat, X } from 'lucide-react';
 import { isBlacklisted } from '@/lib/contacts/blacklist';
+import { loadContacts } from '@/lib/contacts/loadContacts';
 
 interface SubContact {
   id: string;
@@ -36,21 +37,12 @@ export function SubPickerButton({ assignedSubIds, trade, onChange }: Props) {
   const assigned = useMemo(() => new Set(assignedSubIds || []), [assignedSubIds]);
 
   useEffect(() => {
-    // Pull every sub-type contact. Two parallel listeners (one on type='sub',
-    // one on role='sub') so legacy data keyed either way still appears.
-    const a = query(collection(db, 'contacts'), where('type', '==', 'sub'));
-    const b = query(collection(db, 'contacts'), where('role', '==', 'sub'));
-    const cache = new Map<string, SubContact>();
-    const apply = () => setSubs(Array.from(cache.values()));
-    const unsubA = onSnapshot(a, snap => {
-      snap.docs.forEach(d => cache.set(d.id, { id: d.id, ...(d.data() as any) }));
-      apply();
-    });
-    const unsubB = onSnapshot(b, snap => {
-      snap.docs.forEach(d => cache.set(d.id, { id: d.id, ...(d.data() as any) }));
-      apply();
-    });
-    return () => { unsubA(); unsubB(); };
+    let cancelled = false;
+    loadContacts().then((rows) => {
+      if (cancelled) return;
+      setSubs(rows.filter((c: any) => c.type === 'sub' || c.role === 'sub') as SubContact[]);
+    }).catch(() => {});
+    return () => { cancelled = true; };
   }, []);
 
   const tradeKey = (trade || '').trim().toLowerCase();

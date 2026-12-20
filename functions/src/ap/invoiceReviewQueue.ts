@@ -30,6 +30,7 @@ import type { Express } from 'express';
 import * as admin from 'firebase-admin';
 import { createHash } from 'crypto';
 import { attributeByJobName, type ProjectRef } from './projectAttribution';
+import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 
 export const REVIEW_QUEUE_COLLECTION = 'invoice_review_queue';
 
@@ -359,6 +360,8 @@ export async function approveQueueItem(
     ? db.collection('ap_invoices').doc(apDocIdForKey(dedupeKey))
     : db.collection('ap_invoices').doc(`apq_${id}`);
   const now = admin.firestore.FieldValue.serverTimestamp();
+  const apOrgId = attribution.projectId
+    ? await resolveOrgIdForWrite(db as any, { projectId: attribution.projectId }) : undefined;
 
   await db.runTransaction(async (tx) => {
     const fresh = await tx.get(ref);
@@ -370,6 +373,7 @@ export async function approveQueueItem(
     // create() (not set) so a key-derived AP id can never overwrite an
     // existing payable — the atomic half of dedupe.
     tx.create(apRef, {
+      ...(apOrgId ? { orgId: apOrgId } : {}),
       vendor: merged.vendor,
       invoiceNumber: merged.invoiceNumber ?? null,
       amount: merged.amount,

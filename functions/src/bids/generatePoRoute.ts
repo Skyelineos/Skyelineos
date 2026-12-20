@@ -18,6 +18,7 @@ import {
   dollarsToCents, evaluatePoBudget, loadProjectBudgetInputs,
   VOID_PO_STATUSES, type PoBudgetCheck,
 } from '../budget/poBudget';
+import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 
 export interface GeneratePoInput {
   projectId: string;
@@ -41,6 +42,7 @@ const VOIDED_PO_STATUSES = new Set(['void', 'voided', 'cancelled', 'canceled']);
 
 export interface PurchaseOrder {
   poNumber: string;
+  orgId?: string;
   projectId: string;
   projectName: string;
   vendorId: string | null;
@@ -130,6 +132,7 @@ export async function generatePo(
     } catch { /* ignore */ }
   }
 
+  const poOrgId = await resolveOrgIdForWrite(db as any, { projectId, uid: input.awardedByUid });
   const trade = bid.trade || 'general';
   const amount = bid.totalAmount ?? bid.amount ?? 0;
   const amountCents = dollarsToCents(amount);
@@ -212,6 +215,7 @@ export async function generatePo(
 
     const po: PurchaseOrder = {
       poNumber,
+      ...(poOrgId ? { orgId: poOrgId } : {}),
       projectId,
       projectName,
       vendorId: awardedSubUid || bid.subContactId || null,

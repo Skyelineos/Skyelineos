@@ -584,7 +584,7 @@ describe('Blocker 5: contacts', () => {
   const list = (who: Caller) => call(app(), 'GET /api/contacts', makeReq(who));
   const unclaimed = (who: Caller, body: any, opts: { email?: string; verified?: boolean } = {}) =>
     call(app(), 'POST /api/contacts/list-unclaimed-subs', makeReq(who, { body, ...opts }));
-  const ALLOWED_DTO_KEYS = new Set(['id', 'name', 'firstName', 'lastName', 'company', 'role', 'type', 'trade', 'trades', 'email', 'phone']);
+  const ALLOWED_DTO_KEYS = new Set(['id', 'name', 'firstName', 'lastName', 'company', 'role', 'type', 'trade', 'trades', 'email', 'phone', 'linkedUserId', 'rating', 'blacklisted']);
 
   test('GET /api/contacts: admin/gc get the full directory (unchanged)', async () => {
     for (const who of ['admin', 'gc'] as Who[]) {

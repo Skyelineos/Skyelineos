@@ -1,4 +1,5 @@
 import { Fragment, useState, useEffect, useMemo } from 'react';
+import { patchContact, createContact } from '@/lib/contacts/loadContacts';
 import {
   collection,
   query,
@@ -333,7 +334,7 @@ export default function Contacts() {
   // them for bid packages.
   const updateRating = async (id: string, rating: number) => {
     try {
-      await updateDoc(doc(db, 'contacts', id), { rating });
+      await patchContact(id, { rating });
     } catch (e: any) {
       toast({
         title: 'Could not update rating',
@@ -350,7 +351,7 @@ export default function Contacts() {
     try {
       if (isBlacklisted(contact)) {
         if (!confirm(`Remove ${label} from the blacklist? They can receive bid invitations again.`)) return;
-        await updateDoc(doc(db, 'contacts', contact.id), {
+        await patchContact(contact.id, {
           blacklisted: false,
           blacklistReason: '',
           blacklistedAt: null,
@@ -361,7 +362,7 @@ export default function Contacts() {
       } else {
         if (!confirm(`Blacklist ${label}? They will be excluded from all bid invitations.`)) return;
         const reason = prompt('Reason (optional):', '') ?? '';
-        await updateDoc(doc(db, 'contacts', contact.id), {
+        await patchContact(contact.id, {
           blacklisted: true,
           blacklistReason: reason.trim(),
           blacklistedAt: serverTimestamp(),
@@ -444,10 +445,7 @@ export default function Contacts() {
       if (resolution.action === 'merge') {
         const updates = computeMergeUpdates(resolution.match.data, candidate);
         try {
-          await updateDoc(doc(db, 'contacts', resolution.match.id), {
-            ...updates,
-            updatedAt: serverTimestamp(),
-          });
+          await patchContact(resolution.match.id, { ...updates, updatedAt: serverTimestamp() });
           toast({
             title: 'Merged into existing contact',
             description: Object.keys(updates).length
@@ -573,7 +571,7 @@ export default function Contacts() {
       } else {
         const fullName =
           `${formSnapshot.firstName} ${formSnapshot.lastName}`.trim();
-        const newRef = await addDoc(collection(db, 'contacts'), {
+        const newRef = await createContact({
           firstName: formSnapshot.firstName,
           lastName: formSnapshot.lastName,
           name: fullName,

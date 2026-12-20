@@ -37,9 +37,15 @@ service firebase.storage {
     // Defensive: returns null if the user doc doesn't exist (which can happen
     // for a fresh sign-in race) — caller checks for that.
     function userRole() {
+      // Wave 11 revocation mirror of firestore.rules getUserRole().
       return firestore.exists(/databases/(default)/documents/users/$(request.auth.uid))
-        ? firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role
+        ? roleOf(firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data)
         : null;
+    }
+    function roleOf(u) {
+      return (u.get('active', true) == false
+        || u.get('isActive', true) == false
+        || u.get('status', '') == 'deactivated') ? 'deactivated' : u.role;
     }
 
     // Admin / GC / PM. Matches firestore.rules isStaff() (which folds in PM).
@@ -99,7 +105,7 @@ service firebase.storage {
     // uid on projects/{id}.assignedUserIds (fails closed on a missing doc
     // or field).
     function isAssigned(projectId) {
-      return isSignedIn()
+      return isSignedIn() && userRole() != 'deactivated'
         && projectExists(projectId)
         && request.auth.uid in project(projectId).get('assignedUserIds', []);
     }
@@ -166,7 +172,7 @@ service firebase.storage {
                         'compliance', 'sub-invoices'];
     }
     function isUploader() {
-      return resource != null
+      return userRole() != 'deactivated' && resource != null
         && resource.metadata != null
         && resource.metadata.get('uploaderUid', '') == request.auth.uid;
     }
@@ -257,11 +263,11 @@ service firebase.storage {
     }
     match /communications/{threadId}/{allPaths=**} {
       allow read: if isStaff()
-        || (isSignedIn()
+        || (isSignedIn() && userRole() != 'deactivated'
             && firestore.exists(/databases/(default)/documents/communications/$(threadId))
             && request.auth.uid in commThread(threadId).get('memberUids', []));
       allow write: if uploaderUidBound() && (isStaff()
-        || (isSignedIn()
+        || (isSignedIn() && userRole() != 'deactivated'
             && firestore.exists(/databases/(default)/documents/communications/$(threadId))
             && request.auth.uid in commThread(threadId).get('memberUids', [])));
     }
