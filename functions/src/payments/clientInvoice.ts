@@ -32,6 +32,7 @@
 //     lands or the due date moves. Stored statuses are the other six.
 
 import * as admin from 'firebase-admin';
+import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 
 export type ClientInvoiceStatus =
   | 'draft'
@@ -49,6 +50,7 @@ export type AchStatus = 'none' | 'processing' | 'succeeded' | 'failed' | 'cancel
 
 export interface ClientInvoice {
   id: string;
+  orgId?: string;
   projectId: string;
   projectName: string;
   drawPeriodId: string;
@@ -77,6 +79,7 @@ export interface ClientInvoice {
 
 export interface InvoicePaymentRecord {
   id: string;
+  orgId?: string;
   amountCents: number;
   /** 'manual' | 'stripe_ach' | 'draw_mark_paid' | … */
   source: string;
@@ -301,6 +304,7 @@ export async function ensureClientInvoiceForDraw(
     Math.max(0, dollarsToCents(input.alreadyPaidDollars || 0)),
   );
 
+  const invoiceOrgId = await resolveOrgIdForWrite(db as any, { projectId: input.projectId });
   return db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     if (snap.exists) {
@@ -320,6 +324,7 @@ export async function ensureClientInvoiceForDraw(
           ? 'sent'
           : 'submitted';
     const doc: Omit<ClientInvoice, 'id'> = {
+      ...(invoiceOrgId ? { orgId: invoiceOrgId } : {}),
       projectId: input.projectId,
       projectName: input.projectName || '',
       drawPeriodId: input.drawPeriodId,
@@ -390,6 +395,7 @@ export async function recordInvoicePayment(
   }
   const ref = clientInvoiceRef(db, projectId, invoiceId);
   const payRef = ref.collection('payments').doc(paymentId);
+  const paymentOrgId = await resolveOrgIdForWrite(db as any, { projectId, uid: payment.recordedByUid });
 
   return db.runTransaction(async (tx): Promise<RecordPaymentOutcome> => {
     const [snap, paySnap] = await Promise.all([tx.get(ref), tx.get(payRef)]);
@@ -431,6 +437,7 @@ export async function recordInvoicePayment(
     const balanceCents = data.amountDueCents - amountPaidCents;
     const status = statusAfterPayment(data.amountDueCents, amountPaidCents);
     tx.create(payRef, {
+      ...(paymentOrgId ? { orgId: paymentOrgId } : {}),
       amountCents,
       source: payment.source,
       reference: payment.reference || null,

@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
+import { loadContacts } from '@/lib/contacts/loadContacts';
 import {
   collection, addDoc, doc, getDocs, query, where, orderBy,
   serverTimestamp, writeBatch,
@@ -68,12 +69,8 @@ export function WalkthroughCapture({ projectId, projectName, buttonLabel = 'Capt
     if (!open) return;
     (async () => {
       try {
-        const snap = await getDocs(query(
-          collection(db, 'contacts'),
-          orderBy('name'),
-        ));
-        const list: Sub[] = snap.docs
-          .map(d => ({ id: d.id, ...d.data() } as any))
+        const rows = await loadContacts();
+        const list: Sub[] = rows
           .filter((c: any) => c.role === 'sub' || c.role === 'subcontractor' || c.role === 'employee')
           .map((c: any) => ({
             id: c.id,

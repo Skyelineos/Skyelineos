@@ -5,7 +5,14 @@ service cloud.firestore {
 
     // Read role from Firestore users collection (set by Cloud Functions on first login)
     function getUserRole() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+      // Wave 11 revocation: explicit deactivation strips every role
+      // predicate below. Legacy docs missing active/status stay active.
+      return (
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('active', true) == false
+        || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isActive', true) == false
+        || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('status', '') == 'deactivated'
+      ) ? 'deactivated'
+        : get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
     }
 
     // EMERGENCY SESSION CUTOFF — Dec 6, 2026. Only sessions that started
@@ -279,7 +286,7 @@ service cloud.firestore {
       return isSubOnly() && projectAssigned(pid);
     }
     function isAssignedMember(pid) {
-      return isSignedIn() && projectAssigned(pid);
+      return isSignedIn() && getUserRole() != 'deactivated' && projectAssigned(pid);
     }
     // Client ownership for a projectId that may be missing/empty (top-level
     // collections) — fails closed instead of erroring on get(projects/'').
@@ -482,7 +489,9 @@ service cloud.firestore {
 
     // Contacts (subs, employees, vendors)
     match /contacts/{contactId} {
-      allow read: if isGC();
+      // Wave 11: PMs use GET /api/contacts (assigned-project DTO); direct
+      // directory read is GC/admin only. Verified-email self-read below stays.
+      allow read: if isGCOnly();
       // SKY-003 round 5 (Finding 10): first-sign-in role lookup. A new
       // user has no users/{uid} doc yet, so AuthContext resolves their
       // portal role from the contact card matching their email — but
@@ -504,17 +513,14 @@ service cloud.firestore {
       // Tenancy wave 3: orgId, when present, must match an active own
       // membership on create and is immutable on update (absent = legacy
       // dual-read; read enforcement is a later Tyler-gated wave).
-      allow create: if isGC()
-        && (isGCOnly() || !request.resource.data.keys().hasAny(['linkedUserId','linkedVia','linkedAt','claimedBy','compliance','portalAccess','portalRole']))
+      allow create: if isGCOnly()
         && (!('orgId' in request.resource.data)
           || (request.resource.data.orgId is string
             && exists(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid))
             && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.status == 'active'
             && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.orgId == request.resource.data.orgId
             && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.userId == request.auth.uid));
-      allow update: if isGC()
-        && (isGCOnly() || !request.resource.data.diff(resource.data).affectedKeys()
-              .hasAny(['linkedUserId','linkedVia','linkedAt','claimedBy','role','type','email','additionalEmails','compliance','portalAccess','portalRole','associatedProjects','projectIds']))
+      allow update: if isGCOnly()
         && (!('orgId' in request.resource.data.diff(resource.data).affectedKeys()));
       allow delete: if isAdmin();
       // Self-link (auto): signed-in user can stamp linkedUserId + linkedAt
@@ -1323,7 +1329,7 @@ service cloud.firestore {
     // never gets in through membership — PM access is project-scoped only,
     // so an unscoped thread stays GC/admin-only even if a PM is listed.
     function commMember(t) {
-      return isSignedIn() && !isProjectManager() && request.auth.uid in t.get('memberUids', []);
+      return isSignedIn() && !isProjectManager() && getUserRole() != 'deactivated' && request.auth.uid in t.get('memberUids', []);
     }
     function commCanRead(t) {
       return commStaff(t)

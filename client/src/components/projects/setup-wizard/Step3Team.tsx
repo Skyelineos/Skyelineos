@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { loadContacts } from '@/lib/contacts/loadContacts';
 import { collection, getDocs, orderBy, query as fsQuery } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { Button } from '@/components/ui/button';
@@ -45,11 +46,10 @@ export function Step3Team({ draft, onChange }: Props) {
   useEffect(() => {
     (async () => {
       try {
-        const snap = await getDocs(fsQuery(collection(db, 'contacts'), orderBy('name', 'asc')));
-        setContacts(snap.docs.map(d => {
-          const data = d.data() as any;
+        const rows = await loadContacts();
+        setContacts(rows.map((data: any) => {
           return {
-            id: d.id,
+            id: data.id,
             name: data.name || '',
             email: data.email,
             phone: data.phone,

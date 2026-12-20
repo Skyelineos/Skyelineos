@@ -21,6 +21,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 
 interface SubmitPayload {
   subContactId: string;
@@ -200,6 +201,8 @@ export function registerSubmitInvoiceRoute(
       billDoc.lienWaiverType = waiverSigned ? String(data.lienWaiverType || 'conditional') : null;
       billDoc.builderReady = poVerified && waiverSigned;
 
+      const invoiceOrgId = await resolveOrgIdForWrite(db as any, { projectId: data.projectId });
+      if (invoiceOrgId) billDoc.orgId = invoiceOrgId;
       const ref = await db.collection('financials').add(billDoc);
 
       // Mirror into AP so the client invoice builder sees one clean queue.
@@ -217,6 +220,7 @@ export function registerSubmitInvoiceRoute(
           lienWaiverReceived: waiverSigned,
           lienWaiverRef: waiverSigned
             ? `portal-signed:${String(data.lienWaiverSignedName).trim()}:${billDoc.lienWaiverType}` : null,
+          ...(invoiceOrgId ? { orgId: invoiceOrgId } : {}),
           attachmentPaths: data.storagePath ? [data.storagePath] : [],
           createdAt: now, updatedAt: now,
         });

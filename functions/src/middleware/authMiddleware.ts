@@ -31,6 +31,13 @@ export function isSessionAfterCutoff(decodedToken: any): boolean {
   return typeof authTime === 'number' && Number.isFinite(authTime) && authTime > SESSION_CUTOFF_AUTH_TIME;
 }
 
+/** Wave 11 revocation: explicit deactivation strips the role everywhere.
+ * Legacy docs missing active/status stay active (no mass lockout). */
+export function isDeactivatedProfile(data: any): boolean {
+  return data?.active === false || data?.isActive === false
+    || String(data?.status || '').toLowerCase() === 'deactivated';
+}
+
 // Shared helper: resolve user profile from Firestore, fallback to token
 // claims. (Moved verbatim from index.ts; the db is injected so this
 // module stays testable.)
@@ -43,12 +50,14 @@ export async function resolveUserProfile(
     const userDoc = await db.collection('users').doc(uid).get();
     if (userDoc.exists) {
       const data = userDoc.data() as any;
+      const deactivated = isDeactivatedProfile(data);
       return {
         id: uid,
         email: data.email || decodedToken.email,
-        role: data.role || 'client',
+        role: deactivated ? 'deactivated' : (data.role || 'client'),
         name: data.name || decodedToken.name || decodedToken.email,
-        permissions: data.permissions || (data.role === 'admin' ? ['all'] : ['read']),
+        permissions: deactivated ? [] : (data.permissions || (data.role === 'admin' ? ['all'] : ['read'])),
+        active: !deactivated,
         firebaseUid: uid,
       };
     }

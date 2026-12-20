@@ -195,3 +195,31 @@ export function filterFinancialRowsForOrg<T extends { orgId?: unknown; projectId
     return orgId === LEGACY_ORG_ID;
   });
 }
+
+/** Wave 11: caller org + project-org map for money scans outside index.ts.
+ * Legacy mode (no memberships) returns orgId null and callers keep rows. */
+export async function financialOrgScope(db: any, uid: string): Promise<{
+  orgId: string | null;
+  projectOrgById: Map<string, string | null>;
+}> {
+  const orgId = await resolveCallerOrgId(db, uid);
+  if (!orgId) return { orgId: null, projectOrgById: new Map() };
+  const snap = await db.collection('projects').select('orgId').get();
+  const projectOrgById = new Map<string, string | null>(
+    snap.docs.map((d: any) => [d.id, typeof d.data()?.orgId === 'string' ? d.data().orgId : null]),
+  );
+  return { orgId, projectOrgById };
+}
+
+/** Flat row or {projectId, data:{orgId}} nested money row in caller org? */
+export function financialRowInOrg(
+  row: any, orgId: string | null,
+  projectOrgById: ReadonlyMap<string, string | null | undefined> = new Map(),
+): boolean {
+  if (!orgId) return true;
+  const flat = {
+    orgId: row?.orgId ?? row?.data?.orgId,
+    projectId: row?.projectId ?? row?.data?.projectId,
+  };
+  return filterFinancialRowsForOrg([flat], orgId, projectOrgById).length === 1;
+}

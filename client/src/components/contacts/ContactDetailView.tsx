@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { loadContacts } from '@/lib/contacts/loadContacts';
 import { useLocation } from 'wouter';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { collection, doc, getDocs, query as fsQuery, serverTimestamp, updateDoc, where } from 'firebase/firestore';
@@ -163,7 +164,7 @@ export default function ContactDetailView({
     toast({ title: "Copied", description: `${label} copied to clipboard.` });
   };
 
-  const canEdit = userRole === 'admin' || userRole === 'projectManager';
+  const canEdit = userRole === 'admin'; // portal access is GC/admin only, not PM
 
   // Portal access management — direct Firestore writes (the /api/* route is
   // blocked by org IAM on Cloud Run).
@@ -987,12 +988,10 @@ function SpouseCard({ contact }: { contact: any }) {
     let cancelled = false;
     (async () => {
       try {
-        const snap = await getDocs(fsQuery(
-          collection(db, 'contacts'),
-          where('__name__', '==', spouseId),
-        ));
+        const rows = await loadContacts();
         if (cancelled) return;
-        if (!snap.empty) setSpouseContact({ id: snap.docs[0].id, ...(snap.docs[0].data() as any) });
+        const found = rows.find((c: any) => c.id === spouseId);
+        if (found) setSpouseContact(found);
         else setSpouseContact(null);
       } catch {
         setSpouseContact(null);

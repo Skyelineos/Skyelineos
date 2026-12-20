@@ -30,6 +30,9 @@ export const PROJECT_CONTACT_FIELDS = [
   'trades',
   'email',
   'phone',
+  'linkedUserId',
+  'rating',
+  'blacklisted',
 ] as const;
 
 function idList(raw: unknown): string[] {

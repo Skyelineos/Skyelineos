@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
+import { loadContacts } from '@/lib/contacts/loadContacts';
 import { useRoute, Link } from 'wouter';
 import { ProjectLayout } from '@/components/layout/ProjectLayout';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -113,9 +114,9 @@ export default function ProjectOverview() {
         : '';
       if (contactId) {
         try {
-          const snap = await getDocs(fsQuery(collection(db, 'contacts'), where('__name__', '==', contactId)));
-          if (!snap.empty) {
-            const d = snap.docs[0].data() as any;
+          const rows = await loadContacts();
+          const d = rows.find((c: any) => c.id === contactId);
+          if (d) {
             return { email: d.email || '', phone: d.phone || '' };
           }
         } catch {}

@@ -27,6 +27,7 @@ import {
   type ProjectRef,
 } from './projectAttribution';
 import { recomputePoCommitment, VOID_PO_STATUSES } from '../budget/poBudget';
+import { financialOrgScope, financialRowInOrg, resolveOrgIdForWrite } from '../lib/tenantAuth';
 
 /** All projects as {id, name} refs for AP attribution resolution. */
 async function fetchProjectRefs(
@@ -146,7 +147,9 @@ export function registerApRoutes(
       // Firestore doesn't support true pagination with offset on filtered queries easily;
       // we pull with a reasonable limit and return the page slice.
       const snap = await q.limit(pageSize * pageNum + 1).get();
-      const allDocs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const scope = await financialOrgScope(db as any, req.user.uid);
+      const allDocs = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+        .filter((r: any) => financialRowInOrg(r, scope.orgId, scope.projectOrgById));
       const total = snap.size < pageSize * pageNum + 1 ? allDocs.length : null; // null = "more exist"
       const start = (pageNum - 1) * pageSize;
       const paged = allDocs.slice(start, start + pageSize);
@@ -529,7 +532,9 @@ export function registerApRoutes(
                   existingDrawPeriodId = existing.drawPeriodId || null;
                 } else {
                   try {
+                    const autoExpenseOrgId = await resolveOrgIdForWrite(db as any, { projectId, uid: req.user?.uid });
                     await expensesCol.doc(expenseId).create({
+                      ...(autoExpenseOrgId ? { orgId: autoExpenseOrgId } : {}),
                       apInvoiceId: id,               // link back to AP record
                       projectId,
                       projectName: effectiveJobName,
@@ -663,7 +668,7 @@ export function registerApRoutes(
   });
 
   // ── GET /api/ap/summary — aggregate totals by job and trade ──────────────
-  app.get('/api/ap/summary', requireApStaff, async (_req: any, res: any) => {
+  app.get('/api/ap/summary', requireApStaff, async (req: any, res: any) => {
     try {
       const [snap, projectRefs] = await Promise.all([
         db
@@ -688,8 +693,10 @@ export function registerApRoutes(
       const now = new Date();
       const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 
+      const scope = await financialOrgScope(db as any, req.user.uid);
       for (const d of snap.docs) {
         const inv = d.data() as any;
+        if (!financialRowInOrg(inv, scope.orgId, scope.projectOrgById)) continue;
         const amt = Number(inv.amount) || 0;
         const resolvedId = resolveApProjectId(inv, projectRefs);
         const stamped = typeof inv.projectId === 'string' && inv.projectId.trim();

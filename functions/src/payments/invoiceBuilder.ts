@@ -18,6 +18,7 @@
 import * as admin from 'firebase-admin';
 import { dollarsToCents, centsToDollars, invoiceIdForDraw } from './clientInvoice';
 import { poAmountCents, VOID_PO_STATUSES } from '../budget/poBudget';
+import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 
 export interface BuilderLine {
   apInvoiceId: string;
@@ -157,6 +158,7 @@ export async function submitInvoiceBuild(
     .collection('clientInvoices').doc(invoiceId);
   const projectRef = db.collection('projects').doc(projectId);
 
+  const builderOrgId = await resolveOrgIdForWrite(db as any, { projectId, uid });
   return db.runTransaction(async (tx): Promise<SubmitBuildResult> => {
     const [periodSnap, projectSnap, invoiceSnap] = await Promise.all([
       tx.get(periodRef), tx.get(projectRef), tx.get(invoiceRef),
@@ -226,6 +228,7 @@ export async function submitInvoiceBuild(
       lines, totals, encapsulatedBy: uid, createdAt: now,
     });
     tx.create(invoiceRef, {
+      ...(builderOrgId ? { orgId: builderOrgId } : {}),
       projectId, projectName: period.projectName || project.name || '',
       drawPeriodId: periodId, drawNumber: Number(period.drawNumber) || 0,
       periodLabel: period.periodLabel || '', status: 'submitted', currency: 'usd',

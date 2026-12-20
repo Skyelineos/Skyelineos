@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { loadContacts } from '@/lib/contacts/loadContacts';
 import {
   collection, query, where, onSnapshot, getDoc, doc, updateDoc, arrayUnion, serverTimestamp,
 } from 'firebase/firestore';
@@ -66,11 +67,11 @@ export function BidRequestDetailModal({ request, projectId, projectName, onClose
     let cancelled = false;
     (async () => {
       const out: SubInfo[] = [];
+      const contactRows = await loadContacts().catch(() => [] as any[]);
       for (const id of request.invitedSubIds || []) {
         try {
-          const snap = await getDoc(doc(db, 'contacts', id));
-          if (snap.exists()) {
-            const data = snap.data() as any;
+          const data = contactRows.find((c: any) => c.id === id);
+          if (data) {
             out.push({
               id,
               name: data.name,
@@ -96,32 +97,23 @@ export function BidRequestDetailModal({ request, projectId, projectName, onClose
   // picker so the GC can drop in additional bidders mid-flight when someone
   // ghosts or the deadline slips.
   useEffect(() => {
-    const a = query(collection(db, 'contacts'), where('type', '==', 'sub'));
-    const b = query(collection(db, 'contacts'), where('role', '==', 'sub'));
-    const c = query(collection(db, 'contacts'), where('role', '==', 'subcontractor'));
-    const cache = new Map<string, SubInfo>();
-    const apply = () => setAllSubs(Array.from(cache.values()));
-    const ingest = (snap: any) => {
-      snap.docs.forEach((d: any) => {
-        const data = d.data();
-        const tradesArr: string[] = Array.isArray(data.trades) ? data.trades.filter((t: any) => typeof t === 'string' && t.trim()) : [];
-        const legacy = typeof data.trade === 'string' && data.trade.trim() ? [data.trade.trim()] : [];
-        cache.set(d.id, {
-          id: d.id,
-          name: data.name,
-          company: data.company,
-          email: data.email,
-          phone: data.phone,
-          linkedUserId: data.linkedUserId,
-          trades: tradesArr.length > 0 ? tradesArr : legacy,
+    let cancelled = false;
+    loadContacts().then((rows) => {
+      if (cancelled) return;
+      const subs = rows
+        .filter((c: any) => c.type === 'sub' || c.role === 'sub' || c.role === 'subcontractor')
+        .map((data: any) => {
+          const tradesArr: string[] = Array.isArray(data.trades) ? data.trades.filter((t: any) => typeof t === 'string' && t.trim()) : [];
+          const legacy = typeof data.trade === 'string' && data.trade.trim() ? [data.trade.trim()] : [];
+          return {
+            id: data.id, name: data.name, company: data.company, email: data.email,
+            phone: data.phone, linkedUserId: data.linkedUserId,
+            trades: tradesArr.length > 0 ? tradesArr : legacy,
+          } as SubInfo;
         });
-      });
-      apply();
-    };
-    const u1 = onSnapshot(a, ingest, () => {});
-    const u2 = onSnapshot(b, ingest, () => {});
-    const u3 = onSnapshot(c, ingest, () => {});
-    return () => { u1(); u2(); u3(); };
+      setAllSubs(subs);
+    }).catch(() => {});
+    return () => { cancelled = true; };
   }, []);
 
   // Live-watch bids for THIS specific request so the submitted/pending column
