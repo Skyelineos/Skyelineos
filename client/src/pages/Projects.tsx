@@ -261,11 +261,11 @@ function ProjectCardContent({
             </div>
             <div className="text-right">
               <div className="font-medium">
-                ${project.spent.toLocaleString()} / $
-                {project.budget.toLocaleString()}
+                {project.spent == null ? 'Spent unknown' : `$${project.spent.toLocaleString()}`} /{' '}
+                {project.budget == null ? 'budget not set' : `$${project.budget.toLocaleString()}`}
               </div>
               <div className="text-xs text-gray-500">
-                {project.budget > 0
+                {project.budget != null && project.budget > 0 && project.spent != null
                   ? `${Math.round((project.spent / project.budget) * 100)}% spent`
                   : '—'}
               </div>
@@ -365,9 +365,10 @@ export default function Projects() {
             new Date(a.targetCompletion).getTime()
           );
         case 'budget':
-          return a.budget - b.budget;
+          // Unknown budget sorts last, not as $0.
+          return (a.budget ?? Infinity) - (b.budget ?? Infinity);
         case 'budget-desc':
-          return b.budget - a.budget;
+          return (b.budget ?? -Infinity) - (a.budget ?? -Infinity);
         case 'progress':
           // Unknown progress sorts last, not as a fake 0%.
           return (knownProgress(a.progress) ?? Infinity) - (knownProgress(b.progress) ?? Infinity);
@@ -906,11 +907,12 @@ export default function Projects() {
                     </td>
                     <td className="p-4">
                       <div className="text-gray-900">
-                        ${project.budget.toLocaleString()}
+                        {project.budget == null ? 'Budget not set' : `$${project.budget.toLocaleString()}`}
                       </div>
                       <div className="text-xs text-gray-500">
-                        ${project.spent.toLocaleString()} spent (
-                        {Math.round((project.spent / project.budget) * 100)}%)
+                        {project.spent == null
+                          ? 'Spent unknown'
+                          : `$${project.spent.toLocaleString()} spent${project.budget ? ` (${Math.round((project.spent / project.budget) * 100)}%)` : ''}`}
                       </div>
                     </td>
                     <td className="p-4">

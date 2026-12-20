@@ -118,8 +118,12 @@ export function useAdvancedSearch(
     }
 
     // Apply budget range filtering
-    filtered = filtered.filter(project => 
-      project.budget >= budgetRange[0] && project.budget <= budgetRange[1]
+    // Unknown budget is not $0: it passes the default full range and is
+    // excluded only when the user actually narrows the range.
+    const rangeNarrowed = budgetRange[0] > 0 || budgetRange[1] < 10000000;
+    filtered = filtered.filter(project =>
+      project.budget == null ? !rangeNarrowed
+        : project.budget >= budgetRange[0] && project.budget <= budgetRange[1]
     );
 
     // Calculate search statistics
@@ -167,8 +171,10 @@ export function useAdvancedSearch(
   // Get project statistics for insights
   const searchInsights = useMemo(() => {
     const total = searchResult.filteredProjects.length;
-    const avgBudget = total > 0 
-      ? searchResult.filteredProjects.reduce((sum, p) => sum + p.budget, 0) / total 
+    const knownBudgets = searchResult.filteredProjects
+      .map(p => p.budget).filter((b): b is number => b != null);
+    const avgBudget = knownBudgets.length > 0
+      ? knownBudgets.reduce((sum, b) => sum + b, 0) / knownBudgets.length
       : 0;
     
     const statusDistribution = Object.entries(searchResult.searchStats.resultsByStatus)

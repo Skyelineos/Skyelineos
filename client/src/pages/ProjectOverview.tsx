@@ -325,7 +325,7 @@ export default function ProjectOverview() {
           <ProjectFinancialsCard
             projectId={projectId!}
             projectName={transformedProject.name}
-            spent={transformedProject.spent || 0}
+            spent={transformedProject.spent}
           />
         )}
 
@@ -477,7 +477,7 @@ export default function ProjectOverview() {
                     }`}
                   />
                   <p className="text-xs text-gray-500">
-                    ${transformedProject.spent.toLocaleString()} spent of ${transformedProject.budget.toLocaleString()} budget
+                    {transformedProject.spent == null ? 'Spent unknown' : `$${transformedProject.spent.toLocaleString()} spent`} of {transformedProject.budget == null ? 'budget not set' : `$${transformedProject.budget.toLocaleString()} budget`}
                   </p>
                   {liveProgress && (liveProgress.budgetUtilization ?? 0) > 90 && (
                     <p className="text-xs text-yellow-600 mt-1">
