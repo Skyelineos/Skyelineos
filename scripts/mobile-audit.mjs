@@ -9,11 +9,15 @@ const BASE = get('--url', 'https://skyelineos.web.app');
 const OUT = get('--out', '/tmp/mobile-audit');
 fs.mkdirSync(OUT, { recursive: true });
 const EMAIL = process.env.SMOKE_EMAIL || 'testgc@skyelineos.com';
-const PASS = process.env.SMOKE_PASSWORD; if (!PASS) { console.error('SMOKE_PASSWORD env required'); process.exit(1); }
+const PASS = process.env.SMOKE_PASSWORD;
 const WIDTH = parseInt(get('--width','390')), HEIGHT = parseInt(get('--height','844'));
 const ROUTES = ['/dashboard','/sales','/estimates','/contracts','/contacts','/projects','/projects/setup','/schedule','/global-schedule','/tasks','/change-orders','/documents','/site-log','/daily','/timesheet','/safety','/catalogs','/cost-codes','/financials','/finance','/bills','/expenses','/ap','/reports','/messages','/communications','/comms-log','/design-board','/content-studio','/social-media','/templates','/playbook','/automations','/master-tasks','/task-library','/import-center','/settings','/users','/subscriptions','/tools','/tools/lumber','/tools/bid-compare','/timeline','/designer-portal','/subcontractor-portal','/client-portal','/admin/ai-inbox','/admin/link-queue','/marketing','/hiring','/onboarding','/learned-rates','/ap/review-queue'];
 const PROJ = ['','/overview','/estimates','/bids','/schedule','/budget','/documents','/photos','/tasks','/build-plan','/closeout','/change-orders','/site-log','/bills','/walkthroughs','/design','/designer','/move-in-binder','/takeoff','/rfis','/communications'];
+if (args.includes('--dry-run')) { console.log(JSON.stringify({mode:'dry-run',base:BASE,width:WIDTH,height:HEIGHT,role:get('--role','gc'),projectId:process.env.AUDIT_PID||'<required TEST id>',routes:ROUTES.length+PROJ.length},null,2)); process.exit(0); }
+if (!/localhost|127\.0\.0\.1/.test(BASE) && !args.includes('--allow-production')) { console.error('Refused: prod audit needs --allow-production + AUDIT_PID TEST project'); process.exit(2); }
+if (!/localhost|127\.0\.0\.1/.test(BASE) && !process.env.AUDIT_PID) { console.error('Refused: AUDIT_PID required (never first real project)'); process.exit(2); }
 const SHOT = new Set(['/dashboard','/projects','/contacts','/financials','/schedule','/bids','/budget','/overview','/documents','/tasks']);
+if (!PASS) { console.error('SMOKE_PASSWORD env required'); process.exit(1); }
 const proxyUrl = process.env.AUDIT_PROXY || process.env.https_proxy || process.env.HTTPS_PROXY;
 let proxy;
 if (proxyUrl) { const u = new URL(proxyUrl); proxy = { server: `${u.protocol}//${u.host}`, ...(u.username ? { username: decodeURIComponent(u.username), password: decodeURIComponent(u.password) } : {}), bypass: 'localhost,127.0.0.1' }; }
@@ -71,4 +75,4 @@ for (const r of all) {
 fs.writeFileSync(`${OUT}/results.json`, JSON.stringify(results, null, 2));
 await browser.close();
 const bad = results.filter(r => r.scrollW > WIDTH + 2 || r.overflowCount > 0);
-console.log(`\nTOTAL ${results.length} routes, overflow routes: ${bad.length}`);
+console.log(`\nTOTAL ${results.length} routes, overflow routes: ${bad.length}`); if(bad.length||results.some(r=>r.error)) process.exitCode=1;

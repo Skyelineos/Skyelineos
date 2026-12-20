@@ -11,7 +11,8 @@
 import * as admin from 'firebase-admin';
 import { requireStaff } from '../middleware/rbac';
 import { resolveOrgIdForWrite } from '../lib/tenantAuth';
-import { contactsForCaller, listUnclaimedSubsForCaller, listMineForCaller } from './contactScope';
+import { contactsForCaller, listUnclaimedSubsForCaller, listMineForCaller, pmContactCreateAllowed } from './contactScope';
+import { normalizeRole } from '../middleware/rbac';
 
 // Placeholder directory shown to GC/admin on an empty install (legacy
 // behavior, unchanged). Never shown to a PM.
@@ -152,6 +153,11 @@ export function registerContactCreateRoute(
         contactData.type = 'client';
       }
 
+      // Wave 5: PM create only for assigned project(s).
+      if (normalizeRole(req.userProfile?.role) === 'projectManager'
+        && !(await pmContactCreateAllowed(db, req.user.uid, contactData))) {
+        return res.status(403).json({ error: 'PM contacts must belong to an assigned project' });
+      }
       const { orgId: _org, ...safeContact } = contactData;
       const contactOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user?.uid });
       const docRef = await db.collection('contacts').add({

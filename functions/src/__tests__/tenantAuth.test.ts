@@ -1,5 +1,5 @@
 import { describe, test, expect } from '@jest/globals';
-import { assertDocInOrg, requireOrgAccess, requireRole, resolveOrgIdForWrite, TenantAuthError, TenantDb } from '../lib/tenantAuth';
+import { assertDocInOrg, requireOrgAccess, requireRole, resolveOrgIdForWrite, TenantAuthError, TenantDb, filterRowsToOrg, orgQueryDescriptor } from '../lib/tenantAuth';
 
 function mockDb(memberships: Array<Record<string, unknown>>): TenantDb {
   return {
@@ -94,5 +94,17 @@ describe('resolveOrgIdForWrite (prep stamping)', () => {
   });
   test('non-string parent orgId ignored, never throws', async () => {
     await expect(resolveOrgIdForWrite(dbWith(undefined, [A]), { parentOrgId: { orgId: 'orgB' }, uid: 'u1' })).resolves.toBe('orgA');
+  });
+});
+
+describe('wave5 tenant query prep', () => {
+  test('filterRowsToOrg drops other-org, legacy only legacy org', () => {
+    const rows = [{ orgId: 'a' }, { orgId: 'b' }, {}];
+    expect(filterRowsToOrg(rows, 'a', { legacyOrgId: 'a' })).toHaveLength(2);
+    expect(filterRowsToOrg(rows, 'b', { legacyOrgId: 'a' })).toHaveLength(1);
+  });
+  test('descriptor requires org', () => {
+    expect(orgQueryDescriptor('contacts', 'a').where[0]).toEqual(['orgId', '==', 'a']);
+    expect(() => orgQueryDescriptor('contacts', '')).toThrow();
   });
 });

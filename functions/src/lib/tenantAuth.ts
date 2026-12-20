@@ -114,3 +114,18 @@ export async function resolveOrgIdForWrite(
   } catch { /* prep-mode: a failed lookup must never break the write */ }
   return undefined;
 }
+
+/** Wave 5 tenant-query prep: filter rows to caller's org (dual-read legacy
+ * only for the one legacy org). Routes adopt before enforcement wave. */
+export function filterRowsToOrg<T extends { orgId?: unknown }>(
+  rows: T[], orgId: string, opts: { legacyOrgId?: string } = {},
+): T[] {
+  return rows.filter((r) => {
+    try { assertDocInOrg(r as any, orgId, opts); return true; } catch { return false; }
+  });
+}
+/** Query shape routes must use once orgId backfilled (index: orgId+createdAt). */
+export function orgQueryDescriptor(collection: string, orgId: string) {
+  if (!collection || !orgId) throw new TenantAuthError('collection and orgId required');
+  return { collection, where: [['orgId', '==', orgId]] as const };
+}

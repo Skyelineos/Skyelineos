@@ -19,7 +19,7 @@
 import type * as admin from 'firebase-admin';
 import { normalizeRole } from '../middleware/rbac';
 import { accessibleProjectIds, GC_ROLES } from '../middleware/projectScope';
-import { loadProjectContacts } from './projectContacts';
+import { loadProjectContacts, isProjectContact, projectMemberKeys } from './projectContacts';
 
 /** The legacy GC-facing normalization of a full contact doc (unchanged). */
 export function normalizeContactRow(id: string, data: Record<string, any>): Record<string, any> {
@@ -69,6 +69,35 @@ export async function contactsForCaller(
     rows.forEach((r) => merged.set(String(r.id), r));
   }
   return { scope: 'projects', contacts: Array.from(merged.values()) };
+}
+
+/** Wave 5: may caller touch this one contact? GC/admin yes; PM only if
+ * contact is on an assigned project (same test as directory list). */
+export async function callerCanAccessContact(
+  db: admin.firestore.Firestore, uid: string, rawRole: unknown,
+  contactId: string, contact: Record<string, any>,
+): Promise<boolean> {
+  const role = normalizeRole(rawRole);
+  if (GC_ROLES.has(role)) return true;
+  if (role !== 'projectManager' || !uid) return false;
+  const scope = await accessibleProjectIds(db, uid, role);
+  if (scope === 'all') return false;
+  for (const pid of scope) {
+    const snap = await db.collection('projects').doc(pid).get();
+    if (snap.exists && isProjectContact(pid, projectMemberKeys(snap.data() || {}), contactId, contact)) return true;
+  }
+  return false;
+}
+
+/** PM contact create: only tied to assigned project(s), never directory-wide. */
+export async function pmContactCreateAllowed(
+  db: admin.firestore.Firestore, uid: string, body: Record<string, any>,
+): Promise<boolean> {
+  const ids = [...(Array.isArray(body.associatedProjects) ? body.associatedProjects : []),
+    ...(Array.isArray(body.projectIds) ? body.projectIds : [])].map(String).filter(Boolean);
+  if (!ids.length) return false;
+  const scope = await accessibleProjectIds(db, uid, 'projectManager');
+  return scope !== 'all' && ids.every((id) => scope.includes(id));
 }
 
 /** Contact hits for /api/search (q already lower-cased, length >= 2). */

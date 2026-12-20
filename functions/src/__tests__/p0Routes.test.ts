@@ -319,7 +319,7 @@ describe('P0-4 global routes are scoped (projects / tasks / documents / search)'
       "app.get('/api/projects', requireStaff,",
       "app.get('/api/tasks', requireStaff,",
       "app.get('/api/tasks/all-active', requireStaff,",
-      "app.get('/api/documents', requireStaff,",
+      "app.get('/api/documents', authMiddleware,", // wave5 designer scope, role allowlist inside
       "app.get('/api/search', requireStaff,",
     ]) {
       const block = routeBlock(sig);
