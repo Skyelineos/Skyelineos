@@ -51,16 +51,6 @@ interface BackendUser {
   navDisabled?: string[]; // hrefs that admin has explicitly hidden for this user
 }
 
-// User session interface for session management
-interface UserSession {
-  sessionId: string;
-  deviceName: string;
-  ipAddress: string;
-  createdAt: string;
-  lastActive: string;
-  isCurrent: boolean;
-}
-
 interface AuthContextType {
   // Firebase user (for authentication)
   firebaseUser: FirebaseUser | null;
@@ -71,13 +61,13 @@ interface AuthContextType {
   authLoading: boolean;
   // Auth methods
   logout: () => Promise<void>;
-  logoutAllDevices: () => Promise<{ revokedTokens: number; revokedSessions: number }>;
+  // Wave27: dead session-management stubs retired — they called
+  // /api/auth/logout-all|sessions routes that never existed server-side
+  // and silently returned fake zeros/empty/false. No UI used them.
+  // A real revoke-all needs a server route + UI built together.
   refreshUserData: () => Promise<void>;
   // Token methods (Firebase ID token only - backend uses httpOnly cookies)
   getIdToken: () => Promise<string | null>;
-  // Session management
-  getUserSessions: () => Promise<UserSession[]>;
-  revokeSession: (sessionId: string) => Promise<boolean>;
   // Permission/role checking
   hasPermission: (permission: string) => boolean;
   hasRole: (role: string | string[]) => boolean;
@@ -98,11 +88,8 @@ const AuthCtx = createContext<AuthContextType>({
   loading: true,
   authLoading: true,
   logout: async () => {},
-  logoutAllDevices: async () => ({ revokedTokens: 0, revokedSessions: 0 }),
   refreshUserData: async () => {},
   getIdToken: async () => null,
-  getUserSessions: async () => [],
-  revokeSession: async () => false,
   hasPermission: () => false,
   hasRole: () => false,
   isAuthenticated: false,
@@ -542,77 +529,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, [clearAuth]);
 
-  // Logout from all devices function
-  const logoutAllDevices = useCallback(async (): Promise<{ revokedTokens: number; revokedSessions: number }> => {
-    try {
-      const response = await fetch('/api/auth/logout-all', {
-        method: 'POST',
-        credentials: 'include',
-      });
-      
-      if (response.ok) {
-        const data = await response.json();
-        console.log(`✅ Logged out from all devices. Revoked ${data.revokedTokens} tokens and ${data.revokedSessions} sessions.`);
-        
-        // Sign out from Firebase and clear local state
-        await signOut(auth);
-        setFirebaseUser(null);
-        setUser(null);
-        
-        return {
-          revokedTokens: data.revokedTokens,
-          revokedSessions: data.revokedSessions
-        };
-      } else {
-        throw new Error('Failed to logout from all devices');
-      }
-    } catch (error) {
-      console.error('Logout all devices error:', error);
-      return { revokedTokens: 0, revokedSessions: 0 };
-    }
-  }, []);
-
-  // Get user sessions for session management
-  const getUserSessions = useCallback(async (): Promise<UserSession[]> => {
-    try {
-      const response = await fetch('/api/auth/sessions', {
-        credentials: 'include',
-      });
-      
-      if (response.ok) {
-        const data = await response.json();
-        return data.sessions || [];
-      } else {
-        console.warn('Failed to get user sessions');
-        return [];
-      }
-    } catch (error) {
-      console.error('Get sessions error:', error);
-      return [];
-    }
-  }, []);
-
-  // Revoke specific session
-  const revokeSession = useCallback(async (sessionId: string): Promise<boolean> => {
-    try {
-      const response = await fetch(`/api/auth/sessions/${sessionId}/revoke`, {
-        method: 'POST',
-        credentials: 'include',
-      });
-      
-      if (response.ok) {
-        console.log(`✅ Session ${sessionId} revoked successfully`);
-        return true;
-      } else {
-        console.warn(`Failed to revoke session ${sessionId}`);
-        return false;
-      }
-    } catch (error) {
-      console.error('Revoke session error:', error);
-      return false;
-    }
-  }, []);
-
   // Get Firebase ID token
   const getIdToken = useCallback(async (): Promise<string | null> => {
     if (firebaseUser) {
@@ -668,11 +584,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     loading,
     authLoading,
     logout,
-    logoutAllDevices,
     refreshUserData,
     getIdToken,
-    getUserSessions,
-    revokeSession,
     hasPermission,
     hasRole,
     isAuthenticated,

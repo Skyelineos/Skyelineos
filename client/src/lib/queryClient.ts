@@ -24,20 +24,9 @@ function waitForAuth(): Promise<void> {
   return authReadyPromise;
 }
 
-// Detect Firebase production environment
-const isFirebaseProduction = () => {
-  return window.location.hostname.includes('.web.app') || 
-         window.location.hostname.includes('.firebaseapp.com') ||
-         window.location.hostname.includes('firebase') ||
-         import.meta.env.PROD;
-};
-
-// Detect local development environment
-const isLocalDevelopment = () => {
-  return window.location.hostname === 'localhost' || 
-         window.location.hostname === '127.0.0.1' ||
-         window.location.hostname.includes('replit.dev');
-};
+// Wave27: no mock-data fallback anywhere. A failed request is an error
+// the UI must surface — never fabricated projects/contacts/revenue
+// (the old dev/replit fallback invented all three on API failure).
 
 // Firebase token-based fetcher
 const defaultFetcher = async (url: string) => {
@@ -72,125 +61,15 @@ const defaultFetcher = async (url: string) => {
     });
 
     if (!response.ok) {
-      console.warn(`API request failed: ${response.status} for ${url}`);
-      
-      // Never use mock data in Firebase production
-      if (isFirebaseProduction()) {
-        throw new Error(`Firebase API request failed: ${response.status} for ${url}`);
-      }
-      
-      // Only use mock data in local development as fallback
-      if (isLocalDevelopment()) {
-        console.warn('Falling back to mock data in development');
-        return getMockData(url);
-      }
-      
-      throw new Error(`API request failed: ${response.status}`);
+      throw new Error(`API request failed: ${response.status} for ${url}`);
     }
     
     return response.json();
   } catch (error) {
     console.warn(`API request error for ${url}:`, (error as Error).message);
-    
-    // Never use mock data in Firebase production - always fail fast
-    if (isFirebaseProduction()) {
-      console.error('Firebase production API error - no fallback available');
-      throw error;
-    }
-    
-    // Only use mock data in local development
-    if (isLocalDevelopment()) {
-      console.warn('Using mock data fallback in development');
-      return getMockData(url);
-    }
-    
     throw error;
   }
 };
-
-// Mock data for construction management demo
-function getMockData(url: string) {
-  if (url.includes('/api/projects')) {
-    return [
-      {
-        id: 1,
-        name: 'Modern Lakehouse',
-        status: 'in_progress',
-        progress: 65,
-        client: 'Johnson Family',
-        startDate: '2024-01-15',
-        endDate: '2024-08-30'
-      },
-      {
-        id: 2,
-        name: 'Suburban Estate',
-        status: 'planning',
-        progress: 25,
-        client: 'Smith Builders',
-        startDate: '2024-03-01',
-        endDate: '2024-12-15'
-      }
-    ];
-  }
-
-  if (url.includes('/api/dashboard')) {
-    return {
-      totalProjects: 8,
-      activeProjects: 5,
-      completedProjects: 3,
-      totalRevenue: 2450000,
-      avgProjectDuration: 6.5
-    };
-  }
-
-  if (url.includes('/api/contacts')) {
-    return [
-      {
-        id: '1',
-        name: 'John Smith',
-        email: 'john.smith@email.com',
-        phone: '(555) 123-4567',
-        role: 'project_manager',
-        company: 'Skyeline Homes',
-        isActive: true
-      },
-      {
-        id: '2',
-        name: 'Sarah Johnson',
-        email: 'sarah.johnson@client.com',
-        phone: '(555) 987-6543',
-        role: 'client',
-        company: 'Johnson Family',
-        isActive: true
-      }
-    ];
-  }
-
-  if (url.includes('/api/notifications')) {
-    return [];
-  }
-
-  if (url.includes('/api/schedule')) {
-    return [
-      {
-        id: 1,
-        title: 'Foundation Inspection',
-        project: 'Modern Lakehouse',
-        date: '2025-01-22',
-        status: 'scheduled'
-      },
-      {
-        id: 2,
-        title: 'Material Delivery',
-        project: 'Suburban Estate',
-        date: '2025-01-24',
-        status: 'confirmed'
-      }
-    ];
-  }
-
-  return [];
-}
 
 export const queryClient = new QueryClient({
   defaultOptions: {
@@ -279,20 +158,6 @@ export const apiRequest = async (
     });
 
     if (!response.ok) {
-      console.warn(`API ${options.method || 'GET'} request failed: ${response.status} for ${url}`);
-      
-      // Never fall back to mock data in Firebase production
-      if (isFirebaseProduction()) {
-        console.error('Firebase production API failure - no fallback');
-        throw new Error(`Firebase API request failed: ${response.status} for ${url}`);
-      }
-      
-      // Only use mock data in local development
-      if (isLocalDevelopment()) {
-        console.warn('Development API failed, using mock data');
-        return getMockData(url);
-      }
-      
       throw new Error(`API request failed: ${response.status} for ${url}`);
     }
     
@@ -301,32 +166,12 @@ export const apiRequest = async (
     if (contentType && contentType.includes('application/json')) {
       return response.json();
     } else {
-      // Handle non-JSON responses
       const text = await response.text();
       console.warn(`Non-JSON response from ${url}:`, text.substring(0, 200));
-      
-      // In Firebase production, this is an error
-      if (isFirebaseProduction()) {
-        throw new Error(`Firebase API returned non-JSON: ${contentType}`);
-      }
-      
       throw new Error(`Expected JSON response but got: ${contentType}`);
     }
   } catch (error) {
     console.warn(`API ${options.method || 'GET'} request error for ${url}:`, (error as Error).message);
-    
-    // Never use mock data in Firebase production
-    if (isFirebaseProduction()) {
-      console.error('Firebase production error - failing fast');
-      throw error;
-    }
-    
-    // Only use mock data in local development
-    if (isLocalDevelopment() && error instanceof Error && error.message.includes('JSON')) {
-      console.warn('JSON parsing error in development - using mock data');
-      return getMockData(url);
-    }
-    
     throw error;
   }
 };

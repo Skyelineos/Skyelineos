@@ -1,4 +1,4 @@
-// Designer Portal — AI placeholder actions dropdown.
+// Designer Portal — AI actions dropdown (real /api/designer/ai/:action).
 import { useState } from 'react';
 import { Sparkles, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
