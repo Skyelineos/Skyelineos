@@ -121,7 +121,7 @@ for (const r of results) {
 }
 
 console.log('');
-console.log(`Temporary password: ${TEMP_PASSWORD}`);
+console.log('Temporary password: (from env, not printed)');
 console.log('Users should change this on first login via Settings → Account → Change Password.');
 
 process.exit(0);
