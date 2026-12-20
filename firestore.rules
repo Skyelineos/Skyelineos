@@ -3039,13 +3039,15 @@ service cloud.firestore {
     }
 
     // QuickBooks Online connection — single global doc holding access token,
-    // refresh token, and realmId. Admin-only read because tokens are
-    // sensitive; writes happen exclusively from the api Cloud Function via
-    // Admin SDK (which bypasses these rules). OAuth state tokens (short
-    // lived) live in a sibling collection, also Cloud-Function-managed.
+    // refresh token, and realmId. Wave32: NO client read at all — the
+    // Settings card reads token-safe status from GET /api/qbo/admin-status
+    // and disconnects via POST /api/qbo/disconnect (both admin-only), so
+    // Intuit tokens never ship to a browser. Writes happen exclusively from
+    // the api Cloud Function via Admin SDK (which bypasses these rules).
+    // OAuth state tokens (short lived) live in a sibling collection, also
+    // Cloud-Function-managed.
     match /qboConnections/{docId} {
-      allow read: if isAdmin();
-      allow write: if false; // Cloud Function only
+      allow read, write: if false; // Cloud Function only
     }
     match /qboOAuthStates/{docId} {
       allow read, write: if false; // Cloud Function only
@@ -3061,17 +3063,19 @@ service cloud.firestore {
     }
 
     // Ingestion Lab (spike) — admin-only namespace, fully isolated from
-    // production collections. The single-rule wildcard below is the
-    // isolation guarantee: every path under ingestion_lab/** is gated on
-    // isAdmin() reads and Cloud-Function-only writes. The one specific
+    // production collections. Wave32: the config doc (Google OAuth tokens)
+    // is server-only — the Calendar card reads token-safe status from
+    // GET /api/ingestionLab/oauth/calendar/status — so the admin-read
+    // wildcard covers only ingestion_lab/data/** (raw/processed items,
+    // caches, runs; oauth_states nonces under data/ stay admin-read as
+    // before, they are short-lived and single-use). The one specific
     // path that opens a write surface is processed_items, where the admin
     // UI updates review fields (Approve / Correct / Reject and Ask-queue
     // answer text).
-    //
-    // OAuth tokens (config doc) and OAuth state nonces are written
-    // exclusively by the api Cloud Function via Admin SDK (which bypasses
-    // these rules) — matches the qboConnections pattern at line 518.
-    match /ingestion_lab/{document=**} {
+    match /ingestion_lab/config {
+      allow read, write: if false; // Cloud Function only (holds OAuth tokens)
+    }
+    match /ingestion_lab/data/{document=**} {
       allow read: if isAdmin();
       allow write: if false;
     }

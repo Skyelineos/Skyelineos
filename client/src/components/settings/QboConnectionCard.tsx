@@ -1,13 +1,15 @@
 import { useEffect, useState } from 'react';
-import { doc, getDoc, onSnapshot, updateDoc, serverTimestamp } from 'firebase/firestore';
-import { db } from '@/lib/firebase';
+import { authFetch } from '@/lib/authFetch';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { CheckCircle2, Link2, RefreshCw, Unlink, AlertCircle, Download } from 'lucide-react';
 import { QboCustomerImportDialog } from './QboCustomerImportDialog';
 
-// Connect-to-QuickBooks UI. Reads /qboConnections/global to show status.
+// Connect-to-QuickBooks UI. Wave32: status/disconnect go through admin-only
+// server endpoints — the card no longer reads qboConnections/global (which
+// holds Intuit tokens) or writes it directly (rules denied that write, so
+// the old Disconnect button always failed).
 // "Connect" button redirects to /qbo/oauth/start which Intuit then bounces
 // back to /qbo/oauth/callback (served by the api Cloud Function).
 export function QboConnectionCard() {
@@ -24,17 +26,20 @@ export function QboConnectionCard() {
     | null
   >(null);
 
-  useEffect(() => {
-    // One-time fetch for fast initial load, then real-time updates
-    getDoc(doc(db, 'qboConnections', 'global'))
-      .then(snap => { setConn(snap.exists() ? snap.data() : null); setLoading(false); })
-      .catch(() => setLoading(false));
-    // Real-time listener for reconnect/disconnect events
-    const unsub = onSnapshot(doc(db, 'qboConnections', 'global'),
-      snap => { setConn(snap.exists() ? snap.data() : null); setLoading(false); },
-      () => setLoading(false));
-    return unsub;
-  }, []);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const loadStatus = async () => {
+    try {
+      const res = await authFetch('/api/qbo/admin-status');
+      if (!res.ok) throw new Error(res.status === 403 ? 'Admin only' : `Server error ${res.status}`);
+      setConn(await res.json());
+      setStatusError(null);
+    } catch (e: any) {
+      setStatusError(e?.message || 'Failed to load connection status');
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => { loadStatus(); }, []);
 
   const connect = () => {
     // Bounce to the OAuth start endpoint — Cloud Function-served, will
@@ -46,20 +51,18 @@ export function QboConnectionCard() {
   const disconnect = async () => {
     if (!confirm('Disconnect QuickBooks? You\'ll need to reconnect to push bills or invoices.')) return;
     try {
-      // Soft-disconnect by clearing tokens. We keep the doc so re-connecting
-      // is auditable.
-      await updateDoc(doc(db, 'qboConnections', 'global'), {
-        accessToken: '',
-        refreshToken: '',
-        disconnectedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      } as any);
+      const res = await authFetch('/api/qbo/disconnect', { method: 'POST' });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body?.error || `Server error ${res.status}`);
+      }
+      await loadStatus();
     } catch (e: any) {
       alert(`Disconnect failed: ${e?.message || 'unknown'}`);
     }
   };
 
-  const isConnected = !!(conn && conn.accessToken && !conn.disconnectedAt);
+  const isConnected = !!conn?.connected;
   const expiresInDays = conn?.refreshTokenExpiresAt
     ? Math.round((conn.refreshTokenExpiresAt - Date.now()) / 86400000)
     : null;
@@ -89,6 +92,11 @@ export function QboConnectionCard() {
       <CardContent className="space-y-4">
         {loading ? (
           <p className="text-sm text-gray-500">Loading…</p>
+        ) : statusError ? (
+          <div className="flex items-start gap-2 p-2.5 bg-red-50 border border-red-200 rounded text-xs text-red-800">
+            <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+            <span>Could not load QuickBooks status: {statusError}</span>
+          </div>
         ) : isConnected ? (
           <div className="space-y-3">
             <div className="grid grid-cols-2 gap-3 text-sm">
