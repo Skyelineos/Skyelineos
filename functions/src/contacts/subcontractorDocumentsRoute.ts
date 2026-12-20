@@ -354,7 +354,7 @@ export function registerSubcontractorDocumentsRoutes(
       return res.json(await statusPayload(loaded.contact, loaded.contactId));
     } catch (err) {
       if (err instanceof TenantAuthError) return res.status(403).json({ error: err.message });
-      console.error('[subDocs] GET error:', (err as Error)?.message);
+      console.error('[subDocs] GET error:', (err as Error)?.stack || err);
       return res.status(500).json({ error: 'Failed to load documents' });
     }
   });
@@ -397,6 +397,12 @@ export function registerSubcontractorDocumentsRoutes(
         };
         await bucket().file(storagePath).save(file.buffer, {
           contentType: 'application/pdf',
+          // Simple upload, like every other save() in functions/src:
+          // the buffer is already in memory (≤10MB), so a resumable
+          // session only adds a failure mode (Wave27 emulator smoke:
+          // POST 500 'Cannot read properties of undefined (reading
+          // delete)' with the default resumable upload).
+          resumable: false,
           metadata: { metadata: { uploaderUid: req.user.uid, contactId, documentType: type } },
         });
 
@@ -450,7 +456,7 @@ export function registerSubcontractorDocumentsRoutes(
       } catch (err) {
         if (storagePath) await deleteObjectQuietly(storagePath);
         if (err instanceof TenantAuthError) return res.status(403).json({ error: err.message });
-        console.error('[subDocs] POST error:', (err as Error)?.message);
+        console.error('[subDocs] POST error:', (err as Error)?.stack || err);
         return res.status(500).json({ error: 'Failed to upload document' });
       }
     },
@@ -533,7 +539,7 @@ export function registerSubcontractorDocumentsRoutes(
         });
       } catch (err) {
         if (err instanceof TenantAuthError) return res.status(403).json({ error: err.message });
-        console.error('[subDocs] DELETE error:', (err as Error)?.message);
+        console.error('[subDocs] DELETE error:', (err as Error)?.stack || err);
         return res.status(500).json({ error: 'Failed to remove document' });
       }
     },

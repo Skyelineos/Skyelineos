@@ -298,12 +298,14 @@ describe('PATCH role/status hardening', () => {
 // ── Subcontractor documents ──────────────────────────────────────────
 
 function fakeBucket() {
-  const saved: Array<{ path: string; contentType: string }> = [];
+  const saved: Array<{ path: string; contentType: string; resumable?: boolean }> = [];
   const deleted: string[] = [];
   const signed: Array<{ path: string; expires: number }> = [];
   const bucket = () => ({
     file: (p: string) => ({
-      save: async (_buf: any, o: any) => { saved.push({ path: p, contentType: o.contentType }); },
+      save: async (_buf: any, o: any) => {
+        saved.push({ path: p, contentType: o.contentType, resumable: o.resumable });
+      },
       delete: async () => { deleted.push(p); },
       getSignedUrl: async (o: any) => {
         signed.push({ path: p, expires: o.expires });
@@ -367,7 +369,12 @@ describe('subcontractor documents', () => {
     expect(entry.storagePath).toMatch(/^contact-documents\/legacy\/c1\/w9-\d+-[0-9a-f]+\.pdf$/);
     expect(entry).toMatchObject({ fileName: 'w9.pdf', mimeType: 'application/pdf', uploadedBy: 'gc-1' });
     expect(JSON.stringify(c)).not.toContain('signed.test');
-    expect(fb.saved).toEqual([{ path: entry.storagePath, contentType: 'application/pdf' }]);
+    // Wave27: simple (non-resumable) upload — the in-memory buffer
+    // needs no resumable session; the default resumable save 500'd
+    // in the emulator smoke ('reading delete' of undefined).
+    expect(fb.saved).toEqual([{
+      path: entry.storagePath, contentType: 'application/pdf', resumable: false,
+    }]);
     expect(db.store.get('users/sub-1').w9Filed).toBe(true);
   });
 
