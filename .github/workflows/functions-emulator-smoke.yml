@@ -1,0 +1,84 @@
+name: Functions Emulator Smoke
+
+# Wave25-C: boots the compiled `api` function in the Firebase emulator
+# (demo project only — no production, no staging, no secrets, no sign-in)
+# and asserts:
+#   GET /api/health   -> 200 status OK   (public liveness, reads Firestore)
+#   GET /api/projects -> 401             (auth gate, no token + bogus token)
+# via scripts/functions-emulator-smoke.mjs, which itself refuses any
+# non-loopback / non-demo-* target.
+#
+# The function binds Secret Manager secrets in production; in the emulator
+# firebase-tools reads functions/.secret.local instead. The step below
+# writes throwaway placeholder values for exactly the secret names bound
+# in functions/src/index.ts so the emulator can load the function without
+# any real credential. The smoke routes never use them (health + auth gate).
+# If a new secret is bound in index.ts, add its name here or this job fails
+# to load the function — that failure is the reminder. (The STRIPE_* names
+# in index.ts are commented out / unbound, so they are not listed.)
+on:
+  pull_request:
+    paths:
+      - 'functions/src/**'
+      - 'functions/package.json'
+      - 'functions/package-lock.json'
+      - 'functions/tsconfig.json'
+      - 'firebase.json'
+      - 'firestore.rules'
+      - 'scripts/functions-emulator-smoke.mjs'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/functions-emulator-smoke.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  functions-emulator-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Setup Java 21 (Firestore emulator requirement)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install root dependencies (firebase-tools)
+        run: npm ci --no-audit --no-fund
+
+      - name: Install functions dependencies
+        working-directory: functions
+        run: npm ci --no-audit --no-fund
+
+      - name: Compile functions
+        working-directory: functions
+        run: ./node_modules/.bin/tsc
+
+      - name: Write placeholder emulator secrets (no real credentials)
+        run: |
+          set -euo pipefail
+          for name in ANTHROPIC_API_KEY META_APP_ID META_APP_SECRET META_PAGE_ID \
+            META_IG_BUSINESS_ID META_PAGE_ACCESS_TOKEN QBO_CLIENT_ID \
+            QBO_CLIENT_SECRET QBO_ENV GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET \
+            GOOGLE_MAPS_API_KEY RESEND_API_KEY TWILIO_ACCOUNT_SID \
+            TWILIO_AUTH_TOKEN TWILIO_FROM_NUMBER TWILIO_WEBHOOK_URL \
+            TWILIO_MESSAGING_SERVICE_SID APP_BASE_URL LEAD_INTAKE_SECRET \
+            GH_DISPATCH_TOKEN QA_REPORT_TOKEN; do
+            echo "$name=emulator-smoke-placeholder" >> functions/.secret.local
+          done
+
+      - name: Functions emulator smoke (health + guarded route, demo project)
+        # FUNCTIONS_DISCOVERY_TIMEOUT (set in the npm script): the api
+        # function's import graph exceeds firebase-tools' 10s default
+        # discovery window on a cold runner (verified locally Wave25-C:
+        # "User code failed to load... Timeout after 10000").
+        run: npm run test:functions-emulator-smoke

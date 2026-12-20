@@ -34,7 +34,10 @@
     "test:onboarding-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore \"jest client/src/__tests__/onboardingRules.test.tsx --runInBand\"",
     "test:two-org-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore,storage \"jest client/src/__tests__/twoOrgRules.test.tsx --runInBand\"",
     "test:client-unit": "./node_modules/.bin/jest --runInBand --testPathIgnorePatterns='isolationRules|onboardingRules|twoOrgRules|bidsRules|sessionCutoff|listenerLifecycle|wave24Rules'",
-    "test:wave24-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore \"jest client/src/__tests__/wave24Rules.test.tsx --runInBand\""
+    "test:wave24-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore \"jest client/src/__tests__/wave24Rules.test.tsx --runInBand\"",
+    "test:functions-emulator-smoke": "FUNCTIONS_DISCOVERY_TIMEOUT=120 ./node_modules/.bin/firebase emulators:exec --project demo-skyelineos-test --only functions,firestore,auth \"node scripts/functions-emulator-smoke.mjs\"",
+    "test:staging-smoke": "node scripts/staging-smoke.mjs",
+    "check:unreachable-client": "node scripts/check-unreachable-client.mjs"
   },
   "dependencies": {
     "@axe-core/react": "^4.10.2",
