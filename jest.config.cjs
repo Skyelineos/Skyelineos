@@ -6,8 +6,10 @@
  * already in package.json dependencies with no config and no `test` script.
  *
  * Notes:
- * - `testMatch` only picks up `__tests__/*.test.tsx` under client/src, so
- *   the e2e node-runner scripts (scripts/e2e) are untouched.
+ * - `testMatch` picks up `__tests__/*.test.ts(x)` under client/src, so
+ *   the e2e node-runner scripts (scripts/e2e) are untouched. (Wave29
+ *   widened .tsx-only to .ts(x) for importCsv.test.ts — no .test.ts
+ *   files existed before, so nothing else starts running.)
  * - Test files use explicit `import ... from '@jest/globals'` (no ambient
  *   jest globals) so root `tsc` (`npm run check`) still typechecks them —
  *   root tsconfig excludes test.ts files but NOT test.tsx files.
@@ -39,7 +41,7 @@ module.exports = {
     customExportConditions: ['require', 'node', 'default'],
   },
   roots: ['<rootDir>/client/src'],
-  testMatch: ['**/__tests__/**/*.test.tsx'],
+  testMatch: ['**/__tests__/**/*.test.ts?(x)'],
   moduleNameMapper: {
     '^@/(.*)$': '<rootDir>/client/src/$1',
     '^@shared/(.*)$': '<rootDir>/shared/$1',

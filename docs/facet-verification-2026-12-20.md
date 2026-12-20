@@ -625,3 +625,46 @@ Functions 68 suites / 1013 tests passed (incl. new sweep guard 2,
 compliance notify 3, placeholder guard 5); client unit 32/304;
 root + functions `tsc --noEmit` clean. Emulator proof is CI
 (functions-emulator smoke exercises the swept routes' boot path).
+
+# Wave29 continuation — Dec 20, 2026 (base `6a00c5e`, PR #177 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation, Gardanier approval/purchase changes. Claude credits
+low this wave — no Claude check; CI (verify + listener-lifecycle incl.
+new wave29Rules emulator suite) is the gate.
+
+## Tools/ImportCenter placeholders built (wave27/28 deferred list closed)
+1. **Tools calculators** — Tile/Millwork/Concrete "Coming soon" cards are
+   real: `/tools/tile`, `/tools/millwork`, `/tools/concrete`
+   (admin/gc/PM, same guard as /tools). Pure math lib
+   `client/src/lib/tools/calculators.ts` (concrete yd/order/bags/rebar,
+   tile count/boxes/grout/thinset, millwork boxes/doors/drawers/crown/
+   toe-kick/filler), documented assumptions, invalid input throws (no
+   fake zeros), copy/print summary, nothing saved. Millwork honestly
+   renamed Takeoff (not 3D/client picker).
+2. **ImportCenter future imports** — Scope templates (→ templates,
+   document category, draft/GC-only until publish), Material take-offs
+   (→ materialTakeoffs, amount null when qty/cost unknown, never $0),
+   Equipment log (→ equipmentLog), Warranty claims (→ warrantyClaims).
+   New collections: rules GC-only + orgIdCreateOk/Immutable, tenant
+   classification (takeoffs/warranty project, equipment organization),
+   Imported-records viewer (latest 20/tab, delete, refresh) so imports
+   are not into a void.
+3. **ImportCenter bugs fixed** — hooks after conditional early return;
+   CSV parser now RFC4180-ish (quoted commas/newlines/escapes, BOM) in
+   `lib/importCsv.ts`; sample-CSV quote escaping.
+
+## Suites run locally (direct binaries, no npx)
+Client unit 34 suites / 334 tests passed (incl. calculators 15,
+importCsv 15); root tsc clean; tenant-inventory --strict exit 0;
+unreachable-client 596 reachable / 0 allowlisted; vite build ok.
+Emulator wave29Rules: CI is proof (no Java locally).
+
+## Remaining placeholders (honest/Tyler-gated, not fake)
+Style-quiz image placeholders, sales-pitch video slot, bank-pay
+(Stripe hold), SubToday contact-info empty state. Tyler-gated/held
+unchanged: backfill/enforcement, Builder 2, Stripe, Nicole, legal,
+backup, password, iPhone/iPad audit, Sam takeoff. Residual: imported
+scope templates unstamped orgId (legacy dual-read; org-filtered
+Templates list won't surface until backfill — same as other imports).
