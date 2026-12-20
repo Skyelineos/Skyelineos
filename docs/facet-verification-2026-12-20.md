@@ -705,3 +705,24 @@ TODO/not-implemented placeholders in client/functions src.
 ## Suites run locally (direct binaries, no npx)
 Client unit 35 suites / 342 tests (incl. importValidation 8 new);
 root tsc clean; vite build ok. Emulator suites: CI is proof.
+
+# Wave31 continuation — Dec 20, 2026 (base `4f2b8bc`, PR #179 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation, Gardanier approval/purchase changes.
+
+## Company-settings writer (wave30 deferred gap closed)
+SubTodayFeed read `settings/companyInfo` ("Who you're reporting to")
+but nothing wrote it — subs always saw "Contact info coming soon."
+Settings → Company now has a Company Contact card (admin/GC edit,
+PM read-only disabled; rules already GC-write/active-read on
+settings/{id}) writing gcName/gcPhone/gcEmail (+ legacy
+companyPhone/companyEmail aliases synced, cleared fields stored
+null, never fabricated). Pure validation in `lib/companyContact.ts`
+(name required with phone/email, phone 7–15 digits, email shape),
+3 unit tests. No contact values seeded — Tyler enters the real
+name/phone/email in Settings.
+
+## Suites run locally (direct binaries, no `npx`)
+companyContact 3/3; root tsc clean. CI is the gate for merge.
