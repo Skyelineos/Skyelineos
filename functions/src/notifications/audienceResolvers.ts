@@ -7,6 +7,7 @@
 // computes the audience.
 
 import * as admin from 'firebase-admin';
+import { isDeactivatedProfile } from '../middleware/authMiddleware';
 
 export type AudienceKind =
   | 'staff_on_project'
@@ -35,7 +36,7 @@ async function listAdminAndGcUids(db: admin.firestore.Firestore): Promise<string
   const out = new Set<string>();
   for (const role of ['admin', 'gc']) {
     const snap = await db.collection('users').where('role', '==', role).get();
-    snap.docs.forEach(d => out.add(d.id));
+    snap.docs.forEach(d => { if (!isDeactivatedProfile(d.data())) out.add(d.id); });
   }
   return Array.from(out);
 }

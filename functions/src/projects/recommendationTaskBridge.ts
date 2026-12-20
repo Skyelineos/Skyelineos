@@ -14,6 +14,7 @@
 
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 import * as admin from 'firebase-admin';
+import { isDeactivatedProfile } from '../middleware/authMiddleware';
 
 if (!admin.apps.length) admin.initializeApp();
 const db = admin.firestore();
@@ -27,7 +28,7 @@ async function notifyDesigners(opts: {
   if (snap.empty) return;
   const batch = db.batch();
   const col = db.collection('notifications');
-  snap.docs.forEach(u => {
+  snap.docs.filter(u => !isDeactivatedProfile(u.data())).forEach(u => {
     batch.set(col.doc(), {
       userId: u.id,
       kind: 'system',

@@ -163,14 +163,12 @@ export async function fireTrigger(input: FireTriggerInput): Promise<void> {
 
   // Resolve audience from the recipient's role unless caller pinned one.
   let audience: Audience = input.audience ?? 'team';
-  if (!input.audience) {
-    try {
-      const u = await db.collection('users').doc(recipientUserId).get();
-      const role = u.exists ? effectiveRole(u.data()) : undefined;
-      if (role === 'deactivated') return; // wave15: no audience for revoked users
-      audience = roleToAudience(role);
-    } catch { /* default team */ }
-  }
+  try {
+    const u = await db.collection('users').doc(recipientUserId).get();
+    const role = u.exists ? effectiveRole(u.data()) : undefined;
+    if (role === 'deactivated') return; // wave16: revoked users never notified, pinned audience or not
+    if (!input.audience) audience = roleToAudience(role);
+  } catch { /* default team */ }
 
   const rules = await loadRules(db);
   const flow = resolveFlow(rules, triggerKey, audience);
