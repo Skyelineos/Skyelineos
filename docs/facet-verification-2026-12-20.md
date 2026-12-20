@@ -668,3 +668,40 @@ unchanged: backfill/enforcement, Builder 2, Stripe, Nicole, legal,
 backup, password, iPhone/iPad audit, Sam takeoff. Residual: imported
 scope templates unstamped orgId (legacy dual-read; org-filtered
 Templates list won't surface until backfill — same as other imports).
+
+# Wave30 continuation — Dec 20, 2026 (base `586e840`, PR #178 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation, Gardanier approval/purchase changes. CI is the gate
+(verify + listener-lifecycle); no merge before green.
+
+## Import facet gaps closed
+1. **Required columns enforced** — `required: true` was only a red
+   label; a CSV missing the name column imported blank records.
+   `lib/importValidation.ts` validates preview (missing required
+   header by alias, blank required values by row), preview shows the
+   errors, import button + handler blocked until clean.
+2. **Org stamp on client imports** — every ImportCenter write now
+   stamps `orgId` when an active non-legacy org is selected
+   (Templates.tsx pattern; legacy dual-read writes no stamp).
+   Closes the wave29 residual (imported scope templates unstamped).
+   Rules `orgIdCreateOk` verifies stamp vs caller membership.
+3. **Cost Breakdown / Draw Schedule were broken** — they wrote root
+   `budgetItems`/`draws`, which have no rules match (subcollections
+   of projects only) → always permission-denied. Now projectName is
+   resolved to a single project (exact name/clientName; unknown or
+   ambiguous aborts before any write, never guesses the job) and
+   rows land in `projects/{id}/budgetItems|draws` with projectId.
+
+## Placeholders re-checked (honest/content-gated, not fake)
+Style-quiz renderings (55 images, Tyler/Nicole content), sales-pitch
+video slot (staff-editable, embed works when URL added), bank-pay
+(Stripe hold), SubToday contact info (reads settings/companyInfo,
+which nothing writes yet — needs a company-settings writer or
+Tyler-supplied contact; left honest empty state). No other
+TODO/not-implemented placeholders in client/functions src.
+
+## Suites run locally (direct binaries, no npx)
+Client unit 35 suites / 342 tests (incl. importValidation 8 new);
+root tsc clean; vite build ok. Emulator suites: CI is proof.
