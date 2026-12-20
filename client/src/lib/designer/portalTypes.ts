@@ -123,6 +123,11 @@ export interface MoodBoardItem {
   notes?: string;
   linkedSelectionId?: string;
   approvalStatus: ItemApprovalStatus;
+  /** Server-stamped by the item-review endpoint (wave26); ISO string. */
+  reviewedBy?: string;
+  reviewedByName?: string | null;
+  reviewedByRole?: string;
+  reviewedAt?: string;
 }
 
 export interface MoodBoard {

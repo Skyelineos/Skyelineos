@@ -2017,16 +2017,18 @@ service cloud.firestore {
     // an unreviewed board sub-visible through the SSOT read above. No UI
     // lets a client create a board (MoodBoardPanel create is canEdit-only),
     // so create is staff/designer. Client updates are field-allowlisted
-    // to the review actions the UI actually performs
-    // (setMoodBoardStatus approve/revision + per-item approvalStatus):
-    // status may only move Client Review/Ready For Review -> Approved/
-    // Revision Requested with approvedBy pinned to the caller, and an
-    // items write may not add/remove items, may not ride along with a
-    // status transition, and is frozen once staff promote the board
-    // into the SSOT. Residual: rules cannot diff inside the items array,
-    // so pre-promotion a client can still edit item content (not just
-    // approvalStatus) on their own board — staff see the current items
-    // before promoting, and promotion is the sub-visibility gate.
+    // to the board-level review actions the UI performs directly
+    // (setMoodBoardStatus approve/revision): status may only move
+    // Client Review/Ready For Review -> Approved/Revision Requested with
+    // approvedBy pinned to the caller.
+    // Wave26: per-item approvalStatus left the direct allowlist entirely.
+    // Rules cannot diff inside the items array, so the wave25 same-size
+    // items carve-out still let a client rewrite item title/price/image/
+    // vendor while nominally reviewing. Item review now goes through
+    // POST /api/projects/:pid/mood-boards/:boardId/items/:itemId/review
+    // (Admin SDK, preserves stored item content, stamps reviewer), and
+    // any direct client write touching items is denied. Staff/designer
+    // curation of items stays direct (branch above).
     match /projects/{projectId}/moodBoards/{boardId} {
       allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId))
@@ -2042,7 +2044,7 @@ service cloud.firestore {
       allow update: if isClient() && clientOwnsProject(projectId)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
              'status', 'approvedBy', 'approvedByName', 'approvedAt',
-             'revisionNotes', 'items', 'updatedBy', 'updatedAt'])
+             'revisionNotes', 'updatedBy', 'updatedAt'])
         && (!('updatedBy' in request.resource.data.diff(resource.data).affectedKeys())
             || request.resource.data.updatedBy == request.auth.uid)
         // Approval stamp may only change on the approve transition itself
@@ -2063,16 +2065,7 @@ service cloud.firestore {
                         && request.resource.data.get('approvedAt', null) is timestamp))
                 && (request.resource.data.get('status', '') != 'Revision Requested'
                     || !('revisionNotes' in request.resource.data.diff(resource.data).affectedKeys())
-                    || request.resource.data.revisionNotes is string)))
-        // Item review (approvalStatus) only: same item count, never in
-        // the same write as a status transition, frozen after SSOT
-        // promotion (inSsot boards are what subs read).
-        && (!('items' in request.resource.data.diff(resource.data).affectedKeys())
-            || (!('status' in request.resource.data.diff(resource.data).affectedKeys())
-                && resource.data.get('inSsot', false) != true
-                && resource.data.get('items', []) is list
-                && request.resource.data.items is list
-                && request.resource.data.items.size() == resource.data.get('items', []).size()));
+                    || request.resource.data.revisionNotes is string)));
       allow delete: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
     }
 
