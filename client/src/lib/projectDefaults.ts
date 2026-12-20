@@ -64,7 +64,15 @@ async function defaultJobTemplateId(settings: ProjectDefaults): Promise<string |
 
 export async function saveProjectDefaults(d: ProjectDefaults): Promise<void> {
   const { setDoc } = await import('firebase/firestore');
-  await setDoc(doc(db, 'settings', 'projectDefaults'), { ...d, updatedAt: serverTimestamp() }, { merge: true });
+  // Wave38: known keys only — getProjectDefaults returns the whole
+  // doc, and re-sending it would trip the settings field allowlist
+  // (and could carry a stray field back in).
+  const clean: ProjectDefaults = {};
+  if (d.scheduleTemplateId !== undefined) clean.scheduleTemplateId = d.scheduleTemplateId;
+  if (d.jobTaskTemplateId !== undefined) clean.jobTaskTemplateId = d.jobTaskTemplateId;
+  if (d.estimateTemplateId !== undefined) clean.estimateTemplateId = d.estimateTemplateId;
+  if (d.seedSelections !== undefined) clean.seedSelections = d.seedSelections;
+  await setDoc(doc(db, 'settings', 'projectDefaults'), { ...clean, updatedAt: serverTimestamp() }, { merge: true });
 }
 
 // ── helpers ────────────────────────────────────────────────────────────────

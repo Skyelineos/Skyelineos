@@ -18,8 +18,8 @@ import type { Express, Request, Response } from 'express';
 import * as admin from 'firebase-admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import type { Firestore } from 'firebase-admin/firestore';
-import twilio from 'twilio';
-import { findContactByPhone } from '../sms/smsService';
+import { findContactByPhone, verifyTwilioSignature } from '../sms/smsService';
+import { claimTwilioEvent, completeTwilioEvent, releaseTwilioEvent } from '../sms/twilioClaim';
 import type { SmsContact, JobContext } from '../sms/types';
 import { generateVoiceResponse, safeTransfer } from './voiceAgent';
 import {
@@ -41,39 +41,9 @@ const SKYELINE_NUMBER = '+13852334688';
 const TTS_VOICE = 'Polly.Joanna-Neural';
 
 // ── Twilio signature validation ─────────────────────────────────────────────
-// Same defensive shape as the SMS verifier. We treat a missing auth token as
-// a local-dev bypass so tests can hit the routes without secrets.
-function verifyTwilioVoiceSignature(req: Request): boolean {
-  const authToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
-  // Wave35 fail-closed (see SMS verifier).
-  if (!authToken) return process.env.FUNCTIONS_EMULATOR === 'true';
-  const signature = String(req.headers['x-twilio-signature'] || '');
-  if (!signature) return false;
-
-  // Voice endpoints are different URLs from SMS so we derive the base URL
-  // from TWILIO_WEBHOOK_URL when present, then swap the path. If that env is
-  // unset (or points to /api/sms/...) we fall back to the host header.
-  const configured = (process.env.TWILIO_WEBHOOK_URL || '').trim();
-  let url: string;
-  if (configured) {
-    try {
-      const u = new URL(configured);
-      u.pathname = req.originalUrl.split('?')[0] || u.pathname;
-      url = u.toString();
-    } catch {
-      url = configured;
-    }
-  } else {
-    url = `https://${req.get('host')}${req.originalUrl}`;
-  }
-
-  try {
-    return twilio.validateRequest(authToken, signature, url, req.body || {});
-  } catch (err: any) {
-    console.error('[voice] signature validation threw:', err?.message);
-    return false;
-  }
-}
+// Wave38: shared canonical-URL verifier (smsService) — exact route
+// path, operator-configured origins only, fail-closed.
+const verifyTwilioVoiceSignature = verifyTwilioSignature;
 
 // ── TwiML helpers ───────────────────────────────────────────────────────────
 //
@@ -153,6 +123,20 @@ export function registerVoiceRoutes(app: Express, db: Firestore): void {
         res.send(recordVoicemail('Hey, thanks for calling Skyeline Homes. Leave a message after the beep and Tyler will get back to you.'));
         return;
       }
+      const inboundClaimKey = `voice-inbound:${callSid}`;
+      let inboundClaim;
+      try {
+        inboundClaim = await claimTwilioEvent(db, inboundClaimKey);
+      } catch (e: any) {
+        console.error('[voice/inbound] claim failed:', e?.message);
+        res.send(transferToTyler('One sec, let me get Tyler.'));
+        return;
+      }
+      if (!inboundClaim.claimed) {
+        res.send(inboundClaim.response
+          ?? gather('Hey, thanks for calling Skyeline Homes. This is the Skyeline assistant. What can I help you with today?'));
+        return;
+      }
 
       // Look up caller in roster.
       const contact = await findContactByPhone(db, from).catch((err: any) => {
@@ -174,7 +158,9 @@ export function registerVoiceRoutes(app: Express, db: Firestore): void {
       // gather → AI → potential Record path, and Twilio's "record entire call"
       // setting can be turned on at the number level later if Tyler wants a
       // belt-and-suspenders archive.
-      res.send(gather(greeting));
+      const greetingTwiml = gather(greeting);
+      await completeTwilioEvent(db, inboundClaimKey, greetingTwiml).catch(() => undefined);
+      res.send(greetingTwiml);
     } catch (err: any) {
       console.error('[voice/inbound] error:', err?.message);
       res.send(transferToTyler('One sec, let me get Tyler.'));
@@ -196,21 +182,46 @@ export function registerVoiceRoutes(app: Express, db: Firestore): void {
       const from = String(body.From || '').trim();
       const speechResult = String(body.SpeechResult || '').trim();
       const confidence = Number(body.Confidence || 0);
+      if (!callSid || !from) {
+        res.send(transferToTyler('One sec, let me get Tyler.'));
+        return;
+      }
+      const gatherClaimKey = `voice-gather:${callSid}:${speechResult}:${body.Confidence || ''}`;
+      let gatherClaim;
+      try {
+        gatherClaim = await claimTwilioEvent(db, gatherClaimKey, { replayWindowMs: 2 * 60 * 1000 });
+      } catch (e: any) {
+        console.error('[voice/gather] claim failed:', e?.message);
+        res.send(transferToTyler('One sec, let me get Tyler.'));
+        return;
+      }
+      if (!gatherClaim.claimed) {
+        res.send(gatherClaim.response ?? transferToTyler('One sec, let me get Tyler.'));
+        return;
+      }
+      const finishGather = async (twiml: string) => {
+        await completeTwilioEvent(db, gatherClaimKey, twiml).catch(() => undefined);
+        res.send(twiml);
+      };
 
       // No speech captured (silence / hangup-ish behaviour). Twilio also hits
       // this URL with empty SpeechResult when its STT timed out. Transfer.
       if (!speechResult) {
         console.info(`[voice/gather] empty SpeechResult on ${callSid} — transferring`);
         await updateCallLog(db, callSid, { disposition: 'TRANSFERRED', transferReason: 'No speech captured' });
-        res.send(transferToTyler("I didn't catch that. Let me grab Tyler for you."));
+        await finishGather(transferToTyler("I didn't catch that. Let me grab Tyler for you."));
         return;
       }
 
-      // Log the caller's turn first so the AI sees its own context.
-      await appendTurn(db, callSid, { speaker: 'caller', text: speechResult });
-
-      // Load the call log to get context (turns, contact, project).
       const log = await getCallLog(db, callSid);
+      const createdMs = (log as any)?.createdAt?.toMillis?.()
+        ?? (typeof (log as any)?.createdAt === 'number' ? (log as any).createdAt : null);
+      if (!log || ['TRANSFERRED', 'VOICEMAIL'].includes(String(log.disposition || ''))
+        || (createdMs && Date.now() - createdMs > 2 * 60 * 60 * 1000)) {
+        await finishGather(transferToTyler('One sec, let me get Tyler.'));
+        return;
+      }
+      await appendTurn(db, callSid, { speaker: 'caller', text: speechResult });
       const contact = log?.contactId
         ? await loadContactById(db, log.contactId)
         : await findContactByPhone(db, from).catch(() => null);
@@ -254,15 +265,18 @@ export function registerVoiceRoutes(app: Express, db: Firestore): void {
           });
           // Notify Tyler before connecting so he sees context even if he
           // misses the ring.
-          await db.collection('notifications').add({
-            source: 'voice',
-            title: '🚨 Urgent call coming in',
-            body: `${contact?.name || from}: ${aiResponse.transferReason || 'urgent transfer'}`,
-            audienceRole: 'admin',
-            createdAt: FieldValue.serverTimestamp(),
-            read: false,
-          }).catch(() => { /* best-effort */ });
-          res.send(transferToTyler(aiResponse.spokenResponse));
+          const urgentRef = db.collection('notifications').doc(`voice-urgent-${callSid}`);
+          if (!(await urgentRef.get().catch(() => null))?.exists) {
+            await urgentRef.set({
+              source: 'voice',
+              title: '🚨 Urgent call coming in',
+              body: `${contact?.name || from}: ${aiResponse.transferReason || 'urgent transfer'}`,
+              audienceRole: 'admin',
+              createdAt: FieldValue.serverTimestamp(),
+              read: false,
+            }).catch(() => { /* best-effort */ });
+          }
+          await finishGather(transferToTyler(aiResponse.spokenResponse));
           return;
 
         case 'TRANSFER':
@@ -270,19 +284,19 @@ export function registerVoiceRoutes(app: Express, db: Firestore): void {
             disposition: 'TRANSFERRED',
             transferReason: aiResponse.transferReason || 'AI decided to transfer',
           });
-          res.send(transferToTyler(aiResponse.spokenResponse));
+          await finishGather(transferToTyler(aiResponse.spokenResponse));
           return;
 
         case 'TAKE_MESSAGE':
           await updateCallLog(db, callSid, { disposition: 'VOICEMAIL' });
-          res.send(recordVoicemail(aiResponse.spokenResponse));
+          await finishGather(recordVoicemail(aiResponse.spokenResponse));
           return;
 
         case 'ANSWER':
         default:
           // Keep the conversation going.
           await updateCallLog(db, callSid, { disposition: 'ANSWERED_BY_AI' });
-          res.send(gather(aiResponse.spokenResponse));
+          await finishGather(gather(aiResponse.spokenResponse));
           return;
       }
     } catch (err: any) {
@@ -304,15 +318,28 @@ export function registerVoiceRoutes(app: Express, db: Firestore): void {
       const callSid = String(body.CallSid || '');
       const recordingUrl = String(body.RecordingUrl || '').trim();
       const duration = Number(body.RecordingDuration || 0);
-
+      const recordingSid = String(body.RecordingSid || '').trim();
       if (callSid && recordingUrl) {
-        await updateCallLog(db, callSid, {
-          recordingUrl: `${recordingUrl}.mp3`,  // Twilio expects you to suffix the format
-          recordingDuration: duration || null,
-        });
+        const claimKey = `recording:${recordingSid || `${callSid}:${recordingUrl}`}`;
+        const claim = await claimTwilioEvent(db, claimKey);
+        if (claim.claimed) {
+          const existing = await getCallLog(db, callSid);
+          const nextUrl = `${recordingUrl}.mp3`;
+          // Only fill an unset recording on a real call log — replay
+          // never overwrites, unknown CallSid never orphans a log.
+          if (existing && (!existing.recordingUrl || existing.recordingUrl === nextUrl)) {
+            await updateCallLog(db, callSid, {
+              recordingUrl: nextUrl,
+              recordingDuration: duration || null,
+            });
+          }
+          await completeTwilioEvent(db, claimKey, twimlResponse(''));
+        }
       }
     } catch (err: any) {
       console.error('[voice/recording-complete] error:', err?.message);
+      res.status(503).type('text/plain').send('retry');
+      return;
     }
     // No further TwiML — call has already ended.
     res.send(twimlResponse(''));
@@ -336,19 +363,31 @@ export function registerVoiceRoutes(app: Express, db: Firestore): void {
         res.send(twimlResponse(''));
         return;
       }
-      if (transcriptionStatus && transcriptionStatus !== 'completed') {
-        console.info(`[voice/transcription-complete] ${callSid} status=${transcriptionStatus}; skipping extraction`);
-        await updateCallLog(db, callSid, { transcript: transcript || null, postProcessed: true });
+      const transcriptionSid = String(body.TranscriptionSid || '').trim();
+      const claimKey = `transcription:${transcriptionSid || `${callSid}:${transcriptionStatus}:${transcript}`}`;
+      const claim = await claimTwilioEvent(db, claimKey);
+      if (!claim.claimed) {
         res.send(twimlResponse(''));
         return;
       }
-
-      // Run extraction async — don't make Twilio wait. But await within the
-      // handler so logs surface in the same request when something throws.
-      await processCallTranscript(db, callSid, transcript)
-        .catch((err: any) => console.error('[voice/transcription-complete] processing failed:', err?.message));
+      try {
+        if (transcriptionStatus && transcriptionStatus !== 'completed') {
+          console.info(`[voice/transcription-complete] ${callSid} status=${transcriptionStatus}; skipping extraction`);
+          await updateCallLog(db, callSid, { transcript: transcript || null, postProcessed: false });
+        } else {
+          await processCallTranscript(db, callSid, transcript);
+        }
+      } catch (err: any) {
+        // Release so Twilio's retry reprocesses; deterministic
+        // task/event/notification ids prevent duplicate fan-out.
+        await releaseTwilioEvent(db, claimKey).catch(() => undefined);
+        throw err;
+      }
+      await completeTwilioEvent(db, claimKey, twimlResponse(''));
     } catch (err: any) {
       console.error('[voice/transcription-complete] error:', err?.message);
+      res.status(503).type('text/plain').send('retry');
+      return;
     }
     res.send(twimlResponse(''));
   });

@@ -83,7 +83,7 @@ export async function qbo(
   path: string,
   init: { method?: string; body?: any; query?: string } = {},
 ): Promise<any> {
-  const url = `${qboApiBase(token.env)}/v3/company/${token.realmId}/${path}${init.query ? `?${init.query}` : ''}`;
+  const url = `${qboApiBase(token.env)}/v3/company/${encodeURIComponent(token.realmId)}/${path}${init.query ? `?${init.query}` : ''}`;
   const res = await fetch(url, {
     method: init.method || 'GET',
     headers: {

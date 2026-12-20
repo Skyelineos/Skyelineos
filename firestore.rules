@@ -1266,7 +1266,10 @@ service cloud.firestore {
             // reconciling a disputed bid (the GC branch above, or the
             // migration). A PM must never clear it to regain access
             // to a disputed bid.
-            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'visibleToClient', 'subUserId', 'subContactId', 'subId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId', 'ownerDisputed']))
+            // Wave38: pricing/evidence fields locked for PMs too —
+            // notes etc. only; a PM must not rewrite a sub's price,
+            // line items, or quote pointer by direct write.
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'visibleToClient', 'subUserId', 'subContactId', 'subId', 'projectId', 'bidRequestId', 'submittedByUid', 'complianceVerifiedAt', 'awardedAt', 'awardedByUserId', 'ownerDisputed', 'totalAmount', 'subtotal', 'lineItems', 'pricingSnapshot', 'quoteFile', 'attachments', 'scopeSummary', 'inclusions', 'exclusions']))
         // SKY-003 round 4 (P0-3): the sub update keys on subUserId, the
         // one authoritative owner (see the read rule above) — and a sub
         // may revise bid CONTENT only. Ownership, project association,
@@ -2387,10 +2390,12 @@ service cloud.firestore {
     // Saved description templates — reusable scope-of-work text shared across
     // the company. Used by the Estimate Details line-item picker.
     match /companySettings/{settingsDoc}/descriptionTemplates/{templateId} {
-      allow read: if isGC() && templateVisible(resource.data);
-      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
-      allow delete: if isGCOnly() && orgReadOk(resource.data);
+      // Wave38: parent pinned — client only ever uses 'shared'; any
+      // other parent was plantable/readable cross-scope.
+      allow read: if settingsDoc == 'shared' && isGC() && templateVisible(resource.data);
+      allow create: if settingsDoc == 'shared' && isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if settingsDoc == 'shared' && isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if settingsDoc == 'shared' && isGCOnly() && orgReadOk(resource.data);
     }
 
     // Saved bid-package templates — reusable trade + scope groupings the GC
@@ -2648,15 +2653,43 @@ service cloud.firestore {
     // Single-doc settings (e.g., settings/google with placeId). GC manages.
     match /settings/{settingId} {
       // Wave33 allowlist (was denylist: any future settings doc was
-      // born readable by every signed-in role). GC/admin read all;
-      // portal roles only the docs their surfaces use. Wave37:
-      // orgReadOk binds stamped docs to their org (Builder-2 gate);
-      // duplicate settings match block below removed (rules union
-      // made a one-sided edit silently reopen access).
-      allow read: if orgReadOk(resource.data) && (isGCOnly() || (isGC() && settingId in ['companyInfo','google','pipeline','projectDefaults']) || (isActiveSignedIn() && settingId in ['companyInfo','google']));
-      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
-      allow delete: if isGCOnly() && orgReadOk(resource.data);
+      // born readable by every signed-in role). Wave37: orgReadOk
+      // binds stamped docs to their org (Builder-2 gate).
+      // Wave38 settings-allowlist residuals: reads narrowed to the
+      // actual consumers (google is GC/admin-only — its only surface
+      // is the admin/gc dashboard card; companyInfo portal read is
+      // sub-only, its only portal consumer; no-profile/pending/
+      // client/designer read nothing), and writes are ID + field
+      // allowlisted so a stray secret field can never be added to a
+      // portal-readable doc and no arbitrary settings doc can be
+      // squatted/deleted. Update checks affectedKeys (not the whole
+      // post-image) so a pre-existing legacy extra key does not
+      // block legitimate saves — it just can never be changed/added
+      // to via the client again.
+      function settingKnown() {
+        return settingId in ['companyInfo','google','pipeline','projectDefaults',
+          'financialPosition','overhead','notificationRules','migrations'];
+      }
+      function settingFieldsOk(keys) {
+        return (settingId == 'companyInfo' && keys.hasOnly(['gcName','gcPhone','gcEmail','companyPhone','companyEmail','updatedAt','updatedBy','orgId']))
+          || (settingId == 'google' && keys.hasOnly(['placeId','updatedAt','orgId']))
+          || (settingId == 'pipeline' && keys.hasOnly(['stages','updatedAt','orgId']))
+          || (settingId == 'projectDefaults' && keys.hasOnly(['scheduleTemplateId','jobTaskTemplateId','estimateTemplateId','seedSelections','updatedAt','orgId']))
+          || (settingId == 'financialPosition' && keys.hasOnly(['cashOnHand','ap','ar','lastUpdated','source','updatedAt','orgId']))
+          || (settingId == 'overhead' && keys.hasOnly(['items','updatedAt','updatedBy','orgId']))
+          || (settingId == 'notificationRules' && keys.hasOnly(['flows','updatedAt','updatedBy','orgId']))
+          || (settingId == 'migrations' && keys.hasOnly(['pipelineV2_migrated','ranAt','mappedCount','deletedCount','pendingDeletes','orgId']));
+      }
+      allow read: if orgReadOk(resource.data) && (isGCOnly()
+        || (isProjectManager() && settingId in ['companyInfo','pipeline','projectDefaults'])
+        || (isSubOnly() && settingId == 'companyInfo'));
+      allow create: if isGCOnly() && settingKnown()
+        && settingFieldsOk(request.resource.data.keys())
+        && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && settingKnown()
+        && settingFieldsOk(request.resource.data.diff(resource.data).affectedKeys())
+        && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isGCOnly() && settingKnown() && orgReadOk(resource.data);
     }
 
     // Playbook — Tyler's private internal journal of best practices, delay

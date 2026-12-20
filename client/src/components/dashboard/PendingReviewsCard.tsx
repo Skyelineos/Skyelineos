@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
-  collection, doc, getDoc, onSnapshot, query, serverTimestamp, updateDoc, where,
+  collection, doc, getDoc, onSnapshot, query, serverTimestamp, setDoc, updateDoc, where,
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { Button } from '@/components/ui/button';
@@ -63,10 +63,10 @@ export function PendingReviewsCard() {
   const savePlaceId = async (next: string) => {
     setPlaceId(next);
     try {
-      await updateDoc(doc(db, 'settings', 'google'), {
+      await setDoc(doc(db, 'settings', 'google'), {
         placeId: next,
         updatedAt: serverTimestamp(),
-      });
+      }, { merge: true });
     } catch {
       // settings/google might not exist yet — create-then-update via setDoc would also work
       // but updateDoc returns error in that case. We'll silently swallow; the next setDoc-style

@@ -64,48 +64,48 @@ export function verifyTwilioSignature(req: Request): boolean {
   const signature = String(req.headers['x-twilio-signature'] || '');
   if (!signature) return false;
 
-  // Reconstruct the exact URL Twilio used to sign. Cloud Functions sits behind
-  // Firebase Hosting rewrites, so `req.protocol` / `req.get('host')` /
-  // `req.originalUrl` don't necessarily match the *public* URL Twilio used
-  // when computing the signature.
-  //
-  // Strategy: try every plausible URL candidate in preference order and
-  // accept the first one whose signature validates. This is safe because
-  // twilio.validateRequest is a keyed HMAC — an attacker cannot make a
-  // forged signature validate against ANY URL without the auth token.
-  //
-  // Candidates (in order):
-  //   1. TWILIO_WEBHOOK_URL   — operator-pinned canonical URL (preferred)
-  //   2. x-original-url       — Firebase Hosting preserves the pre-rewrite
-  //                             URL here on some deployments
-  //   3. x-forwarded-proto + x-forwarded-host + originalUrl
-  //   4. https://<host><originalUrl>  — default fallback
-  //   5. same as (4) but with req.url instead of originalUrl (post-rewrite)
-  const authority = String(
-    req.headers['x-forwarded-host'] || req.get('host') || '',
-  ).trim();
-  const proto = String(req.headers['x-forwarded-proto'] || 'https').trim();
-  const originalUrl = String(req.headers['x-original-url'] || req.originalUrl || req.url || '');
-
-  const candidates = new Set<string>();
-  const configured = (process.env.TWILIO_WEBHOOK_URL || '').trim();
-  if (configured) candidates.add(configured);
-  if (authority) {
-    candidates.add(`${proto}://${authority}${originalUrl}`);
-    candidates.add(`https://${authority}${originalUrl}`);
-    candidates.add(`${proto}://${authority}${req.originalUrl || ''}`);
-    candidates.add(`https://${authority}${req.originalUrl || ''}`);
-  }
-
   const body = (req.body || {}) as Record<string, unknown>;
-  for (const url of candidates) {
-    if (!url) continue;
+  // Wave38: form params must be single strings (duplicate keys parse
+  // to arrays; handlers would comma-join them), and the account
+  // must be ours when the SID secret is bound.
+  for (const v of Object.values(body)) {
+    if (typeof v !== 'string') return false;
+  }
+  const accountSid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
+  if (accountSid && body.AccountSid !== accountSid) return false;
+
+  // Wave38 canonical-URL verification: verify against origin +
+  // EXACT route path only. The old candidate list accepted the
+  // configured URL verbatim for BOTH SMS routes (cross-route
+  // replay: a payload signed for the keyword-only /inbound
+  // validated at the full-pipeline /webhook) and let caller-supplied
+  // forwarded-host headers choose the signed URL. Origins come from
+  // operator config only; the path always comes from this request.
+  const path = String(req.originalUrl || req.url || '').split('?')[0];
+  if (!path.startsWith('/api/')) return false;
+  // Canonical production origins are always accepted (both are this
+  // app's own Hosting hosts; exact path + HMAC still required), so a
+  // stale/malformed env secret can never silently break webhooks.
+  // Env-configured origins are added for a future custom domain.
+  const origins = new Set<string>([
+    'https://skyelineos.web.app',
+    'https://skyelineos.firebaseapp.com',
+  ]);
+  for (const raw of [process.env.TWILIO_WEBHOOK_URL, process.env.APP_BASE_URL]) {
+    const v = (raw || '').trim();
+    if (!v) continue;
     try {
-      if (twilio.validateRequest(authToken, signature, url, body)) {
+      const u = new URL(v);
+      if (u.protocol === 'https:') origins.add(u.origin);
+    } catch { /* ignore malformed config */ }
+  }
+  for (const origin of origins) {
+    try {
+      if (twilio.validateRequest(authToken, signature, `${origin}${path}`, body)) {
         return true;
       }
     } catch (e) {
-      console.error('[sms-service] signature validation threw for', url, e);
+      console.error('[sms-service] signature validation threw', e);
     }
   }
   return false;
@@ -243,7 +243,18 @@ export async function upsertThread(
 export async function logMessage(
   db: admin.firestore.Firestore,
   msg: Omit<SmsMessage, 'id' | 'createdAt'>,
+  deterministicId?: string,
 ): Promise<string> {
+  // Wave38: inbound messages key on the Twilio MessageSid so a
+  // claim reclaim after a crash cannot duplicate the message doc.
+  if (deterministicId) {
+    const ref = db.collection(SMS_MESSAGES).doc(deterministicId);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      await ref.set({ ...msg, createdAt: FieldValue.serverTimestamp() });
+    }
+    return ref.id;
+  }
   const ref = await db.collection(SMS_MESSAGES).add({
     ...msg,
     createdAt: FieldValue.serverTimestamp(),

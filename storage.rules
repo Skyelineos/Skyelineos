@@ -301,11 +301,20 @@ service firebase.storage {
     match /bids/{projectId}/{subId}/{allPaths=**} {
       allow read: if isProjectStaff(projectId)
         || (isSignedIn() && userRole() == 'sub' && request.auth.uid == subId);
-      allow create, update: if uploaderUidBound() && sizeUnderMB(25) && isPdfOrImage()
+      // Wave38 bids-overwrite: this tree missed the Wave36 create
+      // guard — a sub could re-upload different bytes over their
+      // submitted quote/COI (or delete it) after submission/award,
+      // and an assigned PM could overwrite any sub's evidence.
+      // Create is new-object-only for sub/PM (the form already uses
+      // timestamped unique names); replacing/deleting bid evidence
+      // is GC/admin only.
+      allow create: if uploaderUidBound() && sizeUnderMB(25) && isPdfOrImage()
+        && (resource == null || isGCOnly())
         && (isProjectStaff(projectId)
         || (isSignedIn() && userRole() == 'sub' && request.auth.uid == subId));
-      allow delete: if isProjectStaff(projectId)
-        || (isSignedIn() && userRole() == 'sub' && request.auth.uid == subId);
+      allow update: if uploaderUidBound() && sizeUnderMB(25) && isPdfOrImage()
+        && isGCOnly();
+      allow delete: if isGCOnly();
     }
 
     // ── Site-log media ────────────────────────────────────────────────────────

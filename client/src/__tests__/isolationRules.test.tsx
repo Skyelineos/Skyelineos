@@ -1040,8 +1040,18 @@ describe('P0 round 4', () => {
   });
   test('wave10 PM direct reads: settings financials/playbook/inspiration/social/email denied', async () => {
     await fs('gc').doc('settings/financialPosition').set({ cashOnHand: 1 });
-    await fs('gc').doc('settings/overhead').set({ total: 1 });
+    await fs('gc').doc('settings/overhead').set({ items: [] });
     await fs('gc').doc('settings/google').set({ placeId: 'x' });
+    // Wave38 settings allowlist: arbitrary doc / stray field denied;
+    // a legacy extra key (seeded admin-side) does not block a
+    // legitimate save, but can never be changed via the client.
+    await assertFails(fs('gc').doc('settings/evilDoc').set({ placeId: 'x' }));
+    await assertFails(fs('gc').doc('settings/google').set({ placeId: 'x', secret: 's' }, { merge: true }));
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      await ctx.firestore().doc('settings/companyInfo').set({ gcName: 'Skyeline', legacyJunk: 1 });
+    });
+    await assertSucceeds(fs('gc').doc('settings/companyInfo').set({ gcName: 'Skyeline Homes' }, { merge: true }));
+    await assertFails(fs('gc').doc('settings/companyInfo').set({ legacyJunk: 2 }, { merge: true }));
     const pb = await fs('gc').collection('playbookEntries').add({ title: 'private' });
     const ins = await fs('gc').collection('inspiration').add({ clientUid: UID.gc });
     const sp = await fs('gc').collection('socialPosts').add({ title: 'x' });
@@ -1050,7 +1060,10 @@ describe('P0 round 4', () => {
       await assertFails(fs(who).doc('settings/financialPosition').get());
       await assertFails(fs(who).doc('settings/overhead').get());
     }
-    await assertSucceeds(fs('pmA').doc('settings/google').get());
+    // Wave38: google is GC/admin-only now (its only surface is the
+    // admin/gc dashboard card) — PM read denied.
+    await assertFails(fs('pmA').doc('settings/google').get());
+    await assertSucceeds(fs('gc').doc('settings/google').get());
     await assertFails(fs('pmA').doc(`playbookEntries/${pb.id}`).get());
     await assertFails(fs('pmA').doc(`inspiration/${ins.id}`).get());
     await assertFails(fs('pmA').doc(`socialPosts/${sp.id}`).get());

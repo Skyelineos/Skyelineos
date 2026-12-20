@@ -934,3 +934,39 @@ comms PM member-only, sensitive folder case-fold, deactivated
 scratch closed; firestore settings duplicate block removed +
 orgReadOk, timesheet approved freeze (GC status-only un-approve),
 status enum, userId nonempty, owner PM assigned-only.
+
+# Wave38 — documents 500 / bids overwrite / OAuth / Twilio replay / settings
+Documents: proven 500 was invoice queries in Documents chain requiring
+undeclared composites (financials projectId+type+createdAt, type+createdAt);
+orderBy removed + in-memory sort, 3 indexes declared (incl documents
+projectId+visibleToClient), GET /api/documents org-filtered.
+Bids: token viewed-flip transaction fresh-row only; storage bids/** sub
+create-only (no overwrite/delete), GC/admin update/delete; terminal
+(awarded/closed/cancelled) requests reject submit/manual 409, resubmit
+supersedes prior bid in-tx, awarded prior aborts; PM bid pricing fields
+locked in firestore.rules.
+OAuth: QBO+Google token/scope/realm/email validation before write,
+browser-bind nonce cookie + hash in state, admin rechecked at callback,
+error path consumes state, config/env validated at start, env+org bound
+in state and stamped on connection, include_granted_scopes dropped,
+calendar scope narrowed to calendar.events, expired-refresh QBO and
+scopeless Google no longer read connected, realmId URL-encoded.
+Twilio: canonical origin + exact-path signature (cross-route replay and
+forwarded-host spoofing fail), AccountSid + single-string params,
+atomic claim dedupe on both SMS routes (shared sms:{sid}) and all four
+voice endpoints, deterministic message/expense/task/event/notification
+ids, send-usage increment wired, call log create-only, gather live-call
+gate. Claim-store failure: SMS/callbacks 503 for Twilio retry, live
+voice transfers.
+Settings: known-ID + field allowlist (affectedKeys on update so legacy
+extra keys don't block saves), reads narrowed to consumers (google
+GC/admin only, sub companyInfo only, client/designer/pending/none read
+nothing), descriptionTemplates pinned to shared, default agreement GET
+gated staff/sub. Client writers merge/sanitize to match.
+Local: functions 71 suites/1049 tests, client unit 37/365, root+functions
+tsc clean, vite build OK. Emulator rules/storage: CI is proof (no Java
+locally). Honest ~93% unchanged; all holds intact (tenancy enforcement,
+Builder 2, Stripe/money, Nicole pilot, backup, password rotation).
+Open policy: declined/expired/due-date resubmit semantics; cross-org
+singleton settings + OAuth connections remain Builder-2 gates; Twilio
+status webhooks absent (verify console before adding).

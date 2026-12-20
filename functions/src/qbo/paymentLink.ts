@@ -94,7 +94,7 @@ async function getValidToken(db: adminFirestore.Firestore): Promise<QboToken> {
 
 // Thin QBO REST helper. Throws on non-2xx with the QBO error body attached.
 async function qbo(token: QboToken, path: string, init: { method?: string; body?: any; query?: string } = {}) {
-  const url = `${apiBase(token.env)}/v3/company/${token.realmId}/${path}${init.query ? `?${init.query}` : ''}`;
+  const url = `${apiBase(token.env)}/v3/company/${encodeURIComponent(token.realmId)}/${path}${init.query ? `?${init.query}` : ''}`;
   const res = await fetch(url, {
     method: init.method || 'GET',
     headers: {

@@ -41,6 +41,7 @@ describe('providerConnectionStatus', () => {
   test('connected record: email/expiry only, no tokens', () => {
     const out = providerConnectionStatus({
       refreshToken: 'secret-r', accessToken: 'secret-a', email: 'a@b.com',
+      scope: 'https://www.googleapis.com/auth/gmail.readonly openid email',
       expiresAt: { toMillis: () => 1700003600000 },
       connectedAt: { toMillis: () => 1700000000000 },
     });
