@@ -39,13 +39,13 @@ service firebase.storage {
     function userRole() {
       // Wave 11 revocation mirror of firestore.rules getUserRole().
       return firestore.exists(/databases/(default)/documents/users/$(request.auth.uid))
-        ? (
-            firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.get('active', true) == false
-            || firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.get('isActive', true) == false
-            || firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.get('status', '') == 'deactivated'
-          ) ? 'deactivated'
-          : firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role
+        ? roleOf(firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data)
         : null;
+    }
+    function roleOf(u) {
+      return (u.get('active', true) == false
+        || u.get('isActive', true) == false
+        || u.get('status', '') == 'deactivated') ? 'deactivated' : u.role;
     }
 
     // Admin / GC / PM. Matches firestore.rules isStaff() (which folds in PM).
