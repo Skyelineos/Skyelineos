@@ -133,3 +133,6 @@ jobs:
         # Wave20: onboardingRules.test.tsx existed with no package script
         # and no CI step, so its isGCOnly proof never ran anywhere.
         run: npm run test:onboarding-rules
+
+      - name: Wave24 rules test (Firestore emulator)
+        run: npm run test:wave24-rules

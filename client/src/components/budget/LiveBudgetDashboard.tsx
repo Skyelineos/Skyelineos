@@ -20,6 +20,7 @@ import {
   Zap
 } from 'lucide-react';
 import { formatCurrency } from '@/lib/utils';
+import { apiRequest } from '@/lib/queryClient';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, PieChart as RechartsPieChart, Cell, Pie } from 'recharts';
 
 interface LiveBudgetDashboardProps {
@@ -56,24 +57,28 @@ export default function LiveBudgetDashboard({ projectId }: LiveBudgetDashboardPr
   // Fetch approved estimates
   const { data: estimates = [] } = useQuery<any>({
     queryKey: ['/api/estimates/approved', projectId],
+    queryFn: async () => { const r = await apiRequest(`/api/estimates/approved/${encodeURIComponent(String(projectId))}`); return Array.isArray(r) ? r : []; },
     refetchInterval: autoRefresh ? 30000 : false, // Refresh every 30 seconds
   });
 
   // Fetch invoices
   const { data: invoices = [] } = useQuery<any>({
     queryKey: ['/api/invoices/project', projectId],
+    queryFn: async () => { const r = await apiRequest(`/api/invoices/project/${encodeURIComponent(String(projectId))}`); return Array.isArray(r) ? r : []; },
     refetchInterval: autoRefresh ? 30000 : false,
   });
 
   // Fetch client payments
   const { data: clientPayments = [] } = useQuery<any>({
     queryKey: ['/api/projects', projectId, 'client-payments'],
+    queryFn: async () => { const r = await apiRequest('/api/client-payments'); return Array.isArray(r) ? r.filter((x:any)=>String(x.projectId)===String(projectId)) : []; },
     refetchInterval: autoRefresh ? 30000 : false,
   });
 
   // Fetch purchase orders
   const { data: purchaseOrders = [] } = useQuery<any>({
     queryKey: ['/api/purchase-orders/project', projectId],
+    queryFn: async () => { const r = await apiRequest(`/api/purchase-orders/project/${encodeURIComponent(String(projectId))}`); return Array.isArray(r) ? r : []; },
     refetchInterval: autoRefresh ? 30000 : false,
   });
 

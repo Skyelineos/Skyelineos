@@ -17,6 +17,7 @@ import { useAuth } from '@/hooks/use-auth';
 import SeedSelectionsFromTemplate from '@/components/designer/SeedSelectionsFromTemplate';
 import PhaseTimelineView from '@/components/designer/PhaseTimelineView';
 import ContractorSignoffQueue from '@/components/gc/ContractorSignoffQueue';
+import { authFetch } from '@/lib/authFetch';
 
 const APPROVAL_COLORS: Record<ClientApprovalStatus, string> = {
   'Pending Options':    'bg-gray-100 text-gray-500',
@@ -67,7 +68,7 @@ export default function GCDesignSnapshot({ projectId, projectName }: GCDesignSna
   const { data: project } = useQuery<any>({
     queryKey: ['project-meta', projectId],
     queryFn: async () => {
-      const res = await fetch(`/api/projects/${projectId}`);
+      const res = await authFetch(`/api/projects/${encodeURIComponent(projectId)}`);
       if (!res.ok) return null;
       return res.json();
     },

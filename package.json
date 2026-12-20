@@ -32,7 +32,9 @@
     "verify:indexes": "node scripts/verify-firestore-indexes.mjs --project skyelineos",
     "test:verify-indexes": "node --test scripts/verify-firestore-indexes.test.mjs",
     "test:onboarding-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore \"jest client/src/__tests__/onboardingRules.test.tsx --runInBand\"",
-    "test:two-org-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore,storage \"jest client/src/__tests__/twoOrgRules.test.tsx --runInBand\""
+    "test:two-org-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore,storage \"jest client/src/__tests__/twoOrgRules.test.tsx --runInBand\"",
+    "test:client-unit": "./node_modules/.bin/jest --runInBand --testPathIgnorePatterns='isolationRules|onboardingRules|twoOrgRules|bidsRules|sessionCutoff|listenerLifecycle|wave24Rules'",
+    "test:wave24-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore \"jest client/src/__tests__/wave24Rules.test.tsx --runInBand\""
   },
   "dependencies": {
     "@axe-core/react": "^4.10.2",

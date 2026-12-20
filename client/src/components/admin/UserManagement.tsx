@@ -42,6 +42,7 @@ import { CreateUserModal } from './CreateUserModal';
 import { EditUserModal } from './EditUserModal';
 import { useToast } from '@/hooks/use-toast';
 import { apiRequest } from '@/lib/queryClient';
+import { authFetch } from '@/lib/authFetch';
 
 // User type definition
 interface User {
@@ -127,7 +128,7 @@ export function UserManagement() {
   const { data: accessRequests = [], refetch: refetchRequests } = useQuery<any>({
     queryKey: ['/api/designer/access-requests'],
     queryFn: async () => {
-      const res = await fetch('/api/designer/access-requests');
+      const res = await authFetch('/api/designer/access-requests');
       if (!res.ok) return [];
       return res.json();
     },
@@ -137,7 +138,7 @@ export function UserManagement() {
 
   const resolveRequestMutation = useMutation({
     mutationFn: async ({ reqId, status }: { reqId: string; status: string }) => {
-      const res = await fetch(`/api/designer/access-requests/${reqId}`, {
+      const res = await authFetch(`/api/designer/access-requests/${reqId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status }),

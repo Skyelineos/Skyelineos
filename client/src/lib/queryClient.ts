@@ -265,9 +265,9 @@ export const apiRequest = async (
 
     // Firebase API requests with token authentication
     const response = await fetch(url, {
+      ...options,
       method,
       headers,
-      ...options,
     });
 
     if (!response.ok) {

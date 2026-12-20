@@ -184,7 +184,7 @@ export function ProjectOverviewKPIStrip({ projectId, project, showFinancials = t
       sub: stats.openDecisions === 0 ? 'Client is all caught up' : `${stats.openDecisions} selection${stats.openDecisions === 1 ? '' : 's'}`,
       icon: Palette,
       tone: stats.openDecisions > 0 ? 'warn' : 'good',
-      onClick: () => setLocation(`/design-board?projectId=${projectId}`),
+      onClick: () => setLocation(`/projects/${projectId}/designer`),
     },
     {
       key: 'next',
