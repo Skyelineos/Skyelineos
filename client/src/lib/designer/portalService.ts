@@ -451,7 +451,7 @@ export async function updateSelection(
   // signing changed content) and flag re-notify when the client is
   // currently being asked to approve it. Status flips alone don't bump.
   const MATERIAL_FIELDS = [
-    'itemName', 'category', 'room', 'area', 'vendor', 'manufacturer', 'sku',
+    'itemName', 'item', 'category', 'subcategory', 'room', 'area', 'vendor', 'manufacturer', 'sku',
     'unitPrice', 'quantity', 'allowanceAmount', 'selectedAmount', 'items',
     'options', 'selectedOptionId', 'imageUrl', 'productUrl', 'finish',
   ] as const;

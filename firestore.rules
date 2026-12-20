@@ -1835,6 +1835,13 @@ service cloud.firestore {
         && request.resource.data.get('purchaseAuthorizedAt', null) == null
         && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
       allow update: if isProjectScopedStaff(projectId) && orgIdImmutable()
+        // Designer-edit versioning: selectionVersion may only step +1
+        // (never decrement/forge to un-stale an e-sign packet);
+        // lastProposalVersion is server-stamped on reissue only.
+        && (!('selectionVersion' in request.resource.data.diff(resource.data).affectedKeys())
+            || request.resource.data.selectionVersion
+                 == resource.data.get('selectionVersion', 0) + 1)
+        && !('lastProposalVersion' in request.resource.data.diff(resource.data).affectedKeys())
         && (request.resource.data.get('purchaseAuthorization', 'not_authorized')
               == resource.data.get('purchaseAuthorization', 'not_authorized')
             || request.resource.data.get('purchaseAuthorization', 'not_authorized') == 'not_authorized')
@@ -1895,9 +1902,12 @@ service cloud.firestore {
       allow update: if isAssignedDesigner(projectId)
         && resource.data.get('locked', false) == false
         && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-             'orgId', 'approvalHistory', 'approvalVersion',
+             'orgId', 'approvalHistory', 'approvalVersion', 'lastProposalVersion',
              'purchaseAuthorizedBy', 'purchaseAuthorizedByName',
              'purchaseAuthorizedAt'])
+        && (!('selectionVersion' in request.resource.data.diff(resource.data).affectedKeys())
+            || request.resource.data.selectionVersion
+                 == resource.data.get('selectionVersion', 0) + 1)
         && (!('pipelineStatus' in request.resource.data.diff(resource.data).affectedKeys())
             || (request.resource.data.get('pipelineStatus', 'proposed') in ['proposed', 'approved']
                 && !(resource.data.get('pipelineStatus', 'proposed')
