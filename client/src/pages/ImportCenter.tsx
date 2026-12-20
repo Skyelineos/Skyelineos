@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '@/hooks/use-auth';
 import { parseCSV, col } from '@/lib/importCsv';
+import { validateImport, orgStampForImport, resolveProjectIdByName } from '@/lib/importValidation';
 import { SKYELINE_SUBCONTRACTOR_COUNT } from '@/lib/skyelineSubcontractors';
 
 // ─── Google Sheets URL → CSV helper ─────────────────────────────────────────
@@ -161,6 +162,9 @@ interface ImportTemplate {
   sampleRows: Record<string, string>[];
   transform: (row: Record<string, string>) => Record<string, any>;
   why: string; // for the "what else" section
+  // budgetItems/draws exist only under projects/{id}/… — root writes
+  // have no rules match and always permission-denied (wave30 fix).
+  projectSubcollection?: boolean;
 }
 
 const TEMPLATES: ImportTemplate[] = [
@@ -405,6 +409,7 @@ const TEMPLATES: ImportTemplate[] = [
     color: 'bg-yellow-50 border-yellow-200 text-yellow-700',
     description: 'Import a project cost breakdown — categories, line items, qty/rate/amount. Each row becomes a budget line item under the named project.',
     collection: 'budgetItems',
+    projectSubcollection: true,
     why: 'Lift your spreadsheet cost breakdowns straight into Skyline so Budget vs. Actual works on day one.',
     columns: [
       { name: 'projectName',  aliases: ['projectname','project','job','jobname'],          required: true,  notes: 'Used to look up project ID' },
@@ -450,6 +455,7 @@ const TEMPLATES: ImportTemplate[] = [
     color: 'bg-green-50 border-green-200 text-green-700',
     description: 'Import a milestone-based draw schedule — % complete, amount, due date per draw.',
     collection: 'draws',
+    projectSubcollection: true,
     why: 'Get every project\'s draw plan in so the Finance page tracks releases and the client portal shows what\'s next.',
     columns: [
       { name: 'projectName', aliases: ['projectname','project','job','jobname'],            required: true, notes: 'Used to look up project ID' },
@@ -1106,6 +1112,7 @@ function StageMappingDialog({
 // ─── ImportCard ──────────────────────────────────────────────────────────────
 function ImportCard({ template, onImported }: { template: ImportTemplate; onImported?: () => void }) {
   const { toast } = useToast();
+  const { activeOrgId, orgStatus } = useAuth();
   const fileRef = useRef<HTMLInputElement>(null);
   const [preview, setPreview] = useState<{ headers: string[]; rows: Record<string, string>[] } | null>(null);
   const [importing, setImporting] = useState(false);
@@ -1194,6 +1201,32 @@ function ImportCard({ template, onImported }: { template: ImportTemplate; onImpo
       console.warn('[ImportCenter] runImport called with no preview');
       return;
     }
+    // Project-subcollection templates: resolve every projectName up
+    // front; unknown/ambiguous aborts before any write (never guess
+    // which job budget/draw rows land on).
+    let projectIdByName: Map<string, string> | null = null;
+    if (template.projectSubcollection) {
+      const snap = await getDocs(collection(db, 'projects'));
+      const projects = snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
+      projectIdByName = new Map();
+      const unresolved = new Set<string>();
+      for (const row of preview.rows) {
+        const name = col(row, 'projectname', 'project', 'job', 'jobname');
+        if (projectIdByName.has(name)) continue;
+        const id = resolveProjectIdByName(projects, name);
+        if (id) projectIdByName.set(name, id);
+        else unresolved.add(name || '(blank)');
+      }
+      if (unresolved.size > 0) {
+        toast({
+          title: 'Project not found — nothing imported',
+          description: `No single project matches: ${Array.from(unresolved).join(', ')}. Fix the projectName column to match a project name exactly.`,
+          variant: 'destructive',
+          duration: 10_000,
+        });
+        return;
+      }
+    }
     setImporting(true);
     // Reset the per-run progress counter so a previous run doesn't leave the
     // "Imported N" badge stuck while the next run is still mid-flight.
@@ -1213,9 +1246,16 @@ function ImportCard({ template, onImported }: { template: ImportTemplate; onImpo
               row = { ...row, [stageKey]: stageOverrides[raw] };
             }
           }
-          const data = template.transform(row);
-          const ref = doc(collection(db, template.collection));
-          batch.set(ref, data);
+          const orgStamp = orgStampForImport(orgStatus, activeOrgId);
+          if (template.projectSubcollection && projectIdByName) {
+            const name = col(row, 'projectname', 'project', 'job', 'jobname');
+            const projectId = projectIdByName.get(name)!;
+            const ref = doc(collection(db, 'projects', projectId, template.collection));
+            batch.set(ref, { ...template.transform(row), projectId, ...orgStamp });
+          } else {
+            const ref = doc(collection(db, template.collection));
+            batch.set(ref, { ...template.transform(row), ...orgStamp });
+          }
         });
         await batch.commit();
         count += Math.min(BATCH_SIZE, preview.rows.length - i);
@@ -1244,8 +1284,14 @@ function ImportCard({ template, onImported }: { template: ImportTemplate; onImpo
     }
   };
 
+  // Required-column gate (wave30): missing header or blank required
+  // value blocks the import instead of writing blank-named records.
+  const validation = preview
+    ? validateImport(template.columns, preview.headers, preview.rows)
+    : null;
+
   const handleImport = async () => {
-    if (!preview) return;
+    if (!preview || (validation && !validation.ok)) return;
     try {
       // For templates that carry a stage column, check the CSV for values
       // that don't map cleanly to a canonical pipeline key. If any exist,
@@ -1319,6 +1365,16 @@ function ImportCard({ template, onImported }: { template: ImportTemplate; onImpo
               <span className="text-xs font-medium text-amber-800">{preview.rows.length} rows ready to import</span>
               <button onClick={() => setPreview(null)}><X className="w-4 h-4 text-amber-500" /></button>
             </div>
+            {validation && !validation.ok && (
+              <div className="bg-red-50 px-3 py-2 border-b text-xs text-red-700 space-y-0.5">
+                {validation.missingColumns.length > 0 && (
+                  <p>Missing required column(s): <strong>{validation.missingColumns.join(', ')}</strong> — add the column (any alias) and re-upload.</p>
+                )}
+                {validation.rowsMissingRequired.length > 0 && (
+                  <p>{validation.rowsMissingRequired.length} row(s) missing required values: {validation.rowsMissingRequired.slice(0, 5).map(r => `row ${r.row} (${r.columns.join(', ')})`).join('; ')}{validation.rowsMissingRequired.length > 5 ? '…' : ''}</p>
+                )}
+              </div>
+            )}
             <div className="overflow-x-auto max-h-48">
               <table className="text-xs w-full">
                 <thead className="bg-gray-50 sticky top-0">
@@ -1379,7 +1435,7 @@ function ImportCard({ template, onImported }: { template: ImportTemplate; onImpo
               <Upload className="w-3.5 h-3.5" /> Upload CSV
             </Button>
           ) : (
-            <Button size="sm" className="gap-1.5 text-xs text-white" style={{ backgroundColor: '#22c55e' }} onClick={handleImport} disabled={importing}>
+            <Button size="sm" className="gap-1.5 text-xs text-white" style={{ backgroundColor: '#22c55e' }} onClick={handleImport} disabled={importing || (validation ? !validation.ok : false)}>
               {importing ? `Importing… (${done})` : `Import ${preview.rows.length} rows`}
             </Button>
           )}
