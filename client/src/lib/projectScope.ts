@@ -80,10 +80,13 @@ export async function fetchAssignedProjectIds(
   if (canonicalRole(rawRole) === 'projectManager') {
     return (await fetchPmProjectsViaApi()).map((p) => p.id).sort();
   }
-  const snap = await getDocs(
-    query(collection(db, 'projects'), where('assignedUserIds', 'array-contains', uid)),
-  );
-  return snap.docs.map((d) => d.id).sort();
+  const [a, b] = await Promise.all([
+    getDocs(query(collection(db, 'projects'), where('assignedUserIds', 'array-contains', uid))),
+    canonicalRole(rawRole) === 'designer'
+      ? getDocs(query(collection(db, 'projects'), where('assignedDesignerId', '==', uid)))
+      : Promise.resolve(null),
+  ]);
+  return [...new Set([...a.docs.map((d) => d.id), ...(b?.docs.map((d) => d.id) ?? [])])].sort();
 }
 
 /** Millis from a Firestore Timestamp / Date / ISO string / number (0 if none)

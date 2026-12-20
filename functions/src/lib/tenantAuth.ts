@@ -129,3 +129,21 @@ export function orgQueryDescriptor(collection: string, orgId: string) {
   if (!collection || !orgId) throw new TenantAuthError('collection and orgId required');
   return { collection, where: [['orgId', '==', orgId]] as const };
 }
+
+export const LEGACY_ORG_ID = 'skyeline';
+/** Wave 6 dual-read: null = no memberships (legacy mode, unchanged);
+ * one = that org; many/requested validated like requireOrgAccess. */
+export async function resolveCallerOrgId(
+  db: TenantDb, uid: string, requestedOrgId?: unknown,
+): Promise<string | null> {
+  if (!uid) return null;
+  const memberships = await activeMemberships(db, uid);
+  if (memberships.length === 0) return null;
+  return (await requireOrgAccess(db, uid, requestedOrgId)).orgId;
+}
+export function filterDocsForOrg<T extends { orgId?: unknown }>(
+  rows: T[], orgId: string | null,
+): T[] {
+  if (!orgId) return rows;
+  return filterRowsToOrg(rows, orgId, { legacyOrgId: LEGACY_ORG_ID });
+}

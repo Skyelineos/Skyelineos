@@ -108,3 +108,14 @@ describe('wave5 tenant query prep', () => {
     expect(() => orgQueryDescriptor('contacts', '')).toThrow();
   });
 });
+
+import { resolveCallerOrgId, filterDocsForOrg } from '../lib/tenantAuth';
+describe('wave6 dual-read org', () => {
+  test('no membership null, filter legacy', async () => {
+    expect(await resolveCallerOrgId(mockDb([]), 'u1')).toBeNull();
+    const rows=[{orgId:'skyeline'},{orgId:'b'},{}];
+    expect(filterDocsForOrg(rows,null)).toHaveLength(3);
+    expect(filterDocsForOrg(rows,'skyeline')).toHaveLength(2);
+    expect(filterDocsForOrg(rows,'b')).toHaveLength(1);
+  });
+});

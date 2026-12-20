@@ -111,7 +111,8 @@ service firebase.storage {
     // Assigned designer / sub (exact role) — mirrors isAssignedDesigner /
     // isAssignedSub in firestore.rules.
     function isAssignedDesigner(projectId) {
-      return userRole() == 'designer' && isAssigned(projectId);
+      return userRole() == 'designer' && (isAssigned(projectId)
+        || (projectExists(projectId) && project(projectId).get('assignedDesignerId','') == request.auth.uid));
     }
     function isAssignedSub(projectId) {
       return userRole() == 'sub' && isAssigned(projectId);
@@ -177,7 +178,7 @@ service firebase.storage {
                 || isProjectClient(projectId)))
         || (isSignedIn() && isUploader());
       allow write: if uploaderUidBound() && (isProjectStaff(projectId)
-        || (folder in ['takeoffs', 'rfis', 'channels'] && isAssignedDesigner(projectId))
+        || (folder in ['takeoffs', 'rfis', 'channels', 'documents'] && isAssignedDesigner(projectId))
         || (folder in ['rfis', 'channels', 'compliance', 'sub-invoices'] && isAssignedSub(projectId))
         || (folder in ['recommendationPhotos', 'channels'] && isProjectClient(projectId)));
     }

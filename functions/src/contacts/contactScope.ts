@@ -20,6 +20,7 @@ import type * as admin from 'firebase-admin';
 import { normalizeRole } from '../middleware/rbac';
 import { accessibleProjectIds, GC_ROLES } from '../middleware/projectScope';
 import { loadProjectContacts, isProjectContact, projectMemberKeys } from './projectContacts';
+import { resolveCallerOrgId, filterDocsForOrg } from '../lib/tenantAuth';
 
 /** The legacy GC-facing normalization of a full contact doc (unchanged). */
 export function normalizeContactRow(id: string, data: Record<string, any>): Record<string, any> {
@@ -55,7 +56,10 @@ export async function contactsForCaller(
   const role = normalizeRole(rawRole);
   if (GC_ROLES.has(role)) {
     const snap = await db.collection('contacts').get();
-    return { scope: 'all', contacts: snap.docs.map((d) => normalizeContactRow(d.id, d.data() || {})) };
+    const rows = snap.docs.map((d) => normalizeContactRow(d.id, d.data() || {}));
+    // Wave 6 dual-read org filter: no memberships = legacy unchanged.
+    const orgId = await resolveCallerOrgId(db as any, uid); // fail closed on error/multi-org
+    return { scope: 'all', contacts: filterDocsForOrg(rows, orgId) };
   }
   if (role !== 'projectManager') return { scope: 'none', contacts: [] };
 
