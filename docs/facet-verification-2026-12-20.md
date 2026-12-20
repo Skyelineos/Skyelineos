@@ -496,3 +496,30 @@ password rotation. Closes the wave24 "Remaining buildable" list:
 
 Claude opus check: A NO-GO fixed (stamp forge), B conditional GO
 (org-scope + SVG verified), C GO. CI is emulator proof.
+
+# Wave26 continuation — Dec 20, 2026 (base `c7e6c8e`, PRs #169-#171 merged `86c37f1`, deploy 50621963692 success, site 200, health OK)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation. Closes wave25 flagged residuals:
+
+1. **EditUser** (PR #171): PATCH profile/status real, uid string,
+   canonical roles, sequential submit, self/last-admin guards,
+   org-scoped 404, deactivation mapping + Auth disable/revoke.
+2. **DocumentSetup/SubcontractorDocuments** (PR #171): GET/POST/DELETE
+   contact documents real, admin/gc only, PDF 10MB, private storage,
+   5-min signed URLs, compliance-fallback coherence (Claude NO-GO fix:
+   prefix-guarded sign/delete, no dead pointer/flags). Emulator POST
+   smoke script committed; full emulator run needs Java (CI smoke green).
+3. **Moodboard items** (PR #170): server item-review endpoint,
+   approvalStatus-only transactional, reviewer stamped, SSOT frozen;
+   rules remove client `items` direct write (same-size rewrite closed).
+4. **Unreachable 44 -> 0** (PR #169): 41 dead files deleted, checker
+   allowlist empty (589 reachable), RequestBidUpdate/Auto +
+   usePreferredVendors wired into SelectionsManager.
+
+Claude opus check: A NO-GO fixed, B GO, C conditional GO fixed.
+CI verify + listener-lifecycle + functions-emulator-smoke green all PRs.
+Remaining: dep prune for deleted UI, emulator subdocs POST in Java env,
+Tyler gates (backfill/enforcement/Builder 2/Stripe/Nicole/legal/backup/
+password/iPhone-iPad audit).
