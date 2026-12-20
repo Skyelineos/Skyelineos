@@ -52,7 +52,9 @@ const GUARDED_APIS = [
   '/api/notifications/catalog', '/api/auth/me', '/api/auth/profile',
   '/api/estimates', '/api/financial/cash-wip', '/api/invoices',
   '/api/stripe/ach/checklist', '/api/admin/users', '/api/ai-inbox/status',
-  '/api/ap/invoices', '/api/ap/summary',
+   '/api/ap/invoices', '/api/ap/summary',
+  // Wave32 admin-only connection status (token-safe; anon must 401).
+  '/api/qbo/admin-status', '/api/ingestionLab/oauth/calendar/status',
 ];
 
 if (process.env.STAGING_SMOKE_DRY_RUN === '1') {

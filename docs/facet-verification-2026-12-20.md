@@ -726,3 +726,45 @@ name/phone/email in Settings.
 
 ## Suites run locally (direct binaries, no `npx`)
 companyContact 3/3; root tsc clean. CI is the gate for merge.
+
+# Wave32 continuation — Dec 20, 2026 (base `024d5b7`, PR #180 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation, Gardanier approval/purchase changes. CI is the gate.
+
+## Staging proof (this round, read-only)
+`node scripts/staging-smoke.mjs` against skyelineos-staging only:
+13 SPA shells 200 + hashed assets, `/api/health` OK, 21 anon-401 APIs
+(incl. wave32 status endpoints — anon 401 is the global auth gate; the
+new handlers themselves are not on staging functions yet), 3 bogus-token
+401. Staging hosting bundle (`index-BaSvwi0y.js`, deployed Dec 20 12:54
+UTC from staging-deploy @ wave28-era main) trails prod
+(`index-BioU3Y2n.js`, wave31) — staging proves the shell/API gates, not
+current-main facets. Signed-in staging facet proof still needs a TEST
+login (Tyler-gated).
+
+## Facet gap closed: connection cards shipped OAuth tokens to the browser
+Settings → Integrations: QboConnectionCard read `qboConnections/global`
+and CalendarConnectionCard read `ingestion_lab/config` directly
+(admin-read rules), so Intuit/Google access+refresh tokens landed in the
+admin browser; QBO Disconnect also wrote the doc directly even though
+rules say `write: false`, so it always failed.
+1. Server: `GET /api/qbo/admin-status` + `POST /api/qbo/disconnect`
+   (adminOnly; disconnect clears tokens, stamps who/when) and
+   `GET /api/ingestionLab/oauth/{provider}/status` (adminOnly). Pure
+   token-safe shapers in `functions/src/lib/connectionStatus.ts`
+   (5 tests; responses contain no token fields).
+2. Client: both cards use `authFetch` status endpoints; load failure
+   shows an honest error, not fake "Not connected". Calendar connect
+   also moved to authFetch (X-Org-Id parity).
+3. Rules: `qboConnections` read/write false (server-only);
+   `ingestion_lab/config` read/write false, admin-read wildcard narrowed
+   to `ingestion_lab/data/**` (processed_items review update unchanged).
+4. Calendar OAuth success page said "Drive connected" — fixed.
+5. Staging smoke now probes both status endpoints (anon 401).
+
+## Suites run locally (direct binaries, no npx)
+wave32ConnectionStatus 5/5; client unit 36 suites / 345 tests; root +
+functions `tsc --noEmit` clean; staging smoke OK (above). Emulator
+rules suites: CI is proof (no Java locally).

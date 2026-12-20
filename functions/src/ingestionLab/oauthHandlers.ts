@@ -25,6 +25,7 @@ import * as admin from 'firebase-admin';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import type { Express } from 'express';
 import { adminOnly } from './adminAuth';
+import { providerConnectionStatus } from '../lib/connectionStatus';
 
 const APP_BASE = 'https://skyelineos.web.app';
 
@@ -73,6 +74,19 @@ function registerProviderRoutes(
   db: FirebaseFirestore.Firestore,
   provider: Provider,
 ): void {
+  // GET /api/ingestionLab/oauth/{provider}/status — admin-only, token-safe.
+  // Wave32: the Calendar card used to read ingestion_lab/config directly,
+  // shipping Google tokens to the admin browser. Status fields only here.
+  app.get(`/api/ingestionLab/oauth/${provider}/status`, adminOnly, async (_req: any, res: any) => {
+    try {
+      const snap = await configRef(db).get();
+      res.json(providerConnectionStatus(snap.exists ? snap.data()?.[provider] : null));
+    } catch (e: any) {
+      console.error(`[ingestionLab/oauth/${provider}/status] failed:`, e);
+      res.status(500).json({ error: 'Failed to read connection status' });
+    }
+  });
+
   // POST /api/ingestionLab/oauth/{provider}/start — admin-only.
   // Returns { url } — the client does window.location.href = url to navigate.
   // We deliberately use POST (not a redirect from /start itself) so we can
@@ -216,7 +230,7 @@ function randomState(): string {
 }
 
 function successPage(provider: Provider, email: string): string {
-  const title = provider === 'gmail' ? 'Gmail connected' : 'Drive connected';
+  const title = provider === 'gmail' ? 'Gmail connected' : provider === 'calendar' ? 'Calendar connected' : 'Drive connected';
   return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title>
 <style>
   body { font-family: -apple-system, sans-serif; max-width: 480px; margin: 80px auto; text-align: center; }

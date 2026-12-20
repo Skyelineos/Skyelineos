@@ -1,7 +1,5 @@
 import { useEffect, useState } from 'react';
-import { doc, getDoc, onSnapshot } from 'firebase/firestore';
-import { getAuth } from 'firebase/auth';
-import { db } from '@/lib/firebase';
+import { authFetch } from '@/lib/authFetch';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -12,7 +10,9 @@ import { CheckCircle2, CalendarDays, Link2, RefreshCw, AlertCircle } from 'lucid
 // authorize URL and the user is redirected to Google, then back to
 // /api/ingestionLab/oauth/calendar/callback, which stores the refresh token
 // in ingestion_lab/config.calendar.
-// The card reads that doc to show connection status.
+// Wave32: status comes from the admin-only, token-safe status endpoint —
+// the card no longer reads ingestion_lab/config (which holds Google tokens)
+// directly from the browser.
 
 export function CalendarConnectionCard() {
   const [conn, setConn] = useState<any>(null);
@@ -21,30 +21,24 @@ export function CalendarConnectionCard() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    // Fast one-time fetch first
-    getDoc(doc(db, 'ingestion_lab', 'config'))
-      .then(snap => { setConn(snap.exists() ? (snap.data() as any)?.calendar ?? null : null); setLoading(false); })
-      .catch(() => setLoading(false));
-    // Keep real-time for updates
-    const unsub = onSnapshot(
-      doc(db, 'ingestion_lab', 'config'),
-      snap => { setConn(snap.exists() ? (snap.data() as any)?.calendar ?? null : null); setLoading(false); },
-      () => setLoading(false),
-    );
-    return unsub;
+    let cancelled = false;
+    authFetch('/api/ingestionLab/oauth/calendar/status')
+      .then(async res => {
+        if (!res.ok) throw new Error(res.status === 403 ? 'Admin only' : `Server error ${res.status}`);
+        return res.json();
+      })
+      .then(data => { if (!cancelled) { setConn(data); setLoading(false); } })
+      .catch((e: any) => {
+        if (!cancelled) { setError(e?.message || 'Failed to load connection status'); setLoading(false); }
+      });
+    return () => { cancelled = true; };
   }, []);
 
   const connect = async () => {
     setConnecting(true);
     setError(null);
     try {
-      const user = getAuth().currentUser;
-      if (!user) throw new Error('You must be logged in as admin to connect Calendar.');
-      const token = await user.getIdToken();
-      const res = await fetch('/api/ingestionLab/oauth/calendar/start', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await authFetch('/api/ingestionLab/oauth/calendar/start', { method: 'POST' });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body?.error || `Server error ${res.status}`);
@@ -57,12 +51,8 @@ export function CalendarConnectionCard() {
     }
   };
 
-  const isConnected = !!(conn?.refreshToken && conn?.accessToken);
-  const expiresAt: number | null = conn?.expiresAt?.toMillis
-    ? conn.expiresAt.toMillis()
-    : typeof conn?.expiresAt === 'number'
-    ? conn.expiresAt
-    : null;
+  const isConnected = !!conn?.connected;
+  const expiresAt: number | null = typeof conn?.expiresAt === 'number' ? conn.expiresAt : null;
   const tokenFresh = expiresAt != null && expiresAt > Date.now();
 
   return (
