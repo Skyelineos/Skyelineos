@@ -47,7 +47,7 @@ service firebase.storage {
       return (u.get('active', true) == false
         || u.get('isActive', true) == false
         || u.get('archived', false) == true
-        || (s is string && s.lower() in ['deactivated','disabled','inactive','suspended','archived'])) ? 'deactivated' : u.role;
+        || s in ['deactivated','disabled','inactive','suspended','archived']) ? 'deactivated' : u.role;
     }
 
     // Admin / GC / PM. Matches firestore.rules isStaff() (which folds in PM).

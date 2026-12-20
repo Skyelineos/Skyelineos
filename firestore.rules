@@ -13,7 +13,7 @@ service cloud.firestore {
       return (u.get('active', true) == false
         || u.get('isActive', true) == false
         || u.get('archived', false) == true
-        || (s is string && s.lower() in ['deactivated','disabled','inactive','suspended','archived'])) ? 'deactivated' : u.role;
+        || s in ['deactivated','disabled','inactive','suspended','archived']) ? 'deactivated' : u.role;
     }
 
     // EMERGENCY SESSION CUTOFF — Dec 6, 2026. Only sessions that started
