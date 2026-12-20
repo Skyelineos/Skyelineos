@@ -9,6 +9,7 @@ import { resolveClientOrg, LEGACY_MODE, type MembershipDoc } from "../../../shar
 import { logClientActivity } from "@/lib/clientActivity";
 import { setActiveOrgSelection, clearActiveOrgSelection } from "@/lib/orgHeader";
 import { isUsableContact } from "@shared/contactArchive";
+import { hasCanonicalRole } from "@shared/roleNormalize";
 
 // Portal (non-staff) roles whose engagement we log for the GC's activity view.
 const PORTAL_ROLES = new Set(["client", "designer", "sub"]);
@@ -633,13 +634,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [user]);
 
   // Role checking
+  // Wave20: canonical comparison both sides (shared/roleNormalize).
+  // Raw lowercase compare made 'projectManager' != 'project_manager'
+  // and 'sub' != 'subcontractor', silently hiding staff/sub actions.
   const hasRole = useCallback((role: string | string[]): boolean => {
     if (!user) return false;
-    const userRole = user.role.toLowerCase();
-    if (Array.isArray(role)) {
-      return role.some(r => r.toLowerCase() === userRole);
-    }
-    return role.toLowerCase() === userRole;
+    return hasCanonicalRole(user.role, role);
   }, [user]);
 
   const isAuthenticated = Boolean((firebaseUser && user) || isTestMode);

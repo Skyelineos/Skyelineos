@@ -43,7 +43,6 @@ import {
   Save
 } from 'lucide-react';
 import type { ProjectDocument, PurchaseOrder, ChangeOrder, Invoice } from '@shared/schema';
-import PurchaseOrdersSection from './PurchaseOrdersSection';
 import { SubcontractorComboBox } from '@/components/ui/subcontractor-combobox';
 import { TradeTypeComboBox } from '@/components/contacts/TradeTypeComboBox';
 
@@ -708,7 +707,7 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
           </Select>
         </div>
 
-        {(hasRole('Admin') || hasRole('ProjectManager')) && (
+        {hasRole(['admin', 'gc', 'projectManager']) && (
           <Dialog open={uploadDialogOpen} onOpenChange={setUploadDialogOpen}>
             <DialogTrigger asChild>
               <Button>
@@ -877,13 +876,13 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
                                 <Download className="mr-2 h-4 w-4" />
                                 Download
                               </DropdownMenuItem>
-                              {(hasRole('Admin') || hasRole('ProjectManager')) && (
+                              {hasRole(['admin', 'gc', 'projectManager']) && (
                                 <DropdownMenuItem onClick={() => openUploadDialog('build_plan', doc.id.toString())}>
                                   <Edit className="mr-2 h-4 w-4" />
                                   Replace
                                 </DropdownMenuItem>
                               )}
-                              {(hasRole('Admin') || hasRole('ProjectManager')) && (
+                              {hasRole(['admin', 'gc', 'projectManager']) && (
                                 <DropdownMenuItem 
                                   onClick={() => deleteDocumentMutation.mutate(doc.id)}
                                   className="text-red-600 focus:text-red-600"
@@ -912,7 +911,7 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
                   <FileCheck className="mr-2 h-5 w-5" />
                   Purchase Orders
                 </CardTitle>
-                {(hasRole('Admin') || hasRole('ProjectManager')) && (
+                {hasRole(['admin', 'gc', 'projectManager']) && (
                   <Button 
                     onClick={() => setCreatePOOpen(true)}
                     className="flex items-center gap-2"
@@ -967,7 +966,7 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
                             </div>
                             <div className="flex items-center space-x-2">
                               <Badge {...getStatusBadgeProps(po.status)}>{po.status}</Badge>
-                              {(hasRole('Admin') || hasRole('ProjectManager')) && po.status === 'draft' && (
+                              {hasRole(['admin', 'gc', 'projectManager']) && po.status === 'draft' && (
                                 <Button
                                   size="sm"
                                   className="bg-theme-primary hover:bg-theme-primary-hover"
@@ -1084,11 +1083,13 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
                                   <Download className="mr-2 h-4 w-4" />
                                   Download
                                 </DropdownMenuItem>
+                                {hasRole(['admin', 'gc', 'projectManager']) && (
                                 <DropdownMenuItem onClick={() => openUploadDialog('change_order', co.id.toString())}>
                                   <Edit className="mr-2 h-4 w-4" />
                                   Replace
                                 </DropdownMenuItem>
-                                {(hasRole('Admin') || hasRole('ProjectManager')) && (
+                                )}
+                                {hasRole(['admin', 'gc', 'projectManager']) && (
                                   <DropdownMenuItem 
                                     onClick={() => {
                                       const coDoc = filteredDocuments.find((doc: ProjectDocument) => 
@@ -1106,7 +1107,7 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
                                 )}
                               </DropdownMenuContent>
                             </DropdownMenu>
-                            {(hasRole('Admin') || hasRole('ProjectManager')) && (
+                            {hasRole(['admin', 'gc', 'projectManager']) && (
                               <Button 
                                 variant="outline" 
                                 size="sm"
@@ -1116,7 +1117,7 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
                                 Attach Files
                               </Button>
                             )}
-                            {co.status === 'pending' && (hasRole('Admin') || hasRole('ProjectManager')) && (
+                            {co.status === 'pending' && hasRole(['admin', 'gc', 'projectManager']) && (
                               <>
                                 <Button variant="outline" size="sm" className="text-green-600">
                                   <CheckCircle className="mr-2 h-4 w-4" />
@@ -1148,7 +1149,7 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
                   <FileText className="mr-2 h-5 w-5" />
                   Subcontractor Invoices
                 </CardTitle>
-                {(hasRole('Admin') || hasRole('ProjectManager')) && (
+                {hasRole(['admin', 'gc', 'projectManager']) && (
                   <Button onClick={() => setCreateInvoiceOpen(true)} className="bg-theme-primary hover:bg-theme-primary-hover">
                     <Plus className="mr-2 h-4 w-4" />
                     Create Invoice
@@ -1236,11 +1237,13 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
                                   <Download className="mr-2 h-4 w-4" />
                                   Download
                                 </DropdownMenuItem>
+                                {hasRole(['admin', 'gc', 'projectManager']) && (
                                 <DropdownMenuItem onClick={() => openUploadDialog('invoice', invoice.id.toString())}>
                                   <Edit className="mr-2 h-4 w-4" />
                                   Replace
                                 </DropdownMenuItem>
-                                {(hasRole('Admin') || hasRole('ProjectManager')) && (
+                                )}
+                                {hasRole(['admin', 'gc', 'projectManager']) && (
                                   <DropdownMenuItem 
                                     onClick={() => {
                                       const invoiceDoc = filteredDocuments.find((doc: ProjectDocument) => 
@@ -1258,6 +1261,7 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
                                 )}
                               </DropdownMenuContent>
                             </DropdownMenu>
+                            {hasRole(['admin', 'gc', 'projectManager']) && (
                             <Button 
                               variant="outline" 
                               size="sm"
@@ -1266,7 +1270,8 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
                               <Paperclip className="mr-2 h-4 w-4" />
                               Attach Files
                             </Button>
-                            {invoice.status === 'pending' && (hasRole('Admin') || hasRole('ProjectManager')) && (
+                            )}
+                            {invoice.status === 'pending' && hasRole(['admin', 'gc', 'projectManager']) && (
                               <Button 
                                 variant="outline" 
                                 size="sm" 
@@ -1649,7 +1654,7 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
                 <CardHeader>
                   <CardTitle className="text-lg flex items-center justify-between">
                     Terms and Conditions
-                    {(hasRole('Admin') || hasRole('ProjectManager')) && (
+                    {hasRole(['admin', 'gc', 'projectManager']) && (
                       <Button
                         variant="outline"
                         size="sm"
@@ -1715,7 +1720,7 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
               {/* Action Buttons */}
               <div className="flex justify-between items-center pt-4 border-t">
                 <div>
-                  {(hasRole('Admin') || hasRole('ProjectManager')) && (
+                  {hasRole(['admin', 'gc', 'projectManager']) && (
                     <Button
                       variant="destructive"
                       onClick={() => {
@@ -1735,7 +1740,7 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
                   <Button variant="outline" onClick={() => setPODetailsOpen(false)}>
                     Close
                   </Button>
-                  {(hasRole('Admin') || hasRole('ProjectManager')) && selectedPO.status === 'draft' && (
+                  {hasRole(['admin', 'gc', 'projectManager']) && selectedPO.status === 'draft' && (
                     <Button className="bg-theme-primary hover:bg-theme-primary-hover">
                       <Send className="h-4 w-4 mr-2" />
                       Send to Subcontractor

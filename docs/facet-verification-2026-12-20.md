@@ -171,3 +171,87 @@ waits ~3.2s/route, so 82 routes ≈ several minutes per width/role.
 4. Authenticated mobile audit 390/768/1024 per role (commands above),
    screenshots reviewed; fix overflow/small-tap findings.
 5. Only then revisit percent / enforcement / Builder 2 gates — all still held.
+
+---
+
+# Wave20 continuation — Dec 20, 2026 (base `7095f0b`, PR #160 merged)
+
+Note: this doc already existed on `main` (wave19 created it); wave20
+updates it rather than recreating it. Prior honest ~93% is **not**
+raised by this round: the closures below are real but narrow, and the
+live-login / emulator / mobile proofs that cap the number are still
+outstanding. Holds unchanged: no prod backfill/enforcement, Builder 2,
+public signup, real money/Stripe keys, Nicole pilot, legal wording,
+backup PITR/export, password rotation, third-party sends, or Gardanier
+selection approval/purchase changes.
+
+## Suites run this round (direct binaries, no `npx`)
+
+| Group | Result |
+| --- | --- |
+| Functions jest (all 61 suites, incl. two-signer `selectionEsignRoute` excluded in wave19) | **61 suites / 942 tests passed** (pre-wave20-change baseline; rerun after changes in PR) |
+| Client jest non-emulator (26 suites, incl. `materioTrackerBoard` excluded in wave19) | **26 suites / 263 tests passed** (baseline; +3 new `hasCanonicalRole` tests after) |
+| Scripts `node --test` (verify-indexes, migrate-bid-ownership, set-maintenance-flag) | **69 passed** |
+| Root `tsc --noEmit` + functions `tsc --noEmit` | clean |
+| `vite build` | built (chunk-size warnings only) |
+| Emulator rules suites (6: isolation, two-org, bids, session-cutoff, onboarding, listener-lifecycle) | **Not run locally — no Java on this VM** (same blocker as wave19). CI `listener-lifecycle.yml` has Java 21 and now runs all six (wave20 adds onboarding, below); CI result is the proof, not this doc. |
+
+## Facet × role status (wave20 delta only; wave19 matrix stands otherwise)
+
+- **GC/admin**: money/invoices/draws, bids/takeoff, POs/COs, contacts,
+  messages/documents, timeline, marketing drafts, hiring/HR,
+  onboarding, learned rates, Stripe ACH UI (no keys — `stripeAchChecklist`
+  + `stripeLiveReady` suites pass, no live charge path exercised),
+  multi-tenancy prep (tenantAuth/orgHeader/two-org suites; enforcement
+  still held). Wave20 fix: GC was excluded from New Project submit and
+  14 DocumentsTab staff actions (upload/PO/CO/invoice-approve buttons)
+  by `hasRole('Admin') || hasRole('ProjectManager')` gates — now
+  admin/gc/projectManager. Mark Paid stays admin-only (money).
+- **PM/Super**: staff facets as wave19; PM money exclusion unchanged.
+  Wave20 fix: `hasRole` raw-lowercase compare meant stored
+  `projectManager` never matched allowed `project_manager`, and stored
+  `sub` never matched `subcontractor` — canonical comparison both sides
+  now (`hasCanonicalRole`, unknown/deactivated match nothing).
+- **Client**: portal incl. selections two-signer e-sign (612 Materio
+  Gardanier imported PR #156, image chunks #158, residuals #159,
+  two-signer #160 — suite now counted, no approvals/purchases changed),
+  invoices, messages/documents (staff DocumentsTab still hidden),
+  timeline. Live login still unverified.
+- **Designer**: selections/tracker (board suite now counted), assigned
+  projects only, no purchase authorize. Live login unverified.
+- **Sub**: bids/takeoff (geometry suite; Sam end-to-end still
+  unverified), PO acknowledge, invoices. Dead documents PO section
+  deleted (below) — canonical sub PO surface is the sub portal /
+  generatePoRoute acknowledge flow.
+- **Potential client / pending_gc**: onboarding + pending wall;
+  onboarding rules suite now wired into CI (below). Public signup held.
+
+## Gaps closed in wave20
+
+1. `hasRole` canonicalization (`shared/roleNormalize.ts`
+   `hasCanonicalRole` + AuthContext) with regression tests — alias
+   spellings match, unknown/deactivated/pending never gain staff.
+2. GC parity in `NewProjectForm` submit + 14 `DocumentsTab` staff
+   gates (Mark Paid deliberately stays admin-only).
+3. `test:onboarding-rules` package script + CI step — the suite existed
+   with no way to run it in CI; all 6 emulator suites now have CI steps.
+4. Deleted dead `client/src/components/documents/PurchaseOrdersSection.tsx`
+   (imported by DocumentsTab but never rendered; bare unauthenticated
+   `fetch`, wrong role strings, create/cancel routes that do not exist
+   on the server). No remaining imports (grep-verified).
+
+## Gaps remaining
+
+Buildable (not Tyler-gated), next waves:
+- DocumentsTab legacy mutations still call non-existent
+  POST/PATCH/DELETE `/api/purchase-orders` and bare-fetch upload;
+  needs a deliberate rebuild-or-retire decision per tab, not a drive-by.
+- Dead sample-data Gantt (`GanttBuilder`/`useScheduleData`, unrouted)
+  and other unrouted legacy components — retire or wire, facet by facet.
+- Mobile audit `--role` is still a label only; per-role TEST sign-ins
+  needed for portal routes to mean anything.
+
+Tyler-gated / held (unchanged): live per-role TEST login + Sam takeoff
+end-to-end, authenticated mobile audit, prod backfill/enforcement,
+Builder 2, public signup, Stripe keys/real money, Nicole pilot, legal
+wording, backup PITR/export rehearsal, test-password rotation.

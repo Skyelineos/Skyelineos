@@ -74,3 +74,22 @@ export function isGcOnlyRole(raw: unknown): boolean {
   const r = canonicalRole(raw);
   return r === 'admin' || r === 'gc';
 }
+
+/**
+ * Wave20 facet fix: hasRole() compared raw lowercased strings, so a stored
+ * 'projectManager' never matched an allowed 'project_manager' and a stored
+ * 'sub' never matched 'subcontractor' (documents PO section), while other
+ * call sites used 'Admin'/'ProjectManager'. Compare canonical forms on
+ * BOTH sides. Unknown/deactivated user roles match nothing — not even an
+ * allowed list containing 'unknown' — so this can never widen access
+ * beyond the aliases canonicalRole already defines.
+ */
+export function hasCanonicalRole(
+  userRole: unknown,
+  allowed: string | string[],
+): boolean {
+  const mine = canonicalRole(userRole);
+  if (mine === 'unknown') return false;
+  const list = Array.isArray(allowed) ? allowed : [allowed];
+  return list.some((r) => canonicalRole(r) === mine);
+}

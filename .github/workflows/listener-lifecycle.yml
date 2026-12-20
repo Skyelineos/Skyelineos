@@ -128,3 +128,8 @@ jobs:
         # Multi-tenancy A careful (Dec 19): organizations/orgMemberships
         # isolation. One failure blocks Builder 2 onboarding.
         run: npm run test:two-org-rules
+
+      - name: Onboarding rules test (Firestore emulator)
+        # Wave20: onboardingRules.test.tsx existed with no package script
+        # and no CI step, so its isGCOnly proof never ran anywhere.
+        run: npm run test:onboarding-rules

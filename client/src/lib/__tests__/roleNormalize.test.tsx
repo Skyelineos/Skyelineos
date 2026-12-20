@@ -11,7 +11,7 @@
  * No emulator. RUN: npm run test:role-normalize
  */
 import { describe, test, expect } from '@jest/globals';
-import { canonicalRole, isGcOnlyRole, isStaffRole } from '@shared/roleNormalize';
+import { canonicalRole, hasCanonicalRole, isGcOnlyRole, isStaffRole } from '@shared/roleNormalize';
 import { normalizeRole as serverNormalizeRole } from '../../../../functions/src/middleware/rbac';
 import { scopeModeForRole } from '@/lib/projectScope';
 import { toUiRole } from '@/lib/roleUi';
@@ -85,5 +85,35 @@ describe('company-wide list scoping by role', () => {
     expect(scopeModeForRole('client')).toBe('none');
     expect(scopeModeForRole('sub')).toBe('none');
     expect(scopeModeForRole('')).toBe('none');
+  });
+});
+
+describe('hasCanonicalRole — wave20 hasRole regression', () => {
+  test('stored canonical role matches alias spellings in allowed lists', () => {
+    // The exact wave20 defects: documents PO section allowed
+    // 'project_manager' / 'subcontractor', which raw-lowercase hasRole
+    // never matched against stored 'projectManager' / 'sub'.
+    expect(hasCanonicalRole('projectManager', ['admin', 'project_manager'])).toBe(true);
+    expect(hasCanonicalRole('sub', ['subcontractor'])).toBe(true);
+    expect(hasCanonicalRole('gc', ['Admin', 'GC', 'ProjectManager'])).toBe(true);
+    expect(hasCanonicalRole('project_manager', 'ProjectManager')).toBe(true);
+  });
+  test('no widening: other roles, unknown, deactivated, pending never match staff', () => {
+    expect(hasCanonicalRole('client', ['admin', 'gc', 'projectManager'])).toBe(false);
+    expect(hasCanonicalRole('designer', ['admin', 'gc'])).toBe(false);
+    expect(hasCanonicalRole('deactivated', ['admin', 'gc', 'projectManager', 'client'])).toBe(false);
+    expect(hasCanonicalRole('mystery', ['unknown'])).toBe(false);
+    expect(hasCanonicalRole('', ['admin'])).toBe(false);
+    expect(hasCanonicalRole(null, ['admin'])).toBe(false);
+    expect(hasCanonicalRole('pending_gc', ['admin', 'gc', 'projectManager'])).toBe(false);
+    expect(hasCanonicalRole('pending_gc', ['pending_gc'])).toBe(true);
+  });
+  test('GC parity gates used by NewProjectForm / DocumentsTab', () => {
+    for (const r of ['admin', 'gc', 'projectManager']) {
+      expect(hasCanonicalRole(r, ['admin', 'gc', 'projectManager'])).toBe(true);
+    }
+    // Mark Paid stays admin-only.
+    expect(hasCanonicalRole('gc', 'Admin')).toBe(false);
+    expect(hasCanonicalRole('projectManager', 'Admin')).toBe(false);
   });
 });
