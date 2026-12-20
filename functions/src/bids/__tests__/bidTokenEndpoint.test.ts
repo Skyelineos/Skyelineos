@@ -283,6 +283,23 @@ describe('GET /api/bid-requests/by-token/:token', () => {
     const ok = makeReqRes({ token: real });
     await handler(ok.req, ok.res);
     expect(ok.res._get().statusCode).toBe(200);
+    const dbl = makeReqRes({ token: createHash('sha256').update(h).digest('hex') });
+    await handler(dbl.req, dbl.res);
+    expect(dbl.res._get().statusCode).toBe(404);
+  });
+
+  test('Wave36: revoked hashed doc cannot be bypassed via legacy plaintext doc', async () => {
+    const { createHash } = require('crypto');
+    const real = 'legacy-token-1234567890ab';
+    const h = createHash('sha256').update(real).digest('hex');
+    const future = { toMillis: () => Date.parse('2027-06-01T00:00:00Z') };
+    const seed = { ...defaultSeedDocs,
+      [`bidInviteTokens/${real}`]: tokenDoc(future, real),
+      [`bidInviteTokens/${h}`]: { ...tokenDoc(future), tokenHash: h, status: 'revoked' } };
+    const { handler } = setup(seed);
+    const r = makeReqRes({ token: real });
+    await handler(r.req, r.res);
+    expect(r.res._get().statusCode).toBe(404);
   });
 
   test('malformed (short) token is 400', async () => {

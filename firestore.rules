@@ -1786,15 +1786,23 @@ service cloud.firestore {
       // Wave35: no self-approval via the staff branch (assigned PM
       // creating/approving/inflating own sheet), and owner branch is
       // staff-role only (any client/sub/pending could create sheets).
-      allow create: if ((staffWriteScoped(request.resource.data.get('projectId', ''))
+      allow create: if request.resource.data.get('hours', 0) is number
+        && request.resource.data.get('hours', 0) > 0
+        && request.resource.data.get('hours', 0) <= 24
+        && ((staffWriteScoped(request.resource.data.get('projectId', ''))
             && !(request.resource.data.get('status', 'draft') == 'approved'
                  && request.resource.data.get('userId', '') == request.auth.uid))
         || (isGC() && request.resource.data.get('userId', '') == request.auth.uid
             && request.resource.data.get('status', 'draft') in ['draft', 'submitted']))
         && orgIdCreateOk(request.resource.data);
-      allow update: if ((staffWriteScoped(resource.data.get('projectId', ''))
+      allow update: if request.resource.data.get('hours', 0) is number
+        && request.resource.data.get('hours', 0) > 0
+        && request.resource.data.get('hours', 0) <= 24
+        && ((staffWriteScoped(resource.data.get('projectId', ''))
             && staffWriteScoped(request.resource.data.get('projectId', ''))
-            && !(resource.data.get('userId', '') == request.auth.uid
+            && request.resource.data.get('userId', '') == resource.data.get('userId', '')
+            && !((resource.data.get('userId', '') == request.auth.uid
+                   || request.resource.data.get('userId', '') == request.auth.uid)
                  && (resource.data.get('status', 'draft') == 'approved'
                      || request.resource.data.get('status', 'draft') == 'approved')))
         || (isGC() && resource.data.userId == request.auth.uid

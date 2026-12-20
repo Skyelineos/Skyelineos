@@ -158,12 +158,24 @@ export function registerEstimateRoutes(
       // object — an arbitrary URL in Skyeline-sent mail is a phishing
       // channel.
       if (pdfDownloadUrl) {
+        // Exact bucket + exact object: a substring match let an
+        // assigned PM point Skyeline mail at an attacker bucket that
+        // merely contained the same path (phishing). Accept only the
+        // Firebase download-URL shapes for THIS project's bucket.
         let okUrl = false;
         try {
           const u = new URL(pdfDownloadUrl);
-          okUrl = u.protocol === 'https:'
-            && (u.hostname === 'firebasestorage.googleapis.com' || u.hostname === 'storage.googleapis.com')
-            && decodeURIComponent(u.pathname).includes(expectedPdfPath);
+          const buckets = ['skyelineos.firebasestorage.app', 'skyelineos.appspot.com'];
+          const parts = u.pathname.split('/').filter(Boolean).map((x) => decodeURIComponent(x));
+          if (u.protocol === 'https:' && u.hostname === 'firebasestorage.googleapis.com') {
+            // /v0/b/<bucket>/o/<url-encoded object path>
+            okUrl = parts.length === 5 && parts[0] === 'v0' && parts[1] === 'b'
+              && buckets.includes(parts[2]) && parts[3] === 'o' && parts[4] === expectedPdfPath;
+          } else if (u.protocol === 'https:' && u.hostname === 'storage.googleapis.com') {
+            // /<bucket>/<object path...> (signed-URL shape)
+            okUrl = parts.length >= 2 && buckets.includes(parts[0])
+              && parts.slice(1).join('/') === expectedPdfPath;
+          }
         } catch { okUrl = false; }
         if (!okUrl) return res.status(400).json({ error: 'pdfDownloadUrl must be the storage URL of this estimate PDF' });
       }

@@ -893,3 +893,30 @@ leading-space formula guard + header quoting, catalog write UI
 GC/admin-gated, project-file types widened (ppt/rtf/odt/7z/rar/eml).
 Suites: functions 70/1029, client unit 37/363, root+functions tsc
 clean. Emulator rules (wave33+wave34, new cases added): CI is proof.
+
+# Wave36 — PR184 ChatGPT NO-GO 11 gates verified/fixed
+ChatGPT verdict was verification-gated (no diff inspection): GO once
+CI green on exact SHA + 11 gates verified. CI on e5df33c FAILED
+listener-lifecycle: storage overwrite-split was illusory — Storage
+`create` covers overwrite uploads, `update` is metadata-only, so a
+folder member could overwrite others' files. Fixed with
+resource==null-or-staff/uploader guards on create for projects,
+site-logs, communications, subTakeoffs.
+Gate fixes beyond Wave35: (1) leaked hash + double-hash not
+redeemable, revoked hashed doc cannot be bypassed via legacy,
+migration tx failure fails closed; dispatch revoked/retargeted/
+persistence failure aborts before email, replaced legacy plaintext
+deleted, token bound elsewhere never overwritten. (2) Rate identity:
+host-aware client IP (Hosting second-last vs direct run.app last),
+IP validation + IPv6 canonicalization, paid buckets keyed on
+VERIFIED uid after auth gate (public buckets pre-parser), path
+normalization incl. backslash/;params/dot-segments, OPTIONS skip.
+(5) Estimate download URL exact bucket+object (substring let
+attacker bucket through). (6) OAuth state hash-at-rest QBO+Google
++ atomic consume. (8) Sanitizer preserves spaces as %20, backslash
+rejected only in authority position. (10) Timesheet userId pinned
+(reassign-to-self self-approve closed), hours 0< h <=24 in rules.
+(11) CSV semicolon/tab delimiter quoting, numeric-string exemption,
+ZWSP/C0 formula guard. Catalog dialogs gated.
+Local: functions 70 suites/1032+ tests, client unit 37/365+, tsc
+clean root+functions. Emulator rules: CI is proof on exact SHA.

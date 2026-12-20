@@ -248,7 +248,11 @@ service firebase.storage {
                 || isAssignedSub(projectId)
                 || isProjectClient(projectId)))
         || (isSignedIn() && isUploader());
+      // Storage `create` covers overwrite uploads too (`update` is
+      // metadata-only), so the overwrite guard lives here: replacing
+      // an existing object (resource != null) is staff/uploader only.
       allow create: if uploaderUidBound() && sizeUnderMB(100) && isProjectFile()
+        && (resource == null || isProjectStaff(projectId) || (isSignedIn() && isUploader()))
         && (isProjectStaff(projectId)
         || (folder in ['takeoffs', 'rfis', 'channels', 'documents'] && isAssignedDesigner(projectId))
         || (folder in ['rfis', 'channels', 'compliance', 'sub-invoices'] && isAssignedSub(projectId))
@@ -291,6 +295,7 @@ service firebase.storage {
       allow read: if isProjectStaff(projectId) || isProjectClient(projectId);
       // 250MB: phone walkthrough video. Media only.
       allow create: if uploaderUidBound() && sizeUnderMB(250) && isMedia()
+        && (resource == null || isProjectStaff(projectId))
         && (isProjectStaff(projectId) || isProjectClient(projectId));
       // Update matches delete: staff only (client creates, staff curate).
       allow update: if uploaderUidBound() && sizeUnderMB(250) && isMedia()
@@ -319,6 +324,7 @@ service firebase.storage {
     match /subTakeoffs/{allPaths=**} {
       allow read: if isGCOnly() || (isSignedIn() && isUploader());
       allow create: if isSignedIn()
+        && (resource == null || isGCOnly() || isUploader())
         && (userRole() == 'sub' || isGCOnly())
         && sizeUnderMB(50)
         && (ct() == 'application/pdf'
@@ -359,6 +365,7 @@ service firebase.storage {
             && firestore.exists(/databases/(default)/documents/communications/$(threadId))
             && request.auth.uid in commThread(threadId).get('memberUids', []));
       allow create: if uploaderUidBound() && sizeUnderMB(100) && isProjectFile()
+        && (resource == null || isStaff() || (isSignedIn() && isUploader()))
         && (isStaff()
         || (isSignedIn() && userRole() != 'deactivated'
             && firestore.exists(/databases/(default)/documents/communications/$(threadId))

@@ -90,6 +90,7 @@ app.use(cors({ origin: true }));
 // unauthenticated flood must be rejected before we parse/retain up
 // to 30MB of JSON per request.
 import { rateLimitMiddleware } from './middleware/rateLimit';
+import { hashBearerToken } from './lib/tokenHash';
 app.use(rateLimitMiddleware);
 // Raised from the 100kb default so the AI Inbox ingest route can accept
 // base64-encoded invoice PDFs / receipt images inline (a ~20MB PDF is ~27MB
@@ -220,6 +221,10 @@ app.use('/api', (req: any, res: any, next: any) => {
   if (API_AUTH_ALLOWLIST.some((re) => re.test(req.path))) return next();
   return authMiddleware(req, res, next);
 });
+// Paid-AI/Places buckets key on the VERIFIED uid — mount after the
+// auth gate (public/IP buckets run pre-parser above).
+import { authenticatedRateLimitMiddleware } from './middleware/rateLimit';
+app.use(authenticatedRateLimitMiddleware);
 
 // Ingestion Lab — registered early so the routes sit alongside other /api/**
 // routes and resolve before the catch-all 404 below.
@@ -2117,7 +2122,7 @@ app.get('/qbo/oauth/start', (_req: any, res: any) => {
 app.post('/api/qbo/oauth/start', requireAdmin, async (req: any, res: any) => {
   try {
     const state = require('crypto').randomBytes(32).toString('hex');
-    await db.collection('qboOAuthStates').doc(state).set({
+    await db.collection('qboOAuthStates').doc(hashBearerToken(state)).set({ stateHash: hashBearerToken(state),
       adminUid: req.user.uid,
       createdAt: FieldValue.serverTimestamp(),
       expiresAtMs: Date.now() + 10 * 60 * 1000,
@@ -2148,7 +2153,7 @@ app.get('/qbo/oauth/callback', async (req: any, res: any) => {
   try {
     // Wave35: consume state atomically — get-then-delete let two
     // concurrent callbacks with the same state both pass.
-    const stateRef = db.collection('qboOAuthStates').doc(String(state));
+    const stateRef = db.collection('qboOAuthStates').doc(hashBearerToken(String(state)));
     const stateData: any = await db.runTransaction(async (tx: any) => {
       const snap = await tx.get(stateRef);
       if (!snap.exists) return null;

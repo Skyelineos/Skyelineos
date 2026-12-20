@@ -504,7 +504,7 @@ export default function Catalogs() {
             <CardContent className="py-14 text-center">
               <Package className="w-10 h-10 text-gray-300 mx-auto mb-2" />
               <p className="text-sm text-gray-400">
-                {items.length === 0 ? 'No catalog items yet. Add your first material.' : 'No items match your filters.'}
+                {items.length === 0 ? (canWriteCatalog ? 'No catalog items yet. Add your first material.' : 'No catalog items yet.') : 'No items match your filters.'}
               </p>
             </CardContent>
           </Card>
@@ -524,12 +524,12 @@ export default function Catalogs() {
       </div>
 
       <ItemDialog
-        open={dialogOpen}
+        open={dialogOpen && canWriteCatalog}
         onClose={() => { setDialogOpen(false); setEditItem(null); }}
         editItem={editItem}
       />
 
-      <AlertDialog open={!!deleteTarget} onOpenChange={v => { if (!v) setDeleteTarget(null); }}>
+      <AlertDialog open={!!deleteTarget && canWriteCatalog} onOpenChange={v => { if (!v) setDeleteTarget(null); }}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete item?</AlertDialogTitle>

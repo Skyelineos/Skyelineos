@@ -90,5 +90,12 @@ describe('wave33 timesheets owner', () => {
     await assertSucceeds(updateDoc(doc(as('pm1'), 'timesheets/ts1'), { status: 'approved' }));
     await assertFails(setDoc(doc(as('sub1'), 'timesheets/tsSub'),
       { userId: 'sub1', projectId: 'p1', hours: 4, status: 'draft', date: '2026-12-20' }));
+    // Wave36: reassigning an approved sheet to self is self-approval.
+    await assertFails(updateDoc(doc(as('pm1'), 'timesheets/ts1'), { userId: 'pm1' }));
+    // Hours range enforced server-side (rules), not just UI.
+    await assertFails(setDoc(doc(as('pm1'), 'timesheets/tsNeg'),
+      { userId: 'pm1', projectId: 'p1', hours: -4, status: 'draft', date: '2026-12-20' }));
+    await assertFails(setDoc(doc(as('pm1'), 'timesheets/tsBig'),
+      { userId: 'pm1', projectId: 'p1', hours: 100, status: 'draft', date: '2026-12-20' }));
   });
 });

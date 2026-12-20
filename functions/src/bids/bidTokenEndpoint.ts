@@ -215,11 +215,30 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
               migrationVerdict = 'gone';
               return;
             }
-            if (!hashed.exists) tx.set(hashedRef, { ...rest, tokenHash });
+            if (hashed.exists) {
+              // A hashed doc already exists for this token: it is the
+              // authority. Revoked/expired/mismatched hashed doc must
+              // not be bypassed by serving (or deleting into) legacy.
+              const hd = (hashed.data() || {}) as any;
+              const hashedExpiry = parseExpiryMs(hd.expiresAt);
+              if (hd.tokenHash !== tokenHash || hd.status === 'revoked'
+                || hashedExpiry === null || hashedExpiry < Date.now()
+                || hd.projectId !== rest.projectId
+                || hd.bidRequestId !== rest.bidRequestId
+                || hd.vendorIndex !== rest.vendorIndex) {
+                migrationVerdict = 'gone';
+                return;
+              }
+            } else {
+              tx.set(hashedRef, { ...rest, tokenHash });
+            }
             tx.delete(legacyRef);
           });
         } catch (e: any) {
+          // Fail closed: a failed migration tx means we cannot prove
+          // the token was not revoked/expired after the first read.
           console.warn('[bidToken] legacy token migration failed:', e?.message || e);
+          migrationVerdict = 'gone';
         }
         if ((migrationVerdict as string) === 'gone') {
           return res.status(404).json({ error: 'This bid invitation is no longer valid.' });

@@ -2,7 +2,7 @@
  * Wave34 rate-limit + token-hash regression tests.
  */
 import { describe, test, expect } from '@jest/globals';
-import { createRateLimiter, clientIp } from '../rateLimit';
+import { createRateLimiter, clientIp, canonicalIp } from '../rateLimit';
 import { hashBearerToken, timingSafeStringEqual } from '../../lib/tokenHash';
 
 function req(method: string, path: string, ip = '1.2.3.4', auth?: string) {
@@ -70,6 +70,29 @@ describe('rate limiter buckets', () => {
     expect(clientIp({ headers: { 'x-forwarded-for': '1.1.1.1, 2.2.2.2, 9.9.9.9, 172.16.0.1' } })).toBe('9.9.9.9');
     expect(clientIp({ headers: { 'x-forwarded-for': '9.9.9.9' } })).toBe('9.9.9.9');
     expect(clientIp({ headers: {}, ip: '8.8.8.8' })).toBe('8.8.8.8');
+  });
+
+  test('Wave36: direct run.app entrypoint keys on LAST entry (spoof prefix rotatable otherwise)', () => {
+    expect(clientIp({ headers: { host: 'api-mtph34upva-uc.a.run.app', 'x-forwarded-for': '1.1.1.1, 9.9.9.9' } })).toBe('9.9.9.9');
+    expect(clientIp({ headers: { host: 'skyelineos.web.app', 'x-forwarded-for': '1.1.1.1, 9.9.9.9, 172.16.0.1' } })).toBe('9.9.9.9');
+    expect(clientIp({ headers: { 'x-forwarded-for': 'not-an-ip, 9.9.9.9, 172.16.0.1' } })).toBe('9.9.9.9');
+  });
+
+  test('Wave36: verified uid keys paid bucket across IPs; public check skips auth buckets', () => {
+    const rl = createRateLimiter(() => 6_000_000);
+    const asUser = (ip: string) => ({ ...req('POST', '/api/ai/render', ip), user: { uid: 'user-a' } });
+    for (let i = 0; i < 120; i++) expect(rl.check(asUser('1.1.1.1'), 'auth').allowed).toBe(true);
+    expect(rl.check(asUser('2.2.2.2'), 'auth').allowed).toBe(false);
+    // Pre-auth (public) pass must not count paid routes at all.
+    expect(rl.check(asUser('3.3.3.3'), 'ip').allowed).toBe(true);
+    expect(rl.check(req('OPTIONS', '/api/places/autocomplete')).allowed).toBe(true);
+  });
+
+  test('Wave36: IPv6 spellings canonicalize to one bucket identity', () => {
+    expect(canonicalIp('2001:0DB8:0000:0000:0000:0000:0000:0001')).toBe('2001:db8::1');
+    expect(canonicalIp('2001:db8::1')).toBe('2001:db8::1');
+    expect(canonicalIp('::ffff:9.9.9.9')).toBe('9.9.9.9');
+    expect(clientIp({ headers: { 'x-forwarded-for': '2001:db8:0:0:0:0:0:1, 172.16.0.1' } })).toBe('2001:db8::1');
   });
 
   test('path spelling cannot bypass buckets (case / trailing slash)', () => {

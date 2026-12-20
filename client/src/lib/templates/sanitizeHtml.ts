@@ -53,8 +53,15 @@ function safeUrl(raw: string, allowDataImage: boolean): string | null {
   // controls, so 'jav<TAB>ascript:' resolves to javascript:. Remove
   // all C0/space/DEL before validating and return only the cleaned
   // value; backslashes (protocol-relative /\host) are rejected.
-  const v = raw.replace(/[\u0000-\u0020\u007f]/g, '');
-  if (!v || v.includes('\\')) return null;
+  // Browser semantics: tab/LF/CR stripped anywhere, leading C0/space
+  // stripped. Remaining C0/DEL removed; spaces percent-encoded (not
+  // deleted — 'my file.pdf' must not silently become 'myfile.pdf').
+  let v = raw.replace(/[\t\r\n]/g, '').replace(/^[\u0000-\u0020\u007f]+/, '');
+  v = v.replace(/[\u0000-\u001f\u007f]/g, '').replace(/ /g, '%20');
+  if (!v) return null;
+  // Backslash is dangerous only in authority position (/\host,
+  // \\/host, scheme:\\host); path/query backslashes are inert.
+  if (/^[/\\]{2}/.test(v) || /^[a-z][a-z0-9+.-]*:(\\|\/\\|\\\/)/i.test(v)) return null;
   // Relative URLs (incl. root-relative and fragments) are fine; a
   // protocol-relative //host is not (open-redirect / mixed content).
   if (v.startsWith('//')) return null;
