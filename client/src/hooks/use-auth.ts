@@ -1,6 +1,5 @@
 import { useMemo } from 'react';
 import { useAuth as useAuthContext } from '@/auth/AuthContext';
-import { auth } from '@/lib/firebase';
 import { applyOrgHeader } from '@/lib/orgHeader';
 
 // Legacy User interface for backward compatibility.
@@ -128,6 +127,8 @@ export async function authenticatedFetch(url: string, options: RequestInit = {})
   // Wave17: Bearer + X-Org-Id (active selection only, via orgHeader).
   const headers = new Headers(options.headers);
   try {
+    // Lazy: static firebase import breaks jest (import.meta) in hook tests.
+    const { auth } = await import('@/lib/firebase');
     const token = auth.currentUser ? await auth.currentUser.getIdToken() : null;
     if (token) headers.set('Authorization', `Bearer ${token}`);
   } catch { /* continue unauthenticated; server decides */ }
