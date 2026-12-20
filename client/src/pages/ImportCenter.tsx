@@ -1,5 +1,5 @@
-import { useState, useRef, useEffect } from 'react';
-import { collection, writeBatch, doc, serverTimestamp } from 'firebase/firestore';
+import { useState, useRef, useEffect, useCallback } from 'react';
+import { collection, writeBatch, doc, serverTimestamp, getDocs, query, orderBy, limit, deleteDoc } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { Button } from '@/components/ui/button';
@@ -14,9 +14,11 @@ import {
   Users, FolderOpen, Calendar, Package, Building2, DollarSign,
   FileText, Wrench, ChevronDown, ChevronRight, X, Link as LinkIcon,
   Coins, ListChecks, Replace, Palette, ClipboardList, Receipt,
-  Award, Map as MapIcon, ScrollText, HardHat,
+  Award, Map as MapIcon, ScrollText, HardHat, ShieldCheck, Trash2, RefreshCw,
 } from 'lucide-react';
 import { useAuth } from '@/hooks/use-auth';
+import { parseCSV, col } from '@/lib/importCsv';
+import { validateImport, orgStampForImport, resolveProjectIdByName } from '@/lib/importValidation';
 import { SKYELINE_SUBCONTRACTOR_COUNT } from '@/lib/skyelineSubcontractors';
 
 // ─── Google Sheets URL → CSV helper ─────────────────────────────────────────
@@ -45,42 +47,48 @@ async function fetchSheetAsCsv(url: string): Promise<string> {
   return text;
 }
 
-// ─── CSV parser ─────────────────────────────────────────────────────────────
-function parseCSV(text: string): { headers: string[]; rows: Record<string, string>[] } {
-  const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim().split('\n');
-  if (lines.length < 2) return { headers: [], rows: [] };
+// CSV parsing lives in @/lib/importCsv (wave29): proper quoted-field
+// handling — embedded commas/newlines, "" escapes, CRLF, BOM. The old
+// inline parser split on lines first and shattered multi-line scope
+// text into bogus rows.
 
-  const parseRow = (line: string): string[] => {
-    const cells: string[] = [];
-    let cur = '';
-    let inQuote = false;
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
-      if (ch === '"') { inQuote = !inQuote; continue; }
-      if (ch === ',' && !inQuote) { cells.push(cur.trim()); cur = ''; continue; }
-      cur += ch;
-    }
-    cells.push(cur.trim());
-    return cells;
-  };
-
-  const headers = parseRow(lines[0]);
-  const rows = lines.slice(1).filter(l => l.trim()).map(l => {
-    const vals = parseRow(l);
-    const obj: Record<string, string> = {};
-    headers.forEach((h, i) => { obj[h] = vals[i] ?? ''; });
-    return obj;
-  });
-  return { headers, rows };
+// Blank/invalid numeric cell = unknown (null), never $0 — a $0 takeoff
+// amount or warranty cost would read as a real recorded zero.
+function parseNumOrNull(raw: string): number | null {
+  if (!raw || !raw.trim()) return null;
+  const n = parseFloat(raw.replace(/[^0-9.\-]/g, ''));
+  return Number.isNaN(n) ? null : n;
 }
 
-// fuzzy column pick — first header that matches any alias
-function col(row: Record<string, string>, ...aliases: string[]): string {
-  for (const alias of aliases) {
-    const key = Object.keys(row).find(k => k.toLowerCase().replace(/[\s_-]/g, '') === alias.toLowerCase().replace(/[\s_-]/g, ''));
-    if (key && row[key]) return row[key];
-  }
-  return '';
+// Equipment status: canonical on-site / rented / returned / maintenance.
+// Unknown values are kept (normalised) rather than silently relabelled.
+function normalizeEquipmentStatus(raw: string): string {
+  const v = raw.toLowerCase().trim().replace(/[\s_]+/g, '-');
+  if (!v) return 'on-site';
+  if (['on-site', 'onsite', 'on--site', 'site', 'active'].includes(v)) return 'on-site';
+  if (['rented', 'rental', 'leased'].includes(v)) return 'rented';
+  if (['returned', 'return', 'off-rent', 'offrent'].includes(v)) return 'returned';
+  if (['maintenance', 'repair', 'in-repair', 'shop', 'down'].includes(v)) return 'maintenance';
+  return v;
+}
+
+// Warranty status: canonical open / in_progress / resolved / closed.
+function normalizeWarrantyStatus(raw: string): string {
+  const v = raw.toLowerCase().trim().replace(/[\s-]+/g, '_');
+  if (!v) return 'open';
+  if (['open', 'new', 'pending', 'reported'].includes(v)) return 'open';
+  if (['in_progress', 'inprogress', 'working', 'scheduled', 'assigned'].includes(v)) return 'in_progress';
+  if (['resolved', 'fixed', 'complete', 'completed', 'done'].includes(v)) return 'resolved';
+  if (['closed', 'close'].includes(v)) return 'closed';
+  return v;
+}
+
+function normalizePriority(raw: string): string {
+  const v = raw.toLowerCase().trim();
+  if (!v) return 'medium';
+  if (v === 'med') return 'medium';
+  if (v === 'critical') return 'urgent';
+  return v;
 }
 
 // ─── Canonical Sales pipeline stages ────────────────────────────────────────
@@ -154,6 +162,9 @@ interface ImportTemplate {
   sampleRows: Record<string, string>[];
   transform: (row: Record<string, string>) => Record<string, any>;
   why: string; // for the "what else" section
+  // budgetItems/draws exist only under projects/{id}/… — root writes
+  // have no rules match and always permission-denied (wave30 fix).
+  projectSubcollection?: boolean;
 }
 
 const TEMPLATES: ImportTemplate[] = [
@@ -398,6 +409,7 @@ const TEMPLATES: ImportTemplate[] = [
     color: 'bg-yellow-50 border-yellow-200 text-yellow-700',
     description: 'Import a project cost breakdown — categories, line items, qty/rate/amount. Each row becomes a budget line item under the named project.',
     collection: 'budgetItems',
+    projectSubcollection: true,
     why: 'Lift your spreadsheet cost breakdowns straight into Skyline so Budget vs. Actual works on day one.',
     columns: [
       { name: 'projectName',  aliases: ['projectname','project','job','jobname'],          required: true,  notes: 'Used to look up project ID' },
@@ -443,6 +455,7 @@ const TEMPLATES: ImportTemplate[] = [
     color: 'bg-green-50 border-green-200 text-green-700',
     description: 'Import a milestone-based draw schedule — % complete, amount, due date per draw.',
     collection: 'draws',
+    projectSubcollection: true,
     why: 'Get every project\'s draw plan in so the Finance page tracks releases and the client portal shows what\'s next.',
     columns: [
       { name: 'projectName', aliases: ['projectname','project','job','jobname'],            required: true, notes: 'Used to look up project ID' },
@@ -833,20 +846,181 @@ const TEMPLATES: ImportTemplate[] = [
       createdAt: serverTimestamp(),
     }),
   },
-];
 
-// ─── Other import suggestions (not yet implemented) ──────────────────────────
-const FUTURE_IMPORTS = [
-  { icon: FileText,  label: 'Scope of Work Templates',  notes: 'Pre-fill your scopes for foundation, framing, MEP, finishes, etc. into the Templates library.' },
-  { icon: Package,   label: 'Material Take-offs',        notes: 'Quantity surveys per project — separate from cost breakdowns.' },
-  { icon: Wrench,    label: 'Tool / Equipment Log',      notes: 'Track on-site equipment, owner, and rental return dates.' },
-  { icon: Users,     label: 'Warranty Claims',           notes: 'Post-completion warranty issues — sub assignment, resolution, cost.' },
+  {
+    id: 'scope-templates',
+    label: 'Scope of Work Templates',
+    icon: FileText,
+    color: 'bg-sky-50 border-sky-200 text-sky-700',
+    description: 'Import reusable scope-of-work text per trade into the Templates library. Imported scopes land as drafts — GC-only until you publish them from Templates.',
+    collection: 'templates',
+    why: 'Pre-fill your scopes for foundation, framing, MEP, finishes, etc. so bid packages and contracts start from your standard wording.',
+    columns: [
+      { name: 'name',    aliases: ['name','templatename','title','scope'],            required: true,  notes: 'e.g. "Framing — Standard Scope"' },
+      { name: 'trade',   aliases: ['trade','category','tradetype'],                   required: false, notes: 'e.g. Framing, Plumbing, Electrical' },
+      { name: 'content', aliases: ['content','scopetext','scopeofwork','body','text'], required: true, notes: 'The scope text. Quote the cell in your CSV if it spans lines — multi-line scopes import intact.' },
+      { name: 'notes',   aliases: ['notes','comments','description'],                 required: false },
+    ],
+    sampleRows: [
+      { name: 'Framing — Standard Scope', trade: 'Framing', content: 'Frame all exterior and interior walls per plan. Include headers, blocking, shear nailing, and hold-down installation.', notes: '' },
+      { name: 'Plumbing — Rough-in Scope', trade: 'Plumbing', content: 'Rough-in all DWV and water supply per plan and code. Pressure test before inspection.', notes: 'Excludes fixtures' },
+    ],
+    transform: (row) => {
+      const trade = col(row,'trade','category','tradetype');
+      const notes = col(row,'notes','comments','description');
+      return {
+        name: col(row,'name','templatename','title','scope'),
+        // 'document' is the Templates-page category that renders scope
+        // text; draft status keeps imports GC-only until published
+        // (wave23 template draft rules).
+        category: 'document',
+        trade,
+        description: [trade, notes].filter(Boolean).join(' — ') || 'Scope of work template',
+        content: col(row,'content','scopetext','scopeofwork','body','text'),
+        notes,
+        status: 'draft',
+        isDraft: true,
+        isDefault: false,
+        source: 'import-center',
+        createdAt: serverTimestamp(),
+      };
+    },
+  },
+
+  {
+    id: 'material-takeoffs',
+    label: 'Material Take-offs',
+    icon: Package,
+    color: 'bg-lime-50 border-lime-200 text-lime-700',
+    description: 'Import quantity surveys per project — item, qty, unit, unit cost, supplier. Separate from cost breakdowns; view imported rows below.',
+    collection: 'materialTakeoffs',
+    why: 'Bring your takeoff spreadsheets in so quantities and material pricing live with the job, not in a loose file.',
+    columns: [
+      { name: 'projectName', aliases: ['projectname','project','job','jobname'],       required: true },
+      { name: 'item',        aliases: ['item','material','description','name'],        required: true },
+      { name: 'qty',         aliases: ['qty','quantity'],                              required: false },
+      { name: 'unit',        aliases: ['unit','uom','unitofmeasure'],                  required: false, notes: 'ea, sqft, lf, cy, ton, etc.' },
+      { name: 'unitCost',    aliases: ['unitcost','cost','price','unitprice','rate'],  required: false },
+      { name: 'supplier',    aliases: ['supplier','vendor','manufacturer','brand'],    required: false },
+      { name: 'notes',       aliases: ['notes','comments'],                            required: false },
+    ],
+    sampleRows: [
+      { projectName: 'Miller Ranch Home', item: '2x6x10 SPF studs', qty: '420', unit: 'ea', unitCost: '8.75', supplier: 'BuildRight LLC', notes: 'Exterior walls' },
+      { projectName: 'Miller Ranch Home', item: 'Concrete 4000psi', qty: '38', unit: 'cy', unitCost: '185', supplier: 'ReadyMix Co', notes: 'Footings + slab' },
+    ],
+    transform: (row) => {
+      const qty = parseNumOrNull(col(row,'qty','quantity'));
+      const unitCost = parseNumOrNull(col(row,'unitcost','cost','price','unitprice','rate'));
+      return {
+        projectName: col(row,'projectname','project','job','jobname'),
+        item: col(row,'item','material','description','name'),
+        qty,
+        unit: col(row,'unit','uom','unitofmeasure'),
+        unitCost,
+        // Amount only when both inputs are known — blank qty or cost
+        // is unknown (null), never a recorded $0.
+        amount: qty != null && unitCost != null ? Math.round(qty * unitCost * 100) / 100 : null,
+        supplier: col(row,'supplier','vendor','manufacturer','brand'),
+        notes: col(row,'notes','comments'),
+        source: 'import-center',
+        createdAt: serverTimestamp(),
+      };
+    },
+  },
+
+  {
+    id: 'equipment-log',
+    label: 'Tool / Equipment Log',
+    icon: Wrench,
+    color: 'bg-stone-50 border-stone-200 text-stone-700',
+    description: 'Import your equipment log — what it is, who owns it, where it is, and when rentals are due back. View imported rows below.',
+    collection: 'equipmentLog',
+    why: 'Track on-site equipment, ownership, and rental return dates so nothing sits on a jobsite billing rent.',
+    columns: [
+      { name: 'name',             aliases: ['name','equipment','tool','item'],                    required: true,  notes: 'e.g. "CAT 259D Skid Steer"' },
+      { name: 'type',             aliases: ['type','category','equipmenttype'],                   required: false, notes: 'e.g. Skid steer, Generator, Trailer' },
+      { name: 'owner',            aliases: ['owner','ownedby','rentalcompany','vendor'],          required: false, notes: 'Your company, or the rental yard' },
+      { name: 'projectName',      aliases: ['projectname','project','job','jobname'],             required: false },
+      { name: 'location',         aliases: ['location','site','jobsite','where'],                 required: false },
+      { name: 'serial',           aliases: ['serial','serialnumber','vin','assetid','asset'],     required: false },
+      { name: 'rentalReturnDate', aliases: ['rentalreturndate','returndate','dueback','rentalthru'], required: false },
+      { name: 'status',           aliases: ['status','state'],                                    required: false, notes: 'on-site, rented, returned, maintenance' },
+      { name: 'notes',            aliases: ['notes','comments'],                                  required: false },
+    ],
+    sampleRows: [
+      { name: 'CAT 259D Skid Steer', type: 'Skid steer', owner: 'Skyeline Homes', projectName: 'Miller Ranch Home', location: 'Front lot', serial: 'CAT00259-1183', rentalReturnDate: '', status: 'on-site', notes: '' },
+      { name: 'Towable Generator 20kW', type: 'Generator', owner: 'United Rentals', projectName: 'Miller Ranch Home', location: 'Garage bay', serial: 'UR-88412', rentalReturnDate: '2026-07-01', status: 'rented', notes: 'Weekly rate' },
+    ],
+    transform: (row) => ({
+      name: col(row,'name','equipment','tool','item'),
+      type: col(row,'type','category','equipmenttype'),
+      owner: col(row,'owner','ownedby','rentalcompany','vendor'),
+      projectName: col(row,'projectname','project','job','jobname'),
+      location: col(row,'location','site','jobsite','where'),
+      serial: col(row,'serial','serialnumber','vin','assetid','asset'),
+      rentalReturnDate: col(row,'rentalreturndate','returndate','dueback','rentalthru'),
+      status: normalizeEquipmentStatus(col(row,'status','state')),
+      notes: col(row,'notes','comments'),
+      source: 'import-center',
+      createdAt: serverTimestamp(),
+    }),
+  },
+
+  {
+    id: 'warranty-claims',
+    label: 'Warranty Claims',
+    icon: ShieldCheck,
+    color: 'bg-teal-50 border-teal-200 text-teal-700',
+    description: 'Import post-completion warranty issues — project/client, issue, sub assignment, status, cost. View imported rows below.',
+    collection: 'warrantyClaims',
+    why: 'Bring your warranty log in so open claims, responsible subs, and resolution costs are tracked in one place.',
+    columns: [
+      { name: 'projectName',  aliases: ['projectname','project','job','jobname'],            required: false, notes: 'Project or client — at least one' },
+      { name: 'clientName',   aliases: ['clientname','client','homeowner','customer'],       required: false },
+      { name: 'issue',        aliases: ['issue','title','problem','claim','description'],    required: true },
+      { name: 'description',  aliases: ['description','details'],                            required: false },
+      { name: 'assignedTo',   aliases: ['assignedto','sub','subcontractor','vendor','responsible'], required: false, notes: 'Sub responsible for the fix' },
+      { name: 'priority',     aliases: ['priority','urgency'],                               required: false, notes: 'low, medium, high, urgent' },
+      { name: 'status',       aliases: ['status','state'],                                   required: false, notes: 'open, in_progress, resolved, closed' },
+      { name: 'reportedDate', aliases: ['reporteddate','reported','date','openeddate'],      required: false },
+      { name: 'resolvedDate', aliases: ['resolveddate','resolved','closeddate','fixeddate'], required: false },
+      { name: 'cost',         aliases: ['cost','amount','total','repaircost'],               required: false, notes: 'Blank = not recorded yet' },
+      { name: 'notes',        aliases: ['notes','comments'],                                 required: false },
+    ],
+    sampleRows: [
+      { projectName: 'Miller Ranch Home', clientName: 'John & Sarah Miller', issue: 'Drywall crack above living room window', description: 'Hairline crack, likely settling', assignedTo: 'Drywall sub', priority: 'low', status: 'open', reportedDate: '2026-06-15', resolvedDate: '', cost: '', notes: '' },
+      { projectName: 'Miller Ranch Home', clientName: 'John & Sarah Miller', issue: 'Kitchen faucet drip', description: 'Cartridge replaced', assignedTo: 'AquaPro', priority: 'medium', status: 'resolved', reportedDate: '2026-05-02', resolvedDate: '2026-05-09', cost: '180', notes: '' },
+    ],
+    transform: (row) => {
+      // 'description' alone is the issue; when both columns exist the
+      // description is detail, not a duplicate of the issue.
+      const description = col(row,'description','details');
+      const issue = col(row,'issue','title','problem','claim') || description;
+      return {
+        projectName: col(row,'projectname','project','job','jobname'),
+        clientName: col(row,'clientname','client','homeowner','customer'),
+        issue,
+        description: description === issue ? '' : description,
+        assignedTo: col(row,'assignedto','sub','subcontractor','vendor','responsible'),
+        priority: normalizePriority(col(row,'priority','urgency')),
+        status: normalizeWarrantyStatus(col(row,'status','state')),
+        reportedDate: col(row,'reporteddate','reported','date','openeddate'),
+        resolvedDate: col(row,'resolveddate','resolved','closeddate','fixeddate'),
+        cost: parseNumOrNull(col(row,'cost','amount','total','repaircost')),
+        notes: col(row,'notes','comments'),
+        source: 'import-center',
+        createdAt: serverTimestamp(),
+      };
+    },
+  },
 ];
 
 // ─── Download sample CSV ─────────────────────────────────────────────────────
 function downloadCSV(template: ImportTemplate) {
   const headers = template.columns.map(c => c.name).join(',');
-  const rows = template.sampleRows.map(r => template.columns.map(c => `"${r[c.name] ?? ''}"`).join(','));
+  // Escape embedded quotes ("" per RFC 4180) — sample values like
+  // White Oak 5" otherwise produce a CSV our own parser reads back wrong.
+  const rows = template.sampleRows.map(r => template.columns.map(c => `"${(r[c.name] ?? '').replace(/"/g, '""')}"`).join(','));
   const csv = [headers, ...rows].join('\n');
   const blob = new Blob([csv], { type: 'text/csv' });
   const a = document.createElement('a');
@@ -936,8 +1110,9 @@ function StageMappingDialog({
 }
 
 // ─── ImportCard ──────────────────────────────────────────────────────────────
-function ImportCard({ template }: { template: ImportTemplate }) {
+function ImportCard({ template, onImported }: { template: ImportTemplate; onImported?: () => void }) {
   const { toast } = useToast();
+  const { activeOrgId, orgStatus } = useAuth();
   const fileRef = useRef<HTMLInputElement>(null);
   const [preview, setPreview] = useState<{ headers: string[]; rows: Record<string, string>[] } | null>(null);
   const [importing, setImporting] = useState(false);
@@ -1026,6 +1201,32 @@ function ImportCard({ template }: { template: ImportTemplate }) {
       console.warn('[ImportCenter] runImport called with no preview');
       return;
     }
+    // Project-subcollection templates: resolve every projectName up
+    // front; unknown/ambiguous aborts before any write (never guess
+    // which job budget/draw rows land on).
+    let projectIdByName: Map<string, string> | null = null;
+    if (template.projectSubcollection) {
+      const snap = await getDocs(collection(db, 'projects'));
+      const projects = snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
+      projectIdByName = new Map();
+      const unresolved = new Set<string>();
+      for (const row of preview.rows) {
+        const name = col(row, 'projectname', 'project', 'job', 'jobname');
+        if (projectIdByName.has(name)) continue;
+        const id = resolveProjectIdByName(projects, name);
+        if (id) projectIdByName.set(name, id);
+        else unresolved.add(name || '(blank)');
+      }
+      if (unresolved.size > 0) {
+        toast({
+          title: 'Project not found — nothing imported',
+          description: `No single project matches: ${Array.from(unresolved).join(', ')}. Fix the projectName column to match a project name exactly.`,
+          variant: 'destructive',
+          duration: 10_000,
+        });
+        return;
+      }
+    }
     setImporting(true);
     // Reset the per-run progress counter so a previous run doesn't leave the
     // "Imported N" badge stuck while the next run is still mid-flight.
@@ -1045,9 +1246,16 @@ function ImportCard({ template }: { template: ImportTemplate }) {
               row = { ...row, [stageKey]: stageOverrides[raw] };
             }
           }
-          const data = template.transform(row);
-          const ref = doc(collection(db, template.collection));
-          batch.set(ref, data);
+          const orgStamp = orgStampForImport(orgStatus, activeOrgId);
+          if (template.projectSubcollection && projectIdByName) {
+            const name = col(row, 'projectname', 'project', 'job', 'jobname');
+            const projectId = projectIdByName.get(name)!;
+            const ref = doc(collection(db, 'projects', projectId, template.collection));
+            batch.set(ref, { ...template.transform(row), projectId, ...orgStamp });
+          } else {
+            const ref = doc(collection(db, template.collection));
+            batch.set(ref, { ...template.transform(row), ...orgStamp });
+          }
         });
         await batch.commit();
         count += Math.min(BATCH_SIZE, preview.rows.length - i);
@@ -1057,6 +1265,7 @@ function ImportCard({ template }: { template: ImportTemplate }) {
       console.log(`[ImportCenter] imported ${count} ${template.label} records`);
       toast({ title: `Imported ${count} ${template.label} records` });
       setPreview(null);
+      onImported?.();
     } catch (err: any) {
       // Log the full error to the console — toasts can get dismissed before
       // the user notices, and Firestore "permission-denied" failures here
@@ -1075,8 +1284,14 @@ function ImportCard({ template }: { template: ImportTemplate }) {
     }
   };
 
+  // Required-column gate (wave30): missing header or blank required
+  // value blocks the import instead of writing blank-named records.
+  const validation = preview
+    ? validateImport(template.columns, preview.headers, preview.rows)
+    : null;
+
   const handleImport = async () => {
-    if (!preview) return;
+    if (!preview || (validation && !validation.ok)) return;
     try {
       // For templates that carry a stage column, check the CSV for values
       // that don't map cleanly to a canonical pipeline key. If any exist,
@@ -1150,6 +1365,16 @@ function ImportCard({ template }: { template: ImportTemplate }) {
               <span className="text-xs font-medium text-amber-800">{preview.rows.length} rows ready to import</span>
               <button onClick={() => setPreview(null)}><X className="w-4 h-4 text-amber-500" /></button>
             </div>
+            {validation && !validation.ok && (
+              <div className="bg-red-50 px-3 py-2 border-b text-xs text-red-700 space-y-0.5">
+                {validation.missingColumns.length > 0 && (
+                  <p>Missing required column(s): <strong>{validation.missingColumns.join(', ')}</strong> — add the column (any alias) and re-upload.</p>
+                )}
+                {validation.rowsMissingRequired.length > 0 && (
+                  <p>{validation.rowsMissingRequired.length} row(s) missing required values: {validation.rowsMissingRequired.slice(0, 5).map(r => `row ${r.row} (${r.columns.join(', ')})`).join('; ')}{validation.rowsMissingRequired.length > 5 ? '…' : ''}</p>
+                )}
+              </div>
+            )}
             <div className="overflow-x-auto max-h-48">
               <table className="text-xs w-full">
                 <thead className="bg-gray-50 sticky top-0">
@@ -1210,7 +1435,7 @@ function ImportCard({ template }: { template: ImportTemplate }) {
               <Upload className="w-3.5 h-3.5" /> Upload CSV
             </Button>
           ) : (
-            <Button size="sm" className="gap-1.5 text-xs text-white" style={{ backgroundColor: '#22c55e' }} onClick={handleImport} disabled={importing}>
+            <Button size="sm" className="gap-1.5 text-xs text-white" style={{ backgroundColor: '#22c55e' }} onClick={handleImport} disabled={importing || (validation ? !validation.ok : false)}>
               {importing ? `Importing… (${done})` : `Import ${preview.rows.length} rows`}
             </Button>
           )}
@@ -1231,11 +1456,171 @@ function ImportCard({ template }: { template: ImportTemplate }) {
   );
 }
 
+// ─── Imported records viewer (wave29) ────────────────────────────────────────
+// Material take-offs, equipment log, and warranty claims have no other
+// page yet, so imports into those collections would land in a void.
+// This lists the latest 20 per collection (by createdAt, which every
+// import stamps) with delete, so a bad import is visible and undoable.
+// The page is already admin/gc-gated and the rules are isGCOnly().
+const VIEWER_COLLECTIONS = [
+  {
+    name: 'materialTakeoffs',
+    label: 'Material Take-offs',
+    primary: (d: any) => d.item || '(no item)',
+    secondary: (d: any) => [
+      d.projectName,
+      d.qty != null ? `${d.qty}${d.unit ? ` ${d.unit}` : ''}` : null,
+      d.amount != null ? `$${Number(d.amount).toLocaleString()}` : null,
+      d.supplier,
+    ].filter(Boolean).join(' · '),
+  },
+  {
+    name: 'equipmentLog',
+    label: 'Equipment Log',
+    primary: (d: any) => d.name || '(no name)',
+    secondary: (d: any) => [
+      d.status,
+      d.projectName || d.location,
+      d.owner,
+      d.rentalReturnDate ? `return ${d.rentalReturnDate}` : null,
+    ].filter(Boolean).join(' · '),
+  },
+  {
+    name: 'warrantyClaims',
+    label: 'Warranty Claims',
+    primary: (d: any) => d.issue || '(no issue)',
+    secondary: (d: any) => [
+      d.projectName || d.clientName,
+      d.status,
+      d.priority,
+      d.assignedTo,
+      d.cost != null ? `$${Number(d.cost).toLocaleString()}` : null,
+    ].filter(Boolean).join(' · '),
+  },
+] as const;
+
+type ViewerState = Record<string, { rows: { id: string; data: any }[]; error: string | null }>;
+
+function ImportedRecords({ refreshKey }: { refreshKey: number }) {
+  const { toast } = useToast();
+  const [active, setActive] = useState<string>(VIEWER_COLLECTIONS[0].name);
+  const [state, setState] = useState<ViewerState>({});
+  const [loading, setLoading] = useState(true);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    const results = await Promise.all(VIEWER_COLLECTIONS.map(async (c) => {
+      try {
+        const snap = await getDocs(query(collection(db, c.name), orderBy('createdAt', 'desc'), limit(20)));
+        return [c.name, { rows: snap.docs.map(d => ({ id: d.id, data: d.data() })), error: null }] as const;
+      } catch (err: any) {
+        // Honest failure — a permission or index error must not render
+        // as "no records".
+        return [c.name, { rows: [], error: err?.code ? `${err.code} — ${err.message}` : (err?.message || String(err)) }] as const;
+      }
+    }));
+    setState(Object.fromEntries(results));
+    setLoading(false);
+  }, []);
+
+  useEffect(() => { load(); }, [load, refreshKey]);
+
+  const handleDelete = async (collectionName: string, id: string, label: string) => {
+    if (!confirm(`Delete this imported record?\n\n${label}`)) return;
+    setDeletingId(id);
+    try {
+      await deleteDoc(doc(db, collectionName, id));
+      setState(s => ({
+        ...s,
+        [collectionName]: { ...s[collectionName], rows: (s[collectionName]?.rows ?? []).filter(r => r.id !== id) },
+      }));
+      toast({ title: 'Record deleted' });
+    } catch (err: any) {
+      toast({ title: 'Delete failed', description: err?.message || String(err), variant: 'destructive' });
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const current = VIEWER_COLLECTIONS.find(c => c.name === active) ?? VIEWER_COLLECTIONS[0];
+  const currentState = state[current.name];
+
+  return (
+    <div>
+      <div className="flex items-center justify-between gap-3 mb-1">
+        <h2 className="text-lg font-semibold text-gray-800">Imported Records</h2>
+        <Button variant="outline" size="sm" className="gap-1.5 text-xs" onClick={load} disabled={loading}>
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
+        </Button>
+      </div>
+      <p className="text-sm text-gray-400 mb-4">
+        Latest 20 take-off, equipment, and warranty records. Scope templates import as drafts in the Templates library.
+      </p>
+      <div className="flex flex-wrap gap-2 mb-3">
+        {VIEWER_COLLECTIONS.map(c => (
+          <Button
+            key={c.name}
+            size="sm"
+            variant={active === c.name ? 'default' : 'outline'}
+            className="text-xs"
+            onClick={() => setActive(c.name)}
+          >
+            {c.label}
+            {state[c.name] && !state[c.name].error ? ` (${state[c.name].rows.length})` : ''}
+          </Button>
+        ))}
+      </div>
+      <Card className="border">
+        <CardContent className="p-0">
+          {loading && !currentState ? (
+            <p className="text-sm text-gray-400 p-4">Loading…</p>
+          ) : currentState?.error ? (
+            <p className="text-sm text-red-600 p-4">Couldn't load {current.label}: {currentState.error}</p>
+          ) : !currentState || currentState.rows.length === 0 ? (
+            <p className="text-sm text-gray-400 p-4">No {current.label.toLowerCase()} yet — import a CSV above and the latest rows will show here.</p>
+          ) : (
+            <ul className="divide-y">
+              {currentState.rows.map(({ id, data }) => (
+                <li key={id} className="flex items-center justify-between gap-3 px-4 py-2.5">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-gray-800 truncate">{current.primary(data)}</p>
+                    <p className="text-xs text-gray-400 truncate">
+                      {current.secondary(data)}
+                      {data.createdAt?.toDate ? ` · ${data.createdAt.toDate().toLocaleDateString()}` : ''}
+                    </p>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="text-red-500 hover:text-red-700 flex-shrink-0"
+                    disabled={deletingId === id}
+                    onClick={() => handleDelete(current.name, id, current.primary(data))}
+                    aria-label={`Delete ${current.primary(data)}`}
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
 // ─── Main page ───────────────────────────────────────────────────────────────
 export default function ImportCenter() {
   const { user } = useAuth();
   const { toast } = useToast();
+  // ALL hooks above the canImport early return below — hooks after a
+  // conditional return crash React when the role resolves async and
+  // the gate flips between renders (wave29 fix).
   const [seeding, setSeeding] = useState(false);
+  const [importingJack, setImportingJack] = useState(false);
+  const [linking, setLinking] = useState(false);
+  const [recordsRefreshKey, setRecordsRefreshKey] = useState(0);
 
   // Access gate — importing client/lead records modifies CRM data that
   // other roles depend on. Only admin and gc users can use this page.
@@ -1292,7 +1677,6 @@ export default function ImportCenter() {
 
   // Jack pipeline import — pulls Tyler's pre-migration leads, contacts,
   // and estimates straight in. Idempotent (matches by name/email).
-  const [importingJack, setImportingJack] = useState(false);
   const importJack = async () => {
     if (!confirm('Import Tyler\'s Jack pipeline (12 contacts, 6 leads, 2 estimates)? Idempotent — re-running is safe.')) return;
     setImportingJack(true);
@@ -1317,7 +1701,6 @@ export default function ImportCenter() {
   // Firestore trigger runs, creating Auth accounts for the ones that
   // don't have one yet. Idempotent — already-linked contacts get an
   // updatedAt bump and otherwise no-op.
-  const [linking, setLinking] = useState(false);
   const linkAllContacts = async () => {
     if (!confirm('Create Firebase Auth accounts for every contact in the database that has an email but no login? Existing accounts are left alone. ~one quick write per contact.')) return;
     setLinking(true);
@@ -1469,30 +1852,17 @@ export default function ImportCenter() {
         <div>
           <h2 className="text-lg font-semibold text-gray-800 mb-4">CSV / Google Sheets Imports</h2>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {TEMPLATES.map(t => <ImportCard key={t.id} template={t} />)}
+            {TEMPLATES.map(t => (
+              <ImportCard key={t.id} template={t} onImported={() => setRecordsRefreshKey(k => k + 1)} />
+            ))}
           </div>
         </div>
 
-        {/* What else you can import */}
-        <div>
-          <h2 className="text-lg font-semibold text-gray-800 mb-1">Suggested Imports for Custom Home Builders</h2>
-          <p className="text-sm text-gray-400 mb-4">These data types are common in custom home building operations. Request an import template for any of them.</p>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            {FUTURE_IMPORTS.map(f => {
-              const Icon = f.icon;
-              return (
-                <div key={f.label} className="bg-gray-50 border border-dashed border-gray-200 rounded-xl p-4 space-y-2">
-                  <div className="flex items-center gap-2">
-                    <Icon className="w-4 h-4 text-gray-400" />
-                    <p className="text-sm font-medium text-gray-700">{f.label}</p>
-                  </div>
-                  <p className="text-xs text-gray-400 leading-snug">{f.notes}</p>
-                  <Badge variant="outline" className="text-xs text-gray-400">Coming soon</Badge>
-                </div>
-              );
-            })}
-          </div>
-        </div>
+        {/* Imported take-offs / equipment / warranty records (wave29).
+            The old "Coming soon" suggestions — scope templates, material
+            take-offs, equipment log, warranty claims — are all real
+            import templates above now. */}
+        <ImportedRecords refreshKey={recordsRefreshKey} />
 
         {/* Tips */}
         <div className="bg-amber-50 border border-amber-200 rounded-xl p-5">

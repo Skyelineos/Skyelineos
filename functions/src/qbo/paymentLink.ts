@@ -25,6 +25,8 @@ import type { firestore as adminFirestore } from 'firebase-admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
+import { adminOnly } from '../ingestionLab/adminAuth';
+import { qboAdminStatus } from '../lib/connectionStatus';
 
 const TOKEN_ENDPOINT = 'https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer';
 
@@ -183,6 +185,36 @@ export function registerQboPaymentLink(app: Express, db: adminFirestore.Firestor
       res.json({ connected, env: data?.env || process.env.QBO_ENV || 'sandbox' });
     } catch (e: any) {
       res.json({ connected: false });
+    }
+  });
+
+  // Wave32: admin-only detailed status for the Settings card. The card used
+  // to read qboConnections/global directly (tokens shipped to the browser);
+  // this returns status fields only. Disconnect is server-side for the same
+  // reason — rules deny client writes, so the old button always failed.
+  app.get('/api/qbo/admin-status', adminOnly, async (_req: Request, res: Response) => {
+    try {
+      const snap = await db.collection('qboConnections').doc('global').get();
+      res.json(qboAdminStatus(snap.exists ? (snap.data() as any) : null));
+    } catch (e: any) {
+      console.error('[qbo/admin-status] failed:', e);
+      res.status(500).json({ error: 'Failed to read QuickBooks connection status' });
+    }
+  });
+
+  app.post('/api/qbo/disconnect', adminOnly, async (req: any, res: Response) => {
+    try {
+      await db.collection('qboConnections').doc('global').set({
+        accessToken: '',
+        refreshToken: '',
+        disconnectedAt: FieldValue.serverTimestamp(),
+        disconnectedByUid: req.user?.uid || null,
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+      res.json({ ok: true, connected: false });
+    } catch (e: any) {
+      console.error('[qbo/disconnect] failed:', e);
+      res.status(500).json({ error: 'Failed to disconnect QuickBooks' });
     }
   });
 

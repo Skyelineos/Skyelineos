@@ -28,6 +28,7 @@ import { ThemeSettings } from '@/components/settings/ThemeSettings';
 import { NotificationTriggersSettings } from '@/components/settings/NotificationTriggersSettings';
 import { useFcmToken } from '@/hooks/useFcmToken';
 import { ProjectDefaultsSettings } from '@/components/settings/ProjectDefaultsSettings';
+import { CompanyContactSettings } from '@/components/settings/CompanyContactSettings';
 import DefaultAgreementUpload from '@/components/admin/DefaultAgreementUpload';
 import { useBranding } from '@/contexts/BrandingContext';
 import { useState } from 'react';
@@ -416,6 +417,9 @@ export default function Settings() {
                 )}
               </CardContent>
             </Card>
+
+            {/* Company contact shown to subs (settings/companyInfo) */}
+            <CompanyContactSettings />
 
             {/* Default Subcontractor Agreement Management */}
             <DefaultAgreementUpload />

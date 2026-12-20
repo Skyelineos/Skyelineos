@@ -625,3 +625,146 @@ Functions 68 suites / 1013 tests passed (incl. new sweep guard 2,
 compliance notify 3, placeholder guard 5); client unit 32/304;
 root + functions `tsc --noEmit` clean. Emulator proof is CI
 (functions-emulator smoke exercises the swept routes' boot path).
+
+# Wave29 continuation — Dec 20, 2026 (base `6a00c5e`, PR #177 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation, Gardanier approval/purchase changes. Claude credits
+low this wave — no Claude check; CI (verify + listener-lifecycle incl.
+new wave29Rules emulator suite) is the gate.
+
+## Tools/ImportCenter placeholders built (wave27/28 deferred list closed)
+1. **Tools calculators** — Tile/Millwork/Concrete "Coming soon" cards are
+   real: `/tools/tile`, `/tools/millwork`, `/tools/concrete`
+   (admin/gc/PM, same guard as /tools). Pure math lib
+   `client/src/lib/tools/calculators.ts` (concrete yd/order/bags/rebar,
+   tile count/boxes/grout/thinset, millwork boxes/doors/drawers/crown/
+   toe-kick/filler), documented assumptions, invalid input throws (no
+   fake zeros), copy/print summary, nothing saved. Millwork honestly
+   renamed Takeoff (not 3D/client picker).
+2. **ImportCenter future imports** — Scope templates (→ templates,
+   document category, draft/GC-only until publish), Material take-offs
+   (→ materialTakeoffs, amount null when qty/cost unknown, never $0),
+   Equipment log (→ equipmentLog), Warranty claims (→ warrantyClaims).
+   New collections: rules GC-only + orgIdCreateOk/Immutable, tenant
+   classification (takeoffs/warranty project, equipment organization),
+   Imported-records viewer (latest 20/tab, delete, refresh) so imports
+   are not into a void.
+3. **ImportCenter bugs fixed** — hooks after conditional early return;
+   CSV parser now RFC4180-ish (quoted commas/newlines/escapes, BOM) in
+   `lib/importCsv.ts`; sample-CSV quote escaping.
+
+## Suites run locally (direct binaries, no npx)
+Client unit 34 suites / 334 tests passed (incl. calculators 15,
+importCsv 15); root tsc clean; tenant-inventory --strict exit 0;
+unreachable-client 596 reachable / 0 allowlisted; vite build ok.
+Emulator wave29Rules: CI is proof (no Java locally).
+
+## Remaining placeholders (honest/Tyler-gated, not fake)
+Style-quiz image placeholders, sales-pitch video slot, bank-pay
+(Stripe hold), SubToday contact-info empty state. Tyler-gated/held
+unchanged: backfill/enforcement, Builder 2, Stripe, Nicole, legal,
+backup, password, iPhone/iPad audit, Sam takeoff. Residual: imported
+scope templates unstamped orgId (legacy dual-read; org-filtered
+Templates list won't surface until backfill — same as other imports).
+
+# Wave30 continuation — Dec 20, 2026 (base `586e840`, PR #178 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation, Gardanier approval/purchase changes. CI is the gate
+(verify + listener-lifecycle); no merge before green.
+
+## Import facet gaps closed
+1. **Required columns enforced** — `required: true` was only a red
+   label; a CSV missing the name column imported blank records.
+   `lib/importValidation.ts` validates preview (missing required
+   header by alias, blank required values by row), preview shows the
+   errors, import button + handler blocked until clean.
+2. **Org stamp on client imports** — every ImportCenter write now
+   stamps `orgId` when an active non-legacy org is selected
+   (Templates.tsx pattern; legacy dual-read writes no stamp).
+   Closes the wave29 residual (imported scope templates unstamped).
+   Rules `orgIdCreateOk` verifies stamp vs caller membership.
+3. **Cost Breakdown / Draw Schedule were broken** — they wrote root
+   `budgetItems`/`draws`, which have no rules match (subcollections
+   of projects only) → always permission-denied. Now projectName is
+   resolved to a single project (exact name/clientName; unknown or
+   ambiguous aborts before any write, never guesses the job) and
+   rows land in `projects/{id}/budgetItems|draws` with projectId.
+
+## Placeholders re-checked (honest/content-gated, not fake)
+Style-quiz renderings (55 images, Tyler/Nicole content), sales-pitch
+video slot (staff-editable, embed works when URL added), bank-pay
+(Stripe hold), SubToday contact info (reads settings/companyInfo,
+which nothing writes yet — needs a company-settings writer or
+Tyler-supplied contact; left honest empty state). No other
+TODO/not-implemented placeholders in client/functions src.
+
+## Suites run locally (direct binaries, no npx)
+Client unit 35 suites / 342 tests (incl. importValidation 8 new);
+root tsc clean; vite build ok. Emulator suites: CI is proof.
+
+# Wave31 continuation — Dec 20, 2026 (base `4f2b8bc`, PR #179 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation, Gardanier approval/purchase changes.
+
+## Company-settings writer (wave30 deferred gap closed)
+SubTodayFeed read `settings/companyInfo` ("Who you're reporting to")
+but nothing wrote it — subs always saw "Contact info coming soon."
+Settings → Company now has a Company Contact card (admin/GC edit,
+PM read-only disabled; rules already GC-write/active-read on
+settings/{id}) writing gcName/gcPhone/gcEmail (+ legacy
+companyPhone/companyEmail aliases synced, cleared fields stored
+null, never fabricated). Pure validation in `lib/companyContact.ts`
+(name required with phone/email, phone 7–15 digits, email shape),
+3 unit tests. No contact values seeded — Tyler enters the real
+name/phone/email in Settings.
+
+## Suites run locally (direct binaries, no `npx`)
+companyContact 3/3; root tsc clean. CI is the gate for merge.
+
+# Wave32 continuation — Dec 20, 2026 (base `024d5b7`, PR #180 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation, Gardanier approval/purchase changes. CI is the gate.
+
+## Staging proof (this round, read-only)
+`node scripts/staging-smoke.mjs` against skyelineos-staging only:
+13 SPA shells 200 + hashed assets, `/api/health` OK, 21 anon-401 APIs
+(incl. wave32 status endpoints — anon 401 is the global auth gate; the
+new handlers themselves are not on staging functions yet), 3 bogus-token
+401. Staging hosting bundle (`index-BaSvwi0y.js`, deployed Dec 20 12:54
+UTC from staging-deploy @ wave28-era main) trails prod
+(`index-BioU3Y2n.js`, wave31) — staging proves the shell/API gates, not
+current-main facets. Signed-in staging facet proof still needs a TEST
+login (Tyler-gated).
+
+## Facet gap closed: connection cards shipped OAuth tokens to the browser
+Settings → Integrations: QboConnectionCard read `qboConnections/global`
+and CalendarConnectionCard read `ingestion_lab/config` directly
+(admin-read rules), so Intuit/Google access+refresh tokens landed in the
+admin browser; QBO Disconnect also wrote the doc directly even though
+rules say `write: false`, so it always failed.
+1. Server: `GET /api/qbo/admin-status` + `POST /api/qbo/disconnect`
+   (adminOnly; disconnect clears tokens, stamps who/when) and
+   `GET /api/ingestionLab/oauth/{provider}/status` (adminOnly). Pure
+   token-safe shapers in `functions/src/lib/connectionStatus.ts`
+   (5 tests; responses contain no token fields).
+2. Client: both cards use `authFetch` status endpoints; load failure
+   shows an honest error, not fake "Not connected". Calendar connect
+   also moved to authFetch (X-Org-Id parity).
+3. Rules: `qboConnections` read/write false (server-only);
+   `ingestion_lab/config` read/write false, admin-read wildcard narrowed
+   to `ingestion_lab/data/**` (processed_items review update unchanged).
+4. Calendar OAuth success page said "Drive connected" — fixed.
+5. Staging smoke now probes both status endpoints (anon 401).
+
+## Suites run locally (direct binaries, no npx)
+wave32ConnectionStatus 5/5; client unit 36 suites / 345 tests; root +
+functions `tsc --noEmit` clean; staging smoke OK (above). Emulator
+rules suites: CI is proof (no Java locally).
