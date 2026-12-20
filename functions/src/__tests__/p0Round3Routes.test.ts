@@ -629,7 +629,7 @@ describe('Blocker 5: contacts', () => {
   });
   test('wiring: /api/search no longer scans contacts directly and stays requireStaff', () => {
     const block = routeBlock("app.get('/api/search', requireStaff,");
-    expect(block).toContain('searchContactsForCaller(db, req.user.uid, req.userProfile?.role, query)');
+    expect(block).toContain('searchContactsForCaller(db, req.user.uid, req.userProfile?.role, query, requestedOrgIdFromReq(req))');
     expect(block).not.toContain("db.collection('contacts')");
     expect(INDEX_SRC).toContain('registerContactDirectoryRoutes(app, db, authMiddleware);');
     // the old inline handlers are gone (POST /api/contacts — create — stays inline)
