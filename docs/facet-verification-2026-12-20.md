@@ -419,3 +419,46 @@ Functions 63 suites / 957 tests passed (incl. new wave23FireTrigger 7 +
 signoff org 4); client non-emulator 28 suites / 275 tests passed; root +
 functions `tsc --noEmit` clean. Emulator rules suites (incl. new two-org
 wave23 template/inspiration cases): CI is the proof (no Java locally).
+
+# Wave24 continuation — Dec 20, 2026 (base `3bc9920`, PR #164 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation.
+
+## Gaps closed
+1. Live query/fetch facets: GlobalSearch now sends `?q=` and maps raw
+   rows to title/url (was always empty); BudgetTab/LiveBudgetDashboard
+   explicit queryFns to real endpoints (invoices/POs/approved estimates/
+   client-payments filtered by project), summary derived client-side,
+   BudgetTab payment mutations fixed arg order; `apiRequest` caller
+   headers can no longer drop Authorization/X-Org-Id (spread order);
+   designer access-requests, GCDesignSnapshot, useEstimates via authFetch.
+2. Stale routes: /design-board links → /projects/:id/designer,
+   playbook reminder → /templates, useRoleAccess /login → /sign-in.
+3. CI proof wiring: 28 client unit suites (275 tests) now run in CI
+   (`test:client-unit`); mobile-audit + verify-indexes + new
+   staging-guards script tests wired; tenant-inventory --strict wired
+   after classifying selectionProposals/audit as project-scoped
+   (was failing unclassified).
+4. Emulator expansion `wave24Rules`: notifications allowlist/read-flag,
+   tasks creator/signoff immutability, stylePreferences client
+   no-delete, selectionProposals+audit server-only all roles +
+   collectionGroup deny, batch own+other-org atomic fail, spoof pins
+   below, PM draws/budgetItems blind-write deny. CI step added;
+   local run blocked (no Java) — CI is proof.
+5. Spoof pins: reminders ownerUid==caller (client now stamps auth uid),
+   projectReviews start pending/unshared, pendingTrades uid+pending+
+   field allowlist, clientActivity field allowlist; draws/budgetItems
+   write GC-only (PM read-blocked per D-001, no blind write).
+
+## Suites run locally
+Client unit 28/275, functions 63/957, tsc clean, vite build ok,
+script tests 27/27, tenant-inventory --strict exit 0.
+
+## Remaining buildable
+Addenda/moodBoard/designDecision client field allowlists; deactivated/
+pending UI role + authMiddleware central block; branding/default-
+agreement/admin-create/contact-import dead routes (implement or hide);
+dead-code clusters (~152 client files); functions-emulator smoke;
+staging smoke workflow; fake project progress 0%.
