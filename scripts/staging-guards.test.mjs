@@ -23,3 +23,15 @@ test('tenant-backup-rehearsal refuses non-staging and execute', () => {
   const exec = run('scripts/tenant-backup-rehearsal.mjs', ['--execute'], { TENANT_STAGING_PROJECT:'skyelineos-staging' });
   assert.equal(exec.status, 2); assert.match(exec.stdout, /dry-run-only/); assert.match(exec.stderr, /rehearsal execution is gated/);
 });
+test('staging-smoke refuses production project and host', () => {
+  const badProject = run('scripts/staging-smoke.mjs', [], { STAGING_SMOKE_PROJECT: 'skyelineos' });
+  assert.equal(badProject.status, 2); assert.match(badProject.stderr, /must be exactly skyelineos-staging/);
+  const badHost = run('scripts/staging-smoke.mjs', [], { STAGING_SMOKE_BASE_URL: 'https://skyelineos.web.app' });
+  assert.equal(badHost.status, 2); assert.match(badHost.stderr, /host must be skyelineos-staging/);
+});
+test('functions-emulator-smoke refuses non-loopback and non-demo targets', () => {
+  const prod = run('scripts/functions-emulator-smoke.mjs', [], { FUNCTIONS_EMULATOR_BASE_URL: 'https://skyelineos.web.app' });
+  assert.equal(prod.status, 2); assert.match(prod.stderr, /loopback \+ a demo-\* project/);
+  const realProject = run('scripts/functions-emulator-smoke.mjs', [], { FUNCTIONS_EMULATOR_BASE_URL: 'http://127.0.0.1:5001/skyelineos/us-central1/api' });
+  assert.equal(realProject.status, 2); assert.match(realProject.stderr, /loopback \+ a demo-\* project/);
+});
