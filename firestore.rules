@@ -1369,42 +1369,35 @@ service cloud.firestore {
     // treated as UNSCOPED ('') — fail closed: GC/admin only, never a PM
     // assigned to either project. A present-but-non-string projectId is
     // likewise unscoped (it can't be trusted to identify a project).
-    function commPidField(t) {
-      return t.get('projectId', '') is string ? t.get('projectId', '') : '';
-    }
-    function commRefPid(t) {
-      return t.get('subjectRef', {}).get('type', '') == 'project'
-          && t.get('subjectRef', {}).get('id', '') is string
-        ? t.get('subjectRef', {}).get('id', '')
-        : '';
-    }
     function commProjectId(t) {
-      return (t.get('projectId', null) != null && !(t.get('projectId', null) is string))
-        ? ''
-        : (commPidField(t) == ''
-            ? commRefPid(t)
-            : ((commRefPid(t) == '' || commRefPid(t) == commPidField(t))
-                ? commPidField(t)
-                : ''));
+      let rawPid = t.get('projectId', null);
+      let pid = rawPid is string ? rawPid : '';
+      let ref = t.get('subjectRef', {});
+      let refPid = (ref.get('type', '') == 'project' && ref.get('id', '') is string) ? ref.get('id', '') : '';
+      return (rawPid != null && !(rawPid is string)) ? ''
+        : (pid == '' ? refPid : ((refPid == '' || refPid == pid) ? pid : ''));
     }
-    // Staff access to a thread: admin/GC any thread; a PM only a thread of
-    // an assigned project. Unscoped (lead/client) threads are GC/admin only.
-    // (Was isGC() — every PM read/wrote every thread company-wide.)
     function commStaff(t) {
       return isGCOnly() || pmAssignedTo(commProjectId(t));
     }
-    // Explicit thread membership (portal users: client/designer/sub). A PM
-    // never gets in through membership — PM access is project-scoped only,
-    // so an unscoped thread stays GC/admin-only even if a PM is listed.
     function commMember(t) {
       let r = getUserRole();
       return isSignedIn() && r != 'projectManager' && r != 'deactivated' && request.auth.uid in t.get('memberUids', []);
     }
     function commCanRead(t) {
+      let pid = commProjectId(t);
       return commStaff(t)
         || (commMember(t)
             && (t.visibility == 'client' || t.visibility == 'trade' || t.visibility == 'restricted')
-            && (commProjectId(t) == '' || portalProjectMember(commProjectId(t))));
+            && (pid == '' || portalProjectMember(pid)));
+    }
+    function commPortalCreate(d) {
+      let pid = commProjectId(d);
+      let r = getUserRole();
+      return isSignedIn() && r != 'projectManager' && r != 'deactivated'
+        && d.memberUids == [request.auth.uid] && pid != ''
+        && (clientOwnsProjectId(pid) || isAssignedDesigner(pid) || isAssignedSub(pid))
+        && (d.visibility == 'client' || d.visibility == 'trade');
     }
 
     match /communications/{threadId} {
@@ -1416,18 +1409,7 @@ service cloud.firestore {
       // never create internal/restricted threads.
       allow create: if request.resource.data.createdBy == request.auth.uid
         && (
-          commStaff(request.resource.data)
-          || (
-            isSignedIn()
-            && !isProjectManager()
-            && request.resource.data.memberUids == [request.auth.uid]
-            && commProjectId(request.resource.data) != ''
-            && (clientOwnsProjectId(commProjectId(request.resource.data))
-                || isAssignedDesigner(commProjectId(request.resource.data))
-                || isAssignedSub(commProjectId(request.resource.data)))
-            && (request.resource.data.visibility == 'client'
-                || request.resource.data.visibility == 'trade')
-          )
+          commStaff(request.resource.data) || commPortalCreate(request.resource.data)
         )
         && orgIdCreateOk(request.resource.data);
       // Staff edit freely (PM: assigned-project threads, and cannot move a
