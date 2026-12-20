@@ -2077,7 +2077,7 @@ service cloud.firestore {
                  && request.resource.data.diff(resource.data).affectedKeys()
                       .hasOnly(['category','title','description','styleQuestionId','styleOptionId','imageUrl','sortOrder','status','clientPhotoUrl','clientPhotoPath','clientNote','clientRespondedAt','updatedAt']))
                 || request.resource.data.diff(resource.data).affectedKeys()
-                      .hasOnly(['status','clientPhotoUrl','clientPhotoPath','clientNote','clientRespondedAt','updatedAt'])))
+                      .hasOnly(['status','clientPhotoUrl','clientPhotoPath','clientNote','clientRespondedAt','updatedAt']))))
         && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
     }
