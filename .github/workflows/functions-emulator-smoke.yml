@@ -27,6 +27,8 @@ on:
       - 'firebase.json'
       - 'firestore.rules'
       - 'scripts/functions-emulator-smoke.mjs'
+      - 'scripts/subcontractor-documents-emulator-smoke.mjs'
+      - 'storage.rules'
       - 'package.json'
       - 'package-lock.json'
       - '.github/workflows/functions-emulator-smoke.yml'
@@ -83,3 +85,9 @@ jobs:
         # discovery window on a cold runner (verified locally Wave25-C:
         # "User code failed to load... Timeout after 10000").
         run: npm run test:functions-emulator-smoke
+
+      - name: Subcontractor-documents emulator smoke (multipart, demo project)
+        # Wave27: this smoke existed (Wave26-A) with an npm script but no
+        # CI step, so its multipart/Firestore/Storage proof never ran in
+        # CI. Same demo-project guard; placeholder secrets already written.
+        run: npm run test:subdocs-emulator-smoke
