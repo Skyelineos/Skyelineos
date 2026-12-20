@@ -110,8 +110,8 @@ export default function DesignerPortal() {
   const [projectTab, setProjectTab] = useState<'dashboard' | 'rooms' | 'selections' | 'catalog' | 'plans' | 'rfis' | 'messages'>('dashboard');
   const [filterRoomId, setFilterRoomId] = useState<string | undefined>(undefined);
 
-  // URL → global-view sync. Sidebar links from DesignerSidebar and deep
-  // links from DesignerTodayFeed point at /designer-portal/<tab> (e.g.
+  // URL → global-view sync. Deep links from DesignerTodayFeed point at
+  // /designer-portal/<tab> (e.g.
   // /selections from the today feed). The page-level Tabs below are
   // PROJECT-scoped, so when the user lands here without a project picked,
   // we read the URL segment to decide whether to show the default landing
