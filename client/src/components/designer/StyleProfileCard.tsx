@@ -6,7 +6,7 @@
 // exercise: the designer knows what the client leans toward before recommending.
 
 import { useEffect, useMemo, useState } from 'react';
-import { doc, getDoc } from 'firebase/firestore';
+import { collection, doc, getDoc, limit, onSnapshot, query, where } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { Sparkles, Heart, Loader2 } from 'lucide-react';
 import {
@@ -35,6 +35,12 @@ export function StyleProfileCard({ projectId, clientContactId }: Props) {
   const [reactions, setReactions] = useState<StyleReaction[]>([]);
   const [library, setLibrary] = useState<StyleLibraryImage[]>([]);
   const [loaded, setLoaded] = useState(false);
+  // Wave23 designer read surface: pre-project inspiration board +
+  // project style uploads + pairwise comparisons (previously write-only
+  // from the client side — designer never saw them).
+  const [inspiration, setInspiration] = useState<any[]>([]);
+  const [uploads, setUploads] = useState<any[]>([]);
+  const [comparisons, setComparisons] = useState<any[]>([]);
 
   // Resolve the client's contact id from the project if not supplied.
   useEffect(() => {
@@ -71,12 +77,33 @@ export function StyleProfileCard({ projectId, clientContactId }: Props) {
     );
     const u2 = subscribeReactions(contactId, setReactions, () => {});
     const u3 = subscribeStyleLibrary(setLibrary, () => {});
+    const u4 = onSnapshot(
+      query(collection(db, 'inspiration'), where('clientContactId', '==', contactId), limit(60)),
+      (snap) => setInspiration(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+      () => setInspiration([]),
+    );
     return () => {
       u1();
       u2();
       u3();
+      u4();
     };
   }, [contactId]);
+
+  useEffect(() => {
+    if (!projectId) return;
+    const u1 = onSnapshot(
+      query(collection(db, 'projects', projectId, 'styleInspiration'), limit(30)),
+      (snap) => setUploads(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+      () => setUploads([]),
+    );
+    const u2 = onSnapshot(
+      query(collection(db, 'projects', projectId, 'styleComparisons'), limit(60)),
+      (snap) => setComparisons(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+      () => setComparisons([]),
+    );
+    return () => { u1(); u2(); };
+  }, [projectId]);
 
   const libById = useMemo(() => {
     const m = new Map<string, StyleLibraryImage>();
@@ -210,6 +237,53 @@ export function StyleProfileCard({ projectId, clientContactId }: Props) {
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {(inspiration.length > 0 || uploads.length > 0) && (
+        <div className="border-t border-gray-100 pt-3 mt-4">
+          <p className="text-xs font-semibold uppercase tracking-wide text-gray-400 mb-2">
+            Client inspiration ({inspiration.length + uploads.reduce((n, u) => n + (u.uploadedImages?.length || 0), 0)})
+          </p>
+          <div className="grid grid-cols-4 sm:grid-cols-6 gap-2">
+            {inspiration.slice(0, 18).map((i) => (
+              <div key={i.id} className="relative rounded-md overflow-hidden border border-gray-200 aspect-square"
+                title={[i.category, i.note].filter(Boolean).join(' · ')}>
+                <img src={i.imageUrl} alt={i.note || i.category || 'Inspiration'} className="w-full h-full object-cover" />
+              </div>
+            ))}
+            {uploads.flatMap((u) => (u.uploadedImages || []).map((img: any, ix: number) => (
+              <div key={`${u.id}-${ix}`} className="relative rounded-md overflow-hidden border border-gray-200 aspect-square"
+                title={[u.selectedTags?.join(', '), u.notes].filter(Boolean).join(' · ')}>
+                <img src={img.url} alt={u.notes || 'Style upload'} className="w-full h-full object-cover" />
+              </div>
+            ))).slice(0, 18)}
+          </div>
+          {[...inspiration, ...uploads].some((i) => i.note || i.notes) && (
+            <ul className="mt-2 space-y-1">
+              {inspiration.filter((i) => i.note).slice(0, 5).map((i) => (
+                <li key={`n-${i.id}`} className="text-xs text-gray-500">{i.category ? `${i.category}: ` : ''}{i.note}</li>
+              ))}
+              {uploads.filter((u) => u.notes).slice(0, 5).map((u) => (
+                <li key={`n-${u.id}`} className="text-xs text-gray-500">{u.notes}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {comparisons.length > 0 && (
+        <div className="border-t border-gray-100 pt-3 mt-4">
+          <p className="text-xs font-semibold uppercase tracking-wide text-gray-400 mb-2">
+            Head-to-head picks ({comparisons.filter((c) => c.selectedOptionId).length} of {comparisons.length})
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            {comparisons.filter((c) => c.selectedOptionId).slice(0, 24).map((c) => (
+              <span key={c.id} className="text-xs px-2 py-0.5 rounded-full" style={{ backgroundColor: `${GOLD}1f`, color: '#8a6a3a' }}>
+                {String(c.selectedOptionId).replace(/-/g, ' ')}
+              </span>
+            ))}
+          </div>
         </div>
       )}
     </div>

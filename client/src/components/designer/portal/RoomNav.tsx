@@ -19,6 +19,7 @@ import {
   createCustomRoom,
   seedStandardRooms,
 } from '@/lib/designer/portalService';
+import { derivePipelineStatus, selectionsForRoom } from '@/lib/selections/pipeline';
 
 interface Props {
   projectId: string;
@@ -45,16 +46,16 @@ export function RoomNav({
   const [busy, setBusy] = useState(false);
 
   function statsFor(roomId: string) {
-    const sels =
+    // Room boards match by roomId OR legacy room name; unmatched rows land
+    // on General instead of disappearing from every count.
+    const roomName =
       roomId === GENERAL_ROOM_ID
-        ? selections.filter((s) => !s.roomId)
-        : selections.filter((s) => s.roomId === roomId);
+        ? GENERAL_ROOM_NAME
+        : rooms.find((r) => r.id === roomId)?.name || '';
+    const sels = selectionsForRoom(selections, roomId, roomName, rooms);
     const total = sels.length;
     const approved = sels.filter(
-      (s) =>
-        s.designStatus === 'approved' ||
-        s.designStatus === 'ordered' ||
-        s.designStatus === 'installed'
+      (s) => derivePipelineStatus(s) !== 'proposed'
     ).length;
     const pct = total ? Math.round((approved / total) * 100) : 0;
     const over = sels.filter((s) => computeVariance(s) > 0).length;

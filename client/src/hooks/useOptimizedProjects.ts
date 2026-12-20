@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { collection, doc, getDoc, onSnapshot, query, orderBy, where } from 'firebase/firestore';
+import { collection, doc, getDoc, onSnapshot, query, orderBy } from 'firebase/firestore';
 import { db, auth } from '@/lib/firebase';
 import { useAuth } from '@/auth/AuthContext';
 import { cacheKeys, queryCache, invalidateQueries } from '@/lib/apiCache';
 import { transformDbProject, TransformedProject } from '@/lib/projectUtils';
 import { DatabaseProject, Contact } from '@shared/types';
+import { fetchPmProjectRowsViaApi, fetchPmProjectViaApi } from '@/lib/projectScope';
+import { canonicalRole } from '@shared/roleNormalize';
 
 interface OptimizedProjectsResult {
   projects: TransformedProject[];
@@ -48,12 +50,32 @@ export function useOptimizedProjects(): OptimizedProjectsResult {
   const pmUid = user?.firebaseUid || '';
 
   useEffect(() => {
-    // For a PM we filter by assignedUserIds (array-contains needs no composite
-    // index and can't be combined with the createdAt orderBy, so we drop the
-    // orderBy here — the list is re-sorted client-side in the useMemo below).
-    const q = isProjectManager
-      ? query(collection(db, 'projects'), where('assignedUserIds', 'array-contains', pmUid))
-      : query(collection(db, 'projects'), orderBy('createdAt', 'desc'));
+    // PMs cannot read projects/{id} directly (rules: no PM root read) —
+    // sanitized API rows only. Poll lightly to approximate the listener.
+    if (isProjectManager) {
+      let cancelled = false;
+      const load = () => fetchPmProjectRowsViaApi()
+        .then((rows) => {
+          if (cancelled) return;
+          const mapped = rows.map((data: any) => ({
+            id: String(data.id), name: data.name || '', description: data.description || '',
+            clientName: data.clientName || '', clientEmail: '', clientPhone: '',
+            address: data.address || '', status: data.status || 'planning',
+            estimatedBudget: null, actualCost: null, startDate: data.startDate || '',
+            targetCompletion: data.targetCompletion || '', squareFootage: data.squareFootage || 0,
+            projectMetadata: '', createdAt: data.createdAt, projectCode: data.projectCode,
+            notes: data.notes,
+          } as any));
+          setDbProjects(mapped);
+          mapped.forEach((p: any) => queryClient.setQueryData([`/api/projects/${p.id}`], p));
+          setProjectsLoading(false);
+        })
+        .catch((e) => { if (!cancelled) { setError(e as any); setProjectsLoading(false); } });
+      load();
+      const t = setInterval(load, 60_000);
+      return () => { cancelled = true; clearInterval(t); };
+    }
+    const q = query(collection(db, 'projects'), orderBy('createdAt', 'desc'));
     const unsub = onSnapshot(
       q,
       snap => {
@@ -68,8 +90,9 @@ export function useOptimizedProjects(): OptimizedProjectsResult {
             clientPhone: data.clientPhone || '',
             address: data.address || '',
             status: data.status || 'planning',
-            estimatedBudget: data.contractAmount ?? data.estimatedBudget ?? data.budget ?? 0,
-            actualCost: data.actualCost ?? data.spent ?? 0,
+            estimatedBudget: data.contractAmount ?? data.estimatedBudget ?? data.budget ?? null,
+            actualCost: data.actualCost ?? data.spent ?? null,
+            progress: data.progress ?? null,
             startDate: data.startDate || '',
             targetCompletion: data.targetCompletion || data.estimatedCompletion || '',
             squareFootage: data.squareFootage || 0,
@@ -126,6 +149,7 @@ export function useOptimizedProjects(): OptimizedProjectsResult {
       queryClient.prefetchQuery({
         queryKey: [`/api/projects/${idStr}`],
         queryFn: async () => {
+          if (isProjectManager) return fetchPmProjectViaApi(idStr);
           const snap = await getDoc(doc(db, 'projects', idStr));
           if (!snap.exists()) return null;
           const d = snap.data();
@@ -137,8 +161,9 @@ export function useOptimizedProjects(): OptimizedProjectsResult {
             clientPhone: d.clientPhone || '',
             address: d.address || '',
             status: d.status || 'planning',
-            estimatedBudget: d.contractAmount ?? d.budget ?? d.estimatedBudget ?? 0,
-            actualCost: d.spent ?? d.actualCost ?? 0,
+            estimatedBudget: d.contractAmount ?? d.budget ?? d.estimatedBudget ?? null,
+            actualCost: d.spent ?? d.actualCost ?? null,
+            progress: d.progress ?? null,
             startDate: d.startDate || '',
             targetCompletion: d.estimatedCompletion || d.targetCompletion || '',
             squareFootage: d.squareFootage || 0,
@@ -150,7 +175,7 @@ export function useOptimizedProjects(): OptimizedProjectsResult {
         staleTime: 60_000,
       });
     };
-  }, [queryClient]);
+  }, [queryClient, isProjectManager]);
 
   return {
     projects,
@@ -165,6 +190,8 @@ export function useOptimizedProjects(): OptimizedProjectsResult {
 // Hook for individual project with intelligent caching
 // Checks Firestore first (for Sales-created projects), falls back to REST API
 export function useOptimizedProject(projectId: string | undefined) {
+  const { user } = useAuth();
+  const isPm = canonicalRole(user?.role) === 'projectManager';
   const { data: projectManagers = [] } = useQuery<Contact[]>({
     queryKey: cacheKeys.projectManagers(),
     ...queryCache.staticData,
@@ -175,9 +202,17 @@ export function useOptimizedProject(projectId: string | undefined) {
     enabled: !!projectId,
     ...queryCache.dynamicData,
     queryFn: async () => {
-      // Read from Firestore. The `/api/projects/{id}` fallback was removed
-      // because the org IAM policy blocks the Cloud Run endpoint and the
-      // failed fetch added ~1s of latency on every project open.
+      // PM: sanitized API only (no direct projects root read in rules).
+      if (isPm) {
+        const row = await fetchPmProjectViaApi(projectId!);
+        if (!row) throw new Error('404');
+        return { ...row, id: String(row.id ?? projectId), name: row.name || '',
+          clientName: row.clientName || '', clientEmail: '', clientPhone: '',
+          address: row.address || '', status: row.status || 'planning',
+          estimatedBudget: null, actualCost: null, startDate: row.startDate || '',
+          targetCompletion: row.targetCompletion || '', squareFootage: row.squareFootage || 0,
+          assignedProjectManager: '', projectMetadata: '', notes: row.notes || '' } as any;
+      }
       const snap = await getDoc(doc(db, 'projects', projectId!));
       if (!snap.exists()) throw new Error('404');
       const d = snap.data();
@@ -193,8 +228,9 @@ export function useOptimizedProject(projectId: string | undefined) {
         clientPhone: d.clientPhone || '',
         address: d.address || '',
         status: d.status || 'planning',
-        estimatedBudget: d.contractAmount ?? d.budget ?? d.estimatedBudget ?? 0,
-        actualCost: d.spent ?? d.actualCost ?? 0,
+        estimatedBudget: d.contractAmount ?? d.budget ?? d.estimatedBudget ?? null,
+        actualCost: d.spent ?? d.actualCost ?? null,
+        progress: d.progress ?? null,
         startDate: d.startDate || '',
         targetCompletion: d.estimatedCompletion || d.targetCompletion || '',
         squareFootage: d.squareFootage || 0,

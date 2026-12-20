@@ -11,7 +11,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   collection, doc, getDoc, getDocs, query, where, setDoc, serverTimestamp,
 } from 'firebase/firestore';
-import { db } from '@/lib/firebase';
+import { auth, db } from '@/lib/firebase';
+import { orgHeaderValue } from '@/lib/orgHeader';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent } from '@/components/ui/dialog';
 import { useToast } from '@/hooks/use-toast';
@@ -41,6 +42,9 @@ export default function StyleQuiz({ projectId, fromUserId, fromUserName }: Style
   const [questions, setQuestions] = useState<StyleQuestion[]>([]);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [saving, setSaving] = useState(false);
   const [phase, setPhase] = useState<Phase>('intro');
   const [step, setStep] = useState(0);
   const [showAllStyles, setShowAllStyles] = useState(false);
@@ -53,28 +57,43 @@ export default function StyleQuiz({ projectId, fromUserId, fromUserName }: Style
   const touchX = useRef<number | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
     (async () => {
+      setLoading(true);
+      setLoadError(null);
       try {
-        const snap = await getDocs(query(collection(db, 'templates'), where('category', '==', 'styleQuiz')));
-        const def = snap.docs.find(d => (d.data() as any).isDefault === true) || snap.docs[0];
+        // Wave23: clients read only the published default quiz — drafts and
+        // non-default templates never reach the portal (rules enforce too).
+        const snap = await getDocs(query(collection(db, 'templates'), where('category', '==', 'styleQuiz'), where('isDefault', '==', true),
+          ...(orgHeaderValue() && orgHeaderValue() !== 'skyeline' ? [where('orgId', '==', orgHeaderValue())] : [])));
+        const def = snap.docs.find(d => (d.data() as any).status !== 'draft');
+        if (cancelled) return;
         if (def) {
           setQuizId(def.id);
           setQuestions(Array.isArray((def.data() as any).questions) ? (def.data() as any).questions : []);
+        } else {
+          setQuizId(null);
+          setQuestions([]);
         }
         if (projectId) {
           const ans = await getDoc(doc(db, 'projects', projectId, 'stylePreferences', 'quiz'));
-          if (ans.exists()) {
+          if (!cancelled && ans.exists()) {
             const d = ans.data() as any;
             setAnswers(d.answers || {});
             setCompletedAt(d.completedAt || null);
             if (d.profile) setProfile(d.profile);
           }
         }
+      } catch (e: any) {
+        // A denied/failed read is NOT "no quiz yet" — surface it with retry
+        // instead of the misleading coming-soon placeholder.
+        if (!cancelled) setLoadError(e?.message || 'Could not load your style discovery.');
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     })();
-  }, [projectId]);
+    return () => { cancelled = true; };
+  }, [projectId, reloadKey]);
 
   const overallOptions = useMemo(
     () => questions.find(q => q.id === 'overall-style')?.options || [],
@@ -82,24 +101,33 @@ export default function StyleQuiz({ projectId, fromUserId, fromUserName }: Style
   );
   const answeredCount = useMemo(() => questions.filter(q => answers[q.id]).length, [questions, answers]);
 
-  const persist = async (patch: Record<string, any>) => {
+  // Returns false on failure so callers do NOT advance/complete as if saved.
+  // updatedByUid is the real Firebase uid — fromUserId is a contact id.
+  const persist = async (patch: Record<string, any>): Promise<boolean> => {
+    setSaving(true);
     try {
       await setDoc(doc(db, 'projects', projectId, 'stylePreferences', 'quiz'), {
         quizTemplateId: quizId,
-        updatedByUid: fromUserId || null,
-        updatedByName: fromUserName || null,
+        updatedByUid: auth.currentUser?.uid || null,
+        updatedByContactId: fromUserId || null,
+        updatedByName: fromUserName || auth.currentUser?.displayName || null,
         updatedAt: serverTimestamp(),
         ...patch,
       }, { merge: true });
+      return true;
     } catch (e: any) {
-      toast({ title: 'Could not save', description: e?.message || '', variant: 'destructive' });
+      toast({ title: 'Could not save', description: e?.message || 'Please try again.', variant: 'destructive' });
+      return false;
+    } finally {
+      setSaving(false);
     }
   };
 
   const choose = async (questionId: string, optionId: string) => {
+    if (saving) return;
     const next = { ...answers, [questionId]: optionId };
+    if (!(await persist({ answers: next }))) return;
     setAnswers(next);
-    await persist({ answers: next });
     if (step >= questions.length - 1) setPhase('compare');
     else setStep(s => s + 1);
   };
@@ -108,16 +136,31 @@ export default function StyleQuiz({ projectId, fromUserId, fromUserName }: Style
     setComparisons(results);
     const primary = answers['overall-style'] && answers['overall-style'] !== 'other-upload' ? answers['overall-style'] : null;
     const computed = computeDesignProfile(primary, results, overallOptions);
+    if (!(await persist({ profile: computed, comparisonCount: results.length, completedAt: serverTimestamp() }))) return;
     setProfile(computed);
-    await persist({ profile: computed, comparisonCount: results.length, completedAt: serverTimestamp() });
     setCompletedAt(Date.now());
     setPhase('profile');
     toast({ title: 'Your design profile is ready 🎉' });
   };
 
-  const restart = () => { setPhase('questions'); setStep(0); setShowAllStyles(false); };
+  const restart = async () => {
+    // Start over really clears the old answers/profile/completion.
+    if (answeredCount > 0 && !(await persist({ answers: {}, profile: null, comparisonCount: 0, completedAt: null }))) return;
+    setAnswers({}); setProfile(null); setCompletedAt(null); setComparisons([]);
+    setPhase('questions'); setStep(0); setShowAllStyles(false);
+  };
 
   if (loading) return <div className="text-sm text-gray-400 p-4">Loading your design studio…</div>;
+
+  if (loadError) {
+    return (
+      <div className="rounded-xl border border-red-200 bg-red-50 p-5 text-center">
+        <p className="font-medium text-red-800">Could not load your style discovery</p>
+        <p className="text-sm text-red-600 mt-1">{loadError}</p>
+        <Button variant="outline" className="mt-3 min-h-[44px]" onClick={() => setReloadKey(k => k + 1)}>Try again</Button>
+      </div>
+    );
+  }
 
   if (questions.length === 0) {
     return (
@@ -182,8 +225,8 @@ export default function StyleQuiz({ projectId, fromUserId, fromUserName }: Style
           onBack={() => setPhase('questions')}
           onDone={async () => {
             const next = { ...answers, 'overall-style': 'other-upload' };
+            if (!(await persist({ answers: next }))) return;
             setAnswers(next);
-            await persist({ answers: next });
             if (questions.length <= 1) setPhase('compare');
             else { setStep(1); setPhase('questions'); }
           }}
@@ -211,7 +254,7 @@ export default function StyleQuiz({ projectId, fromUserId, fromUserName }: Style
   }
 
   // ── Questions ────────────────────────────────────────────────────────────────
-  const qn = questions[step];
+  const qn = questions[Math.min(step, questions.length - 1)];
   const isOverall = qn.id === 'overall-style';
   const visibleOptions = isOverall && !showAllStyles
     ? qn.options.filter((o, i) => o.featured || o.kind === 'upload' || i < FEATURED_COUNT)
@@ -252,7 +295,7 @@ export default function StyleQuiz({ projectId, fromUserId, fromUserName }: Style
               className="inline-flex items-center gap-1 text-xs font-medium text-[#8a6a3a] hover:underline">
               <Images className="h-3.5 w-3.5" /> View Examples{uploadedCount ? ` (${uploadedCount})` : ''}
             </button>
-            <Button size="sm" className="h-7 text-xs" style={{ backgroundColor: '#C9A96E', color: '#141414' }}
+            <Button size="sm" disabled={saving} className="h-7 text-xs" style={{ backgroundColor: '#C9A96E', color: '#141414' }}
               onClick={() => choose(qn.id, o.id)}>
               {isOverall ? 'Select This Style' : 'Select'}
             </Button>
@@ -326,7 +369,7 @@ export default function StyleQuiz({ projectId, fromUserId, fromUserName }: Style
                     <p className="text-xs text-gray-500 truncate">{img?.title}{img?.description ? ` — ${img.description}` : ''}</p>
                     <p className="text-[11px] text-gray-400 mt-0.5">{galleryIdx + 1} of {gallery.images.length}</p>
                   </div>
-                  <Button size="sm" style={{ backgroundColor: '#C9A96E', color: '#141414' }}
+                  <Button size="sm" disabled={saving} style={{ backgroundColor: '#C9A96E', color: '#141414' }}
                     onClick={() => { choose(qn.id, gallery.option.id); setGallery(null); }}>
                     <Check className="h-3.5 w-3.5 mr-1" /> Select This Style
                   </Button>

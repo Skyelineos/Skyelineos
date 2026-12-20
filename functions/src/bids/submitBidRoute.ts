@@ -22,7 +22,9 @@
 // (rare; lets us paper-trail an offline phone bid).
 
 import type { Express } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { fireTrigger } from '../notifications/fireTrigger';
 import { computeBidPricing } from './bidPricing';
@@ -31,6 +33,7 @@ import { vendorRowIdentifiesSub } from './vendorIdentity';
 import type { VendorIdentity } from './vendorIdentity';
 import { reResolveVendorRow } from './vendorTx';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
+import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 
 interface SubmitBidPayload {
   bidRequestId: string;
@@ -127,7 +130,7 @@ async function getCallerRole(db: admin.firestore.Firestore, uid: string): Promis
   try {
     const snap = await db.collection('users').doc(uid).get();
     if (!snap.exists) return '';
-    return String((snap.data() as any)?.role ?? '');
+    return String(effectiveRole(snap.data()) ?? '');
   } catch {
     return '';
   }
@@ -356,7 +359,7 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
         bidRequestId: body.bidRequestId,
         projectId: body.projectId,
         submittedByUid: submitterUid,
-        submittedAt: admin.firestore.FieldValue.serverTimestamp(),
+        submittedAt: FieldValue.serverTimestamp(),
         status: 'received',
       };
       // Don't let the caller override the security-relevant fields.
@@ -372,6 +375,32 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
       // raw sub pricing in front of the client. Strip it here; only the
       // award flow may set it (SKY-006b).
       delete bidPayload.visibleToClient;
+      delete bidPayload.orgId; // tenancy: body orgId never trusted
+      const bidOrgId = await resolveOrgIdForWrite(db as any, { projectId: requestProjectId });
+      if (bidOrgId) bidPayload.orgId = bidOrgId;
+
+      // Sanitize sub-attached takeoff measurements: cap count, enum type,
+      // finite value, bounded strings. Anything else is dropped, never stored raw.
+      if (Array.isArray(bidPayload.attachedMeasurements)) {
+        bidPayload.attachedMeasurements = bidPayload.attachedMeasurements
+          .slice(0, 200)
+          .filter((m: any) => m && ['linear', 'area', 'count'].includes(m.type)
+            && typeof m.value === 'number' && Number.isFinite(m.value)
+            && m.value >= 0 && m.value <= 1e9)
+          .map((m: any) => ({
+            id: String(m.id || '').slice(0, 64) || `m-${Math.random().toString(36).slice(2, 10)}`,
+            type: m.type,
+            label: String(m.label || `${m.type} measurement`).slice(0, 200),
+            value: Number(m.value),
+            unit: String(m.unit || '').slice(0, 16),
+            ...(m.takeoffId ? { takeoffId: String(m.takeoffId).slice(0, 64) } : {}),
+            ...(m.planName ? { planName: String(m.planName).slice(0, 200) } : {}),
+            ...(Number.isInteger(m.pageNumber) && m.pageNumber > 0 ? { pageNumber: m.pageNumber } : {}),
+            ...(typeof m.scaleVerified === 'boolean' ? { scaleVerified: m.scaleVerified } : {}),
+          }));
+      } else {
+        delete bidPayload.attachedMeasurements;
+      }
 
       // SKY-003 round 4 (P0-2/P0-3): canonicalize ownership from the
       // RESOLVED vendor row — never trust the payload's ownership
@@ -575,7 +604,7 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
           }
           tx.set(bidRef, bidPayload);
           const brUpdate: Record<string, any> = {
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           };
           let allResponsesIn = false;
           if (txIdx >= 0) {
@@ -583,7 +612,7 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
               ...freshVendors[txIdx],
               bidStatus: 'submitted',
               bidResponseId: bidRef.id,
-              respondedAt: admin.firestore.Timestamp.now(),
+              respondedAt: Timestamp.now(),
             };
             // Check if every vendor has now responded (submitted or declined).
             // We treat 'expired' as still open (Tyler can re-invite) and

@@ -8,6 +8,13 @@
 // (the new spec fields are additive/optional so the client portal keeps working).
 
 import type { Timestamp } from 'firebase/firestore';
+import type {
+  ApprovalRecord,
+  PurchaseAuthorization,
+  SelectionPipelineStatus,
+} from '@/lib/selections/pipeline';
+
+export type { ApprovalRecord, PurchaseAuthorization, SelectionPipelineStatus };
 
 // ── Project-level design status ──────────────────────────────────────────────
 export const DESIGN_STATUSES = [
@@ -116,6 +123,11 @@ export interface MoodBoardItem {
   notes?: string;
   linkedSelectionId?: string;
   approvalStatus: ItemApprovalStatus;
+  /** Server-stamped by the item-review endpoint (wave26); ISO string. */
+  reviewedBy?: string;
+  reviewedByName?: string | null;
+  reviewedByRole?: string;
+  reviewedAt?: string;
 }
 
 export interface MoodBoard {
@@ -168,6 +180,36 @@ export interface DesignSelection {
   category?: string;
   itemName?: string;
   vendor?: string;
+  sku?: string;
+  manufacturer?: string;
+  /** Per-unit price; selectedAmount remains the line total. */
+  unitPrice?: number;
+  quantity?: number;
+  leadTimeDays?: number;
+  /** Canonical pipeline: proposed→approved→ordered→delivered→installed.
+   *  designStatus below is a legacy mirror only. */
+  pipelineStatus?: SelectionPipelineStatus;
+  /** Approval versioning: each approval appends an immutable snapshot. */
+  approvalVersion?: number;
+  /** Designer-edit version: bumped on material edits; bound into e-sign
+   *  proposal snapshots so an edit stales an outstanding packet. */
+  selectionVersion?: number;
+  /** True when edited while awaiting client — packet needs reissue. */
+  needsReNotify?: boolean;
+  lastProposalVersion?: number;
+  approvalHistory?: ApprovalRecord[];
+  /** Approval != purchase authorization; separate staff action flips this. */
+  purchaseAuthorization?: PurchaseAuthorization;
+  purchaseAuthorizedBy?: string;
+  purchaseAuthorizedByName?: string;
+  purchaseAuthorizedAt?: string;
+  approvedByName?: string;
+  approvedAtIso?: string;
+  orderedAtIso?: string;
+  deliveredAtIso?: string;
+  installedAtIso?: string;
+  /** Provenance, e.g. 'materio-csv'. */
+  source?: string;
   productUrl?: string;
   vendorUrl?: string;
   specSheetUrl?: string;
@@ -273,7 +315,13 @@ export type PortalRole =
   | 'projectManager'
   | 'designer'
   | 'client'
-  | 'subcontractor';
+  | 'subcontractor'
+  // Wave25 inert states: never edit/review/access (helpers below are
+  // allowlists, so these fail every check). Previously normalizeRole's
+  // unknown→'client' default silently promoted a deactivated/pending
+  // account to client review access in the Designer Portal.
+  | 'pending'
+  | 'deactivated';
 
 export function normalizeRole(raw?: string): PortalRole {
   const r = (raw || '').toLowerCase().replace(/_/g, '');
@@ -283,6 +331,8 @@ export function normalizeRole(raw?: string): PortalRole {
   if (r === 'designer') return 'designer';
   if (r === 'sub' || r === 'subcontractor') return 'subcontractor';
   if (r === 'client' || r === 'homeowner') return 'client';
+  if (r === 'pendinggc' || r === 'pendingteam') return 'pending';
+  if (r === 'deactivated') return 'deactivated';
   return 'client';
 }
 

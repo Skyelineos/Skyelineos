@@ -16,8 +16,9 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import Anthropic from '@anthropic-ai/sdk';
-import { assignExpenseToDrawPeriod } from './drawRoutes';
+import { assignExpenseToDrawPeriod, removeExpenseFromAnyOpenDrawPeriod } from './drawRoutes';
 import { pushExpenseToQbo } from '../qbo/expenseSync';
 import {
   requireFinance,
@@ -29,6 +30,7 @@ import {
   requireExpenseProjectAccess,
 } from '../middleware/requireProjectAccess';
 import { requireAuthorizedStoragePath } from '../middleware/projectScope';
+import { resolveOrgIdForWrite, requestedOrgIdFromReq } from '../lib/tenantAuth';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -49,6 +51,7 @@ interface ExpenseLineItem {
 
 interface ExpenseRecord {
   id: string;
+  orgId?: string;
   projectId: string;
   projectName: string;
   vendor: string;
@@ -62,11 +65,11 @@ interface ExpenseRecord {
   receiptStoragePath: string | null;
   status: ExpenseStatus;
   qboTransactionId: string | null;
-  qboMatchedAt: admin.firestore.Timestamp | null;
+  qboMatchedAt: Timestamp | null;
   qboSynced: boolean;
   qboSyncError: string | null;
   capturedBy: string;
-  capturedAt: admin.firestore.Timestamp;
+  capturedAt: Timestamp;
   notes: string;
   lineItems: ExpenseLineItem[];
 }
@@ -397,7 +400,9 @@ export function registerExpenseRoutes(
           ? extraction.lineItems
           : [];
 
+      const expenseOrgId = await resolveOrgIdForWrite(db as any, { uid, projectId, requestedOrgId: requestedOrgIdFromReq(req) });
       const docData: Omit<ExpenseRecord, 'id'> = {
+        ...(expenseOrgId ? { orgId: expenseOrgId } : {}),
         projectId,
         projectName,
         vendor,
@@ -415,7 +420,7 @@ export function registerExpenseRoutes(
         qboSynced: false,
         qboSyncError: null,
         capturedBy: uid,
-        capturedAt: admin.firestore.FieldValue.serverTimestamp() as any,
+        capturedAt: FieldValue.serverTimestamp() as any,
         notes,
         lineItems,
       };
@@ -564,7 +569,7 @@ export function registerExpenseRoutes(
         res.status(400).json({ error: 'Invalid status' });
         return;
       }
-      update.updatedAt = admin.firestore.FieldValue.serverTimestamp();
+      update.updatedAt = FieldValue.serverTimestamp();
       update.updatedBy = uid;
 
       const ref = db
@@ -577,9 +582,40 @@ export function registerExpenseRoutes(
         res.status(404).json({ error: 'Expense not found' });
         return;
       }
+      const before = snap.data() as any;
       await ref.update(update);
+
+      // Void/un-void must move the draw with it: a voided expense still in
+      // an open draw was billing the client. Closed draws are never
+      // mutated — reported back so the sent draw can be corrected by hand.
+      let drawSync: any = null;
+      try {
+        if (update.status === 'void' && before.status !== 'void') {
+          drawSync = await removeExpenseFromAnyOpenDrawPeriod(
+            db, projectId, expenseId, Number(before.amount) || 0,
+          );
+          if (drawSync.some((d: any) => d.result === 'not-open')) {
+            console.warn(`[expenses/patch] voided ${expenseId} sits in a closed draw — manual correction needed`);
+          }
+          await ref.update({ drawPeriodId: null });
+        } else if (before.status === 'void' && update.status && update.status !== 'void') {
+          const amount = Number(update.amount ?? before.amount) || 0;
+          const date = String(update.date || before.date || '');
+          if (date) {
+            const assignment = await assignExpenseToDrawPeriod(
+              db, projectId, expenseId, date, amount, before.projectName,
+            );
+            drawSync = assignment;
+            await ref.update({ drawPeriodId: assignment.periodId });
+          }
+        }
+      } catch (drawErr: any) {
+        console.error('[expenses/patch] draw sync on void failed:', drawErr?.message);
+        drawSync = { error: drawErr?.message || 'draw sync failed' };
+      }
+
       const after = await ref.get();
-      res.json(serializeExpense(after.id, after.data()));
+      res.json({ ...serializeExpense(after.id, after.data()), drawSync });
     } catch (err: any) {
       console.error('[expenses/patch] error:', err);
       res
@@ -627,8 +663,8 @@ export function registerExpenseRoutes(
         await ref.update({
           status: 'reconciled',
           qboTransactionId,
-          qboMatchedAt: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          qboMatchedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
           updatedBy: uid,
         });
         const after = await ref.get();

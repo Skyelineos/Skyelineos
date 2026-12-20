@@ -279,7 +279,7 @@ export const PM_PROJECT_UPDATE_FIELDS: readonly string[] = [
 ];
 
 /** Server-managed keys nobody may set through the generic PATCH. */
-const NEVER_PATCHABLE = new Set(['id', 'createdAt', 'createdBy']);
+const NEVER_PATCHABLE = new Set(['id', 'createdAt', 'createdBy', 'orgId']);
 
 export interface ProjectUpdateSplit {
   allowed: Record<string, unknown>;
@@ -348,6 +348,15 @@ export const CONTACT_PROTECTED_FIELDS = [
   'portalRole',
   'associatedProjects',
   'projectIds',
+  // Wave17: archive/blacklist/status are GC/admin-only (do-not-use flags).
+  'isActive',
+  'active',
+  'archived',
+  'blacklisted',
+  'blacklistReason',
+  'blacklistedAt',
+  'blacklistedBy',
+  'status',
 ] as const;
 
 function sameValue(a: unknown, b: unknown): boolean {

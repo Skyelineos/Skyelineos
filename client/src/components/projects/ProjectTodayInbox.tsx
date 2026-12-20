@@ -171,12 +171,12 @@ export function ProjectTodayInbox({ projectId }: Props) {
       title: 'Selections waiting for options',
       icon: Palette,
       count: pendingSelections.length,
-      viewAllHref: `/design-board?projectId=${projectId}`,
+      viewAllHref: `/projects/${projectId}/designer`,
       rows: pendingSelections.slice(0, 5).map((s: any) => ({
         id: s.id,
         label: s.name || s.title || s.category || 'Selection',
         sub: s.room || s.category,
-        href: `/design-board?projectId=${projectId}&selectionId=${s.id}`,
+        href: `/projects/${projectId}/designer?selectionId=${s.id}`,
       })),
     },
   ]), [signoffs, bidsSubmitted, walkthroughItems, pendingSelections, projectId]);

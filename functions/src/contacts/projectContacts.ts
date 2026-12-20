@@ -17,6 +17,7 @@
 //     projectIds (contact-side linkage)
 
 import type * as admin from 'firebase-admin';
+import { isArchivedContact } from './archivedContact';
 
 /** Directory fields only — never the whole contact doc. */
 export const PROJECT_CONTACT_FIELDS = [
@@ -30,6 +31,9 @@ export const PROJECT_CONTACT_FIELDS = [
   'trades',
   'email',
   'phone',
+  'linkedUserId',
+  'rating',
+  'blacklisted',
 ] as const;
 
 function idList(raw: unknown): string[] {
@@ -126,6 +130,6 @@ export async function loadProjectContacts(
   }
 
   return Array.from(found.entries())
-    .filter(([id, data]) => isProjectContact(projectId, keys, id, data))
+    .filter(([id, data]) => isProjectContact(projectId, keys, id, data) && !isArchivedContact(data))
     .map(([id, data]) => minimalContact(id, data));
 }

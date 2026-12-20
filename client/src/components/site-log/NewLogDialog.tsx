@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { loadContacts } from '@/lib/contacts/loadContacts';
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle,
 } from '@/components/ui/dialog';
@@ -84,8 +85,8 @@ export function NewLogDialog({ open, onOpenChange, defaultProjectId, onCreated }
       .then(snap => setProjects(snap.docs.map(d => ({ id: d.id, name: d.data().name || d.id }))))
       .catch(() => {});
 
-    getDocs(query(collection(db, 'contacts'), where('type', 'in', ['sub', 'subcontractor'])))
-      .then(snap => setSubs(snap.docs.map(d => ({ id: d.id, name: d.data().name || '', trade: d.data().trade || '' }))))
+    loadContacts()
+      .then(rows => setSubs(rows.filter((c: any) => ['sub', 'subcontractor'].includes(c.type)).map((c: any) => ({ id: c.id, name: c.name || '', trade: c.trade || '' }))))
       .catch(() => {});
   }, [open]);
 

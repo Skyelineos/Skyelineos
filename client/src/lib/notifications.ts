@@ -1,5 +1,6 @@
 import { collection, addDoc, getDocs, query, serverTimestamp, doc, updateDoc, where, writeBatch } from 'firebase/firestore';
 import { db } from './firebase';
+import { loadContacts } from './contacts/loadContacts';
 
 // Spouse fan-out: when a notification targets a contact's linked user, find
 // the contact's spouse (if any) and mirror the notification to them too so
@@ -8,21 +9,14 @@ async function resolveSpouseRecipientUid(targetUserId: string): Promise<string |
   if (!targetUserId) return null;
   try {
     // Find the contact whose linkedUserId matches the original recipient.
-    const snap = await getDocs(query(
-      collection(db, 'contacts'),
-      where('linkedUserId', '==', targetUserId),
-    ));
-    if (snap.empty) return null;
-    const contact = snap.docs[0].data() as any;
+    const rows = await loadContacts();
+    const contact = rows.find((c: any) => c.linkedUserId === targetUserId);
+    if (!contact) return null;
     const spouseContactId = String(contact.spouseContactId || '');
     if (!spouseContactId) return null;
     // Look up the spouse contact to find their linkedUserId (if they have a portal account).
-    const spouseSnap = await getDocs(query(
-      collection(db, 'contacts'),
-      where('__name__', '==', spouseContactId),
-    ));
-    if (spouseSnap.empty) return null;
-    const spouse = spouseSnap.docs[0].data() as any;
+    const spouse = rows.find((c: any) => c.id === spouseContactId);
+    if (!spouse) return null;
     const spouseUid = String(spouse.linkedUserId || '');
     return spouseUid || null;
   } catch {
@@ -71,6 +65,7 @@ export async function createNotification(p: NotificationPayload) {
   try {
     await addDoc(collection(db, 'notifications'), {
       ...p,
+      fromUserId: auth.currentUser?.uid || p.fromUserId || '',
       read: false,
       createdAt: serverTimestamp(),
     });
@@ -79,6 +74,7 @@ export async function createNotification(p: NotificationPayload) {
     if (spouseUid && spouseUid !== p.userId) {
       await addDoc(collection(db, 'notifications'), {
         ...p,
+        fromUserId: auth.currentUser?.uid || p.fromUserId || '',
         userId: spouseUid,
         read: false,
         createdAt: serverTimestamp(),
@@ -114,7 +110,7 @@ export async function createNotificationsBatch(payloads: NotificationPayload[]) 
     for (const p of all) {
       if (!p.userId) continue;
       const ref = doc(col);
-      batch.set(ref, { ...p, read: false, createdAt: serverTimestamp() });
+      batch.set(ref, { ...p, fromUserId: auth.currentUser?.uid || p.fromUserId || '', read: false, createdAt: serverTimestamp() });
     }
     await batch.commit();
   } catch (e) {

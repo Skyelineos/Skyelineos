@@ -1,5 +1,7 @@
 import type { Express } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { Resend } from 'resend';
 import twilio from 'twilio';
@@ -60,7 +62,7 @@ export function registerSendPortalInviteRoute(
         return res.status(401).json({ error: 'Session expired — please sign in again' });
       }
       const profile = await db.collection('users').doc(decoded.uid).get();
-      const role = profile.exists ? (profile.data() || {}).role : null;
+      const role = profile.exists ? effectiveRole(profile.data()) : null;
       if (!ALLOWED_ROLES.has(role)) {
         return res.status(403).json({ error: 'Not authorized to send invites' });
       }
@@ -130,7 +132,7 @@ export function registerSendPortalInviteRoute(
         if (!q.empty) {
           await q.docs[0].ref.set(
             {
-              emailSentAt: admin.firestore.FieldValue.serverTimestamp(),
+              emailSentAt: FieldValue.serverTimestamp(),
               emailTemplateId: templateId,
               emailSentBy: decoded.email || decoded.uid,
             },
@@ -171,7 +173,7 @@ export function registerSendPortalInviteRoute(
         return res.status(401).json({ error: 'Session expired — please sign in again' });
       }
       const profile = await db.collection('users').doc(decoded.uid).get();
-      const role = profile.exists ? (profile.data() || {}).role : null;
+      const role = profile.exists ? effectiveRole(profile.data()) : null;
       if (!ALLOWED_ROLES.has(role)) {
         return res.status(403).json({ error: 'Not authorized to send invites' });
       }
@@ -219,7 +221,7 @@ export function registerSendPortalInviteRoute(
         if (!q.empty) {
           await q.docs[0].ref.set(
             {
-              smsSentAt: admin.firestore.FieldValue.serverTimestamp(),
+              smsSentAt: FieldValue.serverTimestamp(),
               smsSentBy: decoded.email || decoded.uid,
             },
             { merge: true },

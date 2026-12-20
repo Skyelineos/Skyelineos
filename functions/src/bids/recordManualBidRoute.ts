@@ -43,7 +43,9 @@
  * is never read — the server computes the stamp.
  */
 import type { Express } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { isPmAssignedToProject } from './pmAssignment';
 import { reResolveVendorRow } from './vendorTx';
@@ -57,7 +59,7 @@ async function getCallerRole(db: admin.firestore.Firestore, uid: string): Promis
   try {
     const snap = await db.collection('users').doc(uid).get();
     if (!snap.exists) return '';
-    return String((snap.data() as any)?.role ?? '');
+    return String(effectiveRole(snap.data()) ?? '');
   } catch {
     return '';
   }
@@ -82,6 +84,100 @@ interface RecordManualBidBody {
   notes?: string;
   inclusions?: string;
   exclusions?: string;
+  // PDF-import fields (Dec 16, 2026): staff reviewed AI-extracted values
+  // from an emailed/texted quote PDF before saving. All optional and
+  // backward compatible — older clients send none of these.
+  companyName?: string;
+  companyAddress?: string;
+  scopeSummary?: string;
+  lineItems?: unknown;
+  extraction?: unknown;
+}
+
+export interface ManualBidLineItem {
+  id: string;
+  description: string;
+  qty: number;
+  unit: string;
+  unitCost: number;
+  total: number;
+  notes?: string;
+}
+
+const MAX_LINE_ITEMS = 200;
+
+function cleanStr(v: unknown, max: number): string {
+  return typeof v === 'string' ? v.trim().slice(0, max) : '';
+}
+
+function cleanNonNegative(v: unknown): number | null {
+  if (v == null || v === '') return null;
+  // Only real numbers / numeric strings: Number(true) === 1 and
+  // Number([]) === 0 would silently turn garbage into a $1 / $0 row.
+  if (typeof v !== 'number' && typeof v !== 'string') return null;
+  const cleaned = typeof v === 'string' ? v.replace(/[$,\s]/g, '') : v;
+  if (cleaned === '') return null;
+  const n = Number(cleaned);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/**
+ * Sanitize staff-reviewed line items from a manual/PDF-imported bid.
+ * Returns null when the payload is malformed (not an array, too many
+ * rows, or a row with no description) so the route can 400 instead of
+ * writing junk into the leveling matrix. Amounts must be finite and
+ * non-negative; a missing total falls back to qty * unitCost.
+ */
+export function sanitizeManualLineItems(raw: unknown): ManualBidLineItem[] | null {
+  if (raw == null) return [];
+  if (!Array.isArray(raw) || raw.length > MAX_LINE_ITEMS) return null;
+  const out: ManualBidLineItem[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const it: any = raw[i];
+    if (!it || typeof it !== 'object') return null;
+    const description = cleanStr(it.description, 500);
+    if (!description) return null;
+    // A present-but-invalid amount (negative, NaN, junk) rejects the
+    // whole payload — silently zeroing a misread number would corrupt
+    // the leveling matrix.
+    const qtyRaw = cleanNonNegative(it.qty);
+    if (it.qty != null && it.qty !== '' && qtyRaw === null) return null;
+    const unitCostRaw = cleanNonNegative(it.unitCost ?? it.unit_cost);
+    if ((it.unitCost ?? it.unit_cost) != null && (it.unitCost ?? it.unit_cost) !== '' && unitCostRaw === null) return null;
+    const totalRaw = cleanNonNegative(it.total);
+    if (it.total != null && it.total !== '' && totalRaw === null) return null;
+    const qty = qtyRaw ?? 1;
+    const unitCost = unitCostRaw ?? 0;
+    const total = totalRaw ?? qty * unitCost;
+    const item: ManualBidLineItem = {
+      id: cleanStr(it.id, 64) || `manual-${i + 1}`,
+      description,
+      qty,
+      unit: cleanStr(it.unit, 32) || 'lump sum',
+      unitCost,
+      total,
+    };
+    const notes = cleanStr(it.notes ?? it.category, 500);
+    if (notes) item.notes = notes;
+    out.push(item);
+  }
+  return out;
+}
+
+/** Sanitize the AI-extraction provenance stamp (labels only). */
+export function sanitizeExtraction(raw: unknown): Record<string, string> | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r: any = raw;
+  const source = cleanStr(r.source, 32);
+  if (source !== 'pdf_ai') return null;
+  const out: Record<string, string> = { source };
+  const confidence = cleanStr(r.confidence, 16);
+  if (confidence === 'high' || confidence === 'medium' || confidence === 'low') {
+    out.confidence = confidence;
+  }
+  const fileName = cleanStr(r.fileName, 255);
+  if (fileName) out.fileName = fileName;
+  return out;
 }
 
 export interface ManualRowInput {
@@ -193,6 +289,11 @@ export function registerRecordManualBidRoute(app: Express, db: admin.firestore.F
         return res.status(400).json({ error: 'Bid totalAmount must be a positive number' });
       }
       const vendor = body.vendor || {};
+      const lineItems = sanitizeManualLineItems(body.lineItems);
+      if (lineItems === null) {
+        return res.status(400).json({ error: 'lineItems must be an array of {description, qty, unit, unitCost, total} rows' });
+      }
+      const extraction = sanitizeExtraction(body.extraction);
 
       const bidRequestRef = db
         .collection('projects').doc(body.projectId)
@@ -316,11 +417,17 @@ export function registerRecordManualBidRoute(app: Express, db: admin.firestore.F
             subId: subUserId,
             ownerDisputed,
             subName: typeof vendor.vendorName === 'string' && vendor.vendorName !== '' ? vendor.vendorName : 'Unknown',
-            subCompany: '',
+            subCompany: cleanStr(body.companyName, 200),
+            subCompanyAddress: cleanStr(body.companyAddress, 500),
+            scopeSummary: cleanStr(body.scopeSummary, 2000),
             subEmail: typeof vendor.email === 'string' ? vendor.email : '',
             subPhone: typeof vendor.phone === 'string' ? vendor.phone : '',
+            // Flat total stays authoritative (staff-reviewed); line
+            // items ride along so the leveling matrix can compare
+            // scope rows apples-to-apples.
             bidMode: 'pdfQuote',
-            lineItems: [],
+            lineItems,
+            ...(extraction ? { extraction } : {}),
             subtotal: total,
             totalAmount: total,
             notes: typeof body.notes === 'string' ? body.notes : '',
@@ -334,8 +441,8 @@ export function registerRecordManualBidRoute(app: Express, db: admin.firestore.F
             submissionMethod: 'manual',
             submittedByUid: callerUid,
             submittedByName: callerName,
-            recordedAt: admin.firestore.FieldValue.serverTimestamp(),
-            submittedAt: admin.firestore.FieldValue.serverTimestamp(),
+            recordedAt: FieldValue.serverTimestamp(),
+            submittedAt: FieldValue.serverTimestamp(),
             status: 'pending_review',
           };
 
@@ -347,7 +454,7 @@ export function registerRecordManualBidRoute(app: Express, db: admin.firestore.F
               ...freshVendors[txIdx],
               bidStatus: 'submitted',
               bidResponseId: bidRef.id,
-              respondedAt: admin.firestore.Timestamp.now(),
+              respondedAt: Timestamp.now(),
             };
             allResponsesIn = freshVendors.length > 0 && freshVendors.every((v) =>
               v && (v.bidStatus === 'submitted' || v.bidStatus === 'declined'),
@@ -355,7 +462,7 @@ export function registerRecordManualBidRoute(app: Express, db: admin.firestore.F
           }
 
           const brUpdate: Record<string, any> = {
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           };
           if (txIdx >= 0) brUpdate.vendors = freshVendors;
           if (allResponsesIn) brUpdate.allResponsesIn = true;

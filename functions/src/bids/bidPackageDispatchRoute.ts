@@ -26,6 +26,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { Resend } from 'resend';
 import twilio from 'twilio';
@@ -34,6 +35,8 @@ import { toE164, isSmsOptedOut } from '../notifications/sms';
 import { loadFlowFor, renderTemplate } from '../notifications/fireTrigger';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
 import { staffProjectAccess } from './pmAssignment';
+import { blacklistedVendorIndexes } from './blacklist';
+import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 
 interface DispatchPayload {
   projectId: string;
@@ -379,7 +382,8 @@ export function registerBidPackageDispatchRoute(
       // onto the vendors[] array. A resend therefore mints a fresh
       // token each time; earlier tokens stay valid via their lookup
       // docs until expiry (90 days).
-      const tokenExpiresAt = admin.firestore.Timestamp.fromDate(new Date(Date.now() + 90 * 86_400_000));
+      const tokenExpiresAt = Timestamp.fromDate(new Date(Date.now() + 90 * 86_400_000));
+      const tokenOrgId = await resolveOrgIdForWrite(db as any, { projectId: data.projectId, uid: senderUid });
       const tokenWrites: Promise<any>[] = [];
       const bundles = new Map<string, VendorBundle>();
       for (const doc of reqSnap.docs) {
@@ -387,13 +391,19 @@ export function registerBidPackageDispatchRoute(
         const trade = String(br.trade || '').trim();
         if (!trade) continue;
         const vendors = (br.vendors as VendorEntry[]) || [];
+        // Sub blacklist (Tyler, Dec 17, 2026): a sub blacklisted after
+        // the package was drafted still gets nothing — no token, no
+        // email, no SMS.
+        const blockedIdx = await blacklistedVendorIndexes(db, vendors);
         for (let i = 0; i < vendors.length; i++) {
+          if (blockedIdx.has(i)) continue;
           const v = vendors[i];
           let token = String(v.inviteToken || '').trim();
           if (!token) {
             token = generateInviteToken();
             tokenWrites.push(
               db.collection('bidInviteTokens').doc(token).set({
+                ...(tokenOrgId ? { orgId: tokenOrgId } : {}),
                 token,
                 projectId: data.projectId,
                 bidRequestId: doc.id,
@@ -402,7 +412,7 @@ export function registerBidPackageDispatchRoute(
                 contactId: v.contactId || null,
                 vendorEmail: v.email || null,
                 expiresAt: tokenExpiresAt,
-                createdAt: admin.firestore.FieldValue.serverTimestamp(),
+                createdAt: FieldValue.serverTimestamp(),
               }),
             );
           }
@@ -644,7 +654,7 @@ export function registerBidPackageDispatchRoute(
 
       // Persist dispatch summary on the bidPackage doc for audit / dashboard.
       await pkgRef.set({
-        dispatchedAt: admin.firestore.FieldValue.serverTimestamp(),
+        dispatchedAt: FieldValue.serverTimestamp(),
         dispatchedBy: senderUid,
         dispatchSummary: {
           uniqueVendors: bundles.size,

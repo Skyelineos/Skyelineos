@@ -37,6 +37,7 @@ export async function seedStandardTaskList(createdByEmail: string): Promise<{ cr
     description: `Skyeline's standard build task list (${tasks.length} tasks), derived from the House Build schedule.`,
     isStarter: true,
     isDefault: !anyDefault,
+    status: 'published', // standard seed is usable immediately (wave23 draft gate)
     createdBy: createdByEmail || null,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),

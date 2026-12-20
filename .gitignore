@@ -76,3 +76,6 @@ drizzle/
 # symlinked node_modules too (gitignore had dir-only match)
 node_modules
 .jarvis-credentials.json
+
+# selection internal migration backup (vendor emails — never commit)
+selection-internal-backup-*.json

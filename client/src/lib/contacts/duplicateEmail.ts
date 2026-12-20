@@ -1,4 +1,5 @@
 import { collection, getDocs } from 'firebase/firestore';
+import { loadContacts } from '@/lib/contacts/loadContacts';
 import { db } from '@/lib/firebase';
 
 // Names of OTHER contacts already using `email` (case-insensitive). Backs the
@@ -8,12 +9,11 @@ import { db } from '@/lib/firebase';
 export async function contactsWithEmail(email: string, excludeId?: string): Promise<string[]> {
   const norm = email.trim().toLowerCase();
   if (!norm) return [];
-  const snap = await getDocs(collection(db, 'contacts'));
-  return snap.docs
-    .filter(d => d.id !== excludeId)
-    .filter(d => String((d.data() as any).email || '').trim().toLowerCase() === norm)
-    .map(d => {
-      const data = d.data() as any;
+  const rows = await loadContacts();
+  return rows
+    .filter((d: any) => d.id !== excludeId)
+    .filter((d: any) => String(d.email || '').trim().toLowerCase() === norm)
+    .map((data: any) => {
       return String(data.name || `${data.firstName || ''} ${data.lastName || ''}`.trim() || 'Unnamed contact');
     });
 }

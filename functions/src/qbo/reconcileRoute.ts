@@ -22,9 +22,12 @@
 // staff-only access for the reconcile route.
 
 import type { Express, Request, Response } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import type { firestore as adminFirestore } from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 import { qboRequest, getQboConnection } from './qboClient';
+import { financialOrgScope, financialRowInOrg, requestedOrgIdFromReq, TenantAuthError } from '../lib/tenantAuth';
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -44,7 +47,7 @@ async function callerIsStaff(
   try {
     const snap = await db.collection('users').doc(uid).get();
     const data = (snap.data() as any) || {};
-    const role = String(data.role || '')
+    const role = String(effectiveRole(data) || '')
       .toLowerCase()
       .replace(/_/g, '');
     return STAFF_ROLES.has(role);
@@ -284,6 +287,15 @@ export function registerQboSyncRoutes(
         }
       }
 
+      const recScope = await financialOrgScope(db as any, uid || '', requestedOrgIdFromReq(req));
+      const scopedCandidates = candidates.filter((c) => {
+        const parts = c.ref.path.split('/');
+        const projectId = parts[0] === 'projects' ? parts[1] : c.data.projectId;
+        return financialRowInOrg({ ...c.data, projectId }, recScope.orgId, recScope.projectOrgById);
+      });
+      candidates.length = 0;
+      candidates.push(...scopedCandidates);
+
       // 3. For each QBO purchase, find the best Skyeline match.
       const matched: any[] = [];
       const unmatched: any[] = [];
@@ -342,8 +354,8 @@ export function registerQboSyncRoutes(
             await best.ref.update({
               status: 'reconciled',
               qboTransactionId: String(p.Id),
-              qboMatchedAt: admin.firestore.FieldValue.serverTimestamp(),
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              qboMatchedAt: FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
               updatedBy: 'qbo-reconcile',
             });
           } catch (err: any) {
@@ -390,6 +402,7 @@ export function registerQboSyncRoutes(
         unmatchedPurchases: unmatched,
       });
     } catch (err: any) {
+      if (err instanceof TenantAuthError) { res.status(403).json({ error: err.message }); return; }
       console.error('[qbo/reconcile] error:', err);
       res
         .status(500)

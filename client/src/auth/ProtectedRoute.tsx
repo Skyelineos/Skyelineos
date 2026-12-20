@@ -15,7 +15,7 @@ export default function ProtectedRoute({
   requireAuth = true,
   fallbackComponent
 }: ProtectedRouteProps) {
-  const { user, loading, isAuthenticated, hasRole } = useAuth();
+  const { user, loading, isAuthenticated, hasRole, logout } = useAuth();
 
   // Check for test mode directly from localStorage (synchronous check)
   const isTestMode = typeof window !== 'undefined' && localStorage.getItem('testMode') === 'true';
@@ -83,8 +83,18 @@ export default function ProtectedRoute({
     return <Redirect to="/sign-in" />;
   }
 
-  // Block pending team members until an admin approves them
-  if (user?.role === 'pending_gc' && !isTestMode) {
+  // Wave25: block inert roles on EVERY protected route, not just
+  // role-gated ones. pending_gc was already walled here; pending_team
+  // (SignIn team registration) and deactivated (AuthContext maps an
+  // inactive/archived profile to role 'deactivated') fell through and
+  // rendered any route without allowedRoles. Both get a plain screen
+  // with a sign-out escape (previously the pending screen had none —
+  // the account was stuck signed in).
+  const signOut = async () => {
+    try { await logout(); } catch { /* still leave */ }
+    window.location.href = '/sign-in';
+  };
+  if ((user?.role === 'pending_gc' || user?.role === 'pending_team') && !isTestMode) {
     return (
       <div className="flex items-center justify-center min-h-screen bg-gray-50 p-6">
         <div className="max-w-md w-full bg-white rounded-lg shadow p-8 text-center space-y-4">
@@ -94,6 +104,34 @@ export default function ProtectedRoute({
             Your Skyeline Team Member account is awaiting admin review. You'll receive access once a team admin approves your request.
           </p>
           <p className="text-gray-400 text-xs">Signed in as {user.email}</p>
+          <button
+            type="button"
+            onClick={signOut}
+            className="px-3 py-1.5 rounded border border-gray-300 bg-white text-gray-700 text-sm hover:bg-gray-50"
+          >
+            Sign out
+          </button>
+        </div>
+      </div>
+    );
+  }
+  if (user?.role === 'deactivated' && !isTestMode) {
+    return (
+      <div className="flex items-center justify-center min-h-screen bg-gray-50 p-6">
+        <div className="max-w-md w-full bg-white rounded-lg shadow p-8 text-center space-y-4">
+          <div className="text-4xl">🚫</div>
+          <h2 className="text-xl font-semibold text-gray-800">Account Deactivated</h2>
+          <p className="text-gray-500 text-sm">
+            This account has been deactivated and no longer has access. If you believe this is a mistake, contact your Skyeline admin.
+          </p>
+          <p className="text-gray-400 text-xs">Signed in as {user.email}</p>
+          <button
+            type="button"
+            onClick={signOut}
+            className="px-3 py-1.5 rounded border border-gray-300 bg-white text-gray-700 text-sm hover:bg-gray-50"
+          >
+            Sign out
+          </button>
         </div>
       </div>
     );

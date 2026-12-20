@@ -29,6 +29,7 @@ export async function seedStandardEstimateTemplate(createdByEmail: string): Prom
     lineItems: STANDARD_ESTIMATE_LINES,
     isStarter: true,
     isDefault: !anyDefault,
+    status: 'published', // standard seed is usable immediately (wave23 draft gate)
     createdBy: createdByEmail || null,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),

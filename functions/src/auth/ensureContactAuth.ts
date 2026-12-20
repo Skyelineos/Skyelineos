@@ -19,7 +19,9 @@
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 import { defineSecret } from 'firebase-functions/params';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { Resend } from 'resend';
+import { isUsableContact } from '../contacts/archivedContact';
 
 if (!admin.apps.length) admin.initializeApp();
 const db = admin.firestore();
@@ -113,12 +115,12 @@ async function createAccountAndInvite(email: string, name: string): Promise<stri
 }
 
 export const ensureContactAuthAccount = onDocumentWritten(
-  { document: 'contacts/{contactId}', secrets: [RESEND_API_KEY, APP_BASE_URL] },
+  { document: 'contacts/{contactId}', memory: '512MiB', secrets: [RESEND_API_KEY, APP_BASE_URL] },
   async (event) => {
     const after = event.data?.after?.data() as any;
     if (!after) return; // deleted
     if (after.linkedUserId) return; // already linked
-    if (after.isActive === false) return; // skip disabled contacts
+    if (!isUsableContact(after)) return; // wave17 skip archived/blacklisted
     const email = String(after.email || '').trim().toLowerCase();
     if (!email || !email.includes('@')) return;
 
@@ -178,14 +180,14 @@ export const ensureContactAuthAccount = onDocumentWritten(
         linkedContactId: event.params.contactId,
         active: true,
         status: 'active',
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
         createdBy: 'system:ensureContactAuth',
       });
     } else if (!(userSnap.data() as any).linkedContactId) {
       await userRef.set(
         {
           linkedContactId: event.params.contactId,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true },
       );
@@ -202,7 +204,7 @@ export const ensureContactAuthAccount = onDocumentWritten(
       linkedUserId: uid,
       linkedVia: createdByTrigger ? 'staff' : 'verified_email',
       hasPortalAccess: true,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
   },
 );

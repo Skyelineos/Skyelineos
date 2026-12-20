@@ -123,3 +123,19 @@ jobs:
         # boots its own emulators (firebase emulators:exec), like the
         # suites above.
         run: npm run test:session-cutoff
+
+      - name: Two-org proof wave 0 (Firestore emulator)
+        # Multi-tenancy A careful (Dec 19): organizations/orgMemberships
+        # isolation. One failure blocks Builder 2 onboarding.
+        run: npm run test:two-org-rules
+
+      - name: Onboarding rules test (Firestore emulator)
+        # Wave20: onboardingRules.test.tsx existed with no package script
+        # and no CI step, so its isGCOnly proof never ran anywhere.
+        run: npm run test:onboarding-rules
+
+      - name: Wave24 rules test (Firestore emulator)
+        run: npm run test:wave24-rules
+
+      - name: Wave25 client allowlist rules (moodBoards/designDecisions/addenda)
+        run: npm run test:wave25-rules

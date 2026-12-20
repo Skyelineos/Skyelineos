@@ -1,10 +1,12 @@
-// Designer Portal — AI placeholder actions.
+// Designer Portal — AI actions.
 //
-// The repo's only live AI integration today is server-side bill OCR
-// (functions/src/bills/) and the Ingestion Lab brain pass — neither exposes a
-// client-callable "summarize this room" endpoint. So these are deliberate
-// placeholders: stable function signatures + UI hooks the real Claude calls can
-// drop into later (fold a route into the shared `api` Express app, per CLAUDE.md).
+// Wave27: these call the real server route POST /api/designer/ai/:action
+// (functions/src/designer/aiActionsRoute.ts, requireRole admin/gc/designer
+// + project access). The old bare fetch sent no Authorization header, so
+// every action 401'd despite the route existing — authFetch attaches the
+// Firebase ID token + X-Org-Id like every other authenticated call.
+
+import { authFetch } from '@/lib/authFetch';
 
 export type AiActionKey =
   | 'summarizeRoom'
@@ -108,7 +110,7 @@ export async function runAiAction(
 ): Promise<AiActionResult> {
   const def = AI_ACTIONS.find((a) => a.key === action);
 
-  const res = await fetch(`/api/designer/ai/${action}`, {
+  const res = await authFetch(`/api/designer/ai/${action}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({

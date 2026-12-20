@@ -23,6 +23,9 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
+import { fireTriggerForMany } from '../notifications/fireTrigger';
+import { resolveAudience } from '../notifications/audienceResolvers';
 
 const MAX_BYTES = 10 * 1024 * 1024; // 10MB
 
@@ -112,6 +115,58 @@ export function fileUrlMatchesPath(fileUrl: string, storagePath: string): boolea
   }
 }
 
+const DOC_KIND_LABELS: Record<ComplianceType, string> = {
+  w9: 'W-9',
+  coi: 'certificate of insurance',
+  agreement: 'subcontractor agreement',
+  contractorLicense: 'contractor license',
+};
+
+export function complianceDocKindLabel(type: ComplianceType): string {
+  return DOC_KIND_LABELS[type] ?? type;
+}
+
+/**
+ * Wave28: fire the catalog's `compliance_doc_uploaded` trigger (the
+ * route carried a TODO for this since Dispatch 6 — staff were never
+ * told a sub uploaded paperwork, so award-gate docs sat unreviewed).
+ * Audience is the same staff_on_project resolution fireTriggerRoute
+ * uses for this kind (admins + GCs + project PM, deactivated/archived
+ * dropped server-side); the uploader is excluded. Best-effort: the
+ * caller catches, a notification failure never fails the upload.
+ */
+export async function notifyComplianceDocUploaded(
+  db: admin.firestore.Firestore,
+  input: {
+    projectId: string;
+    subContactId: string;
+    subName?: string;
+    type: ComplianceType;
+    uploaderUid: string;
+  },
+): Promise<string[]> {
+  const recipients = (await resolveAudience(db, 'staff_on_project', {
+    projectId: input.projectId,
+  })).filter((uid) => uid && uid !== input.uploaderUid);
+  if (!recipients.length) return [];
+  await fireTriggerForMany(
+    {
+      db,
+      triggerKey: 'compliance_doc_uploaded',
+      audience: 'team',
+      projectId: input.projectId,
+      fromUserName: input.subName || undefined,
+      variables: {
+        subName: input.subName || 'A subcontractor',
+        docKind: complianceDocKindLabel(input.type),
+        link: `/contacts/${input.subContactId}`,
+      },
+    },
+    recipients,
+  );
+  return recipients;
+}
+
 export function registerComplianceUploadRoute(
   app: Express,
   db: admin.firestore.Firestore,
@@ -195,7 +250,7 @@ export function registerComplianceUploadRoute(
       data.mimeType = String(objMeta!.contentType);
 
       // ── Write to Firestore ────────────────────────────────────────────
-      const now = admin.firestore.FieldValue.serverTimestamp();
+      const now = FieldValue.serverTimestamp();
       const entry: Record<string, any> = {
         uploadedAt: now,
         fileUrl: data.fileUrl,
@@ -241,10 +296,20 @@ export function registerComplianceUploadRoute(
       batch.set(userRef, userMirror, { merge: true });
       await batch.commit();
 
-      // TODO Dispatch 6: fire `compliance_doc_uploaded` trigger
-      // audience=gc, projectId=data.projectId, recipient=project GC, vars={
-      //   subName: contact.name, docType: data.type, link: '/contacts/{id}'
-      // }. Suppressed until the registry lands so we don't dual-fire.
+      // Wave28: notify staff (admins/GCs/project PM) through the
+      // trigger engine. Best-effort — the upload already committed,
+      // so a notification failure must not turn it into a 500.
+      try {
+        await notifyComplianceDocUploaded(db, {
+          projectId: String(data.projectId),
+          subContactId: data.subContactId,
+          subName: contact.name || contact.companyName || undefined,
+          type: data.type,
+          uploaderUid: uid,
+        });
+      } catch (notifyErr) {
+        console.warn('[complianceUpload] notification failed (non-blocking):', notifyErr);
+      }
 
       return res.json({
         ok: true,

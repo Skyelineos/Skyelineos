@@ -375,9 +375,25 @@ function parseJson(response: any): any {
 
 function numOrNull(v: any): number | null {
   if (v == null || v === '') return null;
+  // Only real numbers / numeric strings. Number(true) === 1 and
+  // Number([]) === 0 would turn AI-output garbage into a $1 / $0 bid.
+  if (typeof v !== 'number' && typeof v !== 'string') return null;
   const cleaned = typeof v === 'string' ? v.replace(/[$,\s]/g, '') : v;
+  if (cleaned === '') return null;
   const n = Number(cleaned);
   return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Money that can never be negative (bid total, line totals, allowances,
+ * unit prices): a negative extraction is a misread, not a price — null
+ * it so staff review sees "missing" instead of a negative bid in the
+ * leveling matrix. Alternates stay signed (deductive alternates are
+ * legitimately negative), so they keep plain numOrNull.
+ */
+function nonNegativeOrNull(v: any): number | null {
+  const n = numOrNull(v);
+  return n != null && n >= 0 ? n : null;
 }
 
 function strOrNull(v: any): string | null {
@@ -390,9 +406,13 @@ function strArray(v: any): string[] {
 }
 
 // ── Normalizers ─────────────────────────────────────────────────────────────
-function normalizeBid(parsed: any): any {
+export function normalizeBid(parsed: any): any {
   const fallback = {
     vendor_name: null,
+    vendor_address: null,
+    vendor_email: null,
+    vendor_phone: null,
+    scope_summary: null,
     trade: null,
     base_bid_total: null,
     line_items: [],
@@ -414,16 +434,16 @@ function normalizeBid(parsed: any): any {
     .filter((it: any) => it && typeof it === 'object')
     .map((it: any) => ({
       description: strOrNull(it.description) || '',
-      qty: numOrNull(it.qty),
+      qty: nonNegativeOrNull(it.qty),
       unit: strOrNull(it.unit),
-      unit_cost: numOrNull(it.unit_cost),
-      total: numOrNull(it.total),
+      unit_cost: nonNegativeOrNull(it.unit_cost),
+      total: nonNegativeOrNull(it.total),
       category: strOrNull(it.category),
     }))
     .filter((it: any) => it.description || it.total != null || it.unit_cost != null);
 
   const allowances = (Array.isArray(parsed.allowances) ? parsed.allowances : [])
-    .map((a: any) => ({ description: strOrNull(a?.description) || '', amount: numOrNull(a?.amount) }))
+    .map((a: any) => ({ description: strOrNull(a?.description) || '', amount: nonNegativeOrNull(a?.amount) }))
     .filter((a: any) => a.description || a.amount != null);
 
   const alternates = (Array.isArray(parsed.alternates) ? parsed.alternates : [])
@@ -434,15 +454,19 @@ function normalizeBid(parsed: any): any {
     .map((u: any) => ({
       description: strOrNull(u?.description) || '',
       unit: strOrNull(u?.unit),
-      price: numOrNull(u?.price),
+      price: nonNegativeOrNull(u?.price),
     }))
     .filter((u: any) => u.description || u.price != null);
 
   const conf = strOrNull(parsed.confidence);
   return {
     vendor_name: strOrNull(parsed.vendor_name),
+    vendor_address: strOrNull(parsed.vendor_address),
+    vendor_email: strOrNull(parsed.vendor_email),
+    vendor_phone: strOrNull(parsed.vendor_phone),
+    scope_summary: strOrNull(parsed.scope_summary),
     trade: strOrNull(parsed.trade),
-    base_bid_total: numOrNull(parsed.base_bid_total),
+    base_bid_total: nonNegativeOrNull(parsed.base_bid_total),
     line_items,
     inclusions: strArray(parsed.inclusions),
     exclusions: strArray(parsed.exclusions),
@@ -544,6 +568,9 @@ const BID_SYSTEM_PROMPT = `You are an expert construction estimator extracting a
 Rules:
 - Return JSON matching the schema EXACTLY. Numbers only in number fields (no $, no commas, no units).
 - vendor_name: the subcontractor/company issuing the bid, or null.
+- vendor_address: the company's mailing/street address as printed on the bid (letterhead), or null. Do not use the jobsite address.
+- vendor_email / vendor_phone: the company's contact email/phone as printed, or null.
+- scope_summary: 1-3 sentences summarizing the scope of work being bid, in plain language.
 - trade: the primary trade of this bid (e.g. "Electrical", "Plumbing", "Framing", "HVAC", "Concrete", "Roofing", "Drywall", "Painting", "Flooring", "Cabinetry", "Tile", "Excavation", "Landscaping"). Null if unclear.
 - base_bid_total: the headline lump-sum / total bid price as a number. Null if not stated.
 - line_items: ONLY real scope rows. Skip subtotal, tax, and total rows. Each: description (required), qty, unit, unit_cost, total, category.
@@ -562,6 +589,10 @@ Rules:
 
 const BID_SCHEMA_HINT = `{
   "vendor_name": "string or null",
+  "vendor_address": "string or null",
+  "vendor_email": "string or null",
+  "vendor_phone": "string or null",
+  "scope_summary": "string or null",
   "trade": "string or null",
   "base_bid_total": "number or null",
   "line_items": [{"description":"string","qty":"number or null","unit":"string or null","unit_cost":"number or null","total":"number or null","category":"string or null"}],

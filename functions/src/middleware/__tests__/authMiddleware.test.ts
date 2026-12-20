@@ -31,8 +31,11 @@
  */
 import { describe, test, expect, jest, beforeEach } from '@jest/globals';
 import {
+  blockedRoleReason,
   createAuthMiddleware,
+  isPendingRole,
   isSessionAfterCutoff,
+  normalizeApiPath,
   resolveUserProfile,
   SESSION_CUTOFF_AUTH_TIME,
 } from '../authMiddleware';
@@ -77,8 +80,8 @@ function makeDb(seedDocs: Record<string, any> = {}) {
   };
 }
 
-function makeReqRes(authHeader?: string) {
-  const req: any = { headers: {} };
+function makeReqRes(authHeader?: string, method = 'GET', path = '/projects') {
+  const req: any = { headers: {}, method, path };
   if (authHeader !== undefined) req.headers.authorization = authHeader;
   let statusCode = 200;
   let payload: any;
@@ -243,5 +246,130 @@ describe('resolveUserProfile', () => {
     const missing = await resolveUserProfile(db as any, { uid: 'ghost-1', email: 'ghost@test.local' });
     expect(missing.role).toBe('client');
     expect(missing.permissions).toEqual(['read']);
+  });
+});
+
+describe('wave11 deactivation revocation', () => {
+  test('explicit deactivation strips role/permissions; legacy missing fields stay active', async () => {
+    const db = makeDb({
+      'users/designer-off': { role: 'designer', active: false, status: 'deactivated', permissions: ['all'] },
+      'users/designer-legacy': { role: 'designer' },
+    });
+    const off = await resolveUserProfile(db as any, { uid: 'designer-off', email: 'd@test.local' });
+    expect(off.role).toBe('deactivated');
+    expect(off.permissions).toEqual([]);
+    expect(off.active).toBe(false);
+    const legacy = await resolveUserProfile(db as any, { uid: 'designer-legacy', email: 'd2@test.local' });
+    expect(legacy.role).toBe('designer');
+    expect(legacy.active).toBe(true);
+  });
+});
+
+describe('wave25 central deactivated/pending block', () => {
+  const seed = {
+    'users/off-1': { role: 'gc', active: false, status: 'deactivated', permissions: ['all'] },
+    'users/pend-1': { role: 'pending_gc', permissions: [] },
+    'users/pend-2': { role: 'pending_team', status: 'pending_approval', permissions: [] },
+    'users/user-1': { role: 'client', permissions: ['read'] },
+  };
+  async function run(uid: string, method: string, path: string) {
+    setToken({ uid, email: `${uid}@test.local`, email_verified: true, auth_time: 1796582401 });
+    const handler = createAuthMiddleware(makeDb(seed) as any);
+    const { req, res, next } = makeReqRes('Bearer x', method, path);
+    await handler(req, res, next);
+    return { req, res, next };
+  }
+
+  test('deactivated is 403 on ordinary endpoints (mount-stripped and full paths)', async () => {
+    for (const [method, path] of [
+      ['GET', '/projects'],
+      ['GET', '/api/projects'],
+      ['POST', '/api/contacts/claim'],
+      ['POST', '/designer/request-access'],
+      ['GET', '/admin/users'],
+      ['POST', '/feedback'],
+      // post-signup-link is pending-only; deactivated stays blocked
+      // (the handler 403s deactivated too — same outcome, earlier).
+      ['POST', '/sub/post-signup-link'],
+    ] as const) {
+      const { res, next } = await run('off-1', method, path);
+      expect(next).not.toHaveBeenCalled();
+      expect(res._get().statusCode).toBe(403);
+      expect(res._get().payload.code).toBe('account_deactivated');
+    }
+  });
+
+  test('pending_gc and pending_team are 403 on ordinary endpoints', async () => {
+    for (const uid of ['pend-1', 'pend-2']) {
+      for (const [method, path] of [
+        ['GET', '/projects'],
+        ['GET', '/dashboard'],
+        ['POST', '/api/contacts/claim'],
+        ['PATCH', '/admin/users/x/role'],
+      ] as const) {
+        const { res, next } = await run(uid, method, path);
+        expect(next).not.toHaveBeenCalled();
+        expect(res._get().statusCode).toBe(403);
+        expect(res._get().payload.code).toBe('account_pending_approval');
+      }
+    }
+  });
+
+  test('identity/onboarding allowlist stays reachable for both', async () => {
+    for (const uid of ['off-1', 'pend-1', 'pend-2']) {
+      for (const [method, path] of [
+        ['GET', '/auth/me'],
+        ['GET', '/api/auth/me'],
+        ['GET', '/auth/profile'],
+        ['POST', '/auth/profile'],
+        ['POST', '/auth/firebase-exchange'],
+        ['POST', '/auth/logout'],
+        ['POST', '/api/auth/logout-all'],
+      ] as const) {
+        const { res, next } = await run(uid, method, path);
+        expect(next).toHaveBeenCalledTimes(1);
+        expect(res._get().statusCode).toBe(200);
+      }
+    }
+  });
+
+  test('pending keeps post-signup-link (signup linking); method matters', async () => {
+    for (const uid of ['pend-1', 'pend-2']) {
+      const ok = await run(uid, 'POST', '/sub/post-signup-link');
+      expect(ok.next).toHaveBeenCalledTimes(1);
+      const okFull = await run(uid, 'POST', '/api/sub/post-signup-link');
+      expect(okFull.next).toHaveBeenCalledTimes(1);
+    }
+    // Wrong method on an allowlisted path is not allowlisted.
+    const wrong = await run('pend-1', 'GET', '/sub/post-signup-link');
+    expect(wrong.next).not.toHaveBeenCalled();
+    expect(wrong.res._get().statusCode).toBe(403);
+    const wrong2 = await run('off-1', 'DELETE', '/auth/me');
+    expect(wrong2.next).not.toHaveBeenCalled();
+  });
+
+  test('active roles and no-profile fallback are untouched', async () => {
+    const client = await run('user-1', 'GET', '/projects');
+    expect(client.next).toHaveBeenCalledTimes(1);
+    const ghost = await run('ghost-1', 'GET', '/projects');
+    expect(ghost.next).toHaveBeenCalledTimes(1);
+    expect(ghost.req.userProfile.role).toBe('client');
+  });
+
+  test('blockedRoleReason / normalizeApiPath / isPendingRole units', () => {
+    expect(isPendingRole('pending_gc')).toBe(true);
+    expect(isPendingRole('pending_team')).toBe(true);
+    expect(isPendingRole('pending_review')).toBe(false);
+    expect(isPendingRole('gc')).toBe(false);
+    expect(normalizeApiPath('/api/auth/me')).toBe('/auth/me');
+    expect(normalizeApiPath('/auth/me')).toBe('/auth/me');
+    expect(normalizeApiPath('/api/auth/me/')).toBe('/auth/me');
+    expect(normalizeApiPath(undefined)).toBe('');
+    expect(blockedRoleReason('gc', 'GET', '/projects')).toBeNull();
+    expect(blockedRoleReason('unknown-legacy', 'GET', '/projects')).toBeNull();
+    expect(blockedRoleReason('deactivated', 'GET', '/projects')).toBe('deactivated');
+    expect(blockedRoleReason('deactivated', undefined, undefined)).toBe('deactivated');
+    expect(blockedRoleReason('pending_gc', 'POST', '/sub/post-signup-link')).toBeNull();
+    expect(blockedRoleReason('deactivated', 'POST', '/sub/post-signup-link')).toBe('deactivated');
   });
 });

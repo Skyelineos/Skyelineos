@@ -42,6 +42,7 @@ import StyleDiscovery from '@/components/client-portal/StyleDiscovery';
 import ClientSelectionsTimeline from '@/components/client/ClientSelectionsTimeline';
 import ChangeOrdersTab from '@/components/client-portal/ChangeOrdersTab';
 import EstimatesTab from '@/components/client-portal/EstimatesTab';
+import { ClientContractTab, ClientPunchTab, ClientWarrantyTab } from '@/components/client-portal/ClientInfoTabs';
 import ClientFinancials from '@/components/client-portal/ClientFinancials';
 import ClientTimeline from '@/components/client-portal/ClientTimeline';
 import ClientDecisions from '@/components/client-portal/ClientDecisions';
@@ -54,7 +55,16 @@ import type { GeneratedSchedule } from '@/lib/schedule/types';
 import { ProjectDecisionsCard } from '@/components/projects/ProjectDecisionsCard';
 
 import {
+  canOpenStaffDocuments,
+  countNeedsYou,
+  isDesignTab,
+  navKeyForTab,
+  visiblePortalTabs,
+  type NeedsYou,
+} from '@/lib/clientPortalNav';
+import {
   LayoutDashboard,
+  LogOut,
   Palette,
   DollarSign,
   FileText,
@@ -65,7 +75,6 @@ import {
   ClipboardCheck,
   CalendarClock,
   Sparkles,
-  Construction,
   FileSignature,
   Wrench,
   ShieldCheck,
@@ -97,7 +106,9 @@ const TABS = [
   { key: 'schedule', label: 'Schedule', icon: CalendarClock },
   { key: 'decisions', label: 'Decisions', icon: ClipboardCheck },
   { key: 'financials', label: 'Financials', icon: DollarSign },
-  { key: 'design', label: 'Design Studio', icon: Sparkles },
+  // One design entry in the nav (Design Studio / Review / Selections are
+  // the same job); legacy tab keys still resolve — see clientPortalNav.
+  { key: 'design', label: 'Design', icon: Sparkles },
   { key: 'design-review', label: 'Design Review', icon: PencilRuler },
   { key: 'selections', label: 'Selections', icon: Palette },
   { key: 'change-orders', label: 'Change Orders', icon: ClipboardList },
@@ -105,38 +116,16 @@ const TABS = [
   { key: 'documents', label: 'Documents', icon: FileText },
   { key: 'messages', label: 'Messages', icon: MessageSquare },
   { key: 'photos', label: 'Photos', icon: Image },
-  // 'Coming soon' destinations advertised in ClientSidebar (the portal-shell
-  // sidebar component, plus any future GC-facing impersonation surface) but
-  // not yet implemented as full tab content.
-  // They render the ComingSoonTab stub instead of silently falling back to
-  // the dashboard (which previously made the sidebar feel broken).
+  // Contract/estimates/punch/warranty are real tabs (ClientInfoTabs).
   { key: 'contracts', label: 'Contract', icon: FileSignature },
   { key: 'estimates', label: 'Estimates', icon: DollarSign },
   { key: 'punch-list', label: 'Punch List', icon: Wrench },
   { key: 'warranty', label: 'Warranty', icon: ShieldCheck },
 ];
 
-// Small reusable stub for tabs that are advertised in the sidebar but whose
-// page-level surface isn't built yet. Better than a silent fallback to the
-// dashboard — keeps the user's mental model of the portal surface intact
-// and tells them where to go in the meantime.
-function ComingSoonTab({ feature }: { feature: string }) {
-  return (
-    <div className="p-6">
-      <div className="rounded-2xl border border-dashed border-gray-200 p-10 text-center max-w-xl mx-auto">
-        <Construction className="w-10 h-10 text-gray-300 mx-auto mb-3" />
-        <p className="text-gray-600 font-medium">{feature} — coming soon</p>
-        <p className="text-sm text-gray-400 mt-1">
-          Reach out to your GC if you need help in the meantime.
-        </p>
-      </div>
-    </div>
-  );
-}
-
 export default function SkyelineClientPortal() {
   const [location, navigate] = useLocation();
-  const { user } = useAuth();
+  const { user, logout } = useAuth();
   const { toast } = useToast();
   useAutoAdminView();
   const { isAdminView, viewedUser } = useAdminView();
@@ -297,6 +286,64 @@ export default function SkyelineClientPortal() {
   const selectedProject = projects.find((p) => p.id === selectedProjectId);
   const handleNavigate = (tab: string) => navigate(`/client-portal/${tab}`);
 
+  // "Needs you" — real pending client actions on the selected project:
+  // selections awaiting approval + pending design decisions. Counted from
+  // live docs; nothing pending means no badge.
+  const [needsYou, setNeedsYou] = useState<NeedsYou>({
+    total: 0,
+    selectionsAwaitingApproval: 0,
+    decisionsPending: 0,
+    changeOrdersPending: 0,
+  });
+  useEffect(() => {
+    if (!selectedProjectId) {
+      setNeedsYou(countNeedsYou({}));
+      return;
+    }
+    let sels: any[] = [];
+    let decs: any[] = [];
+    const recount = () =>
+      setNeedsYou(countNeedsYou({ selections: sels, decisions: decs }));
+    const u1 = onSnapshot(
+      collection(db, 'projects', selectedProjectId, 'selections'),
+      (snap) => {
+        sels = snap.docs.map((d) => d.data());
+        recount();
+      },
+      () => {}
+    );
+    const u2 = onSnapshot(
+      collection(db, 'projects', selectedProjectId, 'designDecisions'),
+      (snap) => {
+        decs = snap.docs.map((d) => d.data());
+        recount();
+      },
+      () => {}
+    );
+    return () => {
+      u1();
+      u2();
+    };
+  }, [selectedProjectId]);
+
+  const visibleTabs = visiblePortalTabs(TABS, {
+    role: user?.role,
+    isAdminView,
+  });
+  const showStaffDocuments = canOpenStaffDocuments({
+    role: user?.role,
+    isAdminView,
+  });
+
+  const handleSignOut = async () => {
+    try {
+      await logout();
+    } finally {
+      // Hard redirect drops cached portal state (same pattern as sidebars).
+      window.location.href = '/sign-in';
+    }
+  };
+
   // A project is "set up" once there's something real for the client to track:
   // a published schedule, started progress, or scheduled dates. Until then the
   // dashboard would be a wall of zeros, so we show the welcome/preview instead.
@@ -421,20 +468,16 @@ export default function SkyelineClientPortal() {
               onStartInspiration={goInspiration}
             />
           );
-        // Sidebar-only stubs — same coming-soon treatment whether or not a
-        // project exists. Putting the cases here keeps the no-project state
-        // from silently bouncing back to the welcome screen.
+        // Real tabs even without a project (empty states inside).
         case 'contracts':
-          return <ComingSoonTab feature="Your contract" />;
+          return <ClientContractTab projectId={selectedProjectId} />;
         case 'estimates':
-          // Real EstimatesTab — subscribes to estimates the GC has sent on
-          // this project, with Approve/Decline/Request changes. Replaces the
-          // ComingSoonTab stub.
+          // Estimates the GC sent, with Approve/Decline/Request changes.
           return <EstimatesTab projectId={selectedProjectId} />;
         case 'punch-list':
-          return <ComingSoonTab feature="Punch list" />;
+          return <ClientPunchTab projectId={selectedProjectId} />;
         case 'warranty':
-          return <ComingSoonTab feature="Warranty" />;
+          return <ClientWarrantyTab project={selectedProject} />;
         case 'dashboard':
         default:
           return (
@@ -641,6 +684,24 @@ export default function SkyelineClientPortal() {
         );
 
       case 'documents':
+        // DocumentsTab is the staff tool (POs, invoices, upload/delete) —
+        // clients never see it, including via a direct URL.
+        if (!showStaffDocuments) {
+          return (
+            <div className="p-6">
+              <div className="rounded-2xl border border-dashed border-gray-200 p-10 text-center max-w-xl mx-auto">
+                <FileText className="w-10 h-10 text-gray-300 mx-auto mb-3" />
+                <p className="text-gray-600 font-medium">
+                  Your documents live with your project team
+                </p>
+                <p className="text-sm text-gray-400 mt-1">
+                  Contracts and estimates are under their own tabs. Message
+                  your builder if you need a copy of anything else.
+                </p>
+              </div>
+            </div>
+          );
+        }
         return (
           <div className="p-6">
             <h1 className="text-xl font-bold text-gray-900 mb-4">Documents</h1>
@@ -672,17 +733,15 @@ export default function SkyelineClientPortal() {
           </div>
         );
 
-      // Stubs for sidebar destinations that haven't been built yet. Render
-      // the ComingSoonTab card so the navigation feels coherent instead of
-      // silently bouncing to dashboard. See TABS comment for context.
+      // Real contract/estimates/punch/warranty tabs.
       case 'contracts':
-        return <ComingSoonTab feature="Your contract" />;
+        return <ClientContractTab projectId={selectedProjectId} />;
       case 'estimates':
         return <EstimatesTab projectId={selectedProjectId} />;
       case 'punch-list':
-        return <ComingSoonTab feature="Punch list" />;
+        return <ClientPunchTab projectId={selectedProjectId} />;
       case 'warranty':
-        return <ComingSoonTab feature="Warranty" />;
+        return <ClientWarrantyTab project={selectedProject} />;
 
       default:
         return (
@@ -733,6 +792,26 @@ export default function SkyelineClientPortal() {
                   </p>
                 )}
               </div>
+              <div className="flex items-center gap-2">
+                {needsYou.total > 0 && (
+                  <button
+                    onClick={() => handleNavigate('decisions')}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-amber-100 text-amber-800 text-xs font-semibold px-3 py-1.5 hover:bg-amber-200"
+                    title={`${needsYou.selectionsAwaitingApproval} selection(s) awaiting approval, ${needsYou.decisionsPending} decision(s) pending`}
+                  >
+                    Needs you
+                    <span className="inline-flex items-center justify-center min-w-5 h-5 rounded-full bg-amber-600 text-white text-[11px] px-1">
+                      {needsYou.total}
+                    </span>
+                  </button>
+                )}
+                <button
+                  onClick={handleSignOut}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 text-sm text-gray-600 px-3 py-1.5 hover:bg-gray-50"
+                >
+                  <LogOut className="w-4 h-4" /> Sign out
+                </button>
+              </div>
               {projects.length > 1 && (
                 <div className="relative">
                   <select
@@ -756,9 +835,9 @@ export default function SkyelineClientPortal() {
 
             {/* Tab bar */}
             <nav className="-mb-px flex gap-0 overflow-x-auto">
-              {TABS.map((tab) => {
+              {visibleTabs.map((tab) => {
                 const Icon = tab.icon;
-                const active = currentTab === tab.key;
+                const active = navKeyForTab(currentTab) === tab.key;
                 return (
                   <button
                     key={tab.key}
@@ -771,6 +850,11 @@ export default function SkyelineClientPortal() {
                   >
                     <Icon className="w-4 h-4" />
                     {tab.label}
+                    {tab.key === 'decisions' && needsYou.total > 0 && (
+                      <span className="inline-flex items-center justify-center min-w-5 h-5 rounded-full bg-amber-600 text-white text-[11px] px-1">
+                        {needsYou.total}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -783,6 +867,28 @@ export default function SkyelineClientPortal() {
             outside the boundary so the homeowner can navigate to another
             tab even if the current one breaks. */}
         <div className="max-w-7xl mx-auto">
+          {/* One Design entry in the top nav; its three views switch here. */}
+          {isDesignTab(currentTab) && selectedProjectId && (
+            <div className="flex gap-2 px-4 sm:px-6 pt-4">
+              {[
+                { key: 'design', label: 'Studio' },
+                { key: 'design-review', label: 'Room boards' },
+                { key: 'selections', label: 'Selections' },
+              ].map((v) => (
+                <button
+                  key={v.key}
+                  onClick={() => handleNavigate(v.key)}
+                  className={`rounded-full px-3 py-1.5 text-sm font-medium ${
+                    currentTab === v.key
+                      ? 'bg-[#141414] text-white'
+                      : 'bg-white border border-gray-200 text-gray-600 hover:bg-gray-50'
+                  }`}
+                >
+                  {v.label}
+                </button>
+              ))}
+            </div>
+          )}
           <ErrorBoundary>{renderContent()}</ErrorBoundary>
         </div>
       </div>

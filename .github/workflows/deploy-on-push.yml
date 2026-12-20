@@ -99,6 +99,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Authenticate FIRST: the deploy-lock and migration gates below read
+      # Firestore REST with this identity. Unauthenticated reads only work
+      # once the new rules (world-readable system docs) are live; the first
+      # deploy carrying those rules must read via IAM instead.
+      - name: Authenticate to Google Cloud
+        id: gcp-auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/1062333414392/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: github-actions-deployer@skyelineos.iam.gserviceaccount.com
+          token_format: access_token
+
+
       # Deploy lock — if a QA run is in flight (system/deployLock.locked == true),
       # abort so nothing ships mid-test and breaks the run. Reads the flag from
       # Firestore's public REST endpoint (the doc is world-readable by rule).
@@ -110,7 +123,7 @@ jobs:
         run: |
           set -euo pipefail
           URL="https://firestore.googleapis.com/v1/projects/skyelineos/databases/(default)/documents/system/deployLock"
-          HTTP_CODE=$(curl -sS -o /tmp/deploy-lock.json -w '%{http_code}' "$URL") || {
+          HTTP_CODE=$(curl -sS -H "Authorization: Bearer ${{ steps.gcp-auth.outputs.access_token }}" -o /tmp/deploy-lock.json -w '%{http_code}' "$URL") || {
             echo "::error::Deploy blocked — could not read system/deployLock (curl failed). Failing closed; re-run when Firestore REST is reachable."
             exit 1
           }
@@ -189,7 +202,7 @@ jobs:
         run: |
           set -euo pipefail
           URL="https://firestore.googleapis.com/v1/projects/skyelineos/databases/(default)/documents/system/bidMigration"
-          HTTP_CODE=$(curl -sS -o /tmp/bid-migration.json -w '%{http_code}' "$URL") || {
+          HTTP_CODE=$(curl -sS -H "Authorization: Bearer ${{ steps.gcp-auth.outputs.access_token }}" -o /tmp/bid-migration.json -w '%{http_code}' "$URL") || {
             echo "::error::Deploy blocked — could not read system/bidMigration (curl failed). Failing closed."
             exit 1
           }
@@ -240,15 +253,6 @@ jobs:
           fi
           echo "Migration gate satisfied — proceeding."
 
-      # Authenticate to Google Cloud via Workload Identity Federation.
-      # On success this exports GOOGLE_APPLICATION_CREDENTIALS pointing at a
-      # short-lived credentials file that firebase-tools (and gcloud) pick up
-      # automatically. No --token flag needed on the deploy command.
-      - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@v2
-        with:
-          workload_identity_provider: projects/1062333414392/locations/global/workloadIdentityPools/github-actions/providers/github
-          service_account: github-actions-deployer@skyelineos.iam.gserviceaccount.com
 
       - uses: actions/setup-node@v4
         with:
@@ -264,6 +268,8 @@ jobs:
 
       - name: Build functions (tsc)
         working-directory: functions
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         run: npm run build
 
       # Vite build needs VITE_FIREBASE_APP_CHECK_KEY baked into the bundle so
@@ -303,6 +309,8 @@ jobs:
           firebase deploy --only firestore:indexes --project skyelineos --force --non-interactive 2>&1 | tee deploy-indexes.log
 
       - name: Deploy Functions
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         run: |
           set -euo pipefail
           firebase deploy --only functions --project skyelineos --force --non-interactive 2>&1 | tee deploy-functions.log

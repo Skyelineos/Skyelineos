@@ -20,7 +20,7 @@
  *   (firebase emulators:exec --only firestore,storage …). Do NOT run plain
  *   jest on this file — without the emulators every call fails.
  */
-import { describe, test, beforeAll, afterAll, jest } from '@jest/globals';
+import { describe, test, beforeAll, afterAll, jest, expect } from '@jest/globals';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
@@ -133,6 +133,11 @@ beforeAll(async () => {
     await db.doc('permits/permitA').set({ projectId: 'projA', type: 'building' });
     await db.doc('projectTasks/ptA').set({ projectId: 'projA', clientVisible: true, subcontractorVisible: true, designerVisible: true });
     await db.doc('communications/thread1').set({ memberUids: [UID.clientA], visibility: 'client' });
+    await db.doc('linkReviewQueue/lrq1').set({ subUid: UID.subA, contactId: 'c1', status: 'pending' });
+    // Designer-of-record ONLY (not in assignedUserIds)
+    await db.doc('projects/projC').set({ name: 'Project C', assignedUserIds: [UID.pmA], assignedDesignerId: UID.designerA });
+    await db.doc('tasks/taskC').set({ projectId: 'projC', title: 'C task', status: 'todo', assigneeRole: 'designer' });
+    await db.doc('documents/docC').set({ projectId: 'projC', name: 'C doc', category: 'design' });
 
     const bucket = ctx.storage();
     for (const path of [
@@ -698,6 +703,33 @@ describe('P0 round 4', () => {
         allowanceAmount: 1000, locked: false, clientApprovalStatus: 'Checking w/ Client',
         items: [{ id: 'i1', status: 'proposed', totalCost: 2500 }],
       });
+      // Internal split (Dec 16 2026): vendor money in internal/data only;
+      // the main doc is inSsot (a sub used to read it whole).
+      await db.doc('projects/projA/selections/selInternal').set({
+        room: 'Bath', category: 'Vanity', allowanceAmount: 3000,
+        locked: false, inSsot: true,
+      });
+      await db.doc('projects/projA/selections/selInternal/internal/data').set({
+        bids: [{ vendorName: 'VendorCo', vendorEmail: 'v@example.com', amount: 4200 }],
+        actualCost: 4200, costSignoff: { by: UID.gc },
+      });
+      await db.doc('projects/projA/selections/selPurchase').set({
+        room: 'Kitchen', category: 'Tile', locked: false, vendor: 'TileCo',
+        selectedAmount: 1000, pipelineStatus: 'approved',
+        purchaseAuthorization: 'not_authorized',
+      });
+      await db.doc('projects/projA/selections/selAuthorized').set({
+        room: 'Kitchen', category: 'Paint', locked: false, vendor: 'PaintCo',
+        selectedAmount: 500, pipelineStatus: 'approved',
+        purchaseAuthorization: 'authorized', purchaseAuthorizedBy: 'server',
+        purchaseAuthorizedAt: '2026-12-20T00:00:00Z',
+      });
+      await db.doc('projects/projA/selections/selLocked').set({
+        room: 'Kitchen', category: 'Cabinets', locked: true,
+      });
+      await db.doc('projects/projA/selections/selLocked/internal/data').set({
+        bids: [], costSignoff: { by: UID.gc },
+      });
       for (const t of ['r4Match', 'r4Mismatch', 'r4BadPid']) {
         await db.doc(`communications/${t}/messages/m1`).set({ authorUid: UID.gc, text: 'hi', source: 'human' });
       }
@@ -791,6 +823,74 @@ describe('P0 round 4', () => {
     await assertFails(fs('clientB').doc('projects/projA/selections/selR5')
       .update({ clientNeedsMoreTime: true }));
   });
+  // Internal split: vendor money is staff/designer-only; subs lose direct reads
+  test('selections internal: client + sub cannot read/write internal/data; staff + assigned designer can', async () => {
+    const internal = (who: Who) =>
+      fs(who).doc('projects/projA/selections/selInternal/internal/data');
+    for (const who of ['clientA', 'clientB', 'subA', 'subB', 'pmB'] as Who[]) {
+      await assertFails(internal(who).get());
+      await assertFails(internal(who).set({ bids: [] }, { merge: true }));
+    }
+    for (const who of ['admin', 'gc', 'pmA', 'designerA'] as Who[]) {
+      await assertSucceeds(internal(who).get());
+    }
+    await assertSucceeds(internal('gc').set({ actualCost: 4300 }, { merge: true }));
+    // Designer: bid-request fields on unlocked selection OK; sign-off
+    // integrity fields never; nothing on a locked selection.
+    await assertSucceeds(internal('designerA').set(
+      { bids: [{ vendorName: 'NewCo', amount: 0 }] }, { merge: true }));
+    await assertFails(internal('designerA').set(
+      { costSignoff: { by: UID.designerA } }, { merge: true }));
+    await assertFails(internal('designerA').set(
+      { acceptedBidId: 'b1' }, { merge: true }));
+    await assertFails(fs('designerA')
+      .doc('projects/projA/selections/selLocked/internal/data')
+      .set({ bids: [{ vendorName: 'LateCo', amount: 0 }] }, { merge: true }));
+  });
+  test('selections: assigned sub has NO direct read even for inSsot rows; owning client reads main doc only', async () => {
+    await assertFails(fs('subA').doc('projects/projA/selections/selInternal').get());
+    await assertFails(fs('subA').collection('projects/projA/selections')
+      .where('inSsot', '==', true).get());
+    const snap = await fs('clientA').doc('projects/projA/selections/selInternal').get();
+    expect(snap.exists).toBe(true);
+    expect(snap.data()).not.toHaveProperty('bids');
+    expect(snap.data()).not.toHaveProperty('actualCost');
+  });
+
+  test('selections purchase: staff cannot stamp authorized or order unauthenticated; authorized freeze holds', async () => {
+    const selP = () => fs('gc').doc('projects/projA/selections/selPurchase');
+    await assertFails(selP().update({ purchaseAuthorization: 'authorized' }));
+    await assertFails(selP().update({ purchaseAuthorizedBy: UID.gc }));
+    await assertFails(selP().update({ pipelineStatus: 'ordered' }));
+    await assertFails(fs('gc').collection('projects/projA/selections')
+      .add({ room: 'X', purchaseAuthorization: 'authorized' }));
+    // Normal staff edit + clearing still work.
+    await assertSucceeds(selP().update({ notes: 'waiting on vendor' }));
+    const selA = () => fs('gc').doc('projects/projA/selections/selAuthorized');
+    await assertFails(selA().update({ vendor: 'SneakyCo' }));
+    await assertFails(selA().update({ selectedAmount: 9999 }));
+    await assertSucceeds(selA().update({ pipelineStatus: 'ordered' }));
+    // Claude NO-GO: clear + reprice + order in ONE write must fail.
+    await assertFails(selA().update({
+      pipelineStatus: 'ordered', purchaseAuthorization: 'not_authorized',
+      purchaseAuthorizedBy: null, purchaseAuthorizedByName: null,
+      purchaseAuthorizedAt: null, vendor: 'SneakyCo', selectedAmount: 1,
+    }));
+    await assertFails(fs('gc').collection('projects/projA/selections')
+      .add({ room: 'X', pipelineStatus: 'ordered' }));
+    await assertFails(selP().update({ purchaseAuthorizedByName: 'Forged Name' }));
+    // Reopen clears authorization and lifts the freeze in one write.
+    await assertSucceeds(selA().update({
+      pipelineStatus: 'proposed', purchaseAuthorization: 'not_authorized',
+      purchaseAuthorizedBy: null, purchaseAuthorizedByName: null,
+      purchaseAuthorizedAt: null, vendor: 'NewCo',
+    }));
+    // Legacy doc with no purchaseAuthorization field: staff edits work.
+    await assertSucceeds(fs('gc').doc('projects/projA/selections/selInternal')
+      .update({ notes: 'legacy edit' }));
+    await assertSucceeds(fs('gc').collection('projects/projA/selections')
+      .add({ room: 'Legacy', category: 'Tile' }));
+  });
 
   // commProjectId — projectId and subjectRef.id must agree
   test('comm thread with MATCHING projectId + subjectRef: assigned PM allowed', async () => {
@@ -826,5 +926,145 @@ describe('P0 round 4', () => {
   test('session cutoff still applies to the round-4 branches', async () => {
     await assertFails(as('gc', CUTOFF - 60).firestore().doc('portalInvites/r4Inv').get());
     await assertFails(as('clientA', CUTOFF - 60).firestore().collection('changeOrders').add(validCo()));
+  });
+
+  // Wave4 facet scope
+  test('wave4 channels: outsider cannot create, member cannot add members/rewrite author', async () => {
+    await assertFails(fs('clientB').collection('projects/projA/channels').add({name:'x',kind:'custom',memberUids:[UID.clientB],createdBy:UID.clientB}));
+    const ref=await fs('gc').collection('projects/projA/channels').add({name:'w4',kind:'custom',memberUids:[UID.clientA],createdBy:UID.gc});
+    await assertFails(fs('clientA').doc(`projects/projA/channels/${ref.id}`).update({memberUids:[UID.clientA,UID.clientB]}));
+    await assertSucceeds(fs('clientA').doc(`projects/projA/channels/${ref.id}`).update({lastMessageText:'hi'}));
+    const m=await fs('clientA').collection(`projects/projA/channels/${ref.id}/messages`).add({authorUid:UID.clientA,text:'hi'});
+    await assertFails(fs('clientA').doc(`projects/projA/channels/${ref.id}/messages/${m.id}`).update({authorUid:UID.gc}));
+    await assertSucceeds(fs('clientA').doc(`projects/projA/channels/${ref.id}/messages/${m.id}`).update({text:'edited'}));
+  });
+  test('wave4 comm: portal create only own project solo, internal member cannot post', async () => {
+    await assertFails(fs('clientB').collection('communications').add({subjectRef:{type:'project',id:'projA'},visibility:'client',memberUids:[UID.clientB],createdBy:UID.clientB}));
+    await assertFails(fs('clientA').collection('communications').add({subjectRef:{type:'project',id:'projA'},visibility:'client',memberUids:[UID.clientA,UID.gc],createdBy:UID.clientA}));
+    await assertSucceeds(fs('clientA').collection('communications').add({subjectRef:{type:'project',id:'projA'},visibility:'client',memberUids:[UID.clientA],createdBy:UID.clientA}));
+    const t=await fs('gc').collection('communications').add({subjectRef:{type:'project',id:'projA'},visibility:'internal',memberUids:[UID.clientA],createdBy:UID.gc});
+    await assertFails(fs('clientA').collection(`communications/${t.id}/messages`).add({authorUid:UID.clientA,text:'x',source:'human'}));
+  });
+  test('wave4 documents/contacts/sales: designer assigned, PM protected denied', async () => {
+    const d=await fs('designerA').collection('documents').add({projectId:'projA',name:'design doc'});
+    await assertSucceeds(fs('designerA').doc(`documents/${d.id}`).get());
+    await assertFails(fs('designerA').collection('documents').add({projectId:'projB',name:'x'}));
+    await assertFails(fs('pmA').doc(`documents/${d.id}`).update({visibleToClient:true}));
+    // Wave21: create-time flags cannot bypass GC promotion/publish gates.
+    await assertFails(fs('pmA').collection('documents').add({projectId:'projA',name:'ssot inject',inSsot:true}));
+    await assertFails(fs('gc').collection('documents').add({projectId:'projA',name:'ssot inject',inSsot:true}));
+    await assertFails(fs('pmA').collection('documents').add({projectId:'projA',name:'client inject',visibleToClient:true}));
+    await assertFails(fs('designerA').collection('documents').add({projectId:'projA',name:'client inject',visibleToClient:true}));
+    await assertFails(fs('pmA').collection('documents').add({projectId:'projA',name:'spoof',uploadedBy:UID.gc}));
+    await assertSucceeds(fs('gc').collection('documents').add({projectId:'projA',name:'gc publish',visibleToClient:true,uploadedBy:UID.gc}));
+    await assertSucceeds(fs('pmA').collection('documents').add({projectId:'projA',name:'pm hidden',visibleToClient:false,inSsot:false,uploadedBy:UID.pmA}));
+    const c=await fs('gc').collection('contacts').add({name:'W4',email:'w4@test',role:'sub'});
+    await assertFails(fs('pmA').doc(`contacts/${c.id}`).update({email:'evil@test'}));
+    await assertFails(fs('pmA').doc(`contacts/${c.id}`).update({linkedUserId:UID.pmA}));
+    await assertFails(fs('pmA').collection('salesPitchSections').add({title:'x'}));
+    await assertFails(fs('pmA').collection('public_content').add({title:'x'}));
+  });
+  test('wave7 linkReviewQueue: PM/designer/client/sub denied, GC/admin ok', async () => {
+    for (const who of ['pmA','pmB','designerA','clientA','subA'] as Who[]) {
+      await assertFails(fs(who).doc('linkReviewQueue/lrq1').get());
+      await assertFails(fs(who).doc('linkReviewQueue/lrq1').update({status:'resolved'}));
+    }
+    await assertSucceeds(fs('gc').doc('linkReviewQueue/lrq1').get());
+    await assertSucceeds(fs('admin').doc('linkReviewQueue/lrq1').update({status:'resolved'}));
+  });
+  test('wave7 designer-of-record only: project/task/document read, other designer project denied', async () => {
+    await assertSucceeds(fs('designerA').doc('projects/projC').get());
+    await assertSucceeds(fs('designerA').doc('tasks/taskC').get());
+    await assertSucceeds(fs('designerA').doc('documents/docC').get());
+    await assertFails(fs('designerA').doc('projects/projB').get());
+    // List-query shape the scoped screens use must be provable by rules.
+    const snap = await fs('designerA').collection('projects')
+      .where('assignedDesignerId', '==', UID.designerA).get();
+    expect(snap.docs.map((d: any) => d.id)).toContain('projC');
+  });
+
+  test('wave9 catalog: client/sub denied, designer own delete only', async () => {
+    const item = await fs('designerA').collection('selectionsCatalog').add({ productName: 'Tile', savedBy: UID.designerA });
+    await assertSucceeds(fs('designerA').doc(`selectionsCatalog/${item.id}`).get());
+    await assertFails(fs('clientA').doc(`selectionsCatalog/${item.id}`).get());
+    await assertFails(fs('subA').collection('selectionsCatalog').add({ productName: 'x', savedBy: UID.subA }));
+    await assertFails(fs('pmA').doc(`selectionsCatalog/${item.id}`).delete());
+    await assertSucceeds(fs('designerA').doc(`selectionsCatalog/${item.id}`).delete());
+    const cat = await fs('gc').collection('catalogs').add({ name: 'Material' });
+    await assertFails(fs('clientA').doc(`catalogs/${cat.id}`).get());
+    await assertSucceeds(fs('designerA').doc(`catalogs/${cat.id}`).get());
+  });
+  test('wave9 org ratchet: forged/moved orgId denied, legacy absent ok', async () => {
+    await assertSucceeds(fs('gc').collection('financials').add({ type: 'invoice', amount: 1 }));
+    await assertFails(fs('gc').collection('financials').add({ type: 'invoice', orgId: 'orgB' }));
+    const f = await fs('gc').collection('financials').add({ type: 'invoice', amount: 2 });
+    await assertFails(fs('gc').doc(`financials/${f.id}`).update({ orgId: 'orgB' }));
+    await assertFails(fs('gc').collection('estimates').add({ orgId: 'orgB' }));
+    await assertFails(fs('gc').collection('purchaseOrders').add({ projectId: 'projA', orgId: 'orgB' }));
+    await assertFails(fs('gc').collection('projects/projA/expenses').add({ orgId: 'orgB' }));
+  });
+  test('wave11 PM contacts direct denied, GC ok; deactivated designer denied', async () => {
+    const c = await fs('gc').collection('contacts').add({ name: 'W11', email: 'w11@test', role: 'sub' });
+    await assertFails(fs('pmA').doc(`contacts/${c.id}`).get());
+    await assertFails(fs('pmA').collection('contacts').get());
+    await assertFails(fs('pmA').doc(`contacts/${c.id}`).update({ rating: 5 }));
+    await assertFails(fs('pmA').collection('contacts').add({ name: 'PM direct' }));
+    await assertSucceeds(fs('gc').doc(`contacts/${c.id}`).get());
+    // Deactivated designer: assigned to projA but active:false revokes.
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      await ctx.firestore().doc('users/iso-designer-dead').set({ role: 'designer', active: false, status: 'deactivated', email: 'dead@skyelineos.test' });
+      await ctx.firestore().doc('projects/projA').update({ assignedUserIds: [UID.pmA, UID.designerA, UID.subA, 'iso-designer-dead'] });
+    });
+    const dead = env.authenticatedContext('iso-designer-dead', { auth_time: FRESH_AUTH_TIME, email: 'dead@skyelineos.test', email_verified: true }).firestore();
+    await assertFails(dead.doc('projects/projA').get());
+    await assertFails(dead.collection('documents').add({ projectId: 'projA', name: 'x' }));
+    // Ratchet precedence: staff branch cannot forge/move orgId either.
+    await assertFails(fs('gc').collection('tasks').add({ projectId: 'projA', title: 'x', orgId: 'orgB' }));
+    const docRef = await fs('gc').collection('documents').add({ projectId: 'projA', name: 'ratchet' });
+    await assertFails(fs('gc').doc(`documents/${docRef.id}`).update({ orgId: 'orgB' }));
+    await assertFails(fs('gc').collection('documents').add({ projectId: 'projA', name: 'y', orgId: 'orgB' }));
+    // Legacy designer (no active field) still works.
+    await assertSucceeds(fs('designerA').doc('projects/projA').get());
+  });
+  test('wave9 comms revocation: removed designer memberUids no longer grants', async () => {
+    // designerA is on projA; thread on projB listing designerA as member.
+    const t = await fs('gc').collection('communications').add({
+      subjectRef: { type: 'project', id: 'projB' }, visibility: 'trade',
+      memberUids: [UID.designerA], createdBy: UID.gc,
+    });
+    await assertFails(fs('designerA').doc(`communications/${t.id}`).get());
+    await assertFails(fs('designerA').collection(`communications/${t.id}/messages`).add({ authorUid: UID.designerA, text: 'x', source: 'human' }));
+    const ch = await fs('gc').collection('projects/projB/channels').add({ name: 'revoked', memberUids: [UID.designerA], createdBy: UID.gc });
+    await assertFails(fs('designerA').doc(`projects/projB/channels/${ch.id}`).get());
+    await assertFails(fs('designerA').collection(`projects/projB/channels/${ch.id}/messages`).add({ authorUid: UID.designerA, text: 'x' }));
+  });
+  test('wave10 PM direct reads: settings financials/playbook/inspiration/social/email denied', async () => {
+    await fs('gc').doc('settings/financialPosition').set({ cashOnHand: 1 });
+    await fs('gc').doc('settings/overhead').set({ total: 1 });
+    await fs('gc').doc('settings/google').set({ placeId: 'x' });
+    const pb = await fs('gc').collection('playbookEntries').add({ title: 'private' });
+    const ins = await fs('gc').collection('inspiration').add({ clientUid: UID.gc });
+    const sp = await fs('gc').collection('socialPosts').add({ title: 'x' });
+    const et = await fs('gc').collection('emailTemplates').add({ title: 'x' });
+    for (const who of ['pmA','clientA','subA'] as Who[]) {
+      await assertFails(fs(who).doc('settings/financialPosition').get());
+      await assertFails(fs(who).doc('settings/overhead').get());
+    }
+    await assertSucceeds(fs('pmA').doc('settings/google').get());
+    await assertFails(fs('pmA').doc(`playbookEntries/${pb.id}`).get());
+    await assertFails(fs('pmA').doc(`inspiration/${ins.id}`).get());
+    await assertFails(fs('pmA').doc(`socialPosts/${sp.id}`).get());
+    await assertFails(fs('pmA').doc(`emailTemplates/${et.id}`).get());
+    await assertSucceeds(fs('gc').doc('settings/financialPosition').get());
+  });
+  test('wave10 forged author/member: staff cannot impersonate, portal channel solo', async () => {
+    const ch = await fs('gc').collection('projects/projA/channels').add({ name:'w10', memberUids:[UID.clientA], createdBy:UID.gc });
+    await assertFails(fs('gc').collection(`projects/projA/channels/${ch.id}/messages`).add({ authorUid: UID.clientA, text:'forged' }));
+    const m = await fs('gc').collection(`projects/projA/channels/${ch.id}/messages`).add({ authorUid: UID.gc, text:'real' });
+    await assertFails(fs('gc').doc(`projects/projA/channels/${ch.id}/messages/${m.id}`).update({ authorUid: UID.clientA }));
+    await assertFails(fs('clientA').collection('projects/projA/channels').add({ name:'x', memberUids:[UID.clientA, UID.clientB], createdBy:UID.clientA }));
+    await assertFails(fs('gc').collection('projects/projA/channels').add({ name:'x', memberUids:[UID.gc], createdBy:UID.clientA }));
+    const t = await fs('gc').collection('communications').add({ subjectRef:{type:'project',id:'projB'}, visibility:'trade', memberUids:[UID.designerA], createdBy:UID.gc });
+    await assertFails(fs('designerA').doc(`communications/${t.id}`).update({ lastMessageText:'revoked' }));
   });
 });

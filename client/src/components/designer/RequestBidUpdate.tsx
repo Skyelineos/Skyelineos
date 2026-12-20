@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { doc, updateDoc, arrayUnion, serverTimestamp } from 'firebase/firestore';
+import { doc, updateDoc, setDoc, arrayUnion, serverTimestamp } from 'firebase/firestore';
 import { getAuth } from 'firebase/auth';
 import { db } from '@/lib/firebase';
 import { Button } from '@/components/ui/button';
@@ -101,8 +101,14 @@ export default function RequestBidUpdate({
         submittedAt: null as any,
         status: 'pending',
       }));
+      // Internal split: vendor bids (amounts + vendor email/phone) live in
+      // selections/{id}/internal/data, never the client-readable main doc.
+      await setDoc(
+        doc(db, 'projects', projectId, 'selections', selectionId, 'internal', 'data'),
+        { bids: arrayUnion(...newBids) },
+        { merge: true },
+      );
       await updateDoc(ref, {
-        bids: arrayUnion(...newBids),
         lifecycle: 'Awaiting-Bids',
         updatedAt: serverTimestamp(),
       });

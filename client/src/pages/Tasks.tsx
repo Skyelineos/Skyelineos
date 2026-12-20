@@ -1,8 +1,6 @@
 import { useState, useEffect, useMemo } from 'react';
 import {
   collection,
-  query,
-  where,
   orderBy,
   onSnapshot,
   addDoc,
@@ -13,7 +11,7 @@ import {
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { listenScoped, tsMillis, type ProjectScope } from '@/lib/projectScope';
-import { useProjectScope } from '@/hooks/useProjectScope';
+import { useProjectScope, useScopedProjectList } from '@/hooks/useProjectScope';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { PageHeader } from '@/components/common/PageHeader';
 import { Button } from '@/components/ui/button';
@@ -207,7 +205,6 @@ export function TasksContent({
   const meName = user?.name || '';
 
   const [tasks, setTasks] = useState<Task[]>([]);
-  const [projects, setProjects] = useState<Project[]>([]);
   const [users, setUsers] = useState<AppUser[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
@@ -261,24 +258,10 @@ export function TasksContent({
     });
   }, [scope]);
 
-  // Subscribe to projects (PMs: only assigned projects — the projects read
-  // rule rejects an unfiltered PM list).
-  const scopedUid = user?.id != null ? String(user.id) : '';
-  useEffect(() => {
-    if (roleScope.kind === 'loading' || roleScope.kind === 'none') return;
-    const projectsQuery = roleScope.kind === 'projects'
-      ? query(collection(db, 'projects'), where('assignedUserIds', 'array-contains', scopedUid))
-      : collection(db, 'projects');
-    const unsub = onSnapshot(projectsQuery, (snap) => {
-      setProjects(
-        snap.docs.map((d) => ({
-          id: d.id,
-          name: (d.data() as { name: string }).name,
-        }))
-      );
-    }, () => {});
-    return unsub;
-  }, [roleScope, scopedUid]);
+  // Project list via scoped hook: PMs cannot read projects/{id} directly
+  // (rules dropped PM read; financial/client fields) — the hook uses the
+  // sanitized API for PMs and assignment queries for designers.
+  const projects = useScopedProjectList() as Project[];
 
   // Subscribe to users
   useEffect(() => {
@@ -1140,11 +1123,6 @@ function TaskActions({
           onClick={() => onStatusChange(task.id, 'in_progress')}
         >
           Mark In Progress
-        </DropdownMenuItem>
-        <DropdownMenuItem
-          onClick={() => onStatusChange(task.id, 'awaiting_signoff')}
-        >
-          Mark Ready for Review
         </DropdownMenuItem>
         <DropdownMenuItem onClick={() => onStatusChange(task.id, 'done')}>
           Mark Done

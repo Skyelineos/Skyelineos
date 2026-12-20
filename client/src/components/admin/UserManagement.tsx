@@ -25,7 +25,6 @@ import {
 } from '@/components/ui/alert-dialog';
 import {
   Users,
-  Plus,
   Search,
   Edit,
   Trash2,
@@ -38,14 +37,15 @@ import {
   XCircle,
   Clock,
 } from 'lucide-react';
-import { CreateUserModal } from './CreateUserModal';
 import { EditUserModal } from './EditUserModal';
 import { useToast } from '@/hooks/use-toast';
 import { apiRequest } from '@/lib/queryClient';
+import { authFetch } from '@/lib/authFetch';
 
 // User type definition
 interface User {
-  id: number;
+  // Firebase Auth uid string (users/{uid} doc id), not a numeric id.
+  id: string;
   email: string;
   fullName: string | null;
   username: string | null;
@@ -74,7 +74,6 @@ export function UserManagement() {
   const [searchTerm, setSearchTerm] = useState('');
   const [roleFilter, setRoleFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
-  const [createModalOpen, setCreateModalOpen] = useState(false);
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [selectedUser, setSelectedUser] = useState<User | null>(null);
 
@@ -82,14 +81,23 @@ export function UserManagement() {
   const queryClient = useQueryClient();
 
   // Fetch users
-  const { data: users = [], isLoading, refetch } = useQuery<any>({
+  const { data: users = [], isLoading, refetch } = useQuery<User[]>({
     queryKey: ['/api/admin/users'],
-    queryFn: () => apiRequest('/api/admin/users'),
+    queryFn: async () => {
+      const rows = await apiRequest('/api/admin/users');
+      // Legacy profiles may omit isActive; the server derives it, and
+      // anything not explicitly false counts as active here too.
+      return (Array.isArray(rows) ? rows : []).map((u: any) => ({
+        ...u,
+        id: String(u.id),
+        isActive: u.isActive !== false,
+      }));
+    },
   });
 
   // Delete user mutation
   const deleteUserMutation = useMutation({
-    mutationFn: (userId: number) => apiRequest(`/api/admin/users/${userId}`, { method: 'DELETE' }),
+    mutationFn: (userId: string) => apiRequest(`/api/admin/users/${userId}`, { method: 'DELETE' }),
     onSuccess: () => {
       toast({
         title: 'Success',
@@ -127,7 +135,7 @@ export function UserManagement() {
   const { data: accessRequests = [], refetch: refetchRequests } = useQuery<any>({
     queryKey: ['/api/designer/access-requests'],
     queryFn: async () => {
-      const res = await fetch('/api/designer/access-requests');
+      const res = await authFetch('/api/designer/access-requests');
       if (!res.ok) return [];
       return res.json();
     },
@@ -137,7 +145,7 @@ export function UserManagement() {
 
   const resolveRequestMutation = useMutation({
     mutationFn: async ({ reqId, status }: { reqId: string; status: string }) => {
-      const res = await fetch(`/api/designer/access-requests/${reqId}`, {
+      const res = await authFetch(`/api/designer/access-requests/${reqId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status }),
@@ -154,7 +162,7 @@ export function UserManagement() {
 
   // Toggle user status mutation
   const toggleStatusMutation = useMutation({
-    mutationFn: ({ userId, isActive }: { userId: number; isActive: boolean }) => 
+    mutationFn: ({ userId, isActive }: { userId: string; isActive: boolean }) => 
       apiRequest(`/api/admin/users/${userId}/status`, {
         method: 'PATCH',
         body: JSON.stringify({ isActive }),
@@ -207,7 +215,7 @@ export function UserManagement() {
     setEditModalOpen(true);
   };
 
-  const handleDeleteUser = async (userId: number) => {
+  const handleDeleteUser = async (userId: string) => {
     deleteUserMutation.mutate(userId);
   };
 
@@ -225,16 +233,13 @@ export function UserManagement() {
         <div>
           <h2 className="text-2xl font-bold text-gray-900">User Management</h2>
           <p className="text-sm text-gray-600">
-            Manage system users, roles, and permissions
+            Manage system users, roles, and permissions. New users sign up themselves; approve them and set their role here.
           </p>
         </div>
-        <Button 
-          onClick={() => setCreateModalOpen(true)}
-          className="flex items-center space-x-2"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Create User</span>
-        </Button>
+        {/* Wave 25-B: no admin "Create User" — that button called a
+            POST /api/admin/users route that never existed and promised
+            a temporary password. New users sign up themselves and an
+            admin approves/assigns their role here. */}
       </div>
 
       {/* Designer Access Requests */}
@@ -471,7 +476,7 @@ export function UserManagement() {
                                 variant="outline"
                                 size="sm"
                                 className="text-green-700 border-green-300 hover:bg-green-50"
-                                onClick={() => approveUserMutation.mutate(user.id as unknown as string)}
+                                onClick={() => approveUserMutation.mutate(user.id)}
                                 disabled={approveUserMutation.isPending}
                               >
                                 <UserCheck className="w-4 h-4 mr-1" />
@@ -537,11 +542,7 @@ export function UserManagement() {
       </Card>
 
       {/* Modals */}
-      <CreateUserModal 
-        open={createModalOpen} 
-        onOpenChange={setCreateModalOpen}
-      />
-      
+
       <EditUserModal 
         open={editModalOpen} 
         onOpenChange={setEditModalOpen}

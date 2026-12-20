@@ -139,7 +139,7 @@ export async function notifyTyler(
       // The notification dispatcher already routes to admin/gc roles by
       // default; the voice path always wants Tyler so we tag it explicitly.
       audienceRole: 'admin',
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
       read: false,
     });
   } catch (err: any) {

@@ -23,6 +23,7 @@
 // the source doc as `qboSyncError` so the UI can show a retry chip.
 
 import type { firestore as adminFirestore } from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 import { qboRequest } from './qboClient';
 
@@ -88,7 +89,7 @@ async function markExpenseSync(
       .set(
         {
           ...patch,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true },
       );
@@ -119,7 +120,7 @@ async function markDrawSync(
       .set(
         {
           ...patch,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true },
       );
@@ -191,7 +192,7 @@ export async function pushExpenseToQbo(
       qboTransactionId,
       qboSynced: true,
       qboSyncError: null,
-      qboSyncedAt: admin.firestore.FieldValue.serverTimestamp(),
+      qboSyncedAt: FieldValue.serverTimestamp(),
     });
     return qboTransactionId;
   } catch (err: any) {
@@ -279,7 +280,7 @@ export async function pushDrawToQbo(
       qboInvoiceId,
       qboInvoiceSynced: true,
       qboInvoiceSyncError: null,
-      qboInvoiceSyncedAt: admin.firestore.FieldValue.serverTimestamp(),
+      qboInvoiceSyncedAt: FieldValue.serverTimestamp(),
     });
     return qboInvoiceId;
   } catch (err: any) {

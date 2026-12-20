@@ -7,7 +7,7 @@ const page = await ctx.newPage();
 await page.goto('https://skyelineos.web.app/sign-in', { waitUntil: 'domcontentloaded' });
 await page.waitForSelector('#email', { timeout: 15000 });
 await page.fill('#email', 'testgc@skyelineos.com');
-await page.fill('#password', 'SkyeTest2024!');
+await page.fill('#password', process.env.SMOKE_PASSWORD || (()=>{throw new Error('SMOKE_PASSWORD env required')})());
 await page.getByRole('button', { name: /^Sign In$/ }).click();
 await page.waitForFunction(() => !location.pathname.startsWith('/sign-in'), { timeout: 20000 });
 await page.waitForTimeout(2000);

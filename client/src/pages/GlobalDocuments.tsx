@@ -14,7 +14,7 @@ import {
 import { Switch } from '@/components/ui/switch';
 import {
   collection, query, onSnapshot, addDoc, Timestamp, orderBy,
-  getDocs,
+  getDocs, where,
 } from 'firebase/firestore';
 import { ref, uploadBytesResumable, getDownloadURL } from 'firebase/storage';
 import { db, storage } from '@/lib/firebase';
@@ -26,6 +26,7 @@ import {
   Upload, FolderOpen,
 } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
+import { canonicalRole } from '@shared/roleNormalize';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -145,9 +146,9 @@ function UploadDialog({ open, onClose, projects, userId, userName }: UploadDialo
     setUploading(true);
     try {
       const ext = file.name.split('.').pop() ?? '';
-      const storagePath = `documents/${projectId}/${Date.now()}_${file.name}`;
+      const storagePath = `projects/${projectId}/documents/${Date.now()}_${file.name}`;
       const storageRef = ref(storage, storagePath);
-      const uploadTask = uploadBytesResumable(storageRef, file);
+      const uploadTask = uploadBytesResumable(storageRef, file, { customMetadata: { uploaderUid: userId } });
 
       await new Promise<void>((resolve, reject) => {
         uploadTask.on(
@@ -171,6 +172,7 @@ function UploadDialog({ open, onClose, projects, userId, userName }: UploadDialo
         uploadedBy: userId,
         uploadedByName: userName,
         visibleToClient,
+        storagePath,
         createdAt: Timestamp.now(),
       });
 
@@ -369,10 +371,37 @@ export default function GlobalDocuments() {
   // Isolation round (Dec 14 2026): projects + documents are read per
   // assigned project for a PM (rules reject unfiltered PM lists).
   const scopedProjects = useScopedProjectList();
-  useEffect(() => { setProjects(scopedProjects); }, [scopedProjects]);
+  useEffect(() => { if (scopedProjects.length > 0) setProjects(scopedProjects); }, [scopedProjects]);
 
   const scope = useProjectScope();
+  const role = canonicalRole(user?.role);
+  const uid = user?.firebaseUid || (user?.id != null ? String(user.id) : '');
+  // Client/sub sit outside projectScope; read their documents in the exact
+  // shape rules prove (client: visibleToClient on own project; sub: inSsot
+  // on assigned project).
   useEffect(() => {
+    if (!uid || (role !== 'client' && role !== 'sub')) return;
+    let cancelled = false;
+    (async () => {
+      const pq = role === 'client'
+        ? query(collection(db, 'projects'), where('clientId', '==', uid))
+        : query(collection(db, 'projects'), where('assignedUserIds', 'array-contains', uid));
+      const ps = await getDocs(pq).catch(() => null);
+      if (!ps || cancelled) return;
+      const flag = role === 'client' ? 'visibleToClient' : 'inSsot';
+      const snaps = await Promise.all(ps.docs.map(d =>
+        getDocs(query(collection(db, 'documents'), where('projectId', '==', d.id), where(flag, '==', true))).catch(() => null)));
+      if (cancelled) return;
+      const rows: DocumentDoc[] = [];
+      snaps.forEach(snap => snap?.docs.forEach(d => rows.push({ id: d.id, ...d.data() } as DocumentDoc)));
+      rows.sort((a: any, b: any) => tsMillis(b.createdAt) - tsMillis(a.createdAt));
+      setDocuments(rows);
+      setProjects(ps.docs.map(d => ({ id: d.id, name: (d.data() as any).name || d.id } as Project)));
+    })();
+    return () => { cancelled = true; };
+  }, [uid, role]);
+  useEffect(() => {
+    if (role === 'client' || role === 'sub') return;
     return listenScoped({
       db,
       collectionName: 'documents',
@@ -385,7 +414,7 @@ export default function GlobalDocuments() {
       },
       onError: console.error,
     });
-  }, [scope]);
+  }, [scope, role]);
 
   const filtered = documents.filter(d => {
     if (filterProject !== 'all' && d.projectId !== filterProject) return false;
@@ -425,6 +454,7 @@ export default function GlobalDocuments() {
                 <List className="w-3.5 h-3.5" />
               </Button>
             </div>
+            {role !== 'client' && role !== 'sub' && (
             <Button
               onClick={() => setUploadOpen(true)}
               className="bg-[#C9A96E] hover:bg-[#b8934d] text-white"
@@ -432,6 +462,7 @@ export default function GlobalDocuments() {
               <Plus className="w-4 h-4 mr-1.5" />
               Upload
             </Button>
+            )}
           </div>
         </div>
 

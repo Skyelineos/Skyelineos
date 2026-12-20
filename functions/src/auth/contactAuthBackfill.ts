@@ -13,6 +13,8 @@
 
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
+import { isUsableContact } from '../contacts/archivedContact';
 
 if (!admin.apps.length) admin.initializeApp();
 const db = admin.firestore();
@@ -41,6 +43,7 @@ function deriveUserRole(contactRole: string | undefined): string {
 export const oneShotContactAuthBackfill = onSchedule(
   {
     schedule: 'every 5 minutes',
+    memory: '512MiB',
     timeZone: 'America/Denver',
   },
   async () => {
@@ -59,7 +62,7 @@ export const oneShotContactAuthBackfill = onSchedule(
       const data = d.data() as any;
       if (!data.email || typeof data.email !== 'string') return false;
       if (data.linkedUserId) return false;
-      if (data.isActive === false) return false;
+      if (!isUsableContact(data)) return false; // wave17
       return data.email.trim().includes('@');
     });
 
@@ -105,14 +108,14 @@ export const oneShotContactAuthBackfill = onSchedule(
           linkedContactId: contactDoc.id,
           active: true,
           status: 'active',
-          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+          createdAt: FieldValue.serverTimestamp(),
           createdBy: 'system:contactAuthBackfill',
         });
       } else if (!(userSnap.data() as any).linkedContactId) {
         await userRef.set(
           {
             linkedContactId: contactDoc.id,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true },
         );
@@ -121,13 +124,13 @@ export const oneShotContactAuthBackfill = onSchedule(
       await contactDoc.ref.update({
         linkedUserId: uid,
         hasPortalAccess: true,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       });
     }
 
     await markerRef.set({
       completed: true,
-      completedAt: admin.firestore.FieldValue.serverTimestamp(),
+      completedAt: FieldValue.serverTimestamp(),
       processed: targets.length,
       created,
       linked,

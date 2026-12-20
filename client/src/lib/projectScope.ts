@@ -56,7 +56,7 @@ export function scopeModeForRole(rawRole: unknown): ScopeMode {
  * comes from the API, which returns only assigned projects and only the
  * operational field allowlist (functions/src/projects/projectDto.ts).
  */
-export async function fetchPmProjectsViaApi(): Promise<{ id: string; name: string }[]> {
+export async function fetchPmProjectsViaApi(): Promise<{ id: string; name: string; status?: string }[]> {
   // Lazy import keeps this module free of the auth/fetch layer for callers
   // (and tests) that only use the pure helpers.
   const { authFetch } = await import('./authFetch');
@@ -65,8 +65,8 @@ export async function fetchPmProjectsViaApi(): Promise<{ id: string; name: strin
   const rows: unknown = await res.json();
   if (!Array.isArray(rows)) return [];
   return rows
-    .filter((p): p is { id: unknown; name?: unknown } => !!p && typeof p === 'object' && 'id' in p)
-    .map((p) => ({ id: String(p.id), name: typeof p.name === 'string' && p.name ? p.name : String(p.id) }));
+    .filter((p): p is { id: unknown; name?: unknown; status?: unknown } => !!p && typeof p === 'object' && 'id' in p)
+    .map((p) => ({ id: String(p.id), name: typeof p.name === 'string' && p.name ? p.name : String(p.id), status: typeof p.status === 'string' ? p.status : undefined }));
 }
 
 /** Project ids the caller is assigned to. PM → GET /api/projects (see
@@ -80,10 +80,13 @@ export async function fetchAssignedProjectIds(
   if (canonicalRole(rawRole) === 'projectManager') {
     return (await fetchPmProjectsViaApi()).map((p) => p.id).sort();
   }
-  const snap = await getDocs(
-    query(collection(db, 'projects'), where('assignedUserIds', 'array-contains', uid)),
-  );
-  return snap.docs.map((d) => d.id).sort();
+  const [a, b] = await Promise.all([
+    getDocs(query(collection(db, 'projects'), where('assignedUserIds', 'array-contains', uid))),
+    canonicalRole(rawRole) === 'designer'
+      ? getDocs(query(collection(db, 'projects'), where('assignedDesignerId', '==', uid)))
+      : Promise.resolve(null),
+  ]);
+  return [...new Set([...a.docs.map((d) => d.id), ...(b?.docs.map((d) => d.id) ?? [])])].sort();
 }
 
 /** Millis from a Firestore Timestamp / Date / ISO string / number (0 if none)
@@ -181,4 +184,23 @@ export function listenScoped(opts: {
     ),
   );
   return () => unsubs.forEach((u) => u());
+}
+
+/** Full sanitized PM project rows (allowlist DTO) via GET /api/projects. */
+export async function fetchPmProjectRowsViaApi(): Promise<Record<string, any>[]> {
+  const { authFetch } = await import('./authFetch');
+  const res = await authFetch('/api/projects');
+  if (!res.ok) throw new Error(`GET /api/projects failed (${res.status})`);
+  const rows: unknown = await res.json();
+  return Array.isArray(rows) ? rows.filter((r): r is Record<string, any> => !!r && typeof r === 'object') : [];
+}
+
+/** One sanitized PM project via GET /api/projects/:id (null if 404). */
+export async function fetchPmProjectViaApi(id: string): Promise<Record<string, any> | null> {
+  const { authFetch } = await import('./authFetch');
+  const res = await authFetch(`/api/projects/${encodeURIComponent(id)}`);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`GET /api/projects/:id failed (${res.status})`);
+  const row: unknown = await res.json();
+  return row && typeof row === 'object' ? (row as Record<string, any>) : null;
 }

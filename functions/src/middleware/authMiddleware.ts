@@ -31,6 +31,78 @@ export function isSessionAfterCutoff(decodedToken: any): boolean {
   return typeof authTime === 'number' && Number.isFinite(authTime) && authTime > SESSION_CUTOFF_AUTH_TIME;
 }
 
+/** Wave 11 revocation: explicit deactivation strips the role everywhere.
+ * Legacy docs missing active/status stay active (no mass lockout). */
+export function isDeactivatedProfile(data: any): boolean {
+  return data?.active === false || data?.isActive === false || data?.archived === true
+    || ['deactivated','disabled','inactive','suspended','archived'].includes(String(data?.status || '').toLowerCase());
+}
+/** Wave15: the ONLY raw-profile role read. Archived/deactivated => 'deactivated'. */
+export function effectiveRole(data: any): string {
+  return isDeactivatedProfile(data) ? 'deactivated' : String(data?.role || 'client');
+}
+
+/** Wave25: inert pending-approval roles (admin has not approved yet). */
+export function isPendingRole(role: unknown): boolean {
+  return role === 'pending_gc' || role === 'pending_team';
+}
+
+// Wave25 central block: a deactivated or pending-approval account must
+// not reach authenticated API endpoints just because a route forgot its
+// own role check (resolveUserProfile already strips deactivated
+// permissions, but next() still ran). The ONLY paths that stay reachable
+// are the identity/onboarding ones a blocked account legitimately needs:
+//   * GET  /auth/me, GET /auth/profile   — learn own role/status (the UI
+//     pending/deactivated screens are driven by this profile)
+//   * POST /auth/profile                 — first-sign-in plain-client
+//     profile creation; existing profiles are never modified there, so
+//     it cannot reactivate or upgrade a blocked account
+//   * POST /auth/firebase-exchange       — returns the caller's profile
+//   * POST /auth/logout(-all)            — sign out
+//   * POST /sub/post-signup-link         — PENDING only: the signup
+//     linking flow SignIn/AuthContext run right after registration; the
+//     handler itself 403s deactivated accounts and never upgrades a
+//     pending team role (admin approval is the only way out of pending)
+// Everything else (projects, bids, money, contacts/claim,
+// designer/request-access, feedback, admin, ...) is 403 for both.
+// Paths arrive either mount-stripped (global app.use('/api', ...) gate:
+// req.path === '/auth/me') or full (per-route authMiddleware:
+// req.path === '/api/contacts/claim'), so normalize both shapes.
+const BLOCKED_ROLE_ALLOWLIST: ReadonlyArray<{ methods: string[]; path: string; pendingOnly?: boolean }> = [
+  { methods: ['GET', 'HEAD'], path: '/auth/me' },
+  { methods: ['GET', 'HEAD'], path: '/auth/profile' },
+  { methods: ['POST'], path: '/auth/profile' },
+  { methods: ['POST'], path: '/auth/firebase-exchange' },
+  { methods: ['POST'], path: '/auth/logout' },
+  { methods: ['POST'], path: '/auth/logout-all' },
+  { methods: ['POST'], path: '/sub/post-signup-link', pendingOnly: true },
+];
+
+/** Normalize an Express req.path to the '/auth/me' shape (no /api prefix). */
+export function normalizeApiPath(rawPath: unknown): string {
+  let p = typeof rawPath === 'string' ? rawPath : '';
+  if (p === '/api') p = '/';
+  else if (p.startsWith('/api/')) p = p.slice(4);
+  if (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1);
+  return p;
+}
+
+/**
+ * Wave25: null when the role may proceed; otherwise the block reason.
+ * Unknown/legacy roles are NOT blocked here (route role checks own
+ * those) — only the two inert states with a defined meaning.
+ */
+export function blockedRoleReason(role: unknown, method: unknown, rawPath: unknown): 'deactivated' | 'pending' | null {
+  const kind = role === 'deactivated' ? 'deactivated' : isPendingRole(role) ? 'pending' : null;
+  if (!kind) return null;
+  const m = String(method || 'GET').toUpperCase();
+  const p = normalizeApiPath(rawPath);
+  const allowed = BLOCKED_ROLE_ALLOWLIST.some(
+    (e) => e.path === p && e.methods.includes(m) && (!e.pendingOnly || kind === 'pending'),
+  );
+  return allowed ? null : kind;
+}
+
 // Shared helper: resolve user profile from Firestore, fallback to token
 // claims. (Moved verbatim from index.ts; the db is injected so this
 // module stays testable.)
@@ -43,12 +115,14 @@ export async function resolveUserProfile(
     const userDoc = await db.collection('users').doc(uid).get();
     if (userDoc.exists) {
       const data = userDoc.data() as any;
+      const deactivated = isDeactivatedProfile(data);
       return {
         id: uid,
         email: data.email || decodedToken.email,
-        role: data.role || 'client',
+        role: deactivated ? 'deactivated' : (data.role || 'client'),
         name: data.name || decodedToken.name || decodedToken.email,
-        permissions: data.permissions || (data.role === 'admin' ? ['all'] : ['read']),
+        permissions: deactivated ? [] : (data.permissions || (data.role === 'admin' ? ['all'] : ['read'])),
+        active: !deactivated,
         firebaseUid: uid,
       };
     }
@@ -83,6 +157,19 @@ export function createAuthMiddleware(db: admin.firestore.Firestore) {
       }
       req.user = decoded;
       req.userProfile = await resolveUserProfile(db, decoded);
+      // Wave25 central block (see blockedRoleReason): deactivated and
+      // pending-approval accounts stop here, before any route handler,
+      // except the identity/onboarding allowlist. req.user/userProfile
+      // stay populated so the allowlisted handlers + logging see who
+      // called; the 403 body carries a machine-readable code the UI
+      // can branch on without parsing the message.
+      const blocked = blockedRoleReason(req.userProfile?.role, req.method, req.path);
+      if (blocked === 'deactivated') {
+        return res.status(403).json({ error: 'Account is deactivated', code: 'account_deactivated' });
+      }
+      if (blocked === 'pending') {
+        return res.status(403).json({ error: 'Account is pending approval', code: 'account_pending_approval' });
+      }
       next();
     } catch {
       return res.status(401).json({ error: 'Invalid token' });

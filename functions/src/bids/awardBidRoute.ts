@@ -18,7 +18,10 @@
 // Authorized: gc / projectManager / admin.
 
 import type { Express } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
+import { Resend } from 'resend';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { fireTrigger } from '../notifications/fireTrigger';
 import { generatePo } from './generatePoRoute';
@@ -26,6 +29,7 @@ import { isPmAssignedToProject } from './pmAssignment';
 import { vendorRowIdentifiesSub } from './vendorIdentity';
 import type { VendorIdentity } from './vendorIdentity';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
+import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 
 interface AwardPayload {
   bidId: string;
@@ -71,6 +75,57 @@ interface AwardResult {
   status?: number;        // HTTP status to return on failure
   error?: string;
   missingItems?: string[];
+  // Selected — pending paperwork (Tyler rule Dec 16, 2026): paperwork
+  // is asked ONLY from the selected winner. When the only blockers are
+  // the four D-016 documents, the bid moves to
+  // 'selected_pending_paperwork' instead of failing, the winner (only)
+  // is emailed the exact missing list, and a later award call
+  // finalizes once compliance verifies. No PO/estimate/budget sync
+  // happens until finalize, so no start/payment before paperwork.
+  pendingPaperwork?: boolean;
+  paperworkEmailSent?: boolean;
+  // PO outcome on a finalized award. The award transaction commits
+  // before PO generation, so a PO failure cannot roll the award back —
+  // it is reported (poError) and stamped on the bid instead of being
+  // silently swallowed, so staff can see "awarded, PO missing".
+  poId?: string | null;
+  poNumber?: string | null;
+  poExisting?: boolean;
+  poBudgetStatus?: string | null;
+  poBudgetSlotId?: string | null;
+  poError?: string | null;
+}
+
+export const SELECTED_PENDING_PAPERWORK = 'selected_pending_paperwork';
+
+const PAPERWORK_PREFIXES = [
+  'W-9 tax form',
+  'Certificate of Insurance',
+  'Signed Subcontractor Agreement',
+  'Contractor license',
+];
+
+/** True when every blocker is one of the four D-016 documents (not
+ *  ownership/invitation/account problems, which stay hard failures). */
+export function isPaperworkOnlyMissing(missingItems: string[]): boolean {
+  return missingItems.length > 0 && missingItems.every(
+    (m) => PAPERWORK_PREFIXES.some((p) => m.startsWith(p)),
+  );
+}
+
+export function paperworkRequestEmail(args: {
+  firstName: string; trade: string; projectName: string; amount: number; missingItems: string[];
+}): { subject: string; html: string } {
+  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const items = args.missingItems.map((m) => `<li>${esc(m)}</li>`).join('');
+  return {
+    subject: `${args.projectName} — ${args.trade} award, paperwork needed`,
+    html: `<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+      <p>${esc(args.firstName)}, we're awarding you the ${esc(args.trade)} on ${esc(args.projectName)} at your bid of $${args.amount.toLocaleString('en-US', { minimumFractionDigits: 2 })}.</p>
+      <p>Before we finalize, send me:</p><ul>${items}</ul>
+      <p>Send them to this email and we'll get you set up. When do you think you can have them over?</p>
+      <p>Thanks, Tyler</p></div>`,
+  };
 }
 
 /**
@@ -239,7 +294,7 @@ async function resolveAwardVendor(
     try {
       const s = await reader.get(db.collection('users').doc(submittedBy));
       if (s.exists) {
-        const role = (s.data() as any)?.role;
+        const role = effectiveRole(s.data());
         if (role === 'sub' || role === 'subcontractor') submitterUid = submittedBy;
       }
     } catch {
@@ -695,6 +750,105 @@ async function executeAward(
   const check = await checkSubCompliance(db, bid, effectiveProjectId, effectiveBidRequestId);
   if (!check.ok) {
     const subName = bid.subName || bid.subCompany || 'this subcontractor';
+    // Selected — pending paperwork: paperwork-only blockers select the
+    // winner and ask ONLY them; anything else stays a hard failure.
+    if (isPaperworkOnlyMissing(check.missingItems) && check.resolvedUid) {
+      const selReqRef = db.collection('projects').doc(effectiveProjectId)
+        .collection('bidRequests').doc(effectiveBidRequestId);
+      let trade = typeof bid.trade === 'string' ? bid.trade : 'your trade';
+      let projectName = bid.projectName || 'this project';
+      try {
+        await db.runTransaction(async (tx) => {
+          const txBidSnap = await tx.get(bidRef);
+          if (!txBidSnap.exists) throw Object.assign(new Error('Bid not found'), { status: 404 });
+          const txBid = txBidSnap.data() as any;
+          if (txBid.status === 'awarded') throw Object.assign(new Error('Bid is already awarded'), { status: 409 });
+          if ((txBid.totalAmount ?? txBid.amount) !== awardAmount) {
+            throw Object.assign(new Error('Bid amount changed — re-check and select again.'), { status: 409 });
+          }
+          if (txBid.ownerDisputed !== false) throw Object.assign(new Error('Bid ownership is disputed — reconcile before selecting.'), { status: 400 });
+          const txCheck = await checkSubCompliance(db, txBid, effectiveProjectId, effectiveBidRequestId, {
+            reader: txReader(tx), verifiedAuthEmail: check.verifiedAuthEmail ?? '',
+          });
+          if (txCheck.ok) throw Object.assign(new Error('Paperwork is now complete — award again to finalize.'), { status: 409 });
+          if (!isPaperworkOnlyMissing(txCheck.missingItems) || txCheck.resolvedUid !== check.resolvedUid) {
+            throw Object.assign(new Error(`Selection blocked — ${(txCheck.missingItems || []).join(', ')}`), { status: 400, missingItems: txCheck.missingItems });
+          }
+          const txReqSnap = await tx.get(selReqRef);
+          if (!txReqSnap.exists) throw Object.assign(new Error('Bid request not found'), { status: 404 });
+          const txReq = txReqSnap.data() as any;
+          if (txReq.status === 'awarded') throw Object.assign(new Error('Bid request already awarded — another award won this request.'), { status: 409 });
+          if (txReq.status === SELECTED_PENDING_PAPERWORK && txReq.selectedBidId && txReq.selectedBidId !== data.bidId) {
+            throw Object.assign(new Error('Another bid is already selected pending paperwork on this request.'), { status: 409 });
+          }
+          if (typeof txReq.trade === 'string' && txReq.trade.trim()) trade = txReq.trade.trim();
+          tx.update(bidRef, {
+            status: SELECTED_PENDING_PAPERWORK,
+            // Pre-selection status, so /api/bids/deselect can revert
+            // to exactly where the bid was (received vs pending_review).
+            // Only stamp from a revertable status: re-selecting an
+            // already-selected bid must not overwrite the original.
+            ...(txBid.status === 'received' || txBid.status === 'pending_review'
+              ? { previousStatus: txBid.status } : {}),
+            selectedAt: FieldValue.serverTimestamp(),
+            selectedByUserId: reviewerUid,
+            paperworkMissingItems: check.missingItems,
+            paperworkRequestedAt: FieldValue.serverTimestamp(),
+          });
+          tx.update(selReqRef, {
+            status: SELECTED_PENDING_PAPERWORK,
+            selectedBidId: data.bidId,
+            paperworkMissingItems: check.missingItems,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        });
+      } catch (selErr: any) {
+        return { ok: false, status: typeof selErr?.status === 'number' ? selErr.status : 409, error: selErr?.message || 'Selection could not be completed — please try again.' };
+      }
+      // Winner-only paperwork request email (Resend pattern). Best
+      // effort: selection stands even if email cannot send; staff can
+      // re-send. Recipient: verified auth email, else user/contact/bid.
+      let emailSent = false;
+      try {
+        let to = check.verifiedAuthEmail || '';
+        if (!to && check.resolvedUid) {
+          const uSnap = await db.collection('users').doc(check.resolvedUid).get();
+          to = String((uSnap.data() as any)?.email || '');
+        }
+        if (!to && typeof bid.subContactId === 'string' && bid.subContactId) {
+          const cSnap = await db.collection('contacts').doc(bid.subContactId).get();
+          to = String((cSnap.data() as any)?.email || '');
+          if (!projectName || projectName === 'this project') { /* keep bid projectName */ }
+        }
+        const projSnap = await db.collection('projects').doc(effectiveProjectId).get();
+        const pName = (projSnap.data() as any)?.name || (projSnap.data() as any)?.projectName;
+        if (pName) projectName = String(pName);
+        const apiKey = process.env.RESEND_API_KEY;
+        const alreadyEmailed = !!bid.paperworkEmailSentAt && JSON.stringify(bid.paperworkMissingItems || []) === JSON.stringify(check.missingItems);
+        if (alreadyEmailed) emailSent = true;
+        if (to && apiKey && !alreadyEmailed) {
+          const firstName = String(bid.subName || 'there').trim().split(/\s+/)[0] || 'there';
+          const { subject, html } = paperworkRequestEmail({
+            firstName, trade, projectName, amount: awardAmount, missingItems: check.missingItems,
+          });
+          const { error } = await new Resend(apiKey).emails.send({
+            from: 'Skyeline Homes <tyler@skyelinehomes.com>', to, subject, html,
+          });
+          if (error) throw new Error(error.message);
+          emailSent = true;
+          await bidRef.update({ paperworkEmailSentAt: FieldValue.serverTimestamp(), paperworkEmailTo: to });
+        }
+      } catch (mailErr) {
+        console.warn('[awardBid] paperwork request email failed (non-blocking):', mailErr);
+      }
+      return {
+        ok: true,
+        pendingPaperwork: true,
+        paperworkEmailSent: emailSent,
+        awardedSubUid: check.resolvedUid || null,
+        missingItems: check.missingItems,
+      };
+    }
     return {
       ok: false,
       status: 400,
@@ -761,6 +915,11 @@ async function executeAward(
       const txReqSnap = await tx.get(bidRequestRef);
       if (!txReqSnap.exists) throw Object.assign(new Error('Bid request not found'), { status: 404 });
       if ((txReqSnap.data() as any).status === 'awarded') throw Object.assign(new Error('Bid request already awarded — another award won this request.'), { status: 409 });
+      if ((txReqSnap.data() as any).status === SELECTED_PENDING_PAPERWORK
+        && (txReqSnap.data() as any).selectedBidId
+        && (txReqSnap.data() as any).selectedBidId !== data.bidId) {
+        throw Object.assign(new Error('Another bid is selected pending paperwork on this request.'), { status: 409 });
+      }
       // Canonical trade (round 12, Fix 3; tightened round 13,
       // Fix 3 — MERGE BLOCKER): the bid request's trade is the
       // authority, and the request MUST name one. A request with no
@@ -805,14 +964,21 @@ async function executeAward(
       }
       tx.update(bidRef, {
         status: 'awarded',
-        awardedAt: admin.firestore.FieldValue.serverTimestamp(),
+        // Pre-award status for /api/bids/deselect (see selection path).
+        // Finalizing from selected_pending_paperwork keeps the original
+        // previousStatus stamped at selection time.
+        ...(txBid.status === 'received' || txBid.status === 'pending_review'
+          ? { previousStatus: txBid.status } : {}),
+        awardedAt: FieldValue.serverTimestamp(),
         awardedByUserId: reviewerUid,
-        complianceVerifiedAt: admin.firestore.FieldValue.serverTimestamp(),
+        complianceVerifiedAt: FieldValue.serverTimestamp(),
+        paperworkMissingItems: [],
       });
       tx.update(bidRequestRef, {
         status: 'awarded',
         awardedBidId: data.bidId,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        paperworkMissingItems: [],
+        updatedAt: FieldValue.serverTimestamp(),
       });
       return { bid: txBid, trade: txCanonicalTrade };
     });
@@ -892,7 +1058,7 @@ async function executeAward(
       }
       if (updated) {
         const totalSubCost = lineItems.reduce((sum: number, li: any) => sum + (Number(li.subCost) || 0), 0);
-        await estDoc.ref.set({ lineItems, totalSubCost, updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+        await estDoc.ref.set({ lineItems, totalSubCost, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
       }
     }
   } catch (estErr) {
@@ -903,14 +1069,16 @@ async function executeAward(
   try {
     const projectRef = db.collection('projects').doc(effectiveProjectId);
     await projectRef.set(
-      { budget: { [trade]: awardedAmount }, updatedAt: admin.firestore.FieldValue.serverTimestamp() },
+      { budget: { [trade]: awardedAmount }, updatedAt: FieldValue.serverTimestamp() },
       { merge: true },
     );
+    const budgetItemOrgId = await resolveOrgIdForWrite(db as any, { projectId: effectiveProjectId });
     await db.collection('projects').doc(effectiveProjectId)
       .collection('budgetItems').doc(trade || data.bidId).set({
+        ...(budgetItemOrgId ? { orgId: budgetItemOrgId } : {}),
         trade,
         budgetedCost: awardedAmount,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
         source: 'bid_award',
         bidId: data.bidId,
       }, { merge: true });
@@ -920,19 +1088,52 @@ async function executeAward(
 
   // --- FIX 2: Generate Purchase Order ---
   // SKY-003 round 12 (Fix 3): the PO carries the CANONICAL trade
-  // from the bid request, not the bid's own trade field.
+  // from the bid request, not the bid's own trade field. generatePo is
+  // idempotent per bid and ties the PO to its budget-baseline slot when
+  // one exists (budgetCheck/budgetSlotId; unknown stays unknown).
+  let po: Awaited<ReturnType<typeof generatePo>> | null = null;
+  let poError: string | null = null;
   try {
-    await generatePo(db, {
+    po = await generatePo(db, {
       projectId: effectiveProjectId,
       bidId: data.bidId,
       bid: { ...committedBid, trade: canonicalTrade },
       awardedSubUid: check.resolvedUid || null,
+      awardedByUid: reviewerUid,
     });
-  } catch (poErr) {
-    console.warn('[awardBid] PO generation failed (non-blocking):', poErr);
+  } catch (poErr: any) {
+    poError = poErr?.message || 'PO generation failed';
+    console.warn('[awardBid] PO generation failed (award stands, reported):', poErr);
+  }
+  // Audit stamp on the bid: which PO this award produced (or that PO
+  // generation failed and needs staff follow-up). Best-effort — the
+  // award result already carries the same facts to the caller.
+  try {
+    await bidRef.update(po ? {
+      purchaseOrderId: po.poId,
+      purchaseOrderNumber: po.poNumber,
+      poBudgetStatus: po.budgetStatus,
+      poBudgetSlotId: po.budgetSlotId,
+      poGenerationError: null,
+      poStampedAt: FieldValue.serverTimestamp(),
+    } : {
+      poGenerationError: poError,
+      poStampedAt: FieldValue.serverTimestamp(),
+    });
+  } catch (stampErr) {
+    console.warn('[awardBid] PO audit stamp failed (non-blocking):', stampErr);
   }
 
-  return { ok: true, awardedSubUid: check.resolvedUid || null };
+  return {
+    ok: true,
+    awardedSubUid: check.resolvedUid || null,
+    poId: po?.poId ?? null,
+    poNumber: po?.poNumber ?? null,
+    poExisting: po?.existing ?? false,
+    poBudgetStatus: po?.budgetStatus ?? null,
+    poBudgetSlotId: po?.budgetSlotId ?? null,
+    poError,
+  };
 }
 
 export function registerAwardBidRoute(
@@ -961,7 +1162,7 @@ export function registerAwardBidRoute(
 
       const reviewerSnap = await db.collection('users').doc(reviewerUid).get();
       const reviewerData = reviewerSnap.exists ? (reviewerSnap.data() as any) : null;
-      const reviewerRole = reviewerData?.role;
+      const reviewerRole = reviewerData ? effectiveRole(reviewerData) : null;
       if (!reviewerRole || !STAFF_ROLES.has(String(reviewerRole))) {
         return res.status(403).json({ error: 'Only Skyeline staff can award bids' });
       }
@@ -1031,7 +1232,7 @@ export function registerAwardBidRoute(
           requestedByUid: reviewerUid,
           requestedByName: reviewerData?.name || decoded.email || 'Project Manager',
           status: 'pending',
-          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+          createdAt: FieldValue.serverTimestamp(),
         });
         return res.json({ pendingApproval: true, requestId: reqRef.id });
       }
@@ -1041,7 +1242,7 @@ export function registerAwardBidRoute(
       if (!result.ok) {
         return res.status(result.status || 500).json({ error: result.error, missingItems: result.missingItems });
       }
-      return res.json({ ok: true, bidId: data.bidId, awardedSubUid: result.awardedSubUid });
+      return res.json({ ok: true, bidId: data.bidId, awardedSubUid: result.awardedSubUid, pendingPaperwork: !!result.pendingPaperwork, paperworkEmailSent: !!result.paperworkEmailSent, missingItems: result.missingItems, poId: result.poId ?? null, poNumber: result.poNumber ?? null, poExisting: !!result.poExisting, poBudgetStatus: result.poBudgetStatus ?? null, poError: result.poError ?? null });
     } catch (e: any) {
       console.error('award bid error:', e);
       return res.status(500).json({ error: e?.message || 'Internal error' });
@@ -1067,7 +1268,7 @@ export function registerAwardBidRoute(
       }
       const approverUid = decoded.uid;
       const approverSnap = await db.collection('users').doc(approverUid).get();
-      const approverRole = approverSnap.exists ? (approverSnap.data() as any).role : null;
+      const approverRole = approverSnap.exists ? effectiveRole(approverSnap.data()) : null;
       if (!approverRole || !APPROVER_ROLES.has(String(approverRole))) {
         return res.status(403).json({ error: 'Only an admin can approve sub assignments' });
       }
@@ -1091,13 +1292,17 @@ export function registerAwardBidRoute(
         return res.status(result.status || 500).json({ error: result.error, missingItems: result.missingItems });
       }
 
+      if (result.pendingPaperwork) {
+        return res.json({ ok: true, pendingPaperwork: true, paperworkEmailSent: !!result.paperworkEmailSent, missingItems: result.missingItems, awardedSubUid: result.awardedSubUid });
+      }
       await reqRef.update({
         status: 'approved',
         resolvedByUid: approverUid,
-        resolvedAt: admin.firestore.FieldValue.serverTimestamp(),
+        resolvedAt: FieldValue.serverTimestamp(),
         awardedSubUid: result.awardedSubUid,
+        pendingPaperwork: !!result.pendingPaperwork,
       });
-      return res.json({ ok: true, awardedSubUid: result.awardedSubUid });
+      return res.json({ ok: true, awardedSubUid: result.awardedSubUid, pendingPaperwork: !!result.pendingPaperwork, paperworkEmailSent: !!result.paperworkEmailSent, missingItems: result.missingItems, poId: result.poId ?? null, poNumber: result.poNumber ?? null, poExisting: !!result.poExisting, poBudgetStatus: result.poBudgetStatus ?? null, poError: result.poError ?? null });
     } catch (e: any) {
       console.error('approve sub assignment error:', e);
       return res.status(500).json({ error: e?.message || 'Internal error' });
@@ -1122,7 +1327,7 @@ export function registerAwardBidRoute(
       }
       const approverUid = decoded.uid;
       const approverSnap = await db.collection('users').doc(approverUid).get();
-      const approverRole = approverSnap.exists ? (approverSnap.data() as any).role : null;
+      const approverRole = approverSnap.exists ? effectiveRole(approverSnap.data()) : null;
       if (!approverRole || !APPROVER_ROLES.has(String(approverRole))) {
         return res.status(403).json({ error: 'Only an admin can deny sub assignments' });
       }
@@ -1137,7 +1342,7 @@ export function registerAwardBidRoute(
       await reqRef.update({
         status: 'denied',
         resolvedByUid: approverUid,
-        resolvedAt: admin.firestore.FieldValue.serverTimestamp(),
+        resolvedAt: FieldValue.serverTimestamp(),
         denyReason: (req.body || {}).reason || null,
       });
       return res.json({ ok: true });

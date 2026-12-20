@@ -14,6 +14,7 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { useToast } from '@/hooks/use-toast';
 import { apiRequest } from '@/lib/queryClient';
+import InvoiceBuilderPanel from './InvoiceBuilderPanel';
 import {
   Wallet, Send, Receipt, Calendar, Clock, CheckCircle2, Layers,
 } from 'lucide-react';
@@ -56,8 +57,10 @@ interface DrawPeriod {
   status: DrawStatus;
   totalExpenses: number;
   totalInvoices: number;
+  totalChangeOrders?: number;
   totalDraw: number;
   expenseIds: string[];
+  changeOrderIds?: string[];
   invoiceIds: string[];
   tradeLineItems: DrawTradeItem[];
   submittedAt: string | null;
@@ -71,8 +74,36 @@ interface DrawPeriod {
   updatedAt: string | null;
 }
 
+interface DrawChangeOrder {
+  id: string;
+  title: string;
+  amount: number;
+  tradeCategory?: string;
+  status: string;
+}
+
 interface CurrentDrawPeriod extends DrawPeriod {
   expenses: DrawExpense[];
+  changeOrders?: DrawChangeOrder[];
+}
+
+// Client invoice derived from a submitted draw (payments/clientInvoice.ts).
+// effectiveStatus includes derived 'overdue'; money fields are dollars here,
+// integer cents (*Cents) on the wire record.
+type ClientInvoiceStatus =
+  | 'draft' | 'submitted' | 'sent' | 'partially_paid' | 'paid' | 'overdue' | 'void';
+
+interface ClientInvoice {
+  id: string;
+  drawPeriodId: string;
+  drawNumber: number;
+  status: ClientInvoiceStatus;
+  effectiveStatus: ClientInvoiceStatus;
+  amountDueCents: number;
+  amountPaidCents: number;
+  balanceCents: number;
+  balance: number;
+  dueDate: string | null;
 }
 
 export interface DrawSchedulePanelProps {
@@ -104,6 +135,7 @@ export default function DrawSchedulePanel({
 }: DrawSchedulePanelProps) {
   const [current, setCurrent] = useState<CurrentDrawPeriod | null>(null);
   const [history, setHistory] = useState<DrawPeriod[]>([]);
+  const [invoicesByDraw, setInvoicesByDraw] = useState<Record<string, ClientInvoice>>({});
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const { toast } = useToast();
@@ -112,12 +144,24 @@ export default function DrawSchedulePanel({
     if (!projectId) return;
     setLoading(true);
     try {
-      const [currentRes, listRes] = await Promise.all([
+      const [currentRes, listRes, invoicesRes] = await Promise.all([
         apiRequest(`/api/projects/${projectId}/draw-periods/current`),
         apiRequest(`/api/projects/${projectId}/draw-periods`),
+        // Invoice status is additive — a failure here must not blank the panel.
+        apiRequest(`/api/projects/${projectId}/client-invoices`).catch(() => null),
       ]);
       const currentData = await currentRes.json();
       const listData = await listRes.json();
+      if (invoicesRes) {
+        const invoicesData = await invoicesRes.json().catch(() => []);
+        const byDraw: Record<string, ClientInvoice> = {};
+        if (Array.isArray(invoicesData)) {
+          for (const inv of invoicesData) {
+            if (inv?.drawPeriodId) byDraw[inv.drawPeriodId] = inv;
+          }
+        }
+        setInvoicesByDraw(byDraw);
+      }
       setCurrent(currentData);
       // History = all periods *except* the current open one, sorted by draw # desc.
       const list: DrawPeriod[] = Array.isArray(listData) ? listData : [];
@@ -156,7 +200,12 @@ export default function DrawSchedulePanel({
         { method: 'POST', body: JSON.stringify({}) },
       );
       const body = await res.json();
-      if (body.emailSent) {
+      if (body.idempotent) {
+        toast({
+          title: `Draw #${body.drawNumber} already submitted`,
+          description: 'No duplicate email was sent.',
+        });
+      } else if (body.emailSent) {
         toast({
           title: `Draw #${body.drawNumber} submitted`,
           description: `Email sent to ${body.recipientEmail || 'client'}.`,
@@ -210,6 +259,8 @@ export default function DrawSchedulePanel({
         </div>
       </div>
 
+      <InvoiceBuilderPanel projectId={projectId} />
+
       {/* ── Current draw card (expanded) ───────────────────────────────── */}
       {current && (
         <CurrentDrawCard
@@ -243,7 +294,7 @@ export default function DrawSchedulePanel({
           ) : (
             <div className="divide-y" style={{ borderColor: '#F3F4F6' }}>
               {history.map((p) => (
-                <PastDrawRow key={p.id} period={p} />
+                <PastDrawRow key={p.id} period={p} invoice={invoicesByDraw[p.id]} />
               ))}
             </div>
           )}
@@ -267,6 +318,7 @@ function CurrentDrawCard({
   const expenses = (period.expenses || []).slice().sort((a, b) =>
     (b.date || '').localeCompare(a.date || ''),
   );
+  const changeOrders = period.changeOrders || [];
   return (
     <Card className="border-0 shadow-sm overflow-hidden">
       {/* Header: DRAW #N · period · due */}
@@ -316,7 +368,7 @@ function CurrentDrawCard({
           {period.status === 'open' && (
             <Button
               onClick={onSubmit}
-              disabled={submitting || (period.expenses?.length || 0) === 0}
+              disabled={submitting || ((period.expenses?.length || 0) === 0 && changeOrders.length === 0)}
               className="font-medium font-sans"
               style={{ backgroundColor: GOLD, color: DARK }}
               onMouseEnter={(e) => {
@@ -442,6 +494,40 @@ function CurrentDrawCard({
             </div>
           )}
         </div>
+
+        {/* ── Approved change orders billing in this draw ─────────────── */}
+        {changeOrders.length > 0 && (
+          <div className="mt-6">
+            <h4
+              className="text-[10px] uppercase tracking-wider text-gray-500 font-medium font-sans mb-2 flex items-center gap-2"
+            >
+              <Receipt className="w-3 h-3" style={{ color: GOLD }} />
+              Approved Change Orders ({changeOrders.length} item{changeOrders.length === 1 ? '' : 's'})
+              {' · '}{fmtCurrency(period.totalChangeOrders || 0)}
+            </h4>
+            <div
+              className="rounded-lg border overflow-hidden divide-y"
+              style={{ borderColor: '#E5E7EB' }}
+            >
+              {changeOrders.map((co) => (
+                <div
+                  key={co.id}
+                  className="grid grid-cols-12 gap-2 px-4 py-2.5 items-center text-sm font-sans hover:bg-gray-50"
+                >
+                  <div className="col-span-9 min-w-0">
+                    <p className="font-medium truncate" style={{ color: DARK }}>{co.title}</p>
+                    {co.tradeCategory && (
+                      <p className="text-[11px] text-gray-500 truncate">{co.tradeCategory}</p>
+                    )}
+                  </div>
+                  <div className="col-span-3 text-right tabular-nums font-medium" style={{ color: DARK }}>
+                    {fmtCurrency(co.amount)}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </CardContent>
     </Card>
   );
@@ -449,7 +535,13 @@ function CurrentDrawCard({
 
 // ── Past draw row ───────────────────────────────────────────────────────────
 
-function PastDrawRow({ period }: { period: DrawPeriod }) {
+function PastDrawRow({
+  period,
+  invoice,
+}: {
+  period: DrawPeriod;
+  invoice?: ClientInvoice;
+}) {
   const dateLabel = (() => {
     if (period.status === 'paid' || period.status === 'reconciled') {
       return fmtDateShort(period.paidDate || (period.paidAt ? period.paidAt.slice(0, 10) : ''));
@@ -472,8 +564,16 @@ function PastDrawRow({ period }: { period: DrawPeriod }) {
       <div className="col-span-3 text-right tabular-nums font-medium" style={{ color: DARK }}>
         {fmtCurrency(period.totalDraw)}
       </div>
-      <div className="col-span-3 flex justify-end">
+      <div className="col-span-3 flex flex-col items-end gap-1">
         <DrawStatusBadge status={period.status} />
+        {invoice && (
+          <span className="text-[11px] text-gray-500 font-sans" data-testid="invoice-status">
+            Invoice: {invoice.effectiveStatus.replace('_', ' ')}
+            {invoice.balanceCents > 0 && invoice.effectiveStatus !== 'void'
+              ? ` · ${fmtCurrency(invoice.balance)} due`
+              : ''}
+          </span>
+        )}
       </div>
     </div>
   );

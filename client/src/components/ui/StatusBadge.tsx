@@ -1,9 +1,148 @@
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 
+/**
+ * StatusBadge — the one status pill for the whole app.
+ *
+ * Pass the raw status string from Firestore ('pending', 'on_hold',
+ * 'Client-Reviewing', 'selected_pending_paperwork', …). It normalizes
+ * casing/underscores, picks a tone from the brand palette
+ * (cream / gold / charcoal, with muted semantic tints only where the
+ * meaning is genuinely good/bad), and humanizes the label.
+ *
+ * Use this instead of hand-rolling `bg-amber-100 text-amber-700` maps
+ * per page — those drift, and every drifted pill makes the app look
+ * like five apps. `tone`/`label` override when a surface knows better
+ * (e.g. Action Center severity).
+ */
+
+export type StatusTone =
+  | 'neutral' // charcoal on cream — draft, not started
+  | 'waiting' // gold tint — pending, sent, awaiting someone
+  | 'active' // deeper gold — in progress, open, reviewing
+  | 'good' // muted green — approved, paid, awarded, complete
+  | 'bad' // muted red — overdue, declined, rejected
+  | 'muted'; // gray — cancelled, voided, expired, closed
+
+const TONE_CLASSES: Record<StatusTone, string> = {
+  neutral: 'bg-brand-beige text-brand-black border-brand-light-gray-blue',
+  waiting: 'bg-[#F3E9D2] text-[#7A5C1E] border-[#E3D2A8]',
+  active: 'bg-[#EAD9AE] text-[#5F4712] border-[#D9BE7E]',
+  good: 'bg-[#E2EFE4] text-[#2E5B34] border-[#BFD8C4]',
+  bad: 'bg-[#F6E3E0] text-[#8C3226] border-[#E8C4BC]',
+  muted: 'bg-[#ECEAE6] text-[#6B665E] border-[#DCD8D0]',
+};
+
+const STATUS_TONES: Record<string, StatusTone> = {
+  // Waiting on someone
+  pending: 'waiting',
+  pending_review: 'waiting',
+  waiting: 'waiting',
+  waiting_approval: 'waiting',
+  sent: 'waiting',
+  sent_to_client: 'waiting',
+  client_reviewing: 'waiting',
+  checking_w_client: 'waiting',
+  checking_w_builder: 'waiting',
+  selected_pending_paperwork: 'waiting',
+  due_soon: 'waiting',
+  // Actively moving
+  open: 'active',
+  active: 'active',
+  in_progress: 'active',
+  estimating: 'active',
+  bidding: 'active',
+  actively_bidding: 'active',
+  bids_received: 'active',
+  received: 'active',
+  viewed: 'active',
+  planning: 'active',
+  scheduled: 'active',
+  designer_curating: 'active',
+  awaiting_bids: 'active',
+  partial: 'active',
+  on_hold: 'active',
+  // Done / good
+  approved: 'good',
+  gc_approved: 'good',
+  accepted: 'good',
+  awarded: 'good',
+  jobs_awarded: 'good',
+  job_awarded: 'good',
+  awarded_job: 'good',
+  client_signed: 'good',
+  paid: 'good',
+  complete: 'good',
+  completed: 'good',
+  ordered: 'good',
+  received_goods: 'good',
+  installed: 'good',
+  auto_approved: 'good',
+  // Bad / needs attention
+  overdue: 'bad',
+  critical: 'bad',
+  declined: 'bad',
+  rejected: 'bad',
+  unpaid: 'bad',
+  // Closed out / inert
+  cancelled: 'muted',
+  canceled: 'muted',
+  voided: 'muted',
+  expired: 'muted',
+  closed: 'muted',
+  archived: 'muted',
+  draft: 'neutral',
+  not_started: 'neutral',
+  not_ordered: 'neutral',
+  unknown: 'neutral',
+};
+
+function normalizeStatus(status: string): string {
+  return status
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+}
+
+function humanizeStatus(status: string): string {
+  const trimmed = status.trim();
+  // Already human ("Actively Bidding", "Client-Reviewing") — keep as-is.
+  if (/[A-Z]/.test(trimmed) && !trimmed.includes('_')) {
+    return trimmed.replace(/-/g, ' ');
+  }
+  return normalizeStatus(trimmed)
+    .split('_')
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+export function toneForStatus(status: string): StatusTone {
+  return STATUS_TONES[normalizeStatus(status)] ?? 'neutral';
+}
+
 interface StatusBadgeProps {
   status: string;
+  /** Override the tone the status maps to. */
+  tone?: StatusTone;
+  /** Override the displayed label (defaults to humanized status). */
+  label?: string;
   className?: string;
+}
+
+export function StatusBadge({ status, tone, label, className }: StatusBadgeProps) {
+  return (
+    <Badge
+      variant="outline"
+      className={cn(
+        'font-sans font-medium whitespace-nowrap',
+        TONE_CLASSES[tone ?? toneForStatus(status)],
+        className,
+      )}
+    >
+      {label ?? humanizeStatus(status)}
+    </Badge>
+  );
 }
 
 interface ApprovalStatusBadgeProps {
@@ -11,76 +150,9 @@ interface ApprovalStatusBadgeProps {
   className?: string;
 }
 
-const statusStyles = {
-  // Bid Process statuses
-  'Not Started': 'bg-slate-100 text-slate-800 hover:bg-slate-200',
-  'Estimating': 'bg-slate-100 text-slate-800 hover:bg-slate-200',
-  'Actively Bidding': 'bg-amber-100 text-amber-800 hover:bg-amber-200',
-  'Bids Received': 'bg-blue-100 text-blue-800 hover:bg-blue-200',
-  'Jobs Awarded': 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200',
-  
-  // Legacy Estimate statuses (for backward compatibility)
-  'Bidding': 'bg-amber-100 text-amber-800 hover:bg-amber-200',
-  'Waiting Approval': 'bg-indigo-100 text-indigo-800 hover:bg-indigo-200',
-  'Awarded Job': 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200',
-  'Job Awarded': 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200',
-  'Approved': 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200',
-  'Rejected': 'bg-rose-100 text-rose-800 hover:bg-rose-200',
-  
-  // Client Approval Workflow statuses
-  'Sent to Client': 'bg-purple-100 text-purple-800 hover:bg-purple-200',
-  'Client Signed': 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200',
-  
-  // Project statuses
-  'planning': 'bg-blue-100 text-blue-800 hover:bg-blue-200',
-  'active': 'bg-green-100 text-green-800 hover:bg-green-200',
-  'on_hold': 'bg-yellow-100 text-yellow-800 hover:bg-yellow-200',
-  'completed': 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200',
-  'cancelled': 'bg-gray-100 text-gray-800 hover:bg-gray-200',
-  
-  // Bid statuses
-  'pending': 'bg-yellow-100 text-yellow-800 hover:bg-yellow-200',
-  'accepted': 'bg-green-100 text-green-800 hover:bg-green-200',
-  'declined': 'bg-red-100 text-red-800 hover:bg-red-200',
-  
-  // Task statuses
-  'Scheduled': 'bg-blue-100 text-blue-800 hover:bg-blue-200',
-  'In Progress': 'bg-orange-100 text-orange-800 hover:bg-orange-200',
-  'Complete': 'bg-green-100 text-green-800 hover:bg-green-200',
-  'Cancelled': 'bg-gray-100 text-gray-800 hover:bg-gray-200',
-  
-  // Default fallback
-  'default': 'bg-gray-100 text-gray-800 hover:bg-gray-200'
-};
-
-export function StatusBadge({ status, className }: StatusBadgeProps) {
-  const statusClass = statusStyles[status as keyof typeof statusStyles] || statusStyles.default;
-  
-  return (
-    <Badge 
-      variant="secondary" 
-      className={cn(statusClass, className)}
-    >
-      {status}
-    </Badge>
-  );
-}
-
-export function ApprovalStatusBadge({ approvalStatus, className }: ApprovalStatusBadgeProps) {
-  const approvalColors = {
-    'Pending': 'bg-slate-100 text-slate-800 hover:bg-slate-200',
-    'Approved': 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200',
-    'Rejected': 'bg-rose-100 text-rose-800 hover:bg-rose-200',
-  };
-  
-  const statusClass = approvalColors[approvalStatus];
-  
-  return (
-    <Badge 
-      variant="secondary" 
-      className={cn(statusClass, className)}
-    >
-      {approvalStatus}
-    </Badge>
-  );
+export function ApprovalStatusBadge({
+  approvalStatus,
+  className,
+}: ApprovalStatusBadgeProps) {
+  return <StatusBadge status={approvalStatus} className={className} />;
 }

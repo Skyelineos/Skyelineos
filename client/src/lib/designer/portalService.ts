@@ -17,15 +17,18 @@ import {
   doc,
   getDoc,
   getDocs,
+  increment,
   onSnapshot,
   orderBy,
   query,
   serverTimestamp,
+  setDoc,
   updateDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
 import { auth, db } from '@/lib/firebase';
+import { authFetch } from '@/lib/authFetch';
 import {
   createChannel,
   listenMessages,
@@ -50,6 +53,13 @@ import {
   type MoodBoardStatus,
   type SelectionDesignStatus,
 } from './portalTypes';
+import {
+  authorizePurchasePatch,
+  derivePipelineStatus,
+  legacyDesignStatusFor,
+  transitionSelection,
+  type SelectionPipelineStatus,
+} from '@/lib/selections/pipeline';
 
 function uid(): string {
   return auth.currentUser?.uid || '';
@@ -221,12 +231,51 @@ export async function addMoodBoardItem(
   });
 }
 
+/**
+ * Per-item review (approvalStatus only) via the server endpoint.
+ * Wave26: firestore.rules deny direct client items writes entirely
+ * (rules cannot diff inside the items array, so a same-size direct
+ * write could rewrite title/price/vendor while "reviewing"). The
+ * server preserves the stored item content transactionally and stamps
+ * reviewedBy/reviewedAt from auth. Staff/designer may also review
+ * through here; their content curation stays on the direct path below.
+ */
+export async function reviewMoodBoardItem(
+  pid: string,
+  boardId: string,
+  itemId: string,
+  approvalStatus: MoodBoardItem['approvalStatus']
+): Promise<void> {
+  const res = await authFetch(
+    `/api/projects/${encodeURIComponent(pid)}/mood-boards/${encodeURIComponent(boardId)}/items/${encodeURIComponent(itemId)}/review`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approvalStatus }),
+    }
+  );
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `Could not review item (${res.status})`);
+  }
+}
+
 export async function updateMoodBoardItem(
   pid: string,
   board: MoodBoard,
   itemId: string,
   patch: Partial<MoodBoardItem>
 ): Promise<void> {
+  // Approval-only patch = a review action (the MoodBoardPanel buttons,
+  // for client and staff/designer alike) → server endpoint, never a
+  // direct items-array rewrite from a possibly stale board copy.
+  const keys = Object.keys(patch);
+  if (keys.length === 1 && keys[0] === 'approvalStatus' && patch.approvalStatus) {
+    await reviewMoodBoardItem(pid, board.id, itemId, patch.approvalStatus);
+    return;
+  }
+  // Content edits are staff/designer curation; rules deny them for
+  // clients (items is not in the client allowlist).
   const items = (board.items || []).map((it) =>
     it.id === itemId ? { ...it, ...patch } : it
   );
@@ -328,23 +377,50 @@ export function listenSelections(
 ) {
   return onSnapshot(
     selectionsCol(pid),
-    (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }))),
+    (snap) => {
+      const rows = snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+      // Internal split: estimate links live in internal/data (designer-
+      // readable) — merge so the tracker panel sees linkedEstimateId.
+      Promise.all(rows.map(async (row) => {
+        try {
+          const internalSnap = await getDoc(
+            doc(db, 'projects', pid, 'selections', row.id, 'internal', 'data'),
+          );
+          return internalSnap.exists()
+            ? { ...row, ...(internalSnap.data() as any) }
+            : row;
+        } catch {
+          return row;
+        }
+      })).then((merged) => cb(merged as DesignSelection[]));
+    },
     onErr
   );
 }
 
 export async function createSelection(
   pid: string,
-  input: Partial<DesignSelection>
+  input: Partial<DesignSelection>,
+  deterministicId?: string
 ): Promise<string> {
   const variance = computeVariance(input);
-  const ref = await addDoc(selectionsCol(pid), {
+  if (deterministicId) {
+    const existing = await getDoc(doc(db, 'projects', pid, 'selections', deterministicId));
+    if (existing.exists()) return deterministicId; // idempotent retry
+  }
+  const data = {
     projectId: pid,
     roomId: input.roomId ?? null,
     room: input.room ?? null,
     category: input.category ?? 'Other',
     itemName: input.itemName ?? '',
     vendor: input.vendor ?? null,
+    sku: input.sku ?? null,
+    manufacturer: input.manufacturer ?? null,
+    unitPrice: input.unitPrice ?? null,
+    quantity: input.quantity ?? null,
+    leadTimeDays: input.leadTimeDays ?? null,
+    source: input.source ?? null,
     productUrl: input.productUrl ?? null,
     vendorUrl: input.vendorUrl ?? null,
     specSheetUrl: input.specSheetUrl ?? null,
@@ -352,8 +428,15 @@ export async function createSelection(
     allowanceAmount: Number(input.allowanceAmount) || 0,
     selectedAmount: Number(input.selectedAmount) || 0,
     varianceAmount: variance,
-    designStatus: (input.designStatus ?? 'notStarted') as SelectionDesignStatus,
-    clientApprovalStatus: 'Pending Options',
+    // New selections enter the pipeline as Proposed; approval (and the
+    // separate purchase authorization) happen later, never at create/import.
+    pipelineStatus: 'proposed',
+    purchaseAuthorization: 'not_authorized',
+    approvalVersion: 0,
+    // approvalHistory is internal-only (selections/{id}/internal/data,
+    // server-stamped) — never written to the client-readable main doc.
+    designStatus: 'inReview' as SelectionDesignStatus,
+    clientApprovalStatus: input.clientApprovalStatus ?? 'Checking w/ Client',
     clientApprovalRequired: input.clientApprovalRequired ?? true,
     designerApprovalRequired: input.designerApprovalRequired ?? false,
     isCustom: input.isCustom ?? false,
@@ -365,15 +448,29 @@ export async function createSelection(
     requiredBeforeTrade: input.requiredBeforeTrade ?? null,
     linkedScheduleMilestone: input.linkedScheduleMilestone ?? null,
     linkedScheduleTaskId: input.linkedScheduleTaskId ?? null,
-    linkedEstimateId: input.linkedEstimateId ?? null,
-    linkedEstimateLineId: input.linkedEstimateLineId ?? null,
+    // linkedEstimateId/LineId are internal fields — written to
+    // selections/{id}/internal/data below, never the main doc.
     notes: input.notes ?? null,
     // legacy fields the existing SelectionsManager expects
     items: [],
     designerFiles: [],
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
-  });
+  };
+  const ref = deterministicId
+    ? doc(db, 'projects', pid, 'selections', deterministicId)
+    : doc(selectionsCol(pid));
+  await setDoc(ref, data);
+  if (input.linkedEstimateId || input.linkedEstimateLineId) {
+    await setDoc(
+      doc(db, 'projects', pid, 'selections', ref.id, 'internal', 'data'),
+      {
+        linkedEstimateId: input.linkedEstimateId ?? null,
+        linkedEstimateLineId: input.linkedEstimateLineId ?? null,
+      },
+      { merge: true },
+    );
+  }
   return ref.id;
 }
 
@@ -383,30 +480,109 @@ export async function updateSelection(
   patch: Partial<DesignSelection>
 ): Promise<void> {
   const next: any = { ...patch, updatedAt: serverTimestamp() };
+  // Internal fields never land on the main doc.
+  const internal: any = {};
+  for (const f of ['linkedEstimateId', 'linkedEstimateLineId'] as const) {
+    if (f in next) { internal[f] = next[f]; delete next[f]; }
+  }
+  // Material designer edit: bump selectionVersion (bound into e-sign
+  // snapshots, so the outstanding packet goes stale instead of silently
+  // signing changed content) and flag re-notify when the client is
+  // currently being asked to approve it. Status flips alone don't bump.
+  const MATERIAL_FIELDS = [
+    'itemName', 'item', 'category', 'subcategory', 'room', 'area', 'vendor', 'manufacturer', 'sku',
+    'unitPrice', 'quantity', 'allowanceAmount', 'selectedAmount', 'items',
+    'options', 'selectedOptionId', 'imageUrl', 'productUrl', 'finish',
+  ] as const;
+  if (MATERIAL_FIELDS.some((f) => f in patch)) {
+    next.selectionVersion = increment(1);
+    const existingSnap = await getDoc(doc(db, 'projects', pid, 'selections', selId));
+    const existing = existingSnap.exists() ? (existingSnap.data() as any) : {};
+    if (existing.clientApprovalStatus === 'Checking w/ Client') {
+      next.needsReNotify = true;
+    }
+  }
   if ('selectedAmount' in patch || 'allowanceAmount' in patch) {
-    next.varianceAmount = computeVariance(patch);
+    // Variance needs BOTH amounts; a patch carrying only one (e.g. a Materio
+    // import update) must merge with the stored doc, not zero the other.
+    const existingSnap = await getDoc(doc(db, 'projects', pid, 'selections', selId));
+    const existing = existingSnap.exists() ? (existingSnap.data() as any) : {};
+    next.varianceAmount = computeVariance({
+      allowanceAmount: patch.allowanceAmount ?? existing.allowanceAmount,
+      selectedAmount: patch.selectedAmount ?? existing.selectedAmount,
+    });
+  }
+  if (Object.keys(internal).length > 0) {
+    await setDoc(
+      doc(db, 'projects', pid, 'selections', selId, 'internal', 'data'),
+      internal,
+      { merge: true },
+    );
   }
   await updateDoc(doc(db, 'projects', pid, 'selections', selId), next);
 }
 
-/** Advance a selection's design status, keeping the legacy approval field in sync. */
-export async function setSelectionStatus(
+/**
+ * Move a selection through the pipeline (proposed→approved→ordered→
+ * delivered→installed). Validation + approval versioning live in
+ * lib/selections/pipeline; illegal moves throw before any write.
+ * NOTE: client approval must go through POST /api/.../selections/:id/approve
+ * (rules deny direct client approval writes) — this direct path is for
+ * staff/designer curation.
+ */
+export async function setSelectionPipelineStatus(
   pid: string,
   sel: DesignSelection,
-  status: SelectionDesignStatus
+  next: SelectionPipelineStatus,
+  opts?: { asDesigner?: boolean }
 ): Promise<void> {
-  const patch: any = { designStatus: status, updatedAt: serverTimestamp() };
-  if (status === 'approved') {
-    patch.clientApprovalStatus = 'Approved';
-    patch.approvedAt = serverTimestamp();
-    patch.approvedBy = uid();
-  } else if (status === 'inReview') {
-    patch.clientApprovalStatus = 'Checking w/ Client';
-  } else if (status === 'notStarted') {
-    patch.clientApprovalStatus = 'Pending Options';
+  const patch: Record<string, unknown> = {
+    ...transitionSelection(sel, next, {
+      uid: uid(),
+      name: actorName(),
+    }),
+  };
+  if (opts?.asDesigner) {
+    // firestore.rules deny designer writes to the approval audit +
+    // purchase-authorization stamps (server/staff-stamped only) and to
+    // pipeline states past 'approved'. Strip them so a designer
+    // propose/approve/reopen write is not rejected wholesale; the
+    // versioned history is stamped by the server approve route /
+    // staff writes and lives in internal/data.
+    delete patch.approvalHistory;
+    delete patch.approvalVersion;
+    delete patch.purchaseAuthorizedBy;
+    delete patch.purchaseAuthorizedByName;
+    delete patch.purchaseAuthorizedAt;
   }
-  await updateDoc(doc(db, 'projects', pid, 'selections', sel.id), patch);
+  await updateDoc(doc(db, 'projects', pid, 'selections', sel.id), {
+    ...patch,
+    ...(next === 'approved' ? { approvedAt: serverTimestamp() } : {}),
+    updatedAt: serverTimestamp(),
+  } as any);
 }
+
+/** Separate staff action: authorize ordering an approved selection.
+ *  Approval alone never authorizes purchase. */
+export async function authorizeSelectionPurchase(
+  pid: string,
+  sel: DesignSelection
+): Promise<void> {
+  // Client-side pre-check for a plain message; the server route is the
+  // authority (vendor / known price / changed-since-approval) and the
+  // only writer allowed to stamp 'authorized' (rules deny direct writes).
+  authorizePurchasePatch(sel, { uid: uid(), name: actorName() });
+  const res = await authFetch(
+    `/api/projects/${pid}/selections/${sel.id}/authorize-purchase`,
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+  );
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `Could not authorize purchase (${res.status})`);
+  }
+}
+
+export { derivePipelineStatus, legacyDesignStatusFor };
 
 export async function verifySelectionLink(
   pid: string,

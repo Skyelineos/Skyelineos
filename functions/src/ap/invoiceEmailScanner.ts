@@ -6,8 +6,9 @@
 //   1. Extracts sender, subject, body text, and any PDF/image attachments.
 //   2. Uploads attachments to Firebase Storage at ap-invoices/{YYYY-MM}/{msgId}/{filename}.
 //   3. Calls Claude Haiku to classify vendor, amount, dates, job, trade, and confidence.
-//   4. Writes a record to the `ap_invoices` Firestore collection.
-//   5. Sends a Telegram review prompt for medium/low confidence invoices.
+//   4. Queues the extraction in `invoice_review_queue` as pending_review
+//      — nothing reaches `ap_invoices` until a human approves.
+//   5. Emails a review prompt; approve/reject in SkyelineOS at /ap.
 //
 // Exports:
 //   scanInvoices(db)   — shared async logic (used by both route + scheduled fn)
@@ -16,17 +17,19 @@
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { defineSecret } from 'firebase-functions/params';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { google } from 'googleapis';
 // Anthropic import removed — scanner is now zero-token (uses deterministic classifyInvoice)
 import { getAuthorizedClient } from '../ingestionLab/googleClient';
 import { extractInvoiceFromStoragePath } from './pdfExtractor';
 import { classifyInvoice } from './invoiceClassifier';
+import { sendAdminEmail, appBaseUrl } from '../notifications/adminEmail';
+import { enqueueExtractedInvoice, REVIEW_QUEUE_COLLECTION } from './invoiceReviewQueue';
 
 // admin.initializeApp() is called in index.ts — do not call here
 
 // ── Secret refs ──────────────────────────────────────────────────────────────
-const TELEGRAM_BOT_TOKEN = defineSecret('TELEGRAM_BOT_TOKEN');
-const TELEGRAM_CHAT_ID = defineSecret('TELEGRAM_CHAT_ID');
+const RESEND_API_KEY = defineSecret('RESEND_API_KEY');
 const GOOGLE_CLIENT_ID_SECRET = defineSecret('GOOGLE_CLIENT_ID');
 const GOOGLE_CLIENT_SECRET_SECRET = defineSecret('GOOGLE_CLIENT_SECRET');
 
@@ -95,10 +98,15 @@ export interface ApInvoice {
   gmailThreadId: string;
   source: 'gmail_scan';
   vendor: string;
+  invoiceNumber?: string | null;
+  dedupeKey?: string | null;
   amount: number | null;
   invoiceDate: string | null;
   dueDate: string | null;
   jobName: string | null;
+  /** Stamped when jobName matched exactly one live project; else null. */
+  projectId: string | null;
+  projectIdSource: 'explicit' | 'name_match' | null;
   trade: string;
   confidence: 'high' | 'medium' | 'low';
   status: 'auto_approved' | 'pending_review' | 'approved' | 'rejected';
@@ -111,11 +119,10 @@ export interface ApInvoice {
   fromName: string;
   attachmentPaths: string[];
   rawBodySnippet: string;
-  createdAt: admin.firestore.FieldValue;
-  updatedAt: admin.firestore.FieldValue;
+  createdAt: FieldValue;
+  updatedAt: FieldValue;
   reviewedBy: string | null;
-  reviewedAt: admin.firestore.Timestamp | null;
-  telegramMessageId: number | null;
+  reviewedAt: Timestamp | null;
 }
 
 // ── Claude AI classification ──────────────────────────────────────────────────
@@ -132,66 +139,48 @@ interface AiClassification {
 
 // classifyWithClaude removed — replaced by deterministic classifyInvoice (zero tokens)
 
-// ── Telegram notification ─────────────────────────────────────────────────────
-async function sendTelegramInvoicePrompt(
-  botToken: string,
-  chatId: string,
+// ── Email review prompt ───────────────────────────────────────────────────────
+// Approve/reject is in-app only (Accounts Payable page, PATCH status).
+// The email just tells Tyler a medium/low-confidence invoice is waiting.
+async function sendInvoiceReviewEmail(
   docId: string,
   invoice: Partial<ApInvoice> & { vendor: string },
-): Promise<number | null> {
+): Promise<void> {
   const amt = invoice.amount != null
     ? new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(invoice.amount)
     : 'Unknown amount';
-
-  const confidenceEmoji =
-    invoice.confidence === 'high' ? '🟢' :
-    invoice.confidence === 'medium' ? '🟡' : '🔴';
-
-  const text =
-    `📨 <b>AP Invoice — Needs Review</b>\n\n` +
-    `<b>Vendor:</b> ${escHtml(invoice.vendor)}\n` +
-    `<b>Amount:</b> ${amt}\n` +
-    `<b>Job:</b> ${escHtml(invoice.jobName || 'Unknown')}\n` +
-    `<b>Trade:</b> ${escHtml(invoice.trade || 'Other')}\n` +
-    `<b>Confidence:</b> ${confidenceEmoji} ${invoice.confidence}\n` +
-    `<b>Subject:</b> ${escHtml(invoice.subject || '')}\n` +
-    `<b>From:</b> ${escHtml(invoice.fromName || '')} &lt;${escHtml(invoice.fromEmail || '')}&gt;\n` +
-    `<b>Invoice Date:</b> ${invoice.invoiceDate || 'N/A'}\n` +
-    `<b>Due Date:</b> ${invoice.dueDate || 'N/A'}\n\n` +
-    `<i>${escHtml(invoice.aiNotes || '')}</i>`;
-
-  const body = {
-    chat_id: chatId,
-    text,
-    parse_mode: 'HTML',
-    reply_markup: {
-      inline_keyboard: [
-        [
-          { text: '✅ Approve', callback_data: `ap_approve:${docId}` },
-          { text: '❌ Reject', callback_data: `ap_reject:${docId}` },
-        ],
-        [
-          { text: '✏️ Edit Job', callback_data: `ap_edit_job:${docId}` },
-          { text: '🔧 Edit Trade', callback_data: `ap_edit_trade:${docId}` },
-        ],
-      ],
-    },
-  };
-
-  try {
-    const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const data: any = await res.json();
-    if (data.ok) return data.result?.message_id ?? null;
-    console.error('[apScan] Telegram sendMessage failed:', data);
-    return null;
-  } catch (e: any) {
-    console.error('[apScan] Telegram fetch error:', e?.message);
-    return null;
-  }
+  const link = `${appBaseUrl()}/ap`;
+  const subject = `AP invoice needs review: ${invoice.vendor} — ${amt}`;
+  const lines = [
+    `Vendor: ${invoice.vendor}`,
+    `Amount: ${amt}`,
+    `Job: ${invoice.jobName || 'Unknown'}`,
+    `Trade: ${invoice.trade || 'Other'}`,
+    `Confidence: ${invoice.confidence}`,
+    `Subject: ${invoice.subject || ''}`,
+    `From: ${invoice.fromName || ''} <${invoice.fromEmail || ''}>`,
+    `Invoice date: ${invoice.invoiceDate || 'N/A'}`,
+    `Due date: ${invoice.dueDate || 'N/A'}`,
+    '',
+    invoice.aiNotes || '',
+    '',
+    `Approve or reject in SkyelineOS: ${link}`,
+    `(Invoice id: ${docId})`,
+  ];
+  const html =
+    `<h2>AP Invoice — Needs Review</h2>` +
+    `<p><b>Vendor:</b> ${escHtml(invoice.vendor)}<br>` +
+    `<b>Amount:</b> ${amt}<br>` +
+    `<b>Job:</b> ${escHtml(invoice.jobName || 'Unknown')}<br>` +
+    `<b>Trade:</b> ${escHtml(invoice.trade || 'Other')}<br>` +
+    `<b>Confidence:</b> ${escHtml(String(invoice.confidence || ''))}<br>` +
+    `<b>Subject:</b> ${escHtml(invoice.subject || '')}<br>` +
+    `<b>From:</b> ${escHtml(invoice.fromName || '')} &lt;${escHtml(invoice.fromEmail || '')}&gt;<br>` +
+    `<b>Invoice date:</b> ${escHtml(invoice.invoiceDate || 'N/A')}<br>` +
+    `<b>Due date:</b> ${escHtml(invoice.dueDate || 'N/A')}</p>` +
+    `<p><i>${escHtml(invoice.aiNotes || '')}</i></p>` +
+    `<p><a href="${link}">Approve or reject in SkyelineOS</a></p>`;
+  await sendAdminEmail(subject, lines.join('\n'), html);
 }
 
 function escHtml(s: string): string {
@@ -296,10 +285,8 @@ export interface ScanResult {
 export async function scanInvoices(
   db: FirebaseFirestore.Firestore,
   options: {
-    telegramBotToken: string;
-    telegramChatId: string;
     lookbackDays?: number; // default 2; pass 90 for historical backfill
-  },
+  } = {},
 ): Promise<ScanResult> {
   const result: ScanResult = { newCount: 0, skippedCount: 0, errorCount: 0, errors: [], scannedCount: 0 };
 
@@ -319,11 +306,16 @@ export async function scanInvoices(
 
   // ── Fetch live project names from Firestore ──────────────────────────
   let liveProjects: string[] = [];
+  let liveProjectRefs: Array<{ id: string; name: string }> = [];
   try {
     const projectsSnap = await db.collection('projects').get();
-    liveProjects = projectsSnap.docs
-      .map((d) => (d.data().name || d.data().projectName || '').trim())
-      .filter(Boolean);
+    liveProjectRefs = projectsSnap.docs
+      .map((d) => ({
+        id: d.id,
+        name: String(d.data().name || d.data().projectName || '').trim(),
+      }))
+      .filter((p) => p.name);
+    liveProjects = liveProjectRefs.map((p) => p.name);
     if (liveProjects.length === 0) liveProjects = KNOWN_PROJECTS;
     console.log(`[apScan] Using ${liveProjects.length} projects for classification`);
   } catch {
@@ -382,7 +374,11 @@ export async function scanInvoices(
         .where('gmailMessageId', '==', msgId)
         .limit(1)
         .get();
-      if (!existing.empty) {
+      const existingQueued = existing.empty
+        ? await db.collection(REVIEW_QUEUE_COLLECTION)
+            .where('gmailMessageId', '==', msgId).limit(1).get()
+        : null;
+      if (!existing.empty || (existingQueued && !existingQueued.empty)) {
         result.skippedCount += 1;
         continue;
       }
@@ -444,7 +440,7 @@ export async function scanInvoices(
       // ── PDF text extraction — deterministic, no AI ───────────────────────────
       // Reads the PDF text layer directly (pdf-parse). No Claude vision call.
       // Only falls back to AI if text layer is empty (image-only PDF).
-      let pdfOcr: { amount: number | null; invoiceDate: string | null; dueDate: string | null; vendor: string | null; confidence: 'high' | 'medium' | 'low' } | null = null;
+      let pdfOcr: { amount: number | null; invoiceDate: string | null; dueDate: string | null; vendor: string | null; invoiceNumber: string | null; confidence: 'high' | 'medium' | 'low' } | null = null;
       const firstPdf = attachmentPaths.find((p) =>
         /\.(pdf|jpg|jpeg|png|webp)$/i.test(p)
       );
@@ -456,6 +452,7 @@ export async function scanInvoices(
             invoiceDate: extracted.invoiceDate,
             dueDate: extracted.dueDate,
             vendor: extracted.vendor,
+            invoiceNumber: extracted.invoiceNumber,
             confidence: extracted.confidence,
             rawText: extracted.rawText,  // passed to classifier for job matching
           } as any;
@@ -488,55 +485,48 @@ export async function scanInvoices(
         notes:       classified.notes,
       };
 
-      const status: ApInvoice['status'] =
-        classification.confidence === 'high' ? 'auto_approved' : 'pending_review';
-
-      // Write Firestore doc
-      const docData: Omit<ApInvoice, 'telegramMessageId'> & { telegramMessageId: number | null } = {
-        gmailMessageId: msgId,
-        gmailThreadId: msg.data.threadId || '',
-        source: 'gmail_scan',
+      // Human-review queue: EVERY extraction waits as pending_review —
+      // no auto_approved path. In-app approval is the only route to
+      // ap_invoices. Unmatched/ambiguous jobName stays projectId: null.
+      const queued = await enqueueExtractedInvoice(db, {
         vendor: classification.vendor,
+        invoiceNumber: pdfOcr?.invoiceNumber ?? null,
         amount: classification.amount,
         invoiceDate: classification.invoiceDate,
         dueDate: classification.dueDate,
         jobName: classification.jobName,
         trade: classification.trade,
         confidence: classification.confidence,
-        status,
-        paymentStatus: 'unpaid',   // tracked separately from review status
-        paidDate: null,
-        paidAmount: null,
         aiNotes: classification.notes,
+        attachmentPaths,
+        gmailMessageId: msgId,
+        gmailThreadId: msg.data.threadId || '',
         subject,
         fromEmail,
         fromName,
-        attachmentPaths,
         rawBodySnippet: bodyText.slice(0, 500),
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        reviewedBy: null,
-        reviewedAt: null,
-        telegramMessageId: null,
-      };
+      }, 'gmail_scan');
 
-      const docRef = await db.collection('ap_invoices').add(docData);
-      result.newCount += 1;
-
-      console.log(`[apScan] saved doc ${docRef.id} for msg ${msgId} — ${classification.vendor} / ${classification.trade} / ${status}`);
-
-      // Send Telegram prompt for non-high-confidence invoices
-      if (classification.confidence !== 'high') {
-        const tgMsgId = await sendTelegramInvoicePrompt(
-          options.telegramBotToken,
-          options.telegramChatId,
-          docRef.id,
-          { ...docData } as any,
-        );
-        if (tgMsgId) {
-          await docRef.update({ telegramMessageId: tgMsgId });
-        }
+      if (queued.duplicate) {
+        result.skippedCount += 1;
+        console.log(`[apScan] duplicate skipped for msg ${msgId} — ${classification.vendor} (queue ${queued.id})`);
+        continue;
       }
+      result.newCount += 1;
+      console.log(`[apScan] queued ${queued.id} for msg ${msgId} — ${classification.vendor} / ${classification.trade} / pending_review`);
+
+      // Email prompt for every queued invoice (all need a human).
+      await sendInvoiceReviewEmail(queued.id, {
+        vendor: classification.vendor,
+        amount: classification.amount,
+        jobName: classification.jobName,
+        trade: classification.trade,
+        confidence: classification.confidence,
+        subject, fromEmail, fromName,
+        invoiceDate: classification.invoiceDate,
+        dueDate: classification.dueDate,
+        aiNotes: classification.notes,
+      } as any);
     } catch (e: any) {
       const errMsg = `${msgId}: ${e?.message || 'unknown'}`;
       console.error('[apScan] message processing error:', errMsg);
@@ -557,8 +547,7 @@ export const scheduledApScan = onSchedule(
     schedule: '*/30 * * * *',
     timeZone: 'America/Denver',
     secrets: [
-      TELEGRAM_BOT_TOKEN,
-      TELEGRAM_CHAT_ID,
+      RESEND_API_KEY,
       GOOGLE_CLIENT_ID_SECRET,
       GOOGLE_CLIENT_SECRET_SECRET,
     ],
@@ -567,9 +556,7 @@ export const scheduledApScan = onSchedule(
   },
   async () => {
     const db = admin.firestore();
-    await scanInvoices(db, {
-      telegramBotToken: TELEGRAM_BOT_TOKEN.value(),
-      telegramChatId: TELEGRAM_CHAT_ID.value(),
-    });
+    void RESEND_API_KEY.value();
+    await scanInvoices(db);
   },
 );

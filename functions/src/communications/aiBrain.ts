@@ -4,6 +4,7 @@
 // daily spend cap in communications_ai_config/global, mirroring the AI Inbox.
 
 import type { firestore as adminFirestore } from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 import Anthropic from '@anthropic-ai/sdk';
 import {
@@ -46,8 +47,8 @@ async function recordSpend(db: adminFirestore.Firestore, costUsd: number): Promi
   await configRef(db).set(
     {
       spendDate: new Date().toISOString().slice(0, 10),
-      spendTodayUsd: admin.firestore.FieldValue.increment(costUsd),
-      lastRunAt: admin.firestore.FieldValue.serverTimestamp(),
+      spendTodayUsd: FieldValue.increment(costUsd),
+      lastRunAt: FieldValue.serverTimestamp(),
     },
     { merge: true },
   );
@@ -150,7 +151,7 @@ export async function analyzeThread(
       status: 'open',          // open → linked | dismissed (staff action)
       createdViaAi: true,
       modelUsed: MODEL,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
       createdByUid: byUid,
     });
     seen.add(summary.toLowerCase());
@@ -181,7 +182,7 @@ export async function summarizeThread(db: adminFirestore.Firestore, threadId: st
   const summary = await summarize(db, loaded.ctx, 'thread');
   // Persist as the thread's latest AI summary (internal-only display field).
   await db.collection('communications').doc(threadId).set(
-    { aiSummary: summary, aiSummaryAt: admin.firestore.FieldValue.serverTimestamp() },
+    { aiSummary: summary, aiSummaryAt: FieldValue.serverTimestamp() },
     { merge: true },
   );
   return summary;

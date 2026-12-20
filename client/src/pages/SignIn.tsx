@@ -1,3 +1,4 @@
+import { isUsableContact } from '@shared/contactArchive';
 import { useState, useEffect } from "react";
 import { auth, db } from "@/lib/firebase";
 import {
@@ -304,22 +305,10 @@ export default function SignIn() {
         });
       }
 
-      // For homeowners, try to find a matching client record by address
+      // Wave15 signup: no whole-collection clients scan (rules deny it
+      // for a new user and address-matching is unproven). Server
+      // post-signup link / staff resolve the client record.
       let linkedClientId: string | null = null;
-      if (accountType === 'client' && regProjectAddress.trim()) {
-        const clientsSnap = await getDocs(query(collection(db, 'clients')));
-        const normInput = regProjectAddress.trim().toLowerCase();
-        const match = clientsSnap.docs.find(d => {
-          const data = d.data();
-          const clientAddr = [data.jobAddress, data.city].filter(Boolean).join(' ').toLowerCase();
-          return clientAddr.includes(normInput.split(' ')[0]) && normInput.split(' ')[0].length > 2;
-        });
-        if (match) {
-          linkedClientId = match.id;
-          // Link the user UID to the client record
-          await setDoc(doc(db, 'clients', match.id), { linkedUserId: uid }, { merge: true });
-        }
-      }
 
       // Contact linking: match an existing contact by email OR phone OR full
       // name (any one matches). If none match, create a new contact tagged
@@ -341,8 +330,12 @@ export default function SignIn() {
         const emailLower = regEmail.trim().toLowerCase();
         const phoneDigits = normalizePhone(regPhone);
         const nameLower = regName.trim().toLowerCase();
-        const contactsSnap = await getDocs(collection(db, 'contacts'));
-        const matchingContact = contactsSnap.docs.find(d => {
+        // Wave15: email-constrained query only (whole directory is
+        // rules-denied for a new user; phone/name matching is server-side).
+        const contactsSnap = await getDocs(query(collection(db, 'contacts'), where('email', '==', emailLower)));
+        // Wave17: archived/blacklisted never link; duplicate email = ambiguous.
+        const usableDocs = contactsSnap.docs.filter((d) => isUsableContact(d.data()));
+        const matchingContact = usableDocs.length === 1 ? usableDocs.find(d => {
           const data = d.data() as any;
           const e = String(data.email || '').trim().toLowerCase();
           if (e && e === emailLower) return true;
@@ -351,7 +344,7 @@ export default function SignIn() {
           const n = String(data.name || '').trim().toLowerCase();
           if (n && nameLower && n === nameLower) return true;
           return false;
-        });
+        }) : undefined;
         if (matchingContact) {
           // SKY-003 round 5 (Finding 2): only an EMAIL match may touch
           // the contact. A phone-or-name-only match is an unproven
@@ -419,44 +412,10 @@ export default function SignIn() {
             }
           }
         } else {
-          // No direct contact match — but a CLIENT contact might have listed
-          // this person as their spouse (inline spouseEmail). In that case,
-          // create a new contact AND mirror the link both ways.
-          let spouseOfContactId = '';
-          const inlineSpouseMatch = contactsSnap.docs.find(d => {
-            const data = d.data() as any;
-            const e = String(data.spouseEmail || '').trim().toLowerCase();
-            return e && e === emailLower;
-          });
-          if (inlineSpouseMatch) spouseOfContactId = inlineSpouseMatch.id;
-
-          const newContactRef = await addDoc(collection(db, 'contacts'), {
-            name: regName,
-            email: regEmail,
-            phone: regPhone.trim(),
-            company: accountType === 'sub' ? (regCompany || '') : '',
-            role: contactRole,
-            trade: accountType === 'sub' && finalTrade ? finalTrade : '',
-            trades: accountType === 'sub' && finalTrade ? [finalTrade] : [],
-            isActive: true,
-            hasPortalAccess: true,
-            linkedUserId: uid,
-            spouseContactId: spouseOfContactId,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          linkedContactId = newContactRef.id;
-
-          // Mirror the spouse link back onto the existing client's contact —
-          // they had only inline spouse info before; now point to the real doc.
-          if (spouseOfContactId) {
-            try {
-              await setDoc(doc(db, 'contacts', spouseOfContactId), {
-                spouseContactId: newContactRef.id,
-                updatedAt: serverTimestamp(),
-              }, { merge: true });
-            } catch {/* best-effort */}
-          }
+          // Wave15: no email match => do NOT create a contact here
+          // (duplicate risk; rules deny it anyway). Server post-signup
+          // link / staff create or match the contact after verification.
+          console.log('No contact email match — server will resolve after verification.');
         }
       } catch (e: any) {
         // Surface but don't block signup — admin can fix later.

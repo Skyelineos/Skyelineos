@@ -3,9 +3,13 @@ import { auth, db } from "@/lib/firebase";
 import { onAuthStateChanged, User as FirebaseUser, signOut } from "firebase/auth";
 import {
   doc, getDoc, setDoc, updateDoc, serverTimestamp,
-  collection, query, where, getDocs,
+  collection, query, where, getDocs, onSnapshot,
 } from "firebase/firestore";
+import { resolveClientOrg, LEGACY_MODE, type MembershipDoc } from "../../../shared/tenant-types";
 import { logClientActivity } from "@/lib/clientActivity";
+import { setActiveOrgSelection, clearActiveOrgSelection } from "@/lib/orgHeader";
+import { isUsableContact } from "@shared/contactArchive";
+import { hasCanonicalRole } from "@shared/roleNormalize";
 
 // Portal (non-staff) roles whose engagement we log for the GC's activity view.
 const PORTAL_ROLES = new Set(["client", "designer", "sub"]);
@@ -47,16 +51,6 @@ interface BackendUser {
   navDisabled?: string[]; // hrefs that admin has explicitly hidden for this user
 }
 
-// User session interface for session management
-interface UserSession {
-  sessionId: string;
-  deviceName: string;
-  ipAddress: string;
-  createdAt: string;
-  lastActive: string;
-  isCurrent: boolean;
-}
-
 interface AuthContextType {
   // Firebase user (for authentication)
   firebaseUser: FirebaseUser | null;
@@ -67,18 +61,23 @@ interface AuthContextType {
   authLoading: boolean;
   // Auth methods
   logout: () => Promise<void>;
-  logoutAllDevices: () => Promise<{ revokedTokens: number; revokedSessions: number }>;
+  // Wave27: dead session-management stubs retired — they called
+  // /api/auth/logout-all|sessions routes that never existed server-side
+  // and silently returned fake zeros/empty/false. No UI used them.
+  // A real revoke-all needs a server route + UI built together.
   refreshUserData: () => Promise<void>;
   // Token methods (Firebase ID token only - backend uses httpOnly cookies)
   getIdToken: () => Promise<string | null>;
-  // Session management
-  getUserSessions: () => Promise<UserSession[]>;
-  revokeSession: (sessionId: string) => Promise<boolean>;
   // Permission/role checking
   hasPermission: (permission: string) => boolean;
   hasRole: (role: string | string[]) => boolean;
   // Auth state
   isAuthenticated: boolean;
+  // Wave 13 org membership (prep; legacy mode until Builder 2 gate)
+  memberships: MembershipDoc[];
+  activeOrgId: string | null;
+  orgStatus: string;
+  switchOrg: (orgId: string) => boolean;
   // Token refresh handling
   refreshTokens: () => Promise<boolean>;
 }
@@ -89,14 +88,15 @@ const AuthCtx = createContext<AuthContextType>({
   loading: true,
   authLoading: true,
   logout: async () => {},
-  logoutAllDevices: async () => ({ revokedTokens: 0, revokedSessions: 0 }),
   refreshUserData: async () => {},
   getIdToken: async () => null,
-  getUserSessions: async () => [],
-  revokeSession: async () => false,
   hasPermission: () => false,
   hasRole: () => false,
   isAuthenticated: false,
+  memberships: [],
+  activeOrgId: null,
+  orgStatus: 'unknown',
+  switchOrg: () => false,
   refreshTokens: async () => false,
 });
 
@@ -145,6 +145,37 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(!initialState.isTestMode);
   const [authLoading, setAuthLoading] = useState(!initialState.isTestMode);
   const [isTestMode, setIsTestMode] = useState(initialState.isTestMode);
+  const [memberships, setMemberships] = useState<MembershipDoc[]>([]);
+  const [activeOrgId, setActiveOrgId] = useState<string | null>(null);
+  const [orgStatus, setOrgStatus] = useState('unknown');
+
+  // Wave 13: live membership listener so revocation is visible without
+  // re-login. Persisted selection is only a request — resolver validates
+  // it against active memberships; forged/stale selection = deny.
+  // Legacy mode ON (single-tenant today); Builder 2 gate turns it off.
+  useEffect(() => {
+    if (!firebaseUser) { setMemberships([]); setActiveOrgId(null); setOrgStatus('unknown'); localStorage.removeItem('activeOrgId'); clearActiveOrgSelection(); return; }
+    const uid = firebaseUser.uid;
+    const q = query(collection(db, 'orgMemberships'), where('userId', '==', uid));
+    return onSnapshot(q, (snap) => {
+      const docs = snap.docs.map(d => ({ id: d.id, ...(d.data() as any) })) as MembershipDoc[];
+      let requested = localStorage.getItem(`activeOrgId:${uid}`) || undefined;
+      if (requested && !docs.some(d => d.orgId === requested && d.status === 'active')) {
+        localStorage.removeItem(`activeOrgId:${uid}`); localStorage.removeItem('activeOrgId'); requested = undefined;
+      }
+      const res = resolveClientOrg(docs, uid, { requestedOrgId: requested, legacyMode: LEGACY_MODE });
+      setMemberships(res.memberships);
+      setActiveOrgId(res.activeOrgId);
+      setOrgStatus(res.status);
+      // Wave17: AuthContext owns selection; fetchers read orgHeader.
+      // Deny clears the per-uid key so a stale/forged
+      // selection cannot wedge every later sign-in.
+      if (res.status === 'deny') localStorage.removeItem(`activeOrgId:${uid}`);
+      setActiveOrgSelection(uid, res.activeOrgId, res.status);
+      if (res.activeOrgId) localStorage.setItem('activeOrgId', res.activeOrgId);
+      else localStorage.removeItem('activeOrgId');
+    }, () => { setMemberships([]); setActiveOrgId(null); setOrgStatus('deny'); localStorage.removeItem('activeOrgId'); localStorage.removeItem(`activeOrgId:${uid}`); clearActiveOrgSelection(); });
+  }, [firebaseUser]);
 
   // SKY-003 round 5 (Finding 10): the verified-later link recovery
   // (below) runs once per browser session per uid — a Set of uids
@@ -178,13 +209,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       if (userDoc.exists()) {
         const data = userDoc.data();
-        const role = data.role || 'client';
+        const deactivated = data.active === false || data.isActive === false || data.archived === true || ['deactivated','disabled','inactive','suspended','archived'].includes(String(data.status || '').toLowerCase());
+        const role = deactivated ? 'deactivated' : (data.role || 'client');
         setUser({
           id: 0,
           email: data.email || firebaseUser.email || '',
           name: data.name || data.fullName || firebaseUser.displayName || '',
           role,
-          permissions: data.permissions || [],
+          permissions: deactivated ? [] : (data.permissions || []),
           firebaseUid: firebaseUser.uid,
           navDisabled: data.navDisabled || [],
         });
@@ -206,15 +238,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             try {
               const emailLower = (firebaseUser.email || '').toLowerCase().trim();
               const rawEmail = (firebaseUser.email || '').trim();
-              let match = (await getDocs(
-                query(collection(db, 'contacts'), where('email', '==', rawEmail)),
-              )).docs[0];
-              if (!match && rawEmail !== emailLower) {
-                match = (await getDocs(
-                  query(collection(db, 'contacts'), where('email', '==', emailLower)),
-                )).docs[0];
+              const found = new Map<string, any>();
+              for (const v of [...new Set([rawEmail, emailLower].filter(Boolean))]) {
+                (await getDocs(query(collection(db, 'contacts'), where('email', '==', v))))
+                  .docs.forEach((d) => found.set(d.id, d));
               }
-              if (!match) return;
+              const usable = [...found.values()].filter((d) => isUsableContact(d.data()));
+              if (usable.length === 0) return; // ambiguous (>1): server queues for review
               const idToken = await firebaseUser.getIdToken();
               const resp = await fetch('/api/sub/post-signup-link', {
                 method: 'POST',
@@ -265,14 +295,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (emailLower && firebaseUser.emailVerified) {
           try {
             const rawEmail = (firebaseUser.email || '').trim();
-            let match = (await getDocs(
-              query(collection(db, 'contacts'), where('email', '==', rawEmail)),
-            )).docs[0];
-            if (!match && rawEmail !== emailLower) {
-              match = (await getDocs(
-                query(collection(db, 'contacts'), where('email', '==', emailLower)),
-              )).docs[0];
+            const found = new Map<string, any>();
+            for (const v of [...new Set([rawEmail, emailLower].filter(Boolean))]) {
+              (await getDocs(query(collection(db, 'contacts'), where('email', '==', v))))
+                .docs.forEach((d) => found.set(d.id, d));
             }
+            const usableMatches = [...found.values()].filter((d) => isUsableContact(d.data()));
+            const match = usableMatches.length === 1 ? usableMatches[0] : undefined;
             if (match) {
               const c = match.data() as any;
               // Never claim a contact already linked to a DIFFERENT user
@@ -500,77 +529,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, [clearAuth]);
 
-  // Logout from all devices function
-  const logoutAllDevices = useCallback(async (): Promise<{ revokedTokens: number; revokedSessions: number }> => {
-    try {
-      const response = await fetch('/api/auth/logout-all', {
-        method: 'POST',
-        credentials: 'include',
-      });
-      
-      if (response.ok) {
-        const data = await response.json();
-        console.log(`✅ Logged out from all devices. Revoked ${data.revokedTokens} tokens and ${data.revokedSessions} sessions.`);
-        
-        // Sign out from Firebase and clear local state
-        await signOut(auth);
-        setFirebaseUser(null);
-        setUser(null);
-        
-        return {
-          revokedTokens: data.revokedTokens,
-          revokedSessions: data.revokedSessions
-        };
-      } else {
-        throw new Error('Failed to logout from all devices');
-      }
-    } catch (error) {
-      console.error('Logout all devices error:', error);
-      return { revokedTokens: 0, revokedSessions: 0 };
-    }
-  }, []);
-
-  // Get user sessions for session management
-  const getUserSessions = useCallback(async (): Promise<UserSession[]> => {
-    try {
-      const response = await fetch('/api/auth/sessions', {
-        credentials: 'include',
-      });
-      
-      if (response.ok) {
-        const data = await response.json();
-        return data.sessions || [];
-      } else {
-        console.warn('Failed to get user sessions');
-        return [];
-      }
-    } catch (error) {
-      console.error('Get sessions error:', error);
-      return [];
-    }
-  }, []);
-
-  // Revoke specific session
-  const revokeSession = useCallback(async (sessionId: string): Promise<boolean> => {
-    try {
-      const response = await fetch(`/api/auth/sessions/${sessionId}/revoke`, {
-        method: 'POST',
-        credentials: 'include',
-      });
-      
-      if (response.ok) {
-        console.log(`✅ Session ${sessionId} revoked successfully`);
-        return true;
-      } else {
-        console.warn(`Failed to revoke session ${sessionId}`);
-        return false;
-      }
-    } catch (error) {
-      console.error('Revoke session error:', error);
-      return false;
-    }
-  }, []);
-
   // Get Firebase ID token
   const getIdToken = useCallback(async (): Promise<string | null> => {
     if (firebaseUser) {
@@ -592,13 +550,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [user]);
 
   // Role checking
+  // Wave20: canonical comparison both sides (shared/roleNormalize).
+  // Raw lowercase compare made 'projectManager' != 'project_manager'
+  // and 'sub' != 'subcontractor', silently hiding staff/sub actions.
   const hasRole = useCallback((role: string | string[]): boolean => {
     if (!user) return false;
-    const userRole = user.role.toLowerCase();
-    if (Array.isArray(role)) {
-      return role.some(r => r.toLowerCase() === userRole);
-    }
-    return role.toLowerCase() === userRole;
+    return hasCanonicalRole(user.role, role);
   }, [user]);
 
   const isAuthenticated = Boolean((firebaseUser && user) || isTestMode);
@@ -610,20 +567,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // It called the deleted /api/auth/refresh route on every 401,
   // which always failed and triggered signOut — logging everyone out.
 
+  // Wave15 org switcher: selection is only a request; resolver validates
+  // against active memberships on next snapshot. Forged id = no-op.
+  const switchOrg = (orgId: string): boolean => {
+    if (!firebaseUser || !memberships.some((m) => m.orgId === orgId && m.status === 'active')) return false;
+    localStorage.setItem(`activeOrgId:${firebaseUser.uid}`, orgId);
+    localStorage.setItem('activeOrgId', orgId);
+    setActiveOrgId(orgId); setOrgStatus('active');
+    setActiveOrgSelection(firebaseUser.uid, orgId, 'active');
+    return true;
+  };
+
   const value: AuthContextType = {
     firebaseUser,
     user,
     loading,
     authLoading,
     logout,
-    logoutAllDevices,
     refreshUserData,
     getIdToken,
-    getUserSessions,
-    revokeSession,
     hasPermission,
     hasRole,
     isAuthenticated,
+    memberships,
+    activeOrgId,
+    orgStatus,
+    switchOrg,
     refreshTokens,
   };
 

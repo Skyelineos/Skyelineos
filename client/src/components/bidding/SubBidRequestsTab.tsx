@@ -5,6 +5,7 @@ import {
 } from 'firebase/firestore';
 import { db, auth } from '@/lib/firebase';
 import { useAuth } from '@/hooks/use-auth';
+import { authFetch } from '@/lib/authFetch';
 import { useAdminView } from '@/contexts/AdminViewContext';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -224,6 +225,16 @@ export function SubBidRequestsTab() {
   // still shows (their earlier bid proves the association). Set from
   // the submitted-bids subscription below.
   const [bidProjectIds, setBidProjectIds] = useState<string[]>([]);
+  // First invites: projects where this sub is trusted-invited but not yet
+  // assigned/bid — server list, grants no project membership.
+  const [inviteProjectIds, setInviteProjectIds] = useState<string[]>([]);
+  useEffect(() => {
+    if (impersonatingSub || !selfUid) { setInviteProjectIds([]); return; }
+    authFetch('/api/bids/my-invite-projects')
+      .then((r) => (r.ok ? r.json() : { projectIds: [] }))
+      .then((j) => setInviteProjectIds(Array.isArray(j.projectIds) ? j.projectIds : []))
+      .catch(() => setInviteProjectIds([]));
+  }, [selfUid, impersonatingSub]);
 
   // Subscribe to bidRequests per project — NOT a collectionGroup query.
   // SKY-003 round 10 (e): the invited branch of the bid-request read
@@ -245,7 +256,7 @@ export function SubBidRequestsTab() {
   // to the project (or a server-side invite list is needed).
   useEffect(() => {
     if (impersonatingSub || !selfUid) { setRequests([]); return; }
-    const projectIds = Array.from(new Set([...assignedProjectIds, ...bidProjectIds].filter(Boolean)));
+    const projectIds = Array.from(new Set([...assignedProjectIds, ...bidProjectIds, ...inviteProjectIds].filter(Boolean)));
     if (projectIds.length === 0) { setRequests([]); return; }
     // Query ONLY by the signed-in user's own uid + lowercased email — the
     // keys the security rule (request.auth.uid /
@@ -310,7 +321,7 @@ export function SubBidRequestsTab() {
       );
     });
     return () => { unsubs.forEach(u => u()); };
-  }, [selfUid, selfEmail, assignedProjectIds, bidProjectIds, impersonatingSub]);
+  }, [selfUid, selfEmail, assignedProjectIds, bidProjectIds, inviteProjectIds, impersonatingSub]);
 
   // Subscribe to my own submitted bids (same union of identifiers).
   useEffect(() => {

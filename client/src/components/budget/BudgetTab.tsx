@@ -75,23 +75,41 @@ export default function BudgetTab({ projectId }: BudgetTabProps) {
     );
   }
 
-  // Fetch budget summary
-  const { data: budgetSummary = {}, isLoading: summaryLoading } = useQuery<any>({
-    queryKey: ['/api/projects', projectId, 'budget-summary'],
-    enabled: !!projectId,
-  });
-
-  // Fetch client payments
-  const { data: clientPayments = [], isLoading: paymentsLoading } = useQuery<any>({
+  const pid = String(projectId);
+  const { data: clientPayments = [], isLoading: paymentsLoading } = useQuery<any[]>({
     queryKey: ['/api/projects', projectId, 'client-payments'],
+    queryFn: async () => {
+      const rows = await apiRequest('/api/client-payments');
+      return Array.isArray(rows) ? rows.filter((r: any) => String(r.projectId) === pid) : [];
+    },
     enabled: !!projectId,
   });
-
-  // Fetch subcontractor invoices  
-  const { data: subInvoices = [], isLoading: invoicesLoading } = useQuery<any>({
+  const { data: subInvoices = [], isLoading: invoicesLoading } = useQuery<any[]>({
     queryKey: ['/api/projects', projectId, 'invoices'],
+    queryFn: async () => {
+      const rows = await apiRequest(`/api/invoices/project/${encodeURIComponent(pid)}`);
+      return Array.isArray(rows) ? rows : [];
+    },
     enabled: !!projectId,
   });
+  const { data: approvedEstimates = [], isLoading: summaryLoading } = useQuery<any[]>({
+    queryKey: ['/api/projects', projectId, 'estimates-approved'],
+    queryFn: async () => {
+      const rows = await apiRequest(`/api/estimates/approved/${encodeURIComponent(pid)}`);
+      return Array.isArray(rows) ? rows : [];
+    },
+    enabled: !!projectId,
+  });
+  const sum = (rows: any[], f: (r: any) => number) => rows.reduce((a, r) => a + (Number(f(r)) || 0), 0);
+  const totalEstimate = sum(approvedEstimates, r => r.totalCost ?? r.total ?? r.amount);
+  const totalClientPayments = sum(clientPayments, r => r.amount);
+  const totalSubInvoices = sum(subInvoices, r => r.amount);
+  const budgetSummary = {
+    totalEstimate, totalClientPayments, totalSubInvoices,
+    remainingToInvoiceClient: totalEstimate - totalClientPayments,
+    remainingToPaySubs: totalSubInvoices - sum(subInvoices.filter((r:any)=>r.status==='paid'), r=>r.amount),
+    projectedMargin: totalEstimate - totalSubInvoices,
+  };
 
   const form = useForm<ClientPaymentFormData>({
     resolver: zodResolver(clientPaymentSchema),
@@ -108,10 +126,10 @@ export default function BudgetTab({ projectId }: BudgetTabProps) {
   });
 
   const createPaymentMutation = useMutation({
-    mutationFn: (data: ClientPaymentFormData) => apiRequest('/api/client-payments', 'POST', data),
+    mutationFn: (data: ClientPaymentFormData) => apiRequest('POST', '/api/client-payments', data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'client-payments'] });
-      queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'budget-summary'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'estimates-approved'] });
       setShowAddPayment(false);
       form.reset();
       toast({
@@ -130,10 +148,10 @@ export default function BudgetTab({ projectId }: BudgetTabProps) {
 
   const updatePaymentMutation = useMutation({
     mutationFn: ({ id, data }: { id: number; data: Partial<ClientPaymentFormData> }) => 
-      apiRequest(`/api/client-payments/${id}`, 'PUT', data),
+      apiRequest('PUT', `/api/client-payments/${id}`, data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'client-payments'] });
-      queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'budget-summary'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'estimates-approved'] });
       setEditingPayment(null);
       toast({
         title: "Success",
@@ -150,10 +168,10 @@ export default function BudgetTab({ projectId }: BudgetTabProps) {
   });
 
   const deletePaymentMutation = useMutation({
-    mutationFn: (id: number) => apiRequest(`/api/client-payments/${id}`, 'DELETE'),
+    mutationFn: (id: number) => apiRequest('DELETE', `/api/client-payments/${id}`),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'client-payments'] });
-      queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'budget-summary'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'estimates-approved'] });
       toast({
         title: "Success",
         description: "Client payment deleted successfully",

@@ -15,9 +15,12 @@
 // Authorized: gc / projectManager / admin (validated via users/{uid}.role).
 
 import type { Express } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { roleFromContactRole } from './postSignupLinkRoute';
+import { isUsableContact } from '../contacts/archivedContact';
 
 type ResolverAction = 'link' | 'new_contact' | 'no_match';
 
@@ -61,7 +64,7 @@ export function registerLinkQueueResolveRoute(
 
       // Authz: caller must be staff
       const reviewerSnap = await db.collection('users').doc(reviewerUid).get();
-      const reviewerRole = reviewerSnap.exists ? (reviewerSnap.data() as any).role : null;
+      const reviewerRole = reviewerSnap.exists ? effectiveRole(reviewerSnap.data()) : null;
       if (!reviewerRole || !STAFF_ROLES.has(String(reviewerRole))) {
         return res.status(403).json({ error: 'Not authorized to resolve link queue entries' });
       }
@@ -86,7 +89,7 @@ export function registerLinkQueueResolveRoute(
       }
 
       const subUid: string = queue.userId;
-      const now = admin.firestore.FieldValue.serverTimestamp();
+      const now = FieldValue.serverTimestamp();
 
       // SKY-003 round 6 (P2d): staff approval also upgrades the user's
       // role — the same rule as postSignupLinkRoute's linkContact: a user
@@ -98,8 +101,12 @@ export function registerLinkQueueResolveRoute(
       // The upgrade applies ONLY from 'client' — an existing sub,
       // designer, GC, or admin role is never changed here.
       const userSnap = await db.collection('users').doc(subUid).get();
-      const currentRole = userSnap.exists ? (userSnap.data() as any)?.role : null;
-      let appliedRole: string | null = typeof currentRole === 'string' ? currentRole : null;
+      const currentRole = userSnap.exists ? effectiveRole(userSnap.data()) : null;
+      if (currentRole === 'deactivated') {
+        return res.status(409).json({ error: 'User is deactivated/archived — reactivate before resolving link' });
+      }
+      let appliedRole: string | null = currentRole === 'deactivated'
+        ? ((userSnap.data() as any)?.role ?? null) : (typeof currentRole === 'string' ? currentRole : null);
       const maybeUpgradeRole = (contactRole: string | undefined) => {
         const newRole = roleFromContactRole(contactRole);
         if (newRole && newRole !== 'client' && currentRole === 'client') {
@@ -121,28 +128,55 @@ export function registerLinkQueueResolveRoute(
         if (!contactSnap.exists) {
           return res.status(404).json({ error: 'Contact not found' });
         }
-        // Bidirectional link (override any existing linkedUserId — audit captured below)
+        // Wave17: archived/blacklisted contact cannot be linked; a PM
+        // may not override an existing link to a different uid
+        // (GC/admin override stays, audited via linkUpdatedBy).
+        if (!isUsableContact(contactSnap.data())) {
+          return res.status(409).json({ error: 'Contact is archived or blacklisted — restore it before linking' });
+        }
+        const existingLink = (contactSnap.data() as any)?.linkedUserId;
+        if (existingLink && existingLink !== subUid && !['gc', 'admin'].includes(String(reviewerRole))) {
+          return res.status(403).json({ error: 'Only GC/admin can override an existing contact link' });
+        }
+        // Bidirectional link, transactional with rechecks (wave17
+        // TOCTOU): usable + override gate re-evaluated inside the tx.
         // SKY-003 round 5 (Finding 3): staff approval is a trusted
-        // provenance — stamp linkedVia 'staff_approved' so /api/bids/submit
-        // trusts this link when resolving a vendor row through it.
-        await contactRef.set(
-          {
-            linkedUserId: subUid,
-            linkedVia: 'staff_approved',
-            hasPortalAccess: true,
-            updatedAt: now,
-            linkUpdatedBy: reviewerUid,
-          },
-          { merge: true },
-        );
-        const userUpdate: Record<string, any> = {
-          linkedContactId: payload.contactId,
-          updatedAt: now,
-          linkUpdatedBy: reviewerUid,
-        };
-        const upgraded = maybeUpgradeRole((contactSnap.data() as any)?.role);
-        if (upgraded) userUpdate.role = upgraded;
-        await db.collection('users').doc(subUid).set(userUpdate, { merge: true });
+        // provenance — stamp linkedVia 'staff_approved'.
+        const ABORT = 'link-queue-tx-abort';
+        try {
+          await db.runTransaction(async (tx: any) => {
+            const queueNow = await tx.get(queueRef);
+            if (!queueNow.exists || (queueNow.data() as any)?.status !== 'pending') {
+              throw new Error(ABORT);
+            }
+            const cur = await tx.get(contactRef);
+            if (!cur.exists || !isUsableContact(cur.data())) throw new Error(ABORT);
+            const linkNow = (cur.data() as any)?.linkedUserId;
+            if (linkNow && linkNow !== subUid && !['gc', 'admin'].includes(String(reviewerRole))) {
+              throw new Error(ABORT);
+            }
+            tx.set(contactRef, {
+              linkedUserId: subUid,
+              linkedVia: 'staff_approved',
+              hasPortalAccess: true,
+              updatedAt: now,
+              linkUpdatedBy: reviewerUid,
+            }, { merge: true });
+            const userUpdate: Record<string, any> = {
+              linkedContactId: payload.contactId,
+              updatedAt: now,
+              linkUpdatedBy: reviewerUid,
+            };
+            const upgraded = maybeUpgradeRole((cur.data() as any)?.role);
+            if (upgraded) userUpdate.role = upgraded;
+            tx.set(db.collection('users').doc(subUid), userUpdate, { merge: true });
+          });
+        } catch (e: any) {
+          if (e?.message === ABORT) {
+            return res.status(409).json({ error: 'Contact changed during review — reload and retry' });
+          }
+          throw e;
+        }
         resolvedContactId = payload.contactId;
       } else if (payload.action === 'new_contact') {
         // Use the queue's stored user info as the seed; staff can pass overrides.
@@ -155,7 +189,20 @@ export function registerLinkQueueResolveRoute(
           isActive: true,
           hasPortalAccess: true,
         };
-        const newContactData = { ...seed, ...(payload.newContactData || {}) };
+        // Wave17: newContactData is allowlisted — no role escalation
+        // (role canonicalized to sub/designer/client), no linkage,
+        // archive/blacklist, org or portal fields from the caller.
+        const rawNew = (payload.newContactData || {}) as Record<string, any>;
+        const cleanNew: Record<string, any> = {};
+        for (const f of ['name', 'email', 'phone', 'company', 'trade']) {
+          if (typeof rawNew[f] === 'string') cleanNew[f] = rawNew[f].slice(0, 300);
+        }
+        if (Array.isArray(rawNew.trades)) {
+          cleanNew.trades = rawNew.trades.filter((x: any) => typeof x === 'string').slice(0, 20);
+        }
+        const cleanRole = roleFromContactRole(rawNew.role);
+        if (cleanRole) cleanNew.role = cleanRole;
+        const newContactData = { ...seed, ...cleanNew };
         const contactRef = await db.collection('contacts').add({
           ...newContactData,
           linkedUserId: subUid,

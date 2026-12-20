@@ -206,10 +206,17 @@
 
   /* Mobile specific fixes */
   @media (max-width: 768px) {
+    html, body, #root {
+      max-width: 100%;
+      overflow-x: clip;
+    }
     body {
-      overflow: auto;
+      overflow-y: auto;
       -webkit-overflow-scrolling: touch;
     }
+    /* Wide tables scroll inside their wrapper, never widen the page */
+    table { max-width: 100%; }
+    pre, code { max-width: 100%; overflow-x: auto; }
   }
 
   .container {
@@ -498,4 +505,9 @@
 
 .task-normal .gantt_task_progress {
   background: #0ea5e9 !important;
+}
+/* iPad portrait (768px): FullCalendar toolbar overflowed 10px (Dec 17 sim) */
+@media (max-width: 820px) {
+  .fc .fc-toolbar { flex-wrap: wrap; gap: 0.5rem; }
+  .fc .fc-toolbar-chunk { display: flex; flex-wrap: wrap; }
 }

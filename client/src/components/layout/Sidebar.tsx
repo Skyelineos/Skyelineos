@@ -23,16 +23,14 @@ import {
   GitPullRequest,
   BookOpen,
   Hash,
-  BarChart2,
-  Radio,
   TrendingUp,
+  Megaphone,
   Hammer,
   UserCog,
   Home,
   Briefcase,
   ClipboardCheck,
   FileSpreadsheet,
-  Receipt,
   FileSignature,
   Settings,
 } from 'lucide-react';
@@ -61,6 +59,8 @@ const TEAM_NAV: NavGroup[] = [
     label: 'Sales & Estimating',
     items: [
       { label: 'Sales & CRM', href: '/sales', icon: TrendingUp },
+      // /marketing RoleGuard: ['admin', 'gc'] (isGCOnly in rules).
+      { label: 'Marketing', href: '/marketing', icon: Megaphone },
       { label: 'Estimates', href: '/estimates', icon: DollarSign },
       { label: 'Contracts', href: '/contracts', icon: FileSignature },
       { label: 'Contacts', href: '/contacts', icon: Users },
@@ -84,32 +84,31 @@ const TEAM_NAV: NavGroup[] = [
       { label: 'Safety', href: '/safety', icon: ShieldCheck },
       { label: 'Catalogs', href: '/catalogs', icon: BookOpen },
       { label: 'Cost Codes', href: '/cost-codes', icon: Hash },
+      { label: 'Learned Rates', href: '/learned-rates', icon: DollarSign },
     ],
   },
   {
     label: 'Tools',
     items: [{ label: 'Tools', href: '/tools', icon: Hammer }],
   },
+  // Nav consolidation (Slice C): one authoritative door per domain.
+  // Money → /financials, whose sidebar carries the contextual tools
+  // (Accounts Payable, Bills, Expenses, Reports). Communication →
+  // /communications, whose header carries Project Messages + Comms
+  // Log shortcuts. The routes themselves are unchanged — deep links
+  // and bookmarks keep working; only the duplicate sidebar doors go.
   {
-    label: 'Finance',
-    items: [
-      { label: 'Financials', href: '/financials', icon: DollarSign },
-      { label: 'Expenses', href: '/expenses', icon: Receipt },
-      { label: 'Bills', href: '/bills', icon: Receipt },
-      { label: 'Accounts Payable', href: '/ap', icon: FileSpreadsheet },
-      { label: 'Reports', href: '/reports', icon: BarChart2 },
-    ],
+    label: 'Money',
+    items: [{ label: 'Money', href: '/financials', icon: DollarSign }],
   },
   {
     label: 'Communication',
     items: [
       {
-        label: 'Communication Center',
+        label: 'Communication',
         href: '/communications',
         icon: MessagesSquare,
       },
-      { label: 'Messaging', href: '/messages', icon: MessageSquare },
-      { label: 'Comms Log', href: '/comms-log', icon: Radio },
     ],
   },
   {
@@ -138,12 +137,14 @@ const TEAM_NAV: NavGroup[] = [
     label: 'Management',
     items: [
       { label: 'Users', href: '/users', icon: UserCog },
+      { label: 'Hiring / HR', href: '/hiring', icon: Users },
       { label: 'Master Tasks', href: '/master-tasks', icon: ClipboardList },
       { label: 'Templates', href: '/templates', icon: Hammer },
       // MVP AUDIT: Playbook / Automations / Subscriptions / API Storage /
       // AI Inbox / Ingestion Lab moved to future-features/.
       // { label: 'Playbook',       href: '/playbook',       icon: Lightbulb },
       { label: 'Import Center', href: '/import-center', icon: FileSpreadsheet },
+      { label: 'Onboarding', href: '/onboarding', icon: ClipboardList },
       // { label: 'Automations',    href: '/automations',    icon: Zap },
       // { label: 'Subscriptions',  href: '/subscriptions',  icon: Wallet },
       // { label: 'API Storage',    href: '/api-storage',    icon: KeyRound },
@@ -161,6 +162,7 @@ const MANAGEMENT_HREFS = [
   '/playbook',
   '/automations',
   '/import-center',
+  '/onboarding',
   '/subscriptions',
   '/api-storage',
   '/admin/ai-inbox',
@@ -180,8 +182,13 @@ const PORTAL_HREFS = [
 // Hrefs whose route's RoleGuard excludes projectManager. We hide these in the
 // PM sidebar instead of regressing them to /not-authorized.
 const PM_RESTRICTED_HREFS = [
+  '/marketing',
+  '/hiring',
+  '/sales',
+  '/contacts',
   '/estimates',
   '/cost-codes',
+  '/learned-rates',
   '/financials',
   '/bills',
   '/ap',
@@ -191,6 +198,7 @@ const PM_RESTRICTED_HREFS = [
   '/templates',
   '/playbook',
   '/import-center',
+  '/onboarding',
 ];
 
 // Designer sidebar — focused on their work
@@ -226,6 +234,7 @@ const SUB_NAV: NavGroup[] = [
         href: '/subcontractor-portal/schedule',
         icon: Calendar,
       },
+      { label: 'Plans & Documents', href: '/documents', icon: FileText },
     ],
   },
   {
@@ -283,7 +292,7 @@ function getNavForRole(role: string, navDisabled: string[]): NavGroup[] {
       base = base
         .map((g) => ({
           ...g,
-          items: g.items.filter((i) => !PORTAL_HREFS.includes(i.href)),
+          items: g.items.filter((i) => !PORTAL_HREFS.includes(i.href) && !MANAGEMENT_HREFS.includes(i.href)),
         }))
         .filter((g) => g.items.length > 0)
         .filter(

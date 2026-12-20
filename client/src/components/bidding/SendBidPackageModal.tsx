@@ -27,6 +27,8 @@ import {
 import type { BidRequestPlan } from './types';
 import { defaultsForTrade, isDefaultPlanForTrade, isDefaultSelectionForTrade } from '@/lib/bidPackageTradeMap';
 import { getBidSetGate, missingApprovals, type BidSetGate } from '@/lib/ssot/bidSet';
+import { isBlacklisted } from '@/lib/contacts/blacklist';
+import { loadContacts } from '@/lib/contacts/loadContacts';
 
 interface Props {
   open: boolean;
@@ -188,10 +190,10 @@ export function SendBidPackageModal({ open, projectId, projectName, onClose }: P
       }
 
       try {
-        const snap = await getDocs(query(collection(db, 'contacts'), orderBy('name')));
-        const subs: Sub[] = snap.docs
-          .map(d => ({ id: d.id, ...d.data() } as any))
-          .filter((c: any) => c.role === 'subcontractor' || c.role === 'sub' || c.role === 'vendor')
+        const rows = await loadContacts();
+        const subs: Sub[] = rows
+          // Blacklisted (do-not-use) subs never appear as bid candidates.
+          .filter((c: any) => (c.role === 'subcontractor' || c.role === 'sub' || c.role === 'vendor') && !isBlacklisted(c))
           .map((c: any) => {
             const arr: string[] = Array.isArray(c.trades) ? c.trades.filter((t: any) => typeof t === 'string' && t.trim()) : [];
             const legacy = typeof c.trade === 'string' && c.trade.trim() ? c.trade.trim() : '';

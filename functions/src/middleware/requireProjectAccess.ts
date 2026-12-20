@@ -31,6 +31,7 @@
 
 import type { Response, NextFunction } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldPath } from 'firebase-admin/firestore';
 import { normalizeRole } from './rbac';
 
 // Roles that bypass per-project checks — same as firestore.rules `isGCOnly()`.
@@ -291,7 +292,7 @@ export async function requireExpenseProjectAccess(
       const db = admin.firestore();
       const cgSnap = await db
         .collectionGroup('expenses')
-        .where(admin.firestore.FieldPath.documentId(), '==', expenseId)
+        .where(FieldPath.documentId(), '==', expenseId)
         .limit(1)
         .get();
       if (!cgSnap.empty) {

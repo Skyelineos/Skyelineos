@@ -248,10 +248,10 @@ export function NewProjectForm({ isOpen, onClose, onProjectCreated }: NewProject
     }
 
     // Check user permissions using the hasRole method from useAuth
-    if (!hasRole('Admin') && !hasRole('ProjectManager')) {
+    if (!hasRole(['admin', 'gc', 'projectManager'])) {
       toast({
         title: 'Permission Denied',
-        description: 'Only Admins and Project Managers can create projects.',
+        description: 'Only Admins, GCs and Project Managers can create projects.',
         variant: 'destructive',
       });
       return;
@@ -358,7 +358,7 @@ export function NewProjectForm({ isOpen, onClose, onProjectCreated }: NewProject
             kind: 'select_designer',
             projectId: newProjectId,
             projectName: data.projectName,
-            ownerUid: user.id?.toString() || user.email || 'unknown',
+            ownerUid: (user as any).firebaseUid || user.id?.toString() || '',
             ownerName: user.name || '',
             dueAt: due.toISOString(),
             status: 'pending',

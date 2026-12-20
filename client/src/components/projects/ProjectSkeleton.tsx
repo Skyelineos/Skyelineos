@@ -75,7 +75,7 @@ export function ProjectDetailSkeleton() {
             <Skeleton className="h-6 w-20" />
             <Skeleton className="h-6 w-16" />
           </div>
-          <Skeleton className="h-4 w-96" />
+          <Skeleton className="h-4 w-full max-w-96" />
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {Array.from({ length: 4 }).map((_, i) => (
               <div key={i} className="flex items-center space-x-2">

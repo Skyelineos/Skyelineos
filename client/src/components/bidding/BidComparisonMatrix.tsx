@@ -13,13 +13,17 @@
 import { useMemo } from 'react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Award, Eye, Shield, Building2, CheckCircle2, TrendingDown, TrendingUp } from 'lucide-react';
+import { Award, Eye, Shield, Building2, CheckCircle2, TrendingDown, TrendingUp, Undo2 } from 'lucide-react';
+import { awardActionForStatus, awardActionLabel, bidStatusLabel, canDeselectBid } from './awardFlow';
 import type { PortalBid } from './types';
 
 interface Props {
   bids: PortalBid[];
   onAward: (bid: PortalBid) => void;
   onView: (bid: PortalBid) => void;
+  /** Un-award / un-select. Server blocks (409) when the PO is signed. */
+  onDeselect?: (bid: PortalBid) => void;
+  canDeselect?: boolean;
 }
 
 const money = (n: number) => `$${Math.round(n).toLocaleString()}`;
@@ -62,7 +66,7 @@ function cellClass(value: number | undefined, ext: { min: number; max: number },
   return '';
 }
 
-function TradeMatrix({ trade, bids, onAward, onView }: { trade: string } & Props) {
+function TradeMatrix({ trade, bids, onAward, onView, onDeselect, canDeselect }: { trade: string } & Props) {
   const sorted = useMemo(
     () => [...bids].sort((a, b) => a.totalAmount - b.totalAmount),
     [bids],
@@ -159,19 +163,30 @@ function TradeMatrix({ trade, bids, onAward, onView }: { trade: string } & Props
                 <td key={b.id} className="p-2">
                   <div className="flex items-center justify-end gap-1">
                     <Badge variant={b.status === 'awarded' ? 'default' : 'outline'} className="text-[10px]">
-                      {b.status}
+                      {bidStatusLabel(b.status)}
                     </Badge>
                     <Button size="sm" variant="ghost" className="h-7 px-1.5" onClick={() => onView(b)} aria-label="View bid detail">
                       <Eye className="w-3.5 h-3.5" />
                     </Button>
-                    {b.status === 'received' && (
+                    {awardActionForStatus(b.status) && (
                       <Button
                         size="sm"
                         className="text-white gap-1 h-7"
                         style={{ backgroundColor: '#C9A96E' }}
                         onClick={() => onAward(b)}
                       >
-                        <Award className="w-3 h-3" /> Award
+                        <Award className="w-3 h-3" /> {awardActionLabel(awardActionForStatus(b.status)!)}
+                      </Button>
+                    )}
+                    {canDeselect && onDeselect && canDeselectBid(b.status) && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="gap-1 h-7"
+                        onClick={() => onDeselect(b)}
+                        title="Un-award / un-select this bid (blocked if its PO is signed)"
+                      >
+                        <Undo2 className="w-3 h-3" /> Deselect
                       </Button>
                     )}
                   </div>
@@ -185,7 +200,7 @@ function TradeMatrix({ trade, bids, onAward, onView }: { trade: string } & Props
   );
 }
 
-export function BidComparisonMatrix({ bids, onAward, onView }: Props) {
+export function BidComparisonMatrix({ bids, onAward, onView, onDeselect, canDeselect }: Props) {
   // Group by trade — one leveling sheet per trade.
   const byTrade = useMemo(() => {
     const map: Record<string, PortalBid[]> = {};
@@ -208,7 +223,7 @@ export function BidComparisonMatrix({ bids, onAward, onView }: Props) {
   return (
     <div className="space-y-6">
       {trades.map(trade => (
-        <TradeMatrix key={trade} trade={trade} bids={byTrade[trade]} onAward={onAward} onView={onView} />
+        <TradeMatrix key={trade} trade={trade} bids={byTrade[trade]} onAward={onAward} onView={onView} onDeselect={onDeselect} canDeselect={canDeselect} />
       ))}
     </div>
   );

@@ -16,6 +16,7 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
+import { loadContacts } from '@/lib/contacts/loadContacts';
 import { useLocation } from 'wouter';
 import { collection, onSnapshot, query, where, getDocs } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
@@ -58,9 +59,9 @@ export function ProjectPeopleStrip({ projectId, project }: Props) {
     if (!contactId) return;
     (async () => {
       try {
-        const snap = await getDocs(query(collection(db, 'contacts'), where('__name__', '==', contactId)));
-        if (!snap.empty) {
-          const d = snap.docs[0].data() as any;
+        const rows = await loadContacts();
+        const d = rows.find((c: any) => c.id === contactId);
+        if (d) {
           setLinkedClient({ name: d.name, email: d.email, phone: d.phone });
         }
       } catch {}

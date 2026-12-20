@@ -23,6 +23,7 @@
 // skipped on the bulk pull (the webhook still upserts whatever comes through).
 
 import type { firestore as adminFirestore } from 'firebase-admin';
+import { Timestamp } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 import { qboRequest } from './qboClient';
 
@@ -154,10 +155,10 @@ export async function upsertQboCustomerAsProject(
         ...fields,
         status: 'active',
         qboCustomerId: String(customer.Id),
-        qboSyncedAt: admin.firestore.Timestamp.now(),
+        qboSyncedAt: Timestamp.now(),
         source: 'qbo_import',
-        createdAt: admin.firestore.Timestamp.now(),
-        updatedAt: admin.firestore.Timestamp.now(),
+        createdAt: Timestamp.now(),
+        updatedAt: Timestamp.now(),
       });
       return { result: 'created', projectId: docRef.id };
     }
@@ -168,7 +169,7 @@ export async function upsertQboCustomerAsProject(
       // Touch qboSyncedAt so the UI can show "last seen from QBO" without
       // bumping updatedAt (which other parts of the app treat as a real edit).
       await doc.ref.set(
-        { qboSyncedAt: admin.firestore.Timestamp.now() },
+        { qboSyncedAt: Timestamp.now() },
         { merge: true },
       );
       return { result: 'unchanged', projectId: doc.id };
@@ -177,8 +178,8 @@ export async function upsertQboCustomerAsProject(
     await doc.ref.set(
       {
         ...fields,
-        qboSyncedAt: admin.firestore.Timestamp.now(),
-        updatedAt: admin.firestore.Timestamp.now(),
+        qboSyncedAt: Timestamp.now(),
+        updatedAt: Timestamp.now(),
       },
       { merge: true },
     );

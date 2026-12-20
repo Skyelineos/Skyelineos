@@ -29,6 +29,7 @@ import {
   listenRooms,
   listenSelections,
 } from '@/lib/designer/portalService';
+import { derivePipelineStatus } from '@/lib/selections/pipeline';
 import { DesignerHeader } from './DesignerHeader';
 import { DesignerDashboard } from './DesignerDashboard';
 import { RoomNav } from './RoomNav';
@@ -83,8 +84,8 @@ export function DesignerWorkspace({
 
   const progressPct = useMemo(() => {
     if (!selections.length) return 0;
-    const done = selections.filter((s) =>
-      ['approved', 'ordered', 'installed'].includes(s.designStatus || '')
+    const done = selections.filter(
+      (s) => derivePipelineStatus(s) !== 'proposed'
     ).length;
     return Math.round((done / selections.length) * 100);
   }, [selections]);

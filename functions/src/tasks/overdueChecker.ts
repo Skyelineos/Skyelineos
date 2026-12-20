@@ -23,6 +23,7 @@ import { defineSecret } from 'firebase-functions/params';
 import * as admin from 'firebase-admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import type { Firestore } from 'firebase-admin/firestore';
+import { isDeactivatedProfile } from '../middleware/authMiddleware';
 
 if (!admin.apps.length) admin.initializeApp();
 
@@ -104,7 +105,7 @@ export async function runOverdueCheck(db: Firestore): Promise<{
 
   // Look up admins once — every HIGH-priority escalation goes to all of them.
   const adminsSnap = await db.collection('users').where('role', '==', 'admin').get();
-  const adminIds = adminsSnap.docs.map((d) => d.id);
+  const adminIds = adminsSnap.docs.filter((d) => !isDeactivatedProfile(d.data())).map((d) => d.id);
 
   const appBase = (process.env.APP_BASE_URL || 'https://skyelineos.web.app').replace(/\/$/, '');
 
@@ -207,6 +208,7 @@ export async function runOverdueCheck(db: Firestore): Promise<{
 export const overdueTaskSweep = onSchedule(
   {
     schedule: '0 8 * * *',
+    memory: '512MiB',
     timeZone: 'America/Denver',
     secrets: [TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER, APP_BASE_URL],
   },

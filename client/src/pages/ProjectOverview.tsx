@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
+import { loadContacts } from '@/lib/contacts/loadContacts';
 import { useRoute, Link } from 'wouter';
 import { ProjectLayout } from '@/components/layout/ProjectLayout';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -15,6 +16,7 @@ import { useOptimizedProject } from '@/hooks/useOptimizedProjects';
 import { ProjectDetailSkeleton } from '@/components/projects/ProjectSkeleton';
 import { WorkingEditProjectForm } from '@/components/projects/WorkingEditProjectForm';
 import { calculateLiveProgress, getProgressDescription, type ProgressCalculation } from '@/lib/progressUtils';
+import { knownProgress, formatProgress, progressBarValue } from '@/lib/projectProgress';
 import { useState } from 'react';
 import {
   Calendar,
@@ -113,9 +115,9 @@ export default function ProjectOverview() {
         : '';
       if (contactId) {
         try {
-          const snap = await getDocs(fsQuery(collection(db, 'contacts'), where('__name__', '==', contactId)));
-          if (!snap.empty) {
-            const d = snap.docs[0].data() as any;
+          const rows = await loadContacts();
+          const d = rows.find((c: any) => c.id === contactId);
+          if (d) {
             return { email: d.email || '', phone: d.phone || '' };
           }
         } catch {}
@@ -149,7 +151,7 @@ export default function ProjectOverview() {
   if (isLoading) {
     return (
       <ProjectLayout projectId={projectId!} projectName="Loading...">
-        <div className="p-6">
+        <div className="p-3 sm:p-6 min-w-0 max-w-full overflow-x-clip">
           <ProjectDetailSkeleton />
         </div>
       </ProjectLayout>
@@ -159,7 +161,7 @@ export default function ProjectOverview() {
   if (error || !project || !transformedProject) {
     return (
       <ProjectLayout projectId={projectId!} projectName="Project Not Found">
-        <div className="p-6">
+        <div className="p-3 sm:p-6 min-w-0 max-w-full overflow-x-clip">
           <div className="text-center">
             <h2 className="text-2xl font-bold text-red-600 mb-2">Project Not Found</h2>
             <p className="text-gray-600 mb-4">
@@ -192,7 +194,7 @@ export default function ProjectOverview() {
   const slip = computeScheduleSlip(
     transformedProject.targetCompletion,
     transformedProject.status,
-    liveProgress?.completionPercentage ?? 0,
+    knownProgress(liveProgress?.completionPercentage),
   );
   const slipToneClass = slip
     ? slip.tone === 'red'
@@ -323,7 +325,7 @@ export default function ProjectOverview() {
           <ProjectFinancialsCard
             projectId={projectId!}
             projectName={transformedProject.name}
-            spent={transformedProject.spent || 0}
+            spent={transformedProject.spent}
           />
         )}
 
@@ -440,11 +442,11 @@ export default function ProjectOverview() {
                 <div className="flex justify-between items-center mb-2">
                   <span className="text-sm font-medium">Completion Progress</span>
                   <span className="text-sm text-gray-600">
-                    {progressLoading ? '...' : `${liveProgress?.completionPercentage || 0}%`}
+                    {progressLoading ? '...' : formatProgress(liveProgress?.completionPercentage)}
                   </span>
                 </div>
                 <Progress 
-                  value={progressLoading ? 0 : (liveProgress?.completionPercentage || 0)} 
+                  value={progressLoading ? 0 : progressBarValue(liveProgress?.completionPercentage)}
                   className="h-3 mb-2" 
                 />
                 <p className="text-xs text-gray-500">
@@ -464,20 +466,20 @@ export default function ProjectOverview() {
                   <div className="flex justify-between items-center mb-2">
                     <span className="text-sm font-medium">Budget Utilization</span>
                     <span className="text-sm text-gray-600">
-                      {progressLoading ? '...' : `${liveProgress?.budgetUtilization || 0}%`}
+                      {progressLoading ? '...' : formatProgress(liveProgress?.budgetUtilization)}
                     </span>
                   </div>
                   <Progress
-                    value={progressLoading ? 0 : (liveProgress?.budgetUtilization || 0)}
+                    value={progressLoading ? 0 : progressBarValue(liveProgress?.budgetUtilization)}
                     className={`h-3 mb-2 ${
-                      liveProgress && liveProgress.budgetUtilization > 100 ? '[&>div]:bg-red-500' :
-                      liveProgress && liveProgress.budgetUtilization > 85 ? '[&>div]:bg-yellow-500' : ''
+                      liveProgress && (liveProgress.budgetUtilization ?? 0) > 100 ? '[&>div]:bg-red-500' :
+                      liveProgress && (liveProgress.budgetUtilization ?? 0) > 85 ? '[&>div]:bg-yellow-500' : ''
                     }`}
                   />
                   <p className="text-xs text-gray-500">
-                    ${transformedProject.spent.toLocaleString()} spent of ${transformedProject.budget.toLocaleString()} budget
+                    {transformedProject.spent == null ? 'Spent unknown' : `$${transformedProject.spent.toLocaleString()} spent`} of {transformedProject.budget == null ? 'budget not set' : `$${transformedProject.budget.toLocaleString()} budget`}
                   </p>
-                  {liveProgress && liveProgress.budgetUtilization > 90 && (
+                  {liveProgress && (liveProgress.budgetUtilization ?? 0) > 90 && (
                     <p className="text-xs text-yellow-600 mt-1">
                       Approaching budget limit
                     </p>
@@ -492,11 +494,11 @@ export default function ProjectOverview() {
                 <div className="grid grid-cols-2 gap-4 text-sm">
                   <div>
                     <span className="font-medium text-gray-600">Estimate Progress:</span>
-                    <span className="ml-2">{liveProgress.estimateProgress}%</span>
+                    <span className="ml-2">{formatProgress(liveProgress.estimateProgress)}</span>
                   </div>
                   <div>
                     <span className="font-medium text-gray-600">Timeline Progress:</span>
-                    <span className="ml-2">{liveProgress.timelineProgress}%</span>
+                    <span className="ml-2">{formatProgress(liveProgress.timelineProgress)}</span>
                   </div>
                 </div>
                 {liveProgress.details.upcomingMilestones.length > 0 && (

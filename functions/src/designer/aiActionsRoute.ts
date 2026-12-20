@@ -1,5 +1,7 @@
 import { Application } from 'express';
 import admin from 'firebase-admin';
+import { requireRole } from '../middleware/rbac';
+import { requireProjectAccess } from '../middleware/requireProjectAccess';
 
 const ACTIONS: Record<string, {
   label: string;
@@ -92,7 +94,7 @@ Room: ${ctx.roomName || 'unknown'}`,
 const designChannelName = (roomId: string) => `design-${roomId}`.toLowerCase();
 
 export function registerDesignerAiActionsRoute(app: Application, db: admin.firestore.Firestore) {
-  app.post('/api/designer/ai/:action', async (req: any, res: any) => {
+  app.post('/api/designer/ai/:action', requireRole('admin','gc','designer'), requireProjectAccess, async (req: any, res: any) => {
     try {
       const { action } = req.params;
       const { projectId, roomId, roomName, moodBoardId } = req.body;

@@ -21,15 +21,14 @@ import {
   HardHat,
   Palette,
   TrendingUp,
+  Megaphone,
   ClipboardList,
   GitPullRequest,
   FileText,
   Clock,
   ShieldCheck,
   BookOpen,
-  BarChart2,
   Hammer,
-  Radio,
   UserCog,
 } from 'lucide-react';
 
@@ -41,6 +40,8 @@ interface MobileNavProps {
 const getNavigationItems = () => [
   { label: 'Dashboard',             href: '/dashboard',            icon: LayoutDashboard, roles: ['Admin', 'GC', 'ProjectManager'] as const },
   { label: 'Sales & CRM',           href: '/sales',                icon: TrendingUp,      roles: ['Admin', 'GC', 'ProjectManager'] as const },
+  // /marketing RoleGuard: ['admin', 'gc'] — drop ProjectManager.
+  { label: 'Marketing',             href: '/marketing',            icon: Megaphone,       roles: ['Admin', 'GC'] as const },
   // /estimates RoleGuard: ['admin', 'gc'] — drop ProjectManager.
   { label: 'Estimates',             href: '/estimates',            icon: DollarSign,      roles: ['Admin', 'GC'] as const },
   { label: 'Contacts',              href: '/contacts',             icon: Users,           roles: ['Admin', 'GC', 'ProjectManager'] as const },
@@ -56,14 +57,17 @@ const getNavigationItems = () => [
   { label: 'Catalogs',              href: '/catalogs',             icon: BookOpen,        roles: ['Admin', 'GC', 'ProjectManager', 'Designer'] as const },
   { label: 'Tools',                 href: '/tools',                icon: Hammer,          roles: ['Admin', 'GC', 'ProjectManager'] as const },
   // /financials, /reports RoleGuard: ['admin', 'gc'] — drop PM.
-  { label: 'Finance',               href: '/financials',           icon: DollarSign,      roles: ['Admin', 'GC'] as const },
-  { label: 'Reports',               href: '/reports',              icon: BarChart2,       roles: ['Admin', 'GC'] as const },
+  { label: 'Money',                 href: '/financials',           icon: DollarSign,      roles: ['Admin', 'GC'] as const },
+  // /ap/review-queue RoleGuard + API: admin/gc only (money review).
+  { label: 'Invoice Review',        href: '/ap/review-queue',      icon: ClipboardList,   roles: ['Admin', 'GC'] as const },
+  // Reports lives under Money (/financials sidebar) — no separate door.
   // /templates RoleGuard: ['admin', 'gc'].
   { label: 'Templates',             href: '/templates',            icon: Hammer,          roles: ['Admin', 'GC'] as const },
-  { label: 'Communication Center',  href: '/communications',       icon: MessageSquare,   roles: ['Admin', 'GC', 'ProjectManager'] as const },
-  // /messages RoleGuard allows every signed-in persona.
-  { label: 'Messaging',             href: '/messages',             icon: MessageSquare,   roles: ['Admin', 'GC', 'ProjectManager', 'Designer', 'Subcontractor', 'Client'] as const },
-  { label: 'Comms Log',             href: '/comms-log',            icon: Radio,           roles: ['Admin', 'GC', 'ProjectManager'] as const },
+  // One comms door for the team; Project Messages + Comms Log are
+  // contextual shortcuts inside Communication. Portal roles keep
+  // Messaging — it is their only door.
+  { label: 'Communication',         href: '/communications',       icon: MessageSquare,   roles: ['Admin', 'GC', 'ProjectManager'] as const },
+  { label: 'Messaging',             href: '/messages',             icon: MessageSquare,   roles: ['Designer', 'Subcontractor', 'Client'] as const },
   // MVP AUDIT (2026-07-04): moved to future-features/.
   // { label: 'Automations',           href: '/automations',          icon: Zap,             roles: ['Admin'] as const },
   // Portal entries: gated to portal users + admin (impersonation). Hiding
@@ -76,6 +80,7 @@ const getNavigationItems = () => [
   // { label: 'Design Board',          href: '/design-board',         icon: Palette,         roles: ['Admin', 'GC', 'Designer'] as const },
   // { label: 'Social Media',          href: '/social-media',         icon: Share2,          roles: ['Admin', 'GC'] as const },
   // { label: 'Subscriptions',         href: '/subscriptions',        icon: Wallet,          roles: ['Admin'] as const },
+  { label: 'Hiring / HR', href: '/hiring', icon: Users, roles: ['Admin', 'GC'] as const },
   { label: 'Users',                 href: '/users',                icon: UserCog,         roles: ['Admin'] as const },
 ];
 

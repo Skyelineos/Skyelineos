@@ -18,7 +18,8 @@ import { CalendarDays, User, Building2, Wrench, Users, TrendingUp, Clock, AlertT
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { collection, getDocs, query as fsQuery, where } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
-import { getScopedDocs, scopeKey } from '@/lib/projectScope';
+import { fetchPmProjectsViaApi, getScopedDocs, scopeKey } from '@/lib/projectScope';
+import { canonicalRole } from '@shared/roleNormalize';
 import { useProjectScope } from '@/hooks/useProjectScope';
 
 
@@ -30,20 +31,29 @@ export default function Schedule() {
   const [tradesOpen, setTradesOpen] = useState(false);
   const isMobile = useIsMobile();
 
-  // Fetch active projects directly from Firestore (org IAM blocks /api/projects)
-  // Isolation round (Dec 14 2026): PMs read only assigned projects + their
-  // tasks (rules reject an unfiltered PM list); admin/gc are unchanged.
+  // Active projects: PM via sanitized API (no direct projects read),
+  // designer assignment-scoped, admin/gc company-wide.
   const scope = useProjectScope();
   const { data: activeProjects = [], error: projectsError } = useQuery<any>({
     queryKey: ['/api/projects', scopeKey(scope)],
     enabled: scope.kind !== 'loading',
     queryFn: async () => {
       if (scope.kind === 'none') return [];
-      const snap = await getDocs(
-        scope.kind === 'projects'
-          ? fsQuery(collection(db, 'projects'), where('assignedUserIds', 'array-contains', String(user?.id ?? '')))
-          : collection(db, 'projects'),
-      );
+      // PMs cannot read projects/{id} directly — sanitized API list.
+      if (canonicalRole(user?.role) === 'projectManager') return fetchPmProjectsViaApi();
+      if (scope.kind === 'projects') {
+        // Designer: assignedUserIds + designer-of-record, scope-filtered.
+        const uid = (user as any)?.firebaseUid || String(user?.id ?? '');
+        const settled = await Promise.allSettled([
+          getDocs(fsQuery(collection(db, 'projects'), where('assignedUserIds', 'array-contains', uid))),
+          getDocs(fsQuery(collection(db, 'projects'), where('assignedDesignerId', '==', uid))),
+        ]);
+        const snaps = settled.filter((r): r is PromiseFulfilledResult<any> => r.status === 'fulfilled').map((r) => r.value);
+        const byId = new Map<string, any>();
+        snaps.forEach((snap) => snap.docs.forEach((d) => byId.set(d.id, { id: d.id, ...d.data() })));
+        return [...byId.values()].filter((r) => scope.projectIds.includes(r.id));
+      }
+      const snap = await getDocs(collection(db, 'projects'));
       return snap.docs.map(d => ({ id: d.id, ...d.data() } as any));
     },
     select: (data: any[]) => data.filter(project => project.status === 'active'),
@@ -148,6 +158,25 @@ export default function Schedule() {
             </div>
           }
         />
+
+        {/* Contextual shortcuts (Slice C): Schedule is the one sidebar
+            door; the global calendar and timeline views are reached
+            from here. Routes unchanged. */}
+        <div className="flex flex-wrap gap-2">
+          {[
+            { label: 'Global calendar', href: '/global-schedule' },
+            { label: 'Tasks', href: '/tasks' },
+          ].map((shortcut) => (
+            <button
+              key={shortcut.href}
+              type="button"
+              onClick={() => setLocation(shortcut.href)}
+              className="rounded-md border border-brand-light-gray-blue bg-brand-cream px-3 py-1.5 text-sm font-sans font-medium text-brand-black hover:bg-brand-beige transition-colors"
+            >
+              {shortcut.label}
+            </button>
+          ))}
+        </div>
 
         {/* Schedule Overview Cards — each tile drills into its detail view */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -308,11 +337,7 @@ export default function Schedule() {
   return (
     <ErrorBoundary>
       <AppLayout>
-        <div className="mb-6">
-          <h1 className="text-3xl font-bold font-heading text-brand-black">Global Schedule</h1>
-          <p className="text-brand-dark-gray-blue">Unified calendar view across all active construction projects</p>
-        </div>
-        {scheduleContent}
+{scheduleContent}
       </AppLayout>
     </ErrorBoundary>
   );

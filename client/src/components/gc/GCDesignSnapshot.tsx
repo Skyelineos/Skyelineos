@@ -17,6 +17,7 @@ import { useAuth } from '@/hooks/use-auth';
 import SeedSelectionsFromTemplate from '@/components/designer/SeedSelectionsFromTemplate';
 import PhaseTimelineView from '@/components/designer/PhaseTimelineView';
 import ContractorSignoffQueue from '@/components/gc/ContractorSignoffQueue';
+import { authFetch } from '@/lib/authFetch';
 
 const APPROVAL_COLORS: Record<ClientApprovalStatus, string> = {
   'Pending Options':    'bg-gray-100 text-gray-500',
@@ -67,7 +68,7 @@ export default function GCDesignSnapshot({ projectId, projectName }: GCDesignSna
   const { data: project } = useQuery<any>({
     queryKey: ['project-meta', projectId],
     queryFn: async () => {
-      const res = await fetch(`/api/projects/${projectId}`);
+      const res = await authFetch(`/api/projects/${encodeURIComponent(projectId)}`);
       if (!res.ok) return null;
       return res.json();
     },
@@ -112,7 +113,7 @@ export default function GCDesignSnapshot({ projectId, projectName }: GCDesignSna
   return (
     <div className="p-6 space-y-5">
       {/* Header */}
-      <div className="flex items-start justify-between gap-4">
+      <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-4">
         <div className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-amber-400 to-orange-500 flex items-center justify-center shrink-0">
             <Palette className="h-5 w-5 text-white" />
@@ -124,7 +125,7 @@ export default function GCDesignSnapshot({ projectId, projectName }: GCDesignSna
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex flex-wrap items-center gap-3 md:shrink-0">
           <div className="text-right text-xs text-gray-400">
             <div className="flex items-center gap-1 justify-end">
               <Clock className="h-3 w-3" />

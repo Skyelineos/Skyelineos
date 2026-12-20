@@ -11,6 +11,7 @@
 // sandbox or production — whatever Tyler linked in Settings; we never hardcode.
 
 import type { firestore as adminFirestore } from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 
 const TOKEN_ENDPOINT = 'https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer';
@@ -71,7 +72,7 @@ export async function getValidToken(db: adminFirestore.Firestore): Promise<QboTo
     refreshToken: tokens.refresh_token || data.refreshToken,
     accessTokenExpiresAt: now + tokens.expires_in * 1000,
     refreshTokenExpiresAt: now + (tokens.x_refresh_token_expires_in || 8640000) * 1000,
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   }, { merge: true });
   return { accessToken: tokens.access_token, realmId: data.realmId, env };
 }

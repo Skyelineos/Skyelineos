@@ -179,7 +179,14 @@ export function DocumentTemplateEditor({
   }, [setup, onSave, toast]);
 
   const handleDownload = () => {
-    toast({ title: 'PDF download', description: 'PDF export coming soon.' });
+    // Real export: open a print window with the template content; the
+    // browser's Save-as-PDF is the PDF path (no fake download).
+    const content = editorRef.current?.innerHTML || template.content || '';
+    const w = window.open('', '_blank');
+    if (!w) { toast({ title: 'Pop-up blocked', description: 'Allow pop-ups to export PDF.', variant: 'destructive' }); return; }
+    const esc = (t: string) => t.replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c] as string));
+    w.document.write(`<!doctype html><html><head><title>${esc(setup.name || 'Template')}</title><style>body{font-family:Georgia,serif;max-width:760px;margin:40px auto;padding:0 24px;line-height:1.6;color:#111}h1{font-size:22px}</style></head><body><h1>${esc(setup.name || '')}</h1>${content}<script>window.onload=()=>window.print()<\/script></body></html>`);
+    w.document.close();
   };
 
   return (

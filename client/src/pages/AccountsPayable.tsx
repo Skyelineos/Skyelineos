@@ -9,7 +9,9 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { ref as storageRef, getDownloadURL } from 'firebase/storage';
 import { storage } from '@/lib/firebase';
 import { getAuth } from 'firebase/auth';
+import { Link } from 'wouter';
 import { AppLayout } from '@/components/layout/AppLayout';
+import { LienWaiverPDFService, classifyLienWaiver } from '@/components/pdf/LienWaiverPDFService';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -98,12 +100,16 @@ interface ApInvoice {
   invoiceDate: string | null;
   dueDate: string | null;
   jobName: string | null;
+  projectId?: string | null;
   trade: string;
   confidence: 'high' | 'medium' | 'low';
   status: 'auto_approved' | 'pending_review' | 'approved' | 'rejected';
   paymentStatus: 'unpaid' | 'paid' | 'partial' | 'unknown';
   paidDate: string | null;
   paidAmount: number | null;
+  lienWaiverReceived?: boolean;
+  matchedPoId?: string | null;
+  matchedProjectId?: string | null;
   aiNotes: string;
   subject: string;
   fromEmail: string;
@@ -122,7 +128,7 @@ interface Summary {
   unpaidCount: number;
   paidCount: number;
   topTrade: { trade: string; total: number } | null;
-  byJob: Array<{ job: string; total: number; unpaidTotal: number; paidTotal: number; count: number; unpaidCount: number; paidCount: number; byTrade: Record<string, number> }>;
+  byJob: Array<{ job: string; projectId?: string | null; total: number; unpaidTotal: number; paidTotal: number; count: number; unpaidCount: number; paidCount: number; byTrade: Record<string, number> }>;
   byTrade: Array<{ trade: string; total: number; count: number }>;
 }
 
@@ -131,6 +137,11 @@ interface EditState {
   field: 'job' | 'trade';
   currentValue: string;
   newValue: string;
+  // Real Firestore project id when the pick came from the live project
+  // list — this is what disambiguates two jobs with the same name.
+  // Undefined for fallback/local picks (server resolves by name, and
+  // only stamps when that name is unambiguous).
+  newProjectId?: string | null;
   creatingJob?: boolean; // true = showing inline create-job form
 }
 
@@ -139,6 +150,8 @@ interface ProjectOption {
   name: string;
   address?: string;
   status?: string;
+  /** True only when id is a real Firestore project id (not a fallback name). */
+  real?: boolean;
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -165,6 +178,64 @@ async function apiFetch(path: string, opts: RequestInit = {}): Promise<any> {
     throw new Error(err.error || `HTTP ${res.status}`);
   }
   return res.json();
+}
+
+// Match an AP invoice to a bid-award PO on its job — matching
+// decrements the PO's remaining commitment server-side
+// (budget/poBudget.ts). Staff-only page; POs carry vendor pricing.
+function PoMatchSelect({ invoice, onMatched }: {
+  invoice: ApInvoice;
+  onMatched: (poId: string | null) => void;
+}) {
+  const [pos, setPos] = useState<Array<{ id: string; poNumber?: string; vendorName?: string; trade?: string; amount?: number; status?: string }>>([]);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!invoice.projectId) return;
+    let live = true;
+    apiFetch(`/api/projects/${invoice.projectId}/purchase-orders`)
+      .then((rows) => { if (live && Array.isArray(rows)) setPos(rows); })
+      .catch(() => { if (live) setPos([]); });
+    return () => { live = false; };
+  }, [invoice.projectId]);
+  if (!invoice.projectId) {
+    return <p className="text-xs text-muted-foreground">Assign a job first to match this invoice to a purchase order.</p>;
+  }
+  const match = async (poId: string | null) => {
+    setSaving(true); setError(null);
+    try {
+      const res = await apiFetch(`/api/ap/invoices/${invoice.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ poId }),
+      });
+      if (res?.poWarning) setError(res.poWarning);
+      onMatched(poId);
+    } catch (e: any) {
+      setError(e.message || 'Match failed');
+    } finally { setSaving(false); }
+  };
+  return (
+    <div className="flex flex-wrap items-center gap-2 py-2">
+      <Label htmlFor={`po-match-${invoice.id}`} className="text-xs">Purchase order</Label>
+      <select
+        id={`po-match-${invoice.id}`}
+        className="rounded-md border px-2 py-1 text-xs"
+        disabled={saving}
+        value={invoice.matchedPoId || ''}
+        onChange={(e) => void match(e.target.value || null)}
+      >
+        <option value="">Not matched</option>
+        {pos.filter((po) => po.status !== 'void').map((po) => (
+          <option key={po.id} value={po.id}>
+            {po.poNumber || po.id} — {po.vendorName || 'vendor'} ({po.trade || 'trade'})
+            {typeof po.amount === 'number' ? ` $${po.amount.toLocaleString('en-US')}` : ''}
+          </option>
+        ))}
+      </select>
+      {invoice.matchedPoId && <span className="text-xs text-green-700">Matched — decrements PO commitment</span>}
+      {error && <span className="text-xs text-red-600">{error}</span>}
+    </div>
+  );
 }
 
 function fmt(n: number | null | undefined): string {
@@ -465,11 +536,12 @@ export default function AccountsPayable() {
     try {
       const data = await apiFetch('/api/projects');
       const items: ProjectOption[] = (data || []).map((p: any) => ({
-        id: p.id || p.projectId || String(Math.random()),
+        id: p.id || p.projectId || '',
         name: p.name || p.projectName || '',
         address: p.address || p.location || '',
         status: p.status || '',
-      })).filter((p: ProjectOption) => p.name);
+        real: !!(p.id || p.projectId),
+      })).filter((p: ProjectOption) => p.name && p.id);
       const list = items.length > 0 ? items : FALLBACK_PROJECTS.map((n) => ({ id: n, name: n }));
       setProjectOptions(list);
       setAllProjects(list);
@@ -496,10 +568,10 @@ export default function AccountsPayable() {
           source: 'ap_invoice_flow',
         }),
       });
-      const newOpt: ProjectOption = { id: created?.id || name, name, address: newJobAddress.trim() };
+      const newOpt: ProjectOption = { id: created?.id || name, name, address: newJobAddress.trim(), real: !!created?.id };
       setProjectOptions((prev) => [...prev, newOpt]);
       // Assign the new project to the invoice being edited
-      setEditState((s) => s ? { ...s, newValue: name, creatingJob: false } : null);
+      setEditState((s) => s ? { ...s, newValue: name, newProjectId: created?.id || undefined, creatingJob: false } : null);
       setNewJobName('');
       setNewJobAddress('');
       toast({ title: `Job "${name}" created and assigned` });
@@ -507,7 +579,7 @@ export default function AccountsPayable() {
       // If project creation fails, still assign locally so the AP entry is tagged
       const newOpt: ProjectOption = { id: name, name };
       setProjectOptions((prev) => [...prev, newOpt]);
-      setEditState((s) => s ? { ...s, newValue: name, creatingJob: false } : null);
+      setEditState((s) => s ? { ...s, newValue: name, newProjectId: undefined, creatingJob: false } : null);
       setNewJobName('');
       setNewJobAddress('');
       toast({ title: `Job "${name}" saved locally`, description: 'Will sync to Projects when fully connected.' });
@@ -519,7 +591,8 @@ export default function AccountsPayable() {
   // ── Filtered invoices ──────────────────────────────────────────────────────
   const filtered = invoices.filter((inv) => {
     if (filterStatus && inv.status !== filterStatus) return false;
-    if (filterJob && inv.jobName !== filterJob) return false;
+    if (filterJob && inv.jobName !== filterJob
+      && !(inv.projectId && projectOptions.some((p) => p.name === filterJob && p.id === inv.projectId))) return false;
     if (filterTrade && inv.trade !== filterTrade) return false;
     return true;
   });
@@ -561,15 +634,30 @@ export default function AccountsPayable() {
 
   // ── Invoice update ─────────────────────────────────────────────────────────
   const handlePaymentStatus = async (id: string, paymentStatus: 'paid' | 'unpaid' | 'partial') => {
+    // Lien-waiver pay gate: server rejects paid without a waiver on file.
+    let lienWaiverReceived: boolean | undefined;
+    if (paymentStatus === 'paid' || paymentStatus === 'partial') {
+      const inv = invoices.find((i) => i.id === id);
+      if (!inv?.lienWaiverReceived) {
+        if (!window.confirm('Lien waiver received for this invoice? Payment requires a lien waiver on file.')) {
+          toast({ title: 'Payment blocked', description: 'Get the lien waiver first, then mark paid.', variant: 'destructive' });
+          return;
+        }
+        lienWaiverReceived = true;
+      }
+    }
     try {
       const paidDate = paymentStatus === 'paid' ? new Date().toISOString().slice(0, 10) : null;
-      await apiFetch(`/api/ap/invoices/${id}`, {
+      const res = await apiFetch(`/api/ap/invoices/${id}`, {
         method: 'PATCH',
-        body: JSON.stringify({ paymentStatus, paidDate }),
+        body: JSON.stringify({ paymentStatus, paidDate, lienWaiverReceived }),
       });
+      if (res?.warning) {
+        toast({ title: 'Paid, but not billed to a job', description: res.warning, variant: 'destructive' });
+      }
       setInvoices((prev) =>
         prev.map((inv) =>
-          inv.id === id ? { ...inv, paymentStatus, paidDate } : inv,
+          inv.id === id ? { ...inv, paymentStatus, paidDate, lienWaiverReceived: lienWaiverReceived ?? inv.lienWaiverReceived } : inv,
         ),
       );
       toast({ title: paymentStatus === 'paid' ? '✅ Marked as paid' : 'Payment status updated' });
@@ -603,6 +691,7 @@ export default function AccountsPayable() {
       field,
       currentValue: field === 'job' ? (invoice.jobName || '') : invoice.trade,
       newValue: field === 'job' ? (invoice.jobName || '') : invoice.trade,
+      newProjectId: field === 'job' ? (invoice.projectId ?? undefined) : undefined,
       creatingJob: false,
     });
   };
@@ -611,9 +700,16 @@ export default function AccountsPayable() {
     if (!editState) return;
     setEditSaving(true);
     try {
-      const patch =
+      // Explicit project pick sends the real projectId (server stamps
+      // it); unassign clears both; a fallback/local name sends jobName
+      // only and the server stamps solely on an unambiguous match.
+      const patch: Record<string, any> =
         editState.field === 'job'
-          ? { jobName: editState.newValue || null }
+          ? (!editState.newValue
+              ? { projectId: null }
+              : editState.newProjectId
+                ? { projectId: editState.newProjectId, jobName: editState.newValue }
+                : { jobName: editState.newValue })
           : { trade: editState.newValue };
       await apiFetch(`/api/ap/invoices/${editState.invoiceId}`, {
         method: 'PATCH',
@@ -625,6 +721,9 @@ export default function AccountsPayable() {
             ? {
                 ...inv,
                 jobName: editState.field === 'job' ? (editState.newValue || null) : inv.jobName,
+                projectId: editState.field === 'job'
+                  ? (editState.newValue ? (editState.newProjectId ?? null) : null)
+                  : inv.projectId,
                 trade: editState.field === 'trade' ? editState.newValue : inv.trade,
               }
             : inv,
@@ -669,7 +768,12 @@ export default function AccountsPayable() {
               Auto-scanned from Gmail · PDF amounts extracted · keyword-classified
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            {/* AI-read invoices wait for human approve/reject here first;
+                nothing below is a payable until approved there. */}
+            <Button asChild size="sm" variant="outline">
+              <Link href="/ap/review-queue">Invoice Review</Link>
+            </Button>
             <Button
               variant="outline"
               size="sm"
@@ -906,6 +1010,55 @@ export default function AccountsPayable() {
                                     ✓ Mark Paid
                                   </button>
                                 )}
+                                <button
+                                  className="text-xs text-gray-500 hover:text-gray-800 transition-colors"
+                                  onClick={async () => {
+                                    try {
+                                      if (!inv.amount || inv.amount <= 0) throw new Error('Invoice amount missing');
+                                      if (!inv.jobName) throw new Error('Job/property name missing — set it before generating a waiver');
+                                      let poTotal = 0;
+                                      if (inv.projectId && inv.matchedPoId) {
+                                        const pos = await apiFetch(`/api/projects/${inv.projectId}/purchase-orders`).catch(() => []);
+                                        poTotal = Number((Array.isArray(pos) ? pos.find((x:any)=>x.id===inv.matchedPoId) : null)?.amount) || 0;
+                                      }
+                                      if (!poTotal) {
+                                        const entered = window.prompt('PO total amount (to decide final vs partial release)', '');
+                                        if (entered === null) return;
+                                        poTotal = Number(String(entered).replace(/[$,\s]/g,''));
+                                        if (!Number.isFinite(poTotal) || poTotal <= 0) throw new Error('PO total must be a number');
+                                      }
+                                      const cumulative = inv.matchedPoId ? invoices.filter((x:any)=>x.matchedPoId===inv.matchedPoId && x.status!=='rejected').reduce((s:number,x:any)=>s+(Number(x.amount)||0),0) : inv.amount;
+                                      const waiverType = classifyLienWaiver(cumulative, poTotal);
+                                      if (waiverType==='unknown') throw new Error('PO total unknown');
+                                      const kind = waiverType==='conditional-final' ? 'FINAL' : 'PARTIAL (draft wording)';
+                                      if (!window.confirm(`Invoice cumulative $${cumulative.toLocaleString()} vs PO $${poTotal.toLocaleString()} = ${kind} lien release for ${inv.vendor} on ${inv.jobName}. Confirm?`)) return;
+                                      // Utah conditional FINAL boilerplate (email template): fill-in, then sub signs.
+                                      const address = window.prompt('Property Location (address)', (inv as any).jobAddress || '') ?? '';
+                                      const disputed = window.prompt('Amount of Disputed Claims (0 if none)', '0');
+                                      if (disputed === null) return;
+                                      const signer = window.prompt('Signer name (By:)', '') ?? '';
+                                      const title = window.prompt("Signer title (It's:)", '') ?? '';
+                                      LienWaiverPDFService.download({
+                                        type: waiverType, poTotal, cumulativeInvoiced: cumulative,
+                                        subName: inv.vendor,
+                                        subCompany: inv.vendor,
+                                        customer: 'Skyeline Homes LLC',
+                                        projectName: inv.jobName,
+                                        projectAddress: address,
+                                        invoiceId: (inv as any).invoiceNumber || inv.id,
+                                        amount: inv.amount,
+                                        disputedClaims: (() => { const n = Number(String(disputed).replace(/[$,\s]/g, '')); if (!Number.isFinite(n) || n < 0) throw new Error('Disputed Claims must be a number'); return n; })(),
+                                        signedName: signer,
+                                        signerTitle: title,
+                                        signedDate: '',
+                                      });
+                                    } catch (e: any) {
+                                      toast({ title: 'Waiver not generated', description: e?.message || 'Missing invoice data', variant: 'destructive' });
+                                    }
+                                  }}
+                                >
+                                  Lien waiver PDF
+                                </button>
                                 {(inv.paymentStatus === 'paid') && (
                                   <button
                                     className="text-xs text-gray-400 hover:text-red-500 transition-colors"
@@ -1013,6 +1166,13 @@ export default function AccountsPayable() {
                           {expandedId === inv.id && (
                             <tr key={`${inv.id}-detail`}>
                               <td colSpan={8} className="p-0">
+                                <div className="px-4">
+                                  <PoMatchSelect
+                                    invoice={inv}
+                                    onMatched={(poId) => setInvoices((prev) => prev.map((i) =>
+                                      i.id === inv.id ? { ...i, matchedPoId: poId, matchedProjectId: poId ? inv.projectId : null } : i))}
+                                  />
+                                </div>
                                 <InvoiceRowDetail invoice={inv} />
                               </td>
                             </tr>
@@ -1038,7 +1198,7 @@ export default function AccountsPayable() {
               <>
                 {/* Unassigned invoices banner */}
                 {(() => {
-                  const unassigned = invoices.filter(inv => !inv.jobName && inv.status !== 'rejected');
+                  const unassigned = invoices.filter(inv => !inv.jobName && !inv.projectId && inv.status !== 'rejected');
                   if (!unassigned.length) return null;
                   return (
                     <div
@@ -1308,12 +1468,22 @@ export default function AccountsPayable() {
                       Select Job
                     </Label>
                     <Select
-                      value={editState.newValue || 'none'}
+                      value={editState.newProjectId
+                        || (editState.newValue
+                          ? (projectOptions.find((p) => !p.real && p.name === editState.newValue)?.id || editState.newValue)
+                          : 'none')}
                       onValueChange={(v) => {
                         if (v === '__create__') {
                           setEditState((s) => s ? { ...s, creatingJob: true } : null);
+                        } else if (v === 'none') {
+                          setEditState((s) => s ? { ...s, newValue: '', newProjectId: null } : null);
                         } else {
-                          setEditState((s) => s ? { ...s, newValue: v === 'none' ? '' : v } : null);
+                          const opt = projectOptions.find((p) => p.id === v);
+                          setEditState((s) => s ? {
+                            ...s,
+                            newValue: opt?.name || v,
+                            newProjectId: opt?.real ? opt.id : undefined,
+                          } : null);
                         }
                       }}
                     >
@@ -1323,7 +1493,7 @@ export default function AccountsPayable() {
                       <SelectContent className="max-h-72">
                         <SelectItem value="none">— Unassigned</SelectItem>
                         {projectOptions.map((p) => (
-                          <SelectItem key={p.id} value={p.name}>
+                          <SelectItem key={p.id} value={p.id}>
                             {p.name}{p.address ? ` · ${p.address}` : ''}
                           </SelectItem>
                         ))}
@@ -1336,6 +1506,9 @@ export default function AccountsPayable() {
                   {editState.newValue && editState.newValue !== '' && (
                     <p className="text-xs text-muted-foreground">
                       Assigning to: <strong>{editState.newValue}</strong>
+                      {!editState.newProjectId
+                        && projectOptions.filter((p) => p.name === editState.newValue).length > 1
+                        && ' — more than one job has this name; pick the exact one above or it stays unassigned.'}
                     </p>
                   )}
                 </>

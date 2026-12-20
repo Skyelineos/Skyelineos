@@ -176,6 +176,18 @@ const INTEGRATIONS: Integration[] = [
     manageUrl: 'https://console.cloud.google.com/security/secret-manager?project=skyelineos',
   },
   {
+    name: 'Stripe — ACH draw payments',
+    vendor: 'Stripe',
+    category: 'Payments',
+    icon: Calculator,
+    description:
+      'Collects client draw invoices by ACH bank debit (us_bank_account PaymentIntents + signed webhook). Build-only scaffold: routes return 503 and the webhook rejects until the flag is on and the keys exist in Secret Manager. Amount is always derived server-side from the invoice balance. Not yet bound in the api function secrets array — bind these names when the secrets are created.',
+    usedIn: ['Client invoices', 'Draw payments (ACH)'],
+    secrets: ['STRIPE_ACH_ENABLED', 'STRIPE_SECRET_KEY', 'STRIPE_PUBLISHABLE_KEY', 'STRIPE_WEBHOOK_SECRET'],
+    status: 'scaffold',
+    manageUrl: 'https://dashboard.stripe.com/apikeys',
+  },
+  {
     name: 'App Base URL',
     vendor: 'SkyelineOS',
     category: 'Config',

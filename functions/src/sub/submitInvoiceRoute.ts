@@ -21,6 +21,8 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
+import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 
 interface SubmitPayload {
   subContactId: string;
@@ -34,6 +36,9 @@ interface SubmitPayload {
   fileName?: string;
   mimeType?: string;
   sizeBytes?: number;
+  poId?: string;                 // PO this invoice bills against (verified server-side)
+  lienWaiverSignedName?: string; // typed signature in portal
+  lienWaiverType?: string;       // conditional | unconditional
 }
 
 const MAX_BYTES = 10 * 1024 * 1024; // 10MB
@@ -139,7 +144,7 @@ export function registerSubmitInvoiceRoute(
       } catch { /* non-fatal */ }
 
       // ── Write to /financials so GC's Bills page picks it up ──────────
-      const now = admin.firestore.FieldValue.serverTimestamp();
+      const now = FieldValue.serverTimestamp();
       const billDoc: Record<string, any> = {
         type: 'bill',
         vendor: subContactName,
@@ -165,7 +170,64 @@ export function registerSubmitInvoiceRoute(
         billDoc.attachmentSize = data.sizeBytes || 0;
         billDoc.attachmentName = data.fileName || '';
       }
+      // ── PO verification + signed lien waiver (invoice-builder gates) ──
+      // Optional on the wire for older clients, but without both the
+      // invoice can never enter a client invoice build — flagged, not
+      // silently accepted as clean.
+      let poVerified = false;
+      let poAmount: number | null = null;
+      if (data.poId) {
+        const poSnap = await db.collection('projects').doc(data.projectId)
+          .collection('purchaseOrders').doc(String(data.poId)).get();
+        if (!poSnap.exists) return res.status(400).json({ error: 'Purchase order not found on this project' });
+        const po = poSnap.data() as any;
+        const st = String(po.status || '').toLowerCase();
+        if (st === 'draft' || ['void','voided','cancelled','canceled'].includes(st)) {
+          return res.status(409).json({ error: 'Purchase order is not issued/active' });
+        }
+        // PO must belong to this sub (vendorId is contact id or uid).
+        if (po.vendorId && po.vendorId !== data.subContactId && po.vendorId !== uid) {
+          return res.status(403).json({ error: 'That purchase order belongs to another vendor' });
+        }
+        poAmount = typeof po.amount === 'number' ? po.amount
+          : typeof po.amountCents === 'number' ? po.amountCents / 100 : null;
+        poVerified = poAmount !== null;
+      }
+      const waiverSigned = !!(data.lienWaiverSignedName
+        && String(data.lienWaiverSignedName).trim().length >= 3
+        && ['conditional', 'unconditional'].includes(String(data.lienWaiverType || 'conditional')));
+      billDoc.poId = data.poId || null;
+      billDoc.poVerified = poVerified;
+      billDoc.lienWaiverSigned = waiverSigned;
+      billDoc.lienWaiverType = waiverSigned ? String(data.lienWaiverType || 'conditional') : null;
+      billDoc.builderReady = poVerified && waiverSigned;
+
+      const invoiceOrgId = await resolveOrgIdForWrite(db as any, { projectId: data.projectId });
+      if (invoiceOrgId) billDoc.orgId = invoiceOrgId;
       const ref = await db.collection('financials').add(billDoc);
+
+      // Mirror into AP so the client invoice builder sees one clean queue.
+      // Deterministic id: retry of the same sub invoice never duplicates.
+      const apId = `portal-${data.subContactId}-${String(data.invoiceNumber).trim().replace(/[^A-Za-z0-9_-]/g, '_')}`;
+      try {
+        await db.collection('ap_invoices').doc(apId).create({
+          vendor: subContactName, invoiceNumber: billDoc.invoiceNumber,
+          amount, trade: 'Subcontractor', status: 'pending_review',
+          paymentStatus: 'unpaid', projectId: data.projectId,
+          jobName: projectName || null, source: 'portal_sub',
+          subContactId: data.subContactId, financialsId: ref.id,
+          matchedPoId: data.poId || null,
+          matchedProjectId: data.poId ? data.projectId : null,
+          lienWaiverReceived: waiverSigned,
+          lienWaiverRef: waiverSigned
+            ? `portal-signed:${String(data.lienWaiverSignedName).trim()}:${billDoc.lienWaiverType}` : null,
+          ...(invoiceOrgId ? { orgId: invoiceOrgId } : {}),
+          attachmentPaths: data.storagePath ? [data.storagePath] : [],
+          createdAt: now, updatedAt: now,
+        });
+      } catch (e: any) {
+        if (!(e?.code === 6 || /already exists/i.test(String(e?.message || '')))) throw e;
+      }
 
       // TODO Dispatch 6: fire `sub_invoice_submitted` trigger
       // audience=gc, projectId=data.projectId, vars={
@@ -178,6 +240,11 @@ export function registerSubmitInvoiceRoute(
         invoiceNumber: billDoc.invoiceNumber,
         amount,
         projectName,
+        builderReady: billDoc.builderReady,
+        missing: [
+          ...(poVerified ? [] : ['po']),
+          ...(waiverSigned ? [] : ['lien_waiver']),
+        ],
       });
     } catch (err: any) {
       console.error('[submitInvoice] failed', err);

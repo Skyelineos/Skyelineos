@@ -12,6 +12,8 @@
 // turn a channel OFF, but can never override an individual's STOP.
 
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
+import { effectiveRole } from '../middleware/authMiddleware';
 import {
   Audience, Channel, Flow, FlowStep, FlowCondition,
   roleToAudience, defaultFlow, getTrigger,
@@ -148,7 +150,7 @@ export function buildNotificationDoc(
     smsBody: renderTemplate(step.smsBody, vars) || `${title}${body ? `: ${body}` : ''}`,
     hidden: channels.inApp === false,
     read: false,
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    createdAt: FieldValue.serverTimestamp(),
   };
 }
 
@@ -162,13 +164,12 @@ export async function fireTrigger(input: FireTriggerInput): Promise<void> {
 
   // Resolve audience from the recipient's role unless caller pinned one.
   let audience: Audience = input.audience ?? 'team';
-  if (!input.audience) {
-    try {
-      const u = await db.collection('users').doc(recipientUserId).get();
-      const role = u.exists ? (u.data() as any)?.role : undefined;
-      audience = roleToAudience(role);
-    } catch { /* default team */ }
-  }
+  try {
+    const u = await db.collection('users').doc(recipientUserId).get();
+    const role = u.exists ? effectiveRole(u.data()) : undefined;
+    if (role === 'deactivated') return; // wave16: revoked users never notified, pinned audience or not
+    if (!input.audience) audience = roleToAudience(role);
+  } catch { /* default team */ }
 
   const rules = await loadRules(db);
   const flow = resolveFlow(rules, triggerKey, audience);
@@ -205,9 +206,9 @@ export async function fireTrigger(input: FireTriggerInput): Promise<void> {
         projectId: projectId ?? null,
         fromUserName: input.fromUserName ?? null,
         step,
-        runAt: admin.firestore.Timestamp.fromMillis(now + delayMs),
+        runAt: Timestamp.fromMillis(now + delayMs),
         status: 'pending',
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
       });
     }
   }

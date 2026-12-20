@@ -75,6 +75,7 @@ async function resolveProjectName(db: Firestore, projectId: string): Promise<str
 async function resolveContact(
   db: Firestore,
   contactId: string,
+  expectedOrgId?: string | null,
 ): Promise<{
   id: string;
   name: string;
@@ -89,6 +90,8 @@ async function resolveContact(
     const sms = await db.collection('sms_contacts').doc(contactId).get();
     if (sms.exists) {
       const d: any = sms.data() || {};
+      if (d.isActive === false || ['deactivated','disabled','inactive'].includes(String(d.status||'').toLowerCase())) return null;
+      if (expectedOrgId && d.orgId && d.orgId !== expectedOrgId) return null;
       return {
         id: sms.id,
         name: d.name || 'Unknown',
@@ -108,6 +111,8 @@ async function resolveContact(
     const c = await db.collection('contacts').doc(contactId).get();
     if (c.exists) {
       const d: any = c.data() || {};
+      if (d.isActive === false || ['deactivated','disabled','inactive'].includes(String(d.status||'').toLowerCase())) return null;
+      if (expectedOrgId && d.orgId && d.orgId !== expectedOrgId) return null;
       return {
         id: c.id,
         name: d.name || 'Unknown',
@@ -252,7 +257,7 @@ export async function notifyTaskAssigned(
     console.warn('[taskNotifier/notifyTaskAssigned] task missing id; skipping');
     return;
   }
-  const contact = await resolveContact(db, assigneeContactId);
+  const contact = await resolveContact(db, assigneeContactId, (task as any).orgId);
   if (!contact || !contact.phoneNumber) {
     console.warn(`[taskNotifier/notifyTaskAssigned] contact ${assigneeContactId} not found or no phone`);
     return;
@@ -339,7 +344,7 @@ export async function sendTaskReminder(
     }
   } catch { /* fall through; better to risk a dup than miss */ }
 
-  const contact = await resolveContact(db, task.assignedContactId);
+  const contact = await resolveContact(db, task.assignedContactId, (task as any).orgId);
   if (!contact || !contact.phoneNumber) {
     console.warn(`[taskNotifier/sendTaskReminder] contact ${task.assignedContactId} not found or no phone`);
     return;
@@ -478,7 +483,7 @@ export async function handleTaskCompletion(
   const target = candidates[0];
 
   // Resolve language for the ack.
-  const contact = await resolveContact(db, contactId);
+  const contact = await resolveContact(db, contactId, (target.data as any)?.orgId);
   const isEs = contact?.preferredLanguage === 'es';
 
   // Close the task.

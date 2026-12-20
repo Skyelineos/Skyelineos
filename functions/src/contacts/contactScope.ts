@@ -19,7 +19,19 @@
 import type * as admin from 'firebase-admin';
 import { normalizeRole } from '../middleware/rbac';
 import { accessibleProjectIds, GC_ROLES } from '../middleware/projectScope';
-import { loadProjectContacts } from './projectContacts';
+import { loadProjectContacts, isProjectContact, projectMemberKeys } from './projectContacts';
+import { resolveCallerOrgId, filterDocsForOrg, LEGACY_ORG_ID, TenantAuthError } from '../lib/tenantAuth';
+import { isArchivedContact, isUsableContact } from './archivedContact';
+async function safeCallerOrg(db:any, uid:string, requestedOrgId?: unknown): Promise<string|null|'deny'> {
+  try { return await resolveCallerOrgId(db, uid, requestedOrgId); }
+  catch (e) { if (e instanceof TenantAuthError) return 'deny'; throw e; }
+}
+/** Wave15: stamped other-org contact is never accessible in legacy mode. */
+function contactOrgOk(contact: Record<string,any>, orgId: string|null): boolean {
+  const o = contact?.orgId;
+  if (o == null || o === '') return !orgId || orgId === LEGACY_ORG_ID;
+  return orgId ? o === orgId : o === LEGACY_ORG_ID;
+}
 
 /** The legacy GC-facing normalization of a full contact doc (unchanged). */
 export function normalizeContactRow(id: string, data: Record<string, any>): Record<string, any> {
@@ -51,11 +63,16 @@ export async function contactsForCaller(
   db: admin.firestore.Firestore,
   uid: string,
   rawRole: unknown,
+  requestedOrgId?: unknown,
 ): Promise<ContactListResult> {
   const role = normalizeRole(rawRole);
   if (GC_ROLES.has(role)) {
     const snap = await db.collection('contacts').get();
-    return { scope: 'all', contacts: snap.docs.map((d) => normalizeContactRow(d.id, d.data() || {})) };
+    const rows = snap.docs.map((d) => normalizeContactRow(d.id, d.data() || {}));
+    // Wave 6 dual-read org filter: no memberships = legacy unchanged.
+    const orgId = await safeCallerOrg(db, uid, requestedOrgId);
+    if (orgId === 'deny') return { scope: 'none', contacts: [] };
+    return { scope: 'all', contacts: filterDocsForOrg(rows, orgId) };
   }
   if (role !== 'projectManager') return { scope: 'none', contacts: [] };
 
@@ -68,7 +85,42 @@ export async function contactsForCaller(
     const rows = await loadProjectContacts(db, pid, snap.data() || {});
     rows.forEach((r) => merged.set(String(r.id), r));
   }
-  return { scope: 'projects', contacts: Array.from(merged.values()) };
+  const orgId = await safeCallerOrg(db, uid, requestedOrgId);
+  if (orgId === 'deny') return { scope: 'projects', contacts: [] };
+  return { scope: 'projects', contacts: filterDocsForOrg(Array.from(merged.values()) as any, orgId).filter((c: any) => !isArchivedContact(c)) };
+}
+
+/** Wave 5: may caller touch this one contact? GC/admin yes; PM only if
+ * contact is on an assigned project (same test as directory list). */
+export async function callerCanAccessContact(
+  db: admin.firestore.Firestore, uid: string, rawRole: unknown,
+  contactId: string, contact: Record<string, any>, requestedOrgId?: unknown,
+): Promise<boolean> {
+  const role = normalizeRole(rawRole);
+  if (!uid) return false;
+  const orgId = await safeCallerOrg(db, uid, requestedOrgId);
+  if (orgId === 'deny' || !contactOrgOk(contact, orgId)) return false;
+  if (GC_ROLES.has(role)) return true; // GC keeps archived access for restore
+  if (!isUsableContact(contact)) return false; // archived/blacklisted: GC only
+  if (role !== 'projectManager') return false;
+  const scope = await accessibleProjectIds(db, uid, role);
+  if (scope === 'all') return false;
+  for (const pid of scope) {
+    const snap = await db.collection('projects').doc(pid).get();
+    if (snap.exists && isProjectContact(pid, projectMemberKeys(snap.data() || {}), contactId, contact)) return true;
+  }
+  return false;
+}
+
+/** PM contact create: only tied to assigned project(s), never directory-wide. */
+export async function pmContactCreateAllowed(
+  db: admin.firestore.Firestore, uid: string, body: Record<string, any>,
+): Promise<boolean> {
+  const ids = [...(Array.isArray(body.associatedProjects) ? body.associatedProjects : []),
+    ...(Array.isArray(body.projectIds) ? body.projectIds : [])].map(String).filter(Boolean);
+  if (!ids.length) return false;
+  const scope = await accessibleProjectIds(db, uid, 'projectManager');
+  return scope !== 'all' && ids.every((id) => scope.includes(id));
 }
 
 /** Contact hits for /api/search (q already lower-cased, length >= 2). */
@@ -77,10 +129,12 @@ export async function searchContactsForCaller(
   uid: string,
   rawRole: unknown,
   q: string,
+  requestedOrgId?: unknown,
 ): Promise<Record<string, any>[]> {
-  const { contacts } = await contactsForCaller(db, uid, rawRole);
+  const { contacts } = await contactsForCaller(db, uid, rawRole, requestedOrgId);
   const has = (v: unknown) => typeof v === 'string' && v.toLowerCase().includes(q);
   return contacts
+    .filter((c) => !isArchivedContact(c))
     .filter((c) => has(c.name) || has(c.email) || has(c.company))
     .map((c) => ({ ...c, type: 'contact' }));
 }
@@ -94,6 +148,7 @@ export const UNCLAIMED_SUB_FIELDS = ['name', 'company', 'email', 'role', 'type',
 
 function isUnlinkedSub(data: Record<string, any>): boolean {
   if (data.linkedUserId) return false;
+  if (!isUsableContact(data)) return false; // wave17 archived/blacklisted never claimable
   const role = String(data.role || '').toLowerCase().trim();
   const type = String(data.type || '').toLowerCase().trim();
   return SUB_ROLES.has(role) || SUB_ROLES.has(type);
@@ -127,15 +182,18 @@ export async function listUnclaimedSubsForCaller(
   db: admin.firestore.Firestore,
   caller: UnclaimedCaller,
   requestedEmail: unknown,
+  requestedOrgId?: unknown,
 ): Promise<UnclaimedResult> {
   if (GC_ROLES.has(normalizeRole(caller.role))) {
     const snap = await db.collection('contacts').limit(2000).get();
+    const orgId = await safeCallerOrg(db, caller.uid, requestedOrgId);
+    if (orgId === 'deny') return { ok: false, status: 403, error: 'Select an organization' };
     const out: Record<string, any>[] = [];
     snap.docs.forEach((d) => {
       const data = d.data() || {};
       if (isUnlinkedSub(data)) out.push({ id: d.id, ...data });
     });
-    return { ok: true, contacts: out };
+    return { ok: true, contacts: filterDocsForOrg(out, orgId) };
   }
 
   const tokenEmail = typeof caller.email === 'string' ? caller.email.trim().toLowerCase() : '';
@@ -198,12 +256,13 @@ export async function listMineForCaller(
   const out = new Map<string, Record<string, any>>();
 
   const byLink = await db.collection('contacts').where('linkedUserId', '==', uid).limit(50).get();
-  byLink.docs.forEach((d) => out.set(d.id, minimalMine(d.id, d.data() || {}, uid)));
+  byLink.docs.forEach((d) => { const data = d.data() || {}; if (isUsableContact(data)) out.set(d.id, minimalMine(d.id, data, uid)); });
 
   const email = typeof caller.email === 'string' ? caller.email.trim().toLowerCase() : '';
   if (!email || caller.emailVerified !== true) return Array.from(out.values());
 
   const admitEmailMatch = (id: string, data: Record<string, any>) => {
+    if (!isUsableContact(data)) return; // wave17 archived/blacklisted
     const linked = typeof data.linkedUserId === 'string' ? data.linkedUserId : '';
     if (linked && linked !== uid) return; // never someone else's card
     out.set(id, minimalMine(id, data, uid));
@@ -215,4 +274,41 @@ export async function listMineForCaller(
     byExtra.docs.forEach((d) => admitEmailMatch(d.id, d.data() || {}));
   } catch { /* index may not exist — ignore */ }
   return Array.from(out.values());
+}
+
+// ── preferred vendors by selection category (wave 7 designer facet) ─────
+// Designer cannot read contacts directly (isGC read rule) and is 403 on
+// GET /api/contacts, so RequestBidUpdate's vendor picker was always empty
+// for a designer. Category-scoped DTO only; blacklisted excluded.
+export async function preferredVendorsForCaller(
+  db: admin.firestore.Firestore, uid: string, rawRole: unknown, category: unknown, requestedOrgId?: unknown,
+): Promise<{ ok: true; vendors: Record<string, any>[] } | { ok: false; status: number; error: string }> {
+  const role = normalizeRole(rawRole);
+  if (!GC_ROLES.has(role) && role !== 'designer') {
+    return { ok: false, status: 403, error: 'Insufficient permissions' };
+  }
+  const cat = typeof category === 'string' ? category.trim() : '';
+  if (!cat || cat.length > 200) return { ok: false, status: 400, error: 'category required' };
+  const snap = await db.collection('contacts')
+    .where('preferredCategories', 'array-contains', cat).limit(200).get();
+  let rows = snap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) })) as Record<string, any>[];
+  const orgId = await safeCallerOrg(db, uid, requestedOrgId);
+  if (orgId === 'deny') return { ok: false, status: 403, error: 'Select an organization' };
+  rows = filterDocsForOrg(rows, orgId);
+  const vendors = rows
+    .filter((r) => isUsableContact(r) && isSubOrVendorContact(r))
+    .map((r) => ({
+      id: r.id,
+      name: r.name || [r.firstName, r.lastName].filter(Boolean).join(' ') || r.company || 'Unnamed',
+      email: typeof r.email === 'string' ? r.email : undefined,
+      phone: typeof r.phone === 'string' ? r.phone : undefined,
+      trade: r.trade || (Array.isArray(r.trades) ? r.trades[0] : undefined),
+      preferredCategories: Array.isArray(r.preferredCategories) ? r.preferredCategories : [],
+    }));
+  return { ok: true, vendors };
+}
+function isSubOrVendorContact(data: Record<string, any>): boolean {
+  const role = String(data.role || '').toLowerCase().trim();
+  const type = String(data.type || '').toLowerCase().trim();
+  return SUB_ROLES.has(role) || SUB_ROLES.has(type);
 }

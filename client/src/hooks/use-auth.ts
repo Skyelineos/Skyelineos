@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
 import { useAuth as useAuthContext } from '@/auth/AuthContext';
+import { applyOrgHeader } from '@/lib/orgHeader';
 
 // Legacy User interface for backward compatibility.
 //
@@ -28,6 +29,10 @@ interface AuthContextType {
   isLoading: boolean;
   hasPermission: (permission: string) => boolean;
   hasRole: (role: string | string[]) => boolean;
+  activeOrgId: string | null;
+  orgStatus: string;
+  memberships: { orgId: string; status: string; role: string }[];
+  switchOrg: (orgId: string) => boolean;
 }
 
 // Direct login is not supported — Firebase handles authentication.
@@ -103,7 +108,11 @@ export function useAuth(): AuthContextType {
     isLoading: auth.loading || auth.authLoading,
     hasPermission: auth.hasPermission,
     hasRole: auth.hasRole,
-  }), [legacyUser, auth.logout, auth.isAuthenticated, auth.loading, auth.authLoading, auth.hasPermission, auth.hasRole]);
+    activeOrgId: auth.activeOrgId,
+    orgStatus: auth.orgStatus,
+    memberships: auth.memberships,
+    switchOrg: auth.switchOrg,
+  }), [legacyUser, auth.logout, auth.isAuthenticated, auth.loading, auth.authLoading, auth.hasPermission, auth.hasRole, auth.activeOrgId, auth.orgStatus, auth.memberships, auth.switchOrg]);
 }
 
 /**
@@ -115,8 +124,14 @@ export function useAuthProvider(): AuthContextType {
 }
 
 export async function authenticatedFetch(url: string, options: RequestInit = {}): Promise<Response> {
-  return fetch(url, {
-    ...options,
-    credentials: 'include'
-  });
+  // Wave17: Bearer + X-Org-Id (active selection only, via orgHeader).
+  const headers = new Headers(options.headers);
+  try {
+    // Lazy: static firebase import breaks jest (import.meta) in hook tests.
+    const { auth } = await import('@/lib/firebase');
+    const token = auth.currentUser ? await auth.currentUser.getIdToken() : null;
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+  } catch { /* continue unauthenticated; server decides */ }
+  applyOrgHeader(headers);
+  return fetch(url, { ...options, credentials: 'include', headers });
 }

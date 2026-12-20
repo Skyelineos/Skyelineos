@@ -584,7 +584,7 @@ describe('Blocker 5: contacts', () => {
   const list = (who: Caller) => call(app(), 'GET /api/contacts', makeReq(who));
   const unclaimed = (who: Caller, body: any, opts: { email?: string; verified?: boolean } = {}) =>
     call(app(), 'POST /api/contacts/list-unclaimed-subs', makeReq(who, { body, ...opts }));
-  const ALLOWED_DTO_KEYS = new Set(['id', 'name', 'firstName', 'lastName', 'company', 'role', 'type', 'trade', 'trades', 'email', 'phone']);
+  const ALLOWED_DTO_KEYS = new Set(['id', 'name', 'firstName', 'lastName', 'company', 'role', 'type', 'trade', 'trades', 'email', 'phone', 'linkedUserId', 'rating', 'blacklisted']);
 
   test('GET /api/contacts: admin/gc get the full directory (unchanged)', async () => {
     for (const who of ['admin', 'gc'] as Who[]) {
@@ -629,7 +629,7 @@ describe('Blocker 5: contacts', () => {
   });
   test('wiring: /api/search no longer scans contacts directly and stays requireStaff', () => {
     const block = routeBlock("app.get('/api/search', requireStaff,");
-    expect(block).toContain('searchContactsForCaller(db, req.user.uid, req.userProfile?.role, query)');
+    expect(block).toContain('searchContactsForCaller(db, req.user.uid, req.userProfile?.role, query, requestedOrgIdFromReq(req))');
     expect(block).not.toContain("db.collection('contacts')");
     expect(INDEX_SRC).toContain('registerContactDirectoryRoutes(app, db, authMiddleware);');
     // the old inline handlers are gone (POST /api/contacts — create — stays inline)

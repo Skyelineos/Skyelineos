@@ -17,6 +17,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { Resend } from 'resend';
 import twilio from 'twilio';
@@ -26,6 +27,8 @@ import { loadFlowFor, renderTemplate } from '../notifications/fireTrigger';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
 import { redactToken } from './bidTokenEndpoint';
 import { staffProjectAccess } from './pmAssignment';
+import { blacklistedVendorIndexes } from './blacklist';
+import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 
 // SKY-003 round 11 (Fix 2): the trusted linkedVia values — the same set
 // submitBidRoute / awardBidRoute / the migration use. A contact's
@@ -46,10 +49,10 @@ interface VendorRecipientInput {
 
 interface VendorRecipientStored extends VendorRecipientInput {
   inviteToken: string;
-  inviteTokenExpiresAt: admin.firestore.Timestamp;
+  inviteTokenExpiresAt: Timestamp;
   bidStatus: 'pending' | 'viewed' | 'submitted' | 'declined' | 'expired';
-  viewedAt?: admin.firestore.Timestamp;
-  respondedAt?: admin.firestore.Timestamp;
+  viewedAt?: Timestamp;
+  respondedAt?: Timestamp;
   bidResponseId?: string;
 }
 
@@ -494,6 +497,26 @@ function buildEmailSubject(data: RequestPayload, type: BidRequestType): string {
 // ───────────────────────────────────────────────────────────────────────────
 
 export function registerBidRequestRoute(app: Express, db: admin.firestore.Firestore) {
+  // First-invite visibility WITHOUT project membership: project ids where
+  // the signed-in sub is in the server-maintained trusted invite set.
+  // Grants nothing by itself — bidRequests rules still gate each doc.
+  if (typeof (app as any).get === 'function') app.get('/api/bids/my-invite-projects', async (req: any, res: any) => {
+    try {
+      const authHeader = req.headers.authorization;
+      if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'Sign in required' });
+      const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+      if (!isSessionAfterCutoff(decoded)) return res.status(401).json({ error: 'Session expired' });
+      const snap = await db.collectionGroup('bidRequests')
+        .where('trustedInvitedSubIds', 'array-contains', decoded.uid)
+        .select('projectId').get();
+      const projectIds = [...new Set(snap.docs.map((d) => String(d.data().projectId || d.ref.parent.parent?.id || '')).filter(Boolean))];
+      return res.json({ projectIds });
+    } catch (err: any) {
+      console.error('[my-invite-projects]', err?.message || err);
+      return res.status(500).json({ error: 'Failed to load invited projects' });
+    }
+  });
+
   app.post('/api/bid-requests/send', async (req: any, res: any) => {
     try {
       const authHeader = req.headers.authorization;
@@ -562,6 +585,23 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
         return res.status(403).json({ error: 'Only staff assigned to this project can send bid invitations' });
       }
 
+      // Sub blacklist (Tyler, Dec 17, 2026): blacklisted contacts never
+      // receive bid invitations — dropped here, before any token is
+      // minted or email/SMS sent, even if a stale client selected them.
+      const blockedIdx = await blacklistedVendorIndexes(db, data.vendors);
+      const blacklistedSkipped = data.vendors
+        .filter((_, i) => blockedIdx.has(i))
+        .map((v) => ({ vendorName: v.vendorName, contactId: v.contactId || null, skipped: true, reason: 'blacklisted' }));
+      if (blockedIdx.size > 0) {
+        data.vendors = data.vendors.filter((_, i) => !blockedIdx.has(i));
+        if (data.vendors.length === 0) {
+          return res.status(400).json({
+            error: 'All selected subs are blacklisted (do-not-use). No invitations sent.',
+            blacklistedSkipped,
+          });
+        }
+      }
+
       // Default stage if not specified
       const stage: BidStage = data.stage ?? (type === 'general' ? 'preselection' : 'rough');
 
@@ -598,7 +638,7 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
       const augmentedVendors: VendorRecipientStored[] = data.vendors.map(v => ({
         ...v,
         inviteToken: generateInviteToken(),
-        inviteTokenExpiresAt: admin.firestore.Timestamp.fromDate(tokenExpiresAt),
+        inviteTokenExpiresAt: Timestamp.fromDate(tokenExpiresAt),
         bidStatus: 'pending',
       }));
 
@@ -626,7 +666,7 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
       }
 
       const subject = buildEmailSubject(data, type);
-      const results: Array<any> = [];
+      const results: Array<any> = [...blacklistedSkipped];
       const dispatchSuppressed = !!data.skipDispatch;
 
       // Channel governance for direct (non-batched) sends — honor the admin's
@@ -773,12 +813,14 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
         ({ inviteToken: _inviteToken, inviteTokenExpiresAt: _inviteTokenExpiresAt, ...rest }) => rest,
       );
 
+      const tokenOrgId = await resolveOrgIdForWrite(db as any, { projectId: data.projectId, uid });
       // Persist the bid request with token-free vendor entries
       const docRef = await db
         .collection('projects')
         .doc(data.projectId)
         .collection('bidRequests')
         .add({
+          ...(tokenOrgId ? { orgId: tokenOrgId } : {}),
           // New magic-link flow fields
           type,
           // SKY-003 round 13 (Fix 3): normalize the trade before
@@ -798,9 +840,9 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
           stage,
           vendors: persistedVendors,
           customMessage: data.customMessage || null,
-          dueByDate: admin.firestore.Timestamp.fromDate(replyByDate),
+          dueByDate: Timestamp.fromDate(replyByDate),
           requestedBy: uid,
-          requestedAt: admin.firestore.FieldValue.serverTimestamp(),
+          requestedAt: FieldValue.serverTimestamp(),
           parentBidRequestId: data.parentBidRequestId || null,
           results,
 
@@ -824,8 +866,8 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
           invitedByUserId: uid,
           invitedByName: data.requesterName || null,
           status: 'open',
-          createdAt: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         });
 
       // Write root-level token lookup docs for O(1) public resolution.
@@ -833,6 +875,7 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
       // Used by GET /api/bid-requests/by-token/:token (public, no auth).
       const tokenWrites = augmentedVendors.map((v, i) =>
         db.collection('bidInviteTokens').doc(v.inviteToken).set({
+          ...(tokenOrgId ? { orgId: tokenOrgId } : {}),
           token: v.inviteToken,
           projectId: data.projectId,
           bidRequestId: docRef.id,
@@ -840,8 +883,8 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
           vendorName: v.vendorName,
           contactId: v.contactId || null,
           vendorEmail: v.email || null,
-          expiresAt: admin.firestore.Timestamp.fromDate(tokenExpiresAt),
-          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+          expiresAt: Timestamp.fromDate(tokenExpiresAt),
+          createdAt: FieldValue.serverTimestamp(),
         }),
       );
       try {

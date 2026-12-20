@@ -19,12 +19,13 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import type { Express } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { MASTER_TASK_SEED, SeedMasterTask } from './masterTasks.seed';
 
 type Db = FirebaseFirestore.Firestore;
-const FieldValue = admin.firestore.FieldValue;
 
 const GC_ROLES = new Set(['admin', 'gc', 'projectManager']);
 
@@ -53,7 +54,7 @@ async function resolveRole(req: any): Promise<{ uid: string; role: string } | nu
     // pre-cutoff session fails closed (null → 401) before any role check.
     if (!isSessionAfterCutoff(decoded)) return null;
     const profile = await admin.firestore().collection('users').doc(decoded.uid).get();
-    const role = profile.exists ? (profile.data() || {}).role : null;
+    const role = profile.exists ? effectiveRole(profile.data()) : null;
     return { uid: decoded.uid, role: role || 'client' };
   } catch {
     return null;

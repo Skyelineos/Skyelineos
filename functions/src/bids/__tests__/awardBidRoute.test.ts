@@ -52,6 +52,11 @@ import { registerAwardBidRoute } from '../awardBidRoute';
 // --- firebase-admin mock ---
 // Same pattern as submitBidRoute.test.ts: the verifyIdToken mock is stashed
 // on globalThis so individual tests can change the authenticated identity.
+jest.mock('firebase-admin/firestore', () => ({
+  FieldValue: { serverTimestamp: () => 'SERVER_TIMESTAMP' },
+  Timestamp: { now: () => 'NOW', fromMillis: (ms: number) => ms },
+}));
+
 jest.mock('firebase-admin', () => {
   const verifyIdToken = jest.fn(async (_token: string) => ({
     auth_time: 1796582401,
@@ -736,11 +741,12 @@ describe('POST /api/bids/award', () => {
     const { req, res } = makeReqRes(awardBody('bid-paper-bad'), 'Bearer x');
     await handler(req, res);
     const out = res._get();
-    expect(out.statusCode).toBe(400);
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.pendingPaperwork).toBe(true);
     expect(out.payload.missingItems).toEqual(
       expect.arrayContaining(['W-9 tax form', 'Signed Subcontractor Agreement']),
     );
-    expect(db.store.get('bids/bid-paper-bad').status).toBe('pending_review');
+    expect(db.store.get('bids/bid-paper-bad').status).toBe('selected_pending_paperwork');
   });
 
   test('GC-recorded paper bid with a compliant vendor awards (legitimate staff-recorded bid)', async () => {
@@ -763,9 +769,10 @@ describe('POST /api/bids/award', () => {
     const { req, res } = makeReqRes(awardBody('bid-fabricated'), 'Bearer x');
     await handler(req, res);
     const out = res._get();
-    expect(out.statusCode).toBe(400);
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.pendingPaperwork).toBe(true);
     expect(out.payload.missingItems).toEqual(expect.arrayContaining(['W-9 tax form']));
-    expect(db.store.get('bids/bid-fabricated').status).toBe('received');
+    expect(db.store.get('bids/bid-fabricated').status).toBe('selected_pending_paperwork');
   });
 
   test('client, designer, and sub cannot award (403)', async () => {
@@ -1318,9 +1325,10 @@ getVerifyMock().mockImplementation(async (_token: string) => ({
     const { req, res } = makeReqRes(awardBody('bid-contact-only'), 'Bearer x');
     await handler(req, res);
     const out = res._get();
-    expect(out.statusCode).toBe(400);
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.pendingPaperwork).toBe(true);
     expect(out.payload.missingItems).toEqual(expect.arrayContaining(['W-9 tax form']));
-    expect(db.store.get('bids/bid-contact-only').status).toBe('pending_review');
+    expect(db.store.get('bids/bid-contact-only').status).toBe('selected_pending_paperwork');
   });
 
   test('conflicting ownership fields fail closed: compliant A vs non-compliant B is NOT awarded (SKY-003 round 5, Finding 8)', async () => {
@@ -1885,12 +1893,13 @@ describe('POST /api/pending-sub-assignments/:id/approve and /deny (SKY-003 round
     req.params = { id: 'req-bad' };
     await approveHandler(req, res);
     const out = res._get();
-    expect(out.statusCode).toBe(400);
+    expect(out.statusCode).toBe(200);
+    expect(out.payload.pendingPaperwork).toBe(true);
     expect(out.payload.missingItems).toEqual(
       expect.arrayContaining(['W-9 tax form', 'Signed Subcontractor Agreement']),
     );
     expect(db.store.get('pendingSubAssignments/req-bad').status).toBe('pending');
-    expect(db.store.get('bids/bid-paper-bad').status).toBe('pending_review');
+    expect(db.store.get('bids/bid-paper-bad').status).toBe('selected_pending_paperwork');
   });
 
   test('approve fails for a bid that became disputed after queuing and leaves the request pending (SKY-003 round 10, D2)', async () => {
@@ -1999,5 +2008,70 @@ describe('POST /api/pending-sub-assignments/:id/approve and /deny (SKY-003 round
     reqD.params = { id: 'req-1' };
     await denyHandler(reqD, resD);
     expect(resD._get().statusCode).toBe(401);
+  });
+});
+
+describe('Selected — pending paperwork smoke (Dec 16 ship, tested Dec 17)', () => {
+  const seedWithEstimate = (): Record<string, any> => ({
+    ...defaultSeedDocs,
+    'estimates/est-1': {
+      projectId: 'proj-1',
+      status: 'approved',
+      lineItems: [{ trade: 'Electrical', subCost: 1111 }],
+    },
+  });
+
+  test('selection creates NO PO, NO budget/estimate sync; competing award blocked; finalize after paperwork does all three once', async () => {
+    const { db, handler } = setup(seedWithEstimate());
+    const poMock = (globalThis as any).__mockGeneratePo;
+
+    // 1. Award attempt on the non-compliant vendor -> selected, not awarded.
+    const sel = makeReqRes(awardBody('bid-fabricated'), 'Bearer <redacted>');
+    await handler(sel.req, sel.res);
+    expect(sel.res._get().statusCode).toBe(200);
+    expect(sel.res._get().payload.pendingPaperwork).toBe(true);
+    expect(db.store.get('bids/bid-fabricated').status).toBe('selected_pending_paperwork');
+    const reqDoc = db.store.get('projects/proj-1/bidRequests/br-1');
+    expect(reqDoc.status).toBe('selected_pending_paperwork');
+    expect(reqDoc.selectedBidId).toBe('bid-fabricated');
+    expect(reqDoc.awardedBidId).toBeUndefined();
+
+    // No PO / no money sync while paperwork is missing.
+    expect(poMock).not.toHaveBeenCalled();
+    expect(db.store.get('projects/proj-1/budgetItems/Electrical')).toBeUndefined();
+    expect(db.store.get('projects/proj-1').budget).toBeUndefined();
+    expect(db.store.get('estimates/est-1').lineItems[0].subCost).toBe(1111);
+    expect(db.store.get('bids/bid-fabricated').complianceVerifiedAt).toBe('2026-01-01T00:00:00Z');
+
+    // 2. Re-awarding the same bid while still non-compliant stays pending, still no PO.
+    const again = makeReqRes(awardBody('bid-fabricated'), 'Bearer <redacted>');
+    await handler(again.req, again.res);
+    expect(again.res._get().payload.pendingPaperwork).toBe(true);
+    expect(poMock).not.toHaveBeenCalled();
+
+    // 3. A competing compliant bid cannot jump the selected winner.
+    const rival = makeReqRes(awardBody('bid-1'), 'Bearer <redacted>');
+    await handler(rival.req, rival.res);
+    expect(rival.res._get().statusCode).toBe(409);
+    expect(db.store.get('bids/bid-1').status).toBe('received');
+    expect(poMock).not.toHaveBeenCalled();
+
+    // 4. Paperwork arrives -> same award call finalizes: PO + syncs happen now.
+    db.store.set('users/sub-uid-2', {
+      ...db.store.get('users/sub-uid-2'),
+      w9Filed: true,
+      agreementSigned: true,
+      contractorLicenseNumber: 'SUB-LIC-2',
+    });
+    const fin = makeReqRes(awardBody('bid-fabricated'), 'Bearer <redacted>');
+    await handler(fin.req, fin.res);
+    expect(fin.res._get().statusCode).toBe(200);
+    expect(fin.res._get().payload.pendingPaperwork).not.toBe(true);
+    expect(db.store.get('bids/bid-fabricated').status).toBe('awarded');
+    expect(db.store.get('bids/bid-fabricated').paperworkMissingItems).toEqual([]);
+    expect(db.store.get('projects/proj-1/bidRequests/br-1').status).toBe('awarded');
+    expect(poMock).toHaveBeenCalledTimes(1);
+    expect(db.store.get('projects/proj-1/budgetItems/Electrical').budgetedCost).toBe(4000);
+    expect(db.store.get('estimates/est-1').lineItems[0].subCost).toBe(4000);
   });
 });

@@ -33,12 +33,14 @@
 // Auth: routes are gated by the top-level /api authMiddleware in index.ts.
 
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { Resend } from 'resend';
 import {
   UTAH_COUNTY_CONTRACTORS,
   TRADES,
   getSeedContractors,
   getTradeMeta,
+  isPlaceholderSeedEmail,
   type TradeSlug,
   type SeedContractor,
 } from './utahCountyContractors';
@@ -84,16 +86,19 @@ export interface BidSolicitation {
   tradeLabel?: string;
   contractorName: string;
   contractorEmail: string;
+  /** Wave28: true when contractorEmail is a fabricated seed address —
+   *  dispatch refuses to email it until replaced with a real one. */
+  emailIsPlaceholder?: boolean;
   contractorPhone?: string;
   contractorCity?: string;
   status: SolicitationStatus;
-  sentAt?: admin.firestore.Timestamp;
-  lastRemindedAt?: admin.firestore.Timestamp;
-  respondedAt?: admin.firestore.Timestamp;
+  sentAt?: Timestamp;
+  lastRemindedAt?: Timestamp;
+  respondedAt?: Timestamp;
   bidAmount?: number;
   notes?: string;
-  createdAt: admin.firestore.Timestamp;
-  updatedAt: admin.firestore.Timestamp;
+  createdAt: Timestamp;
+  updatedAt: Timestamp;
   createdBy?: string;
 }
 
@@ -382,7 +387,7 @@ export async function queueSolicitationsForProject(
     }
 
     const batch = db.batch();
-    const nowTs = admin.firestore.FieldValue.serverTimestamp();
+    const nowTs = FieldValue.serverTimestamp();
     const stagedDocs: Array<{ ref: FirebaseFirestore.DocumentReference; payload: any }> = [];
 
     for (const c of contractors) {
@@ -403,6 +408,7 @@ export async function queueSolicitationsForProject(
         tradeLabel,
         contractorName: c.contractorName,
         contractorEmail: c.contractorEmail,
+        emailIsPlaceholder: isPlaceholderSeedEmail(c.contractorEmail),
         status: 'queued',
         createdAt: nowTs,
         updatedAt: nowTs,
@@ -422,8 +428,8 @@ export async function queueSolicitationsForProject(
         // will have real Timestamps once written.
         created.push({
           ...payload,
-          createdAt: admin.firestore.Timestamp.now(),
-          updatedAt: admin.firestore.Timestamp.now(),
+          createdAt: Timestamp.now(),
+          updatedAt: Timestamp.now(),
         } as BidSolicitation);
       }
     }
@@ -480,6 +486,20 @@ export async function sendSolicitationEmail(
     };
   }
 
+  // Wave28: never dispatch to a fabricated seed address. The flag
+  // covers newly queued rows; the seed-set match covers rows queued
+  // before the flag existed. Some info@<slug>.com domains are real
+  // companies that never asked for this outreach.
+  if (record.emailIsPlaceholder || isPlaceholderSeedEmail(record.contractorEmail)) {
+    return {
+      id: solicitationId,
+      sent: false,
+      skippedReason: 'placeholder_email',
+      error: 'Placeholder seed email — replace with the contractor\'s real email before sending',
+      newStatus: record.status,
+    };
+  }
+
   const resendKey = process.env.RESEND_API_KEY;
   if (!resendKey) {
     return {
@@ -529,17 +549,17 @@ export async function sendSolicitationEmail(
 
   // Flip status → 'sent' and stamp sentAt (or lastRemindedAt on resend).
   const patch: any = {
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   };
   if (options.isReminder) {
-    patch.lastRemindedAt = admin.firestore.FieldValue.serverTimestamp();
+    patch.lastRemindedAt = FieldValue.serverTimestamp();
     // Don't downgrade a 'responded' status to 'sent'.
     if (record.status !== 'responded' && record.status !== 'declined') {
       patch.status = 'sent';
     }
   } else {
     patch.status = 'sent';
-    patch.sentAt = admin.firestore.FieldValue.serverTimestamp();
+    patch.sentAt = FieldValue.serverTimestamp();
   }
   await ref.update(patch);
 

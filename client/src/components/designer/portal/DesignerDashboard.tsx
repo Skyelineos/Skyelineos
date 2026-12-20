@@ -21,6 +21,7 @@ import {
   type DesignerRoom,
   type MoodBoard,
 } from '@/lib/designer/portalTypes';
+import { derivePipelineStatus } from '@/lib/selections/pipeline';
 
 interface Props {
   rooms: DesignerRoom[];
@@ -55,7 +56,7 @@ export function DesignerDashboard({
     (d) => d.status === 'pending' || d.status === 'needsRevision'
   );
   const pendingApprovals =
-    selections.filter((s) => s.designStatus === 'inReview').length +
+    selections.filter((s) => derivePipelineStatus(s) === 'proposed').length +
     moodBoards.filter(
       (b) => b.status === 'Client Review' || b.status === 'Ready For Review'
     ).length;
@@ -65,8 +66,7 @@ export function DesignerDashboard({
       d &&
       d >= now &&
       d <= soon &&
-      s.designStatus !== 'approved' &&
-      s.designStatus !== 'installed'
+      derivePipelineStatus(s) === 'proposed'
     );
   });
   const recentUploads = [...files]
@@ -82,9 +82,8 @@ export function DesignerDashboard({
       return (
         (d &&
           d < now &&
-          s.designStatus !== 'approved' &&
-          s.designStatus !== 'installed') ||
-        (s.timelineImpact && s.designStatus !== 'approved')
+          derivePipelineStatus(s) === 'proposed') ||
+        (s.timelineImpact && derivePipelineStatus(s) === 'proposed')
       );
     }).length +
     decisions.filter((d) => d.timelineImpact && d.status !== 'approved').length;

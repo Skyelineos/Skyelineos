@@ -1,23 +1,40 @@
 import { useEffect, useState } from 'react';
-import { collection, onSnapshot, orderBy, query } from 'firebase/firestore';
+import { collection, getDocs, query, where } from 'firebase/firestore';
+import { useAuth } from '@/hooks/use-auth';
+import { useScopedProjectList } from '@/hooks/useProjectScope';
+import { canonicalRole } from '@shared/roleNormalize';
 import { db } from '@/lib/firebase';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { ProjectChat } from '@/components/messaging/ProjectChat';
+import { EmptyState } from '@/components/common/EmptyState';
+import { MessageSquare } from 'lucide-react';
 
 interface ProjLite { id: string; name: string }
 
 export default function Messages() {
-  const [projects, setProjects] = useState<ProjLite[]>([]);
+  const { user } = useAuth();
+  const scoped = useScopedProjectList();
+  const [portalProjects, setPortalProjects] = useState<ProjLite[]>([]);
   const [projectId, setProjectId] = useState<string>('');
+  const role = canonicalRole(user?.role);
+  const uid = user?.firebaseUid || (user?.id != null ? String(user.id) : '');
 
+  // Client/sub are outside projectScope ('none'); query their own projects
+  // in the shape the projects read rule can prove.
   useEffect(() => {
-    const q = query(collection(db, 'projects'), orderBy('createdAt', 'desc'));
-    return onSnapshot(q, snap => {
-      const rows = snap.docs.map(d => ({ id: d.id, name: (d.data() as any).name || (d.data() as any).clientName || 'Untitled project' }));
-      setProjects(rows);
-      setProjectId(prev => prev || rows[0]?.id || '');
-    }, () => {});
-  }, []);
+    if (!uid || (role !== 'client' && role !== 'sub')) return;
+    const q = role === 'client'
+      ? query(collection(db, 'projects'), where('clientId', '==', uid))
+      : query(collection(db, 'projects'), where('assignedUserIds', 'array-contains', uid));
+    getDocs(q).then(snap => {
+      setPortalProjects(snap.docs.map(d => ({ id: d.id, name: (d.data() as any).name || (d.data() as any).clientName || 'Untitled project' })));
+    }).catch(() => setPortalProjects([]));
+  }, [uid, role]);
+
+  const projects = scoped.length > 0 ? scoped : portalProjects;
+  useEffect(() => {
+    setProjectId(prev => (prev && projects.some(p => p.id === prev)) ? prev : (projects[0]?.id || ''));
+  }, [projects]);
 
   return (
     <AppLayout>
@@ -41,7 +58,14 @@ export default function Messages() {
         </div>
         {projectId
           ? <ProjectChat projectId={projectId} />
-          : <p className="text-sm text-gray-500">No projects yet.</p>}
+          : (
+            <EmptyState
+              size="compact"
+              icon={<MessageSquare className="h-5 w-5" />}
+              title="No projects yet"
+              description="Project message channels appear here once a project exists."
+            />
+          )}
       </div>
     </AppLayout>
   );

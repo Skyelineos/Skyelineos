@@ -8,22 +8,15 @@ import { useEffect, useState } from 'react';
 import { collection, query, orderBy, limit, where, getDocs, onSnapshot } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { getScopedDocs, listenScoped } from '@/lib/projectScope';
-import { useProjectScope } from '@/hooks/useProjectScope';
+import { useProjectScope, useScopedProjectList } from '@/hooks/useProjectScope';
 
 // Fast-loading dashboard cards with minimal API calls
 export function FastProjectsCard() {
   const [, setLocation] = useLocation();
-  const [projects, setProjects] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    const q = query(collection(db, 'projects'), orderBy('name', 'asc'), limit(10));
-    const unsub = onSnapshot(q, snap => {
-      setProjects(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-      setLoading(false);
-    }, () => setLoading(false));
-    return unsub;
-  }, []);
+  // Scoped list: PM via sanitized API, designer assigned, GC all.
+  const scoped = useScopedProjectList();
+  const projects = scoped.slice(0, 10);
+  const loading = false;
 
   if (loading) {
     return (

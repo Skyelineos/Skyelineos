@@ -1,0 +1,627 @@
+# SkyelineOS facet verification — Dec 20, 2026 (wave19 prep)
+
+Base: `d7fa195` (PR #159 merged, wave18 residuals). Parent-reported live ~93%;
+this doc does **not** re-derive or raise that number. It records what was
+actually run/inspected on branch `feat/wave19-two-signer-2026-12-20` for facet
+proof + mobile-audit prep only.
+
+Scope held: no prod backfill/enforcement, no Builder 2, no public signup, no
+money/Stripe, no Nicole pilot, no legal, no backup, no password rotation.
+No prod sign-in, no real client contact, no authenticated audit against prod.
+
+Parent is concurrently editing the two-signer selection e-sign route, its test,
+and the client/designer selection panels. Those files were **not** edited or
+counted here; their suites are listed as excluded below, not as passing.
+
+## Test inventory (exact, this run)
+
+Direct binaries only (`./node_modules/.bin/jest`, symlinked from the main
+checkout for this run and removed after; never committed). `npx` not used.
+
+| Suite group | Files | Run | Result |
+| --- | ---: | --- | --- |
+| Functions jest (`functions/jest.config.cjs`) | 61 | 60 (excl. `selectionEsignRoute.test.ts`, parent-editing) | **60 suites / 917 tests passed, 0 failed** |
+| Client jest (root `jest.config.cjs`) | 32 | 25 non-emulator (excl. 6 emulator + `materioTrackerBoard.test.tsx`, parent-editing panel) | **25 suites / 249 tests passed, 0 failed** |
+| Scripts `node --test` (verify-indexes, migrate-bid-ownership, set-maintenance-flag) | 3 | 3 | **69 tests passed, 0 failed** (17 suites) |
+| Emulator rules suites (below) | 6 | 0 | **Not run — blocked, see below** |
+| E2E / smoke / tour (`test:e2e*`, `test:smoke*`, `test:tour`) | — | 0 | Not run: they sign in / hit a live URL; out of scope this round |
+
+Commands used:
+
+```bash
+./node_modules/.bin/jest --config functions/jest.config.cjs --runInBand \
+  --testPathIgnorePatterns=selectionEsignRoute
+./node_modules/.bin/jest --runInBand \
+  --testPathIgnorePatterns='isolationRules|onboardingRules|twoOrgRules|bidsRules|sessionCutoff|listenerLifecycle|materioTrackerBoard'
+node --test scripts/verify-firestore-indexes.test.mjs \
+  scripts/migrate-bid-ownership.test.mjs scripts/set-maintenance-flag.test.mjs
+```
+
+### Emulator suites — inventoried, not run (Java missing on this VM)
+
+`package.json` scripts: `test:listener-lifecycle`, `test:bids-rules`,
+`test:session-cutoff`, `test:isolation-rules`, `test:two-org-rules`
+(all `firebase emulators:exec --project demo-skyelineos-test ...`), plus
+`client/src/__tests__/onboardingRules.test.tsx` which is emulator-only by its
+own header but has **no** `package.json` script (gap worth fixing later).
+Also non-emulator scripts: `test:listener-identity`, `test:role-normalize`,
+`test:bids-security` (= functions jest), `test:verify-indexes`.
+
+Attempted `isolationRules` via the direct firebase binary; it failed before
+any test ran: `Could not spawn 'java -version'. Please make sure Java is
+installed and on your system PATH.` (exit 1). So rules-level proof for
+isolation / two-org / bids / session-cutoff / onboarding / listener-lifecycle
+is **unverified this round** — prior rounds' results are not re-claimed here.
+Gate: run all six on a Java-equipped runner (CI or Mac mini) before any
+enforcement/backfill decision.
+
+## Role × facet matrix (honest)
+
+Legend: **T** = covered by a suite that passed this run · **C** = code/router
+inspected this round, not live-proved · **U** = unverified (needs live TEST
+login) · **—** = no access by design · **X** = excluded/blocked this round.
+
+Router evidence: 100 `<Route path=...>` in `client/src/App.tsx`; RoleGuard
+shapes: 34× admin/gc/PM, 22× admin/gc, 5× admin, 3× admin/gc/PM/designer,
+3× admin/client, 2× admin/sub, 2× admin/designer. Canonical roles in
+`shared/roleNormalize.ts` (+ `client/src/lib/roleUi.ts`): admin, gc,
+projectManager, client, sub, designer, pending_gc (pending/unknown → client,
+least-privileged UI role; `roleNormalize` suite passed inside the 249).
+
+| Role | Projects | Money | Bids / POs | Selections / design | Schedule / tasks / docs | Messages | Admin / onboarding | Mobile |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| admin | T/C | T/C | T/C | T/C (esign X) | C | C | T/C | U |
+| gc | T/C | T/C | T/C | T/C (esign X) | C | C | T/C (onboarding rules X) | U |
+| PM (projectManager) | T/C | — by design (excluded from money) | T/C (staff authz suites) | C (designer routes incl. PM) | C | C | — | U |
+| client | C (own-only; isolation rules X) | T/C (clientInvoicePortal, clientInvoicesPanel) | — | C (portal tabs; esign X) | C | C | — | U |
+| designer | C (assigned-only; designer-rules suite T) | — | — (no purchase authorize) | T/C (selectionDesignerRules, DTO/audit; tracker board X) | C | C | — | U |
+| sub | C (invited-only; bids rules X) | T/C (invoices/PO ack suites) | T/C (submit/award/PO suites; Sam takeoff U) | — | C | C | — | U |
+| pending_gc | C (least-privileged UI; onboarding rules X) | — | — | — | — | — | C (pending until approved) | U |
+
+What "T" rests on (examples, all inside the counts above): functions
+`tenantAuth`, `isolationRoutes`, `staffProjectAuthorization`, `submitBidRoute`,
+`awardBidRoute`, `poAcknowledgeRoute`, `selectionDesignerRules`,
+`selectionApprovalAudit`, `selectionDto`, `selectionPurchaseRoute`,
+`clientInvoicePortal`, payments/AP/financial suites, wave11/14–17 residuals;
+client `roleNormalize`, `trustP0`, `qaPostLaunch`, `onboarding`,
+`listenerIdentity`, `geometry` (takeoff math), `clientInvoicesPanel`,
+`lienWaiver`, cash/WIP/forecast cards. Unit/route tests prove logic and
+authorization branches in-process; they do **not** prove a real login sees
+the right data under live Firestore rules.
+
+## Unverified gaps (do not count as done)
+
+1. **Live per-role login** — admin/gc/PM/client/designer/sub/pending TEST
+   accounts not signed in this round (no prod sign-in by instruction).
+   Admin view-as is not a substitute.
+2. **Sam takeoff end-to-end** — bid request → plans load → measure/count →
+   attach → submit → GC sees measurements: geometry unit tests pass, live
+   flow still unverified (carried from Dec 18 doc).
+3. **Authenticated mobile** — audit script prepared + dry-run verified only;
+   no authenticated 390/768/1024 run, no screenshots reviewed.
+4. **Emulator rules suites** — 6 suites blocked on Java (above); rules proof
+   is stale until rerun.
+5. **Two-signer selection e-sign** — parent in progress; route/test/panels
+   excluded here, no claim made.
+6. **Per-role portal coverage in mobile audit** — one sign-in = one role.
+   A GC smoke account will hit RoleGuard not-authorized on
+   `/client-portal/*`, `/designer-portal/*`, `/subcontractor-portal/*`
+   (admin/client, admin/designer, admin/sub only), so those routes need
+   their own TEST sign-ins to mean anything. The script's `--role` flag is
+   only a dry-run label; it does not switch accounts.
+
+## Mobile audit prep (`scripts/mobile-audit.mjs`)
+
+Change this round: added real tab routes that were missing (verified in
+`App.tsx` + portal tab definitions, not invented) —
+`/client-portal/selections`, `/client-portal/decisions`,
+`/client-portal/design`, `/client-portal/estimates`,
+`/designer-portal/selections`, `/subcontractor-portal/bid-requests`,
+`/subcontractor-portal/bids`, `/subcontractor-portal/purchase-orders`
+(project `/design` + `/designer` were already in the project list).
+Dry-run now also prints the full `routeList` so coverage is checkable
+without signing in. Route total: 74 → **82** (61 top-level + 21 project).
+
+Dry-run verified (exit 0 each, no sign-in):
+
+```bash
+node scripts/mobile-audit.mjs --dry-run --width 390  --height 844
+node scripts/mobile-audit.mjs --dry-run --width 768  --height 1024
+node scripts/mobile-audit.mjs --dry-run --width 1024 --height 768
+# each: {"mode":"dry-run", ..., "routes":82, "routeList":[...]}
+```
+
+Safety guards verified without touching prod: no flags → refused
+(`prod audit needs --allow-production + AUDIT_PID TEST project`, exit 2);
+`--allow-production` + `AUDIT_PID` but no password → `SMOKE_PASSWORD env
+required` (exit 1). Authenticated run was **not** executed.
+
+Exact authenticated commands for the approved run (TEST project + TEST
+accounts only; repeat per role with that role's `SMOKE_EMAIL`):
+
+```bash
+export SMOKE_PASSWORD='<TEST account password>'   # required, never commit
+export SMOKE_EMAIL='testgc@skyelineos.com'        # default; swap per role
+export AUDIT_PID='<TEST project id>'              # required vs prod; never a real project
+
+node scripts/mobile-audit.mjs --allow-production --width 390  --height 844  --out /tmp/mobile-audit-390
+node scripts/mobile-audit.mjs --allow-production --width 768  --height 1024 --out /tmp/mobile-audit-768
+node scripts/mobile-audit.mjs --allow-production --width 1024 --height 768  --out /tmp/mobile-audit-1024
+# Local alternative (no --allow-production / AUDIT_PID needed):
+node scripts/mobile-audit.mjs --url http://localhost:5173 --width 390 --height 844 --out /tmp/mobile-audit-390
+```
+
+Env/flags: `SMOKE_PASSWORD` (required), `SMOKE_EMAIL` (default
+`testgc@skyelineos.com`), `AUDIT_PID` (required for non-localhost),
+`--allow-production` (required for non-localhost), `--url` (default
+`https://skyelineos.web.app`), `--out`, `--width/--height`,
+`--offset/--limit` to shard, optional `CHROME_PATH`, `AUDIT_PROXY`.
+Output: per-route overflow/small-tap report + screenshots + `results.json`;
+exit 1 if any overflow/error route. Note: it screenshots every route and
+waits ~3.2s/route, so 82 routes ≈ several minutes per width/role.
+
+## Next gates (in order)
+
+1. Parent: Claude check + PR for wave19 (incl. two-signer); merge/deploy is
+   parent's call, not done here.
+2. Rerun the 6 emulator rules suites on a Java-equipped runner; add the
+   missing `test:onboarding-rules` script while there.
+3. Live TEST login per role (incl. pending_gc denied/held state) + Sam
+   takeoff end-to-end on a TEST bid.
+4. Authenticated mobile audit 390/768/1024 per role (commands above),
+   screenshots reviewed; fix overflow/small-tap findings.
+5. Only then revisit percent / enforcement / Builder 2 gates — all still held.
+
+---
+
+# Wave20 continuation — Dec 20, 2026 (base `7095f0b`, PR #160 merged)
+
+Note: this doc already existed on `main` (wave19 created it); wave20
+updates it rather than recreating it. Prior honest ~93% is **not**
+raised by this round: the closures below are real but narrow, and the
+live-login / emulator / mobile proofs that cap the number are still
+outstanding. Holds unchanged: no prod backfill/enforcement, Builder 2,
+public signup, real money/Stripe keys, Nicole pilot, legal wording,
+backup PITR/export, password rotation, third-party sends, or Gardanier
+selection approval/purchase changes.
+
+## Suites run this round (direct binaries, no `npx`)
+
+| Group | Result |
+| --- | --- |
+| Functions jest (all 61 suites, incl. two-signer `selectionEsignRoute` excluded in wave19) | **61 suites / 942 tests passed** (pre-wave20-change baseline; rerun after changes in PR) |
+| Client jest non-emulator (26 suites, incl. `materioTrackerBoard` excluded in wave19) | **26 suites / 263 tests passed** (baseline; +3 new `hasCanonicalRole` tests after) |
+| Scripts `node --test` (verify-indexes, migrate-bid-ownership, set-maintenance-flag) | **69 passed** |
+| Root `tsc --noEmit` + functions `tsc --noEmit` | clean |
+| `vite build` | built (chunk-size warnings only) |
+| Emulator rules suites (6: isolation, two-org, bids, session-cutoff, onboarding, listener-lifecycle) | **Not run locally — no Java on this VM** (same blocker as wave19). CI `listener-lifecycle.yml` has Java 21 and now runs all six (wave20 adds onboarding, below); CI result is the proof, not this doc. |
+
+## Facet × role status (wave20 delta only; wave19 matrix stands otherwise)
+
+- **GC/admin**: money/invoices/draws, bids/takeoff, POs/COs, contacts,
+  messages/documents, timeline, marketing drafts, hiring/HR,
+  onboarding, learned rates, Stripe ACH UI (no keys — `stripeAchChecklist`
+  + `stripeLiveReady` suites pass, no live charge path exercised),
+  multi-tenancy prep (tenantAuth/orgHeader/two-org suites; enforcement
+  still held). Wave20 fix: GC was excluded from New Project submit and
+  14 DocumentsTab staff actions (upload/PO/CO/invoice-approve buttons)
+  by `hasRole('Admin') || hasRole('ProjectManager')` gates — now
+  admin/gc/projectManager. Mark Paid stays admin-only (money).
+- **PM/Super**: staff facets as wave19; PM money exclusion unchanged.
+  Wave20 fix: `hasRole` raw-lowercase compare meant stored
+  `projectManager` never matched allowed `project_manager`, and stored
+  `sub` never matched `subcontractor` — canonical comparison both sides
+  now (`hasCanonicalRole`, unknown/deactivated match nothing).
+- **Client**: portal incl. selections two-signer e-sign (612 Materio
+  Gardanier imported PR #156, image chunks #158, residuals #159,
+  two-signer #160 — suite now counted, no approvals/purchases changed),
+  invoices, messages/documents (staff DocumentsTab still hidden),
+  timeline. Live login still unverified.
+- **Designer**: selections/tracker (board suite now counted), assigned
+  projects only, no purchase authorize. Live login unverified.
+- **Sub**: bids/takeoff (geometry suite; Sam end-to-end still
+  unverified), PO acknowledge, invoices. Dead documents PO section
+  deleted (below) — canonical sub PO surface is the sub portal /
+  generatePoRoute acknowledge flow.
+- **Potential client / pending_gc**: onboarding + pending wall;
+  onboarding rules suite now wired into CI (below). Public signup held.
+
+## Gaps closed in wave20
+
+1. `hasRole` canonicalization (`shared/roleNormalize.ts`
+   `hasCanonicalRole` + AuthContext) with regression tests — alias
+   spellings match, unknown/deactivated/pending never gain staff.
+2. GC parity in `NewProjectForm` submit + 14 `DocumentsTab` staff
+   gates (Mark Paid deliberately stays admin-only).
+3. `test:onboarding-rules` package script + CI step — the suite existed
+   with no way to run it in CI; all 6 emulator suites now have CI steps.
+4. Deleted dead `client/src/components/documents/PurchaseOrdersSection.tsx`
+   (imported by DocumentsTab but never rendered; bare unauthenticated
+   `fetch`, wrong role strings, create/cancel routes that do not exist
+   on the server). No remaining imports (grep-verified).
+
+## Gaps remaining
+
+Buildable (not Tyler-gated), next waves:
+- DocumentsTab legacy mutations still call non-existent
+  POST/PATCH/DELETE `/api/purchase-orders` and bare-fetch upload;
+  needs a deliberate rebuild-or-retire decision per tab, not a drive-by.
+- Dead sample-data Gantt (`GanttBuilder`/`useScheduleData`, unrouted)
+  and other unrouted legacy components — retire or wire, facet by facet.
+- Mobile audit `--role` is still a label only; per-role TEST sign-ins
+  needed for portal routes to mean anything.
+
+Tyler-gated / held (unchanged): live per-role TEST login + Sam takeoff
+end-to-end, authenticated mobile audit, prod backfill/enforcement,
+Builder 2, public signup, Stripe keys/real money, Nicole pilot, legal
+wording, backup PITR/export rehearsal, test-password rotation.
+
+---
+
+# Wave21 continuation — Dec 20, 2026 (base `6a8e7fb`, PR #161 merged)
+
+Honest ~93% unchanged. Holds unchanged.
+
+## Gaps closed in wave21
+
+1. **DocumentsTab rebuilt on canonical surfaces** (1,994 → ~450 lines):
+   documents via GET `/api/documents?projectId=` + Storage
+   `projects/{id}/documents/*` upload + `documents` doc
+   (`visibleToClient:false`, `inSsot:false`, uploader-bound metadata,
+   same shape as GlobalDocuments); admin-only delete (rules parity).
+   POs via GET/POST-send `/api/projects/:id/purchase-orders[/:poId/send]`
+   with the budget gate surfaced — over-budget requires a GC/admin
+   override reason (prompted, server-stamped), never auto-overridden.
+   Manual PO create/terms-edit/delete retired (bid award generates POs;
+   no such server routes exist). CO approve/decline now real
+   (PATCH `.../change-orders/:coId/decision`, admin/gc only; PM
+   read-only). Invoices read-only via `/api/invoices/project/:id`
+   (admin/gc; PM gets an explicit finance-only note, no 403 query);
+   create/approve/pay stay in AP. Unknown amounts render
+   "Amount unknown", never $0. Mobile: 2-col tabs, 44px targets,
+   wrapping cards. Source-guard suite
+   `documentsTabLegacy.test.tsx` (5 tests) pins the retired routes out.
+2. **Dead Gantt/legacy deleted** — 20 files, ~6,400 lines, each
+   grep/import-graph verified unrouted and unimported outside the dead
+   set: `components/gantt/*` (sample-data builder), `advanced/GanttChart`
+   + `useAdvancedGantt` + `types/gantt`, `timeline/CleanTimelineBuilder`
+   + `timeline/GanttChart` + `timeline/PhaseGanttChart`, both legacy
+   `PurchaseOrdersSection`s, `AutomatedInvoiceManagement`,
+   `SubcontractorPurchaseOrders`, `EditEstimateItemDialog` (last live
+   `/api/documents/upload` caller). Live `modules/gantt/*` (SkyelineGantt)
+   and routed `AdvancedTimelineBuilder` untouched.
+3. **Mobile audit `--role` is real** — see script; per-role route subsets
+   + forbidden-route probes. Authenticated run still Tyler-gated
+   (TEST accounts/password), not executed.
+
+## Suites run this round (direct binaries, no `npx`)
+
+Client non-emulator 27 suites / 271 tests passed; functions 61 suites /
+942 tests passed; root `tsc --noEmit` clean; `vite build` ok.
+Emulator rules suites: CI is the proof (no Java locally).
+
+## Gaps remaining
+
+Buildable: other unrouted legacy components facet-by-facet; two
+`PurchaseOrdersSection` TODO comments in `functions/src/index.ts`
+(cosmetic). Tyler-gated/held unchanged: live per-role TEST login + Sam
+takeoff, authenticated mobile audit, backfill/enforcement, Builder 2,
+public signup, Stripe/money, Nicole pilot, legal, backup, password
+rotation.
+
+# Wave22 continuation — Dec 20, 2026 (base `01147ad`, PR #162 merged)
+
+Honest ~93% unchanged. Holds unchanged.
+
+## Gaps closed in wave22 (StyleQuiz, DependencyManager, ScheduleEditor createdBy, SubPortal signoff)
+
+1. **StyleQuiz**: real auth uid (was contact id as `updatedByUid`), save
+   failure blocks advance/completion, load error shows retry (not fake
+   "coming soon"), restart clears answers/profile/completion, pairwise
+   empty-pairs no render-phase setState, recommendations load live
+   (quiz completion generates cards in-session), generate is batched and
+   resets a responded card when the answer changed. Security:
+   recommendation bridge verifies the linked task belongs to the
+   recommendation/project before completing/skipping and notifies only
+   assigned staff/designer (was company-wide); client recommendation
+   writes are field-allowlisted in rules (no forged `taskId`/designer
+   cards); client cannot delete style preferences.
+2. **DependencyManager + ScheduleEditor/timeline retired**: DependencyManager
+   had zero importers. ScheduleEditor's only surface (`/timeline` →
+   AdvancedTimelineBuilder) was fake end-to-end (NaN projectId, POST/PUT
+   to non-existent endpoints, no-op drag/dependencies, `createdBy: 1`).
+   Deleted both + exclusive children; `/timeline` redirects to
+   `/schedule`; Schedule shortcut removed. Server `POST /api/tasks`
+   strips body creator/sign-off fields and stamps
+   `createdBy`/`createdById`/`createdByName` from the token; rules
+   require creator == caller when present and creator immutable.
+3. **SubPortal signoff**: server submit endpoint
+   (`POST /api/tasks/:id/submit-signoff`, sub-only own task, idempotent,
+   audit `submit` event, notifies assigned staff); approve/reject
+   notifies the sub; self-approval denied; PM membership checked before
+   status (404, no oracle); note/taskId validation; admin view-as is
+   read-only; busy guard; rejection note shown; `title || name`;
+   listener errors surfaced. Walkthrough tasks stamp `assignedSubId` as
+   the linked Firebase uid (was contact id — sub never saw the task).
+   Staff direct writes cannot enter/exit `awaiting_signoff` or mark a
+   sub task done (server-only, audited); trail fields immutable direct.
+4. **Notifications hardening**: client create is field/kind/link
+   allowlisted (no `channels`/`forceSms`/email overrides), recipient
+   update is read-flag only; dispatcher HTML-escapes email and only
+   builds same-app links (`@evil`/`//evil` dropped).
+
+Residuals: template org-scoping/draft visibility (Builder-2 gate),
+inspiration/comparisons designer read surface, fireTrigger route role
+gating, signoff org enforcement, queue ordering index. Tyler-gated/held
+unchanged.
+
+# Wave23 continuation — Dec 20, 2026 (base `b8aeee5`, PR #163 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation. Legacy unstamped docs stay dual-read everywhere below;
+only stamped-org and explicit-draft data gained gates.
+
+## Residuals closed (wave22 list)
+
+1. **Template org-scoping / draft visibility** — rules `orgMemberOf` /
+   `orgReadOk` / `templateVisible`: a stamped template (templates,
+   scheduleTemplates, bidPackageTemplates, emailTemplates(+meta),
+   descriptionTemplates, masterTasks, template subcollections via parent)
+   is readable/writable only by that org's active members; explicit
+   drafts (`status:'draft'`/`isDraft`) only GC/admin or creator
+   (uid or verified email — legacy seeders stamp email). Bid-package
+   templates were any-signed-in. Client: Templates page stamps active
+   non-legacy org, new templates start draft, Publish/Draft toggle +
+   badge, set-as-default publishes and a draft can never stay default;
+   standard seeders publish explicitly; client/designer style-quiz reads
+   filter `isDefault == true` (published default only, no first-doc
+   fallback). Known Builder-2 gate: legacy unfiltered lists fail closed
+   once another org's stamped template shares a category — backfill +
+   org-filtered queries are part of the Tyler-gated enforcement wave;
+   non-legacy org lists already query by orgId. Emulator proof (wave23
+   CI): direct get of another org's stamped template is denied and
+   org-filtered lists are exact, but an UNFILTERED list returns mixed-org
+   docs (legacy dual-read branch is satisfiable in query semantics) —
+   closing that is the backfill + split get/list enforcement wave, a
+   hard Builder-2 gate. Same shape for inspiration lists.
+2. **Inspiration/comparisons designer read surface** — StyleProfileCard
+   now shows the client's pre-project inspiration board (notes/category),
+   project style uploads, and head-to-head comparison picks (all were
+   client-write-only, designer never saw them). Rules: designer/GC read
+   of inspiration/styleReactions/styleProfiles is org-gated on stamped
+   docs; owning client always reads their own.
+3. **fireTrigger route role gating** — was any signed-in user, any kind,
+   arbitrary targetUserIds, spoofed payload/link, SMS/email fan-out. Now
+   kind×role allowlist, deactivated/pending denied, project-audience
+   kinds require projectId + caller project access, single-uid targets
+   validated (exist/active/role/cap 20, template_applied self-only),
+   payload scalar-sanitized (same-app link only, URL-like values and
+   channel/from overrides dropped), stamped project org must match a
+   caller membership, forged/mismatched X-Org-Id denied.
+4. **Signoff org enforcement** — task/project org mismatch blocks
+   submit/approve/reject (409); X-Org-Id mismatch and other-org-only
+   membership denied (403); legacy zero-membership dual-read unchanged;
+   submit stamps project org onto legacy tasks; audit + notifications
+   carry effective orgId.
+5. **Queue ordering index** — SignoffQueueCard orders by
+   `submittedForSignoffAt` asc in-query so limit(100) keeps the 100
+   oldest; composite indexes tasks(status, submittedForSignoffAt) and
+   tasks(projectId, status, submittedForSignoffAt), plus templates
+   (category,isDefault), templates(category,orgId,createdAt),
+   scheduleTemplates(orgId,createdAt), inspiration(clientContactId,
+   createdAt). Legacy awaiting tasks without submittedForSignoffAt are
+   excluded by orderBy until resubmitted (wave22 submit stamps it).
+
+## Suites run this round (direct binaries, no `npx`)
+
+Functions 63 suites / 957 tests passed (incl. new wave23FireTrigger 7 +
+signoff org 4); client non-emulator 28 suites / 275 tests passed; root +
+functions `tsc --noEmit` clean. Emulator rules suites (incl. new two-org
+wave23 template/inspiration cases): CI is the proof (no Java locally).
+
+# Wave24 continuation — Dec 20, 2026 (base `3bc9920`, PR #164 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation.
+
+## Gaps closed
+1. Live query/fetch facets: GlobalSearch now sends `?q=` and maps raw
+   rows to title/url (was always empty); BudgetTab/LiveBudgetDashboard
+   explicit queryFns to real endpoints (invoices/POs/approved estimates/
+   client-payments filtered by project), summary derived client-side,
+   BudgetTab payment mutations fixed arg order; `apiRequest` caller
+   headers can no longer drop Authorization/X-Org-Id (spread order);
+   designer access-requests, GCDesignSnapshot, useEstimates via authFetch.
+2. Stale routes: /design-board links → /projects/:id/designer,
+   playbook reminder → /templates, useRoleAccess /login → /sign-in.
+3. CI proof wiring: 28 client unit suites (275 tests) now run in CI
+   (`test:client-unit`); mobile-audit + verify-indexes + new
+   staging-guards script tests wired; tenant-inventory --strict wired
+   after classifying selectionProposals/audit as project-scoped
+   (was failing unclassified).
+4. Emulator expansion `wave24Rules`: notifications allowlist/read-flag,
+   tasks creator/signoff immutability, stylePreferences client
+   no-delete, selectionProposals+audit server-only all roles +
+   collectionGroup deny, batch own+other-org atomic fail, spoof pins
+   below, PM draws/budgetItems blind-write deny. CI step added;
+   local run blocked (no Java) — CI is proof.
+5. Spoof pins: reminders ownerUid==caller (client now stamps auth uid),
+   projectReviews start pending/unshared, pendingTrades uid+pending+
+   field allowlist, clientActivity field allowlist; draws/budgetItems
+   write GC-only (PM read-blocked per D-001, no blind write).
+
+## Suites run locally
+Client unit 28/275, functions 63/957, tsc clean, vite build ok,
+script tests 27/27, tenant-inventory --strict exit 0.
+
+## Remaining buildable
+Addenda/moodBoard/designDecision client field allowlists; deactivated/
+pending UI role + authMiddleware central block; branding/default-
+agreement/admin-create/contact-import dead routes (implement or hide);
+dead-code clusters (~152 client files); functions-emulator smoke;
+staging smoke workflow; fake project progress 0%.
+
+# Wave25 continuation — Dec 20, 2026 (base `e3804ef`, PR #165 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation. Closes the wave24 "Remaining buildable" list:
+
+1. **Client field allowlists** (PR #168): moodBoards/designDecisions/
+   addenda client writes are review-actions only (approve/revision,
+   own quorum entry); create staff/designer; approval stamp only on
+   the approve transition, pinned to caller (Claude NO-GO fix).
+   `wave25Rules` emulator suite wired into CI.
+2. **Deactivated/pending**: authMiddleware central 403
+   (`account_deactivated`/`account_pending_approval`) with auth
+   allowlist; ProtectedRoute walls pending_team/deactivated;
+   portalTypes no longer promotes them to client.
+3. **Dead routes** (PR #166): branding + default-agreement real,
+   org-scoped, signed URLs, admin/gc write, SVG excluded; contact
+   CSV import real (admin/gc, dedupe, caps, per-row errors);
+   admin-create removed honestly (no password endpoint — hold).
+   Flagged next: EditUserModal PATCH admin users + DocumentSetup
+   contacts documents/custom-agreement/setup still dead.
+4. **Fake progress 0%** (PR #166): unknown = "Not set" everywhere
+   (Projects, Overview, client portal, Reports WIP, accounting,
+   slip alarm); measured 0 still renders 0%.
+5. **Smoke** (PR #167): functions-emulator smoke (loopback/demo
+   guard, CI) + staging read-only smoke (exact staging host,
+   manual+daily, no deploy/secrets).
+6. **Dead code** (PR #167): 70 unreachable client files deleted
+   (14,645 lines) via import-graph checker now in CI; 44 allowlisted
+   remain (shadcn/auth/Dec-touched) for later facet-by-facet review.
+
+Claude opus check: A NO-GO fixed (stamp forge), B conditional GO
+(org-scope + SVG verified), C GO. CI is emulator proof.
+
+# Wave26 continuation — Dec 20, 2026 (base `c7e6c8e`, PRs #169-#171 merged `86c37f1`, deploy 50621963692 success, site 200, health OK)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation. Closes wave25 flagged residuals:
+
+1. **EditUser** (PR #171): PATCH profile/status real, uid string,
+   canonical roles, sequential submit, self/last-admin guards,
+   org-scoped 404, deactivation mapping + Auth disable/revoke.
+2. **DocumentSetup/SubcontractorDocuments** (PR #171): GET/POST/DELETE
+   contact documents real, admin/gc only, PDF 10MB, private storage,
+   5-min signed URLs, compliance-fallback coherence (Claude NO-GO fix:
+   prefix-guarded sign/delete, no dead pointer/flags). Emulator POST
+   smoke script committed; full emulator run needs Java (CI smoke green).
+3. **Moodboard items** (PR #170): server item-review endpoint,
+   approvalStatus-only transactional, reviewer stamped, SSOT frozen;
+   rules remove client `items` direct write (same-size rewrite closed).
+4. **Unreachable 44 -> 0** (PR #169): 41 dead files deleted, checker
+   allowlist empty (589 reachable), RequestBidUpdate/Auto +
+   usePreferredVendors wired into SelectionsManager.
+
+Claude opus check: A NO-GO fixed, B GO, C conditional GO fixed.
+CI verify + listener-lifecycle + functions-emulator-smoke green all PRs.
+Remaining: dep prune for deleted UI, emulator subdocs POST in Java env,
+Tyler gates (backfill/enforcement/Builder 2/Stripe/Nicole/legal/backup/
+password/iPhone-iPad audit).
+
+# Wave27 continuation — Dec 20, 2026 (base `e932c40`, PR #172 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation, Gardanier approval/purchase changes. Gaps hunt
+(TODO/fake/mock/coming-soon/dead `/api`/unrouted/$0-unknown) — cluster
+fixed: fake/dead surfaces that lied instead of erroring or saying unknown.
+
+## Gaps found and fixed
+
+1. **Fabricated project progress/$0** — `calculateProjectProgress()`
+   placeholder returned 0 for every project, so the Projects list view
+   showed 0% (defeating wave25 unknown-progress rendering, which treats
+   numeric 0 as measured) and progress sort was meaningless;
+   `budget`/`spent` defaulted unknown to $0 (list even rendered NaN%
+   when budget was 0; PM sanitized rows fabricated $0/$0).
+   `TransformedProject.progress/budget/spent` are now `number | null`:
+   stored in-range progress only, budget 0 = not set, recorded spent 0
+   stays real, unknown renders "Not set"/"Budget not set"/"Spent
+   unknown", unknown sorts last, search/metrics average over known only.
+2. **Mock-data fallback** — `queryClient` invented projects, contacts,
+   and $2.45M dashboard revenue on API failure in "local development"
+   (which included `replit.dev`). Removed entirely: failures throw and
+   surface honestly in every environment.
+3. **Designer AI always 401** — `runAiAction` used a bare `fetch` with
+   no Authorization against `POST /api/designer/ai/:action`
+   (requireRole admin/gc/designer + project access), so all 10 designer
+   AI actions were dead despite the server route existing. Now
+   `authFetch` (token + X-Org-Id); stale "placeholder" docs corrected.
+4. **Dead auth session stubs** — `logoutAllDevices`/`getUserSessions`/
+   `revokeSession` called `/api/auth/logout-all|sessions` routes that
+   never existed and silently returned fake `{0,0}`/`[]`/`false`; no UI
+   consumed them. Retired honestly; a real revoke-all needs server
+   route + UI built together.
+
+## Suites run locally (direct binaries, no `npx`)
+
+Client unit 32 suites / 304 tests passed (incl. new `wave27Gaps` 5);
+root `tsc --noEmit` clean; unreachable-client check OK (590 reachable,
+0 allowlisted). Functions untouched this wave.
+
+## Gaps deferred (found, not fixed)
+
+- Compliance upload never fires `compliance_doc_uploaded` trigger
+  (catalog entry exists; recipient resolution needs a deliberate design).
+- Tools page Tile/Millwork/Concrete + ImportCenter future imports are
+  honest "Coming soon" cards (no fake function) — build or remove is a
+  product call.
+- Style-quiz rendering placeholders, sales-pitch "video coming soon",
+  bank-pay coming-soon (Stripe hold) — honest empty states, Tyler-gated.
+- Utah County contractor seed contacts are placeholder emails — verify
+  dispatch paths never send to them before any solicitation use.
+- Tyler-gated/held unchanged: backfill/enforcement, Builder 2, Stripe,
+  Nicole pilot, legal, backup, password, iPhone/iPad audit, Sam takeoff.
+
+# Wave28 continuation — Dec 20, 2026 (base `4c0de2c`, PR #176 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation, Gardanier approval/purchase changes.
+
+## FieldValue sweep (the 73 files)
+Wave27 root-caused the emulator subdocs 500: firebase-tools proxies
+firebase-admin and `admin.firestore` arrives as a bound function
+without its statics, so `admin.firestore.FieldValue` is undefined in
+the emulator (production unaffected). Wave28 swept every remaining
+runtime use: 76 server files now import `FieldValue` / `Timestamp` /
+`FieldPath` from `firebase-admin/firestore` (73 FieldValue files
+incl. `index.ts`, plus Timestamp-only and the `FieldPath.documentId`
+call in requireProjectAccess; two `const FieldValue = admin...`
+aliases removed). Only comment mentions remain. Regression guard
+`wave28FieldValueSweep` scans all non-test server source so the
+pattern cannot creep back; 3 suites that mocked the old admin shape
+gained matching modular mocks. Scripts under `scripts/` still use
+`admin.firestore.FieldValue` — they run outside the emulator with
+real admin, left as-is.
+
+## Facet gaps closed (wave27 deferred list)
+1. **Compliance trigger** — `POST /api/compliance/upload` never fired
+   `compliance_doc_uploaded` (TODO since Dispatch 6), so staff were
+   not told when a sub uploaded W-9/COI/license paperwork. Now fires
+   best-effort after commit to staff_on_project (admins/GCs/project
+   PM, deactivated/archived dropped), uploader excluded, doc-kind
+   label + contact link; notification failure never fails the upload.
+2. **Seed placeholder emails** — Utah County solicitation seeds are
+   fabricated `info@<slug>.com` addresses and `sendAllQueued` would
+   email them via Resend (some domains may be real companies). Queue
+   now stamps `emailIsPlaceholder`; send refuses flagged rows AND
+   pre-flag rows matching the seed set (`skippedReason:
+   placeholder_email`); panel badges placeholder rows, disables
+   their send/remind/resend, and send-all reports skips distinctly.
+
+Deferred unchanged: Tools/ImportCenter honest "Coming soon" cards,
+style-quiz/sales-pitch placeholders, bank-pay (Stripe hold) —
+product/Tyler calls. Tyler-gated/held unchanged.
+
+## Suites run locally (direct binaries, no `npx`)
+Functions 68 suites / 1013 tests passed (incl. new sweep guard 2,
+compliance notify 3, placeholder guard 5); client unit 32/304;
+root + functions `tsc --noEmit` clean. Emulator proof is CI
+(functions-emulator smoke exercises the swept routes' boot path).

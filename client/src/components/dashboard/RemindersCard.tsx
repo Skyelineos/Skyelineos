@@ -27,8 +27,8 @@ const KIND_COPY: Record<string, { title: (r: Reminder) => string; cta: string; p
   },
   playbook_surfacing_buildout: {
     title: () => 'Build out Playbook surfacing — designer + client views + iPhone Shortcuts',
-    cta: 'Open Playbook',
-    pathFor: () => '/playbook',
+    cta: 'Open Templates',
+    pathFor: () => '/templates',
   },
   schedule_phase_4_draws: {
     title: () => 'Build Schedule Phase 4 — draws + income forecast tied to Gantt tasks',
@@ -72,7 +72,7 @@ export function RemindersCard() {
 
   useEffect(() => {
     if (!user) return;
-    const ownerUid = user.id?.toString() || user.email || '';
+    const ownerUid = (user as any).firebaseUid || user.id?.toString() || '';
     if (!ownerUid) return;
     const q = query(
       collection(db, 'reminders'),

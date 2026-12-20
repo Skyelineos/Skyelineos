@@ -1,7 +1,7 @@
 // GuestFeedback — public feedback page accessible at /feedback with no login.
 // Intended for subcontractors and other guests who don't have a Skyeline account.
 // Submits to POST /api/feedback/guest which saves to Firestore `feedback_queue`
-// with submittedBy.role = "subcontractor" and fires a Telegram notification.
+// with submittedBy.role = "subcontractor" and fires a email notification.
 
 import { useState } from 'react';
 import { CheckCircle } from 'lucide-react';

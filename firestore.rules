@@ -5,7 +5,15 @@ service cloud.firestore {
 
     // Read role from Firestore users collection (set by Cloud Functions on first login)
     function getUserRole() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+      // Wave 11 revocation: explicit deactivation strips every role
+      // predicate below. Legacy docs missing active/status stay active.
+      // Single get via let — repeated gets blow the 1000-expression cap.
+      let u = get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+      let s = u.get('status', '');
+      return (u.get('active', true) == false
+        || u.get('isActive', true) == false
+        || u.get('archived', false) == true
+        || s in ['deactivated','disabled','inactive','suspended','archived']) ? 'deactivated' : u.role;
     }
 
     // EMERGENCY SESSION CUTOFF — Dec 6, 2026. Only sessions that started
@@ -20,6 +28,11 @@ service cloud.firestore {
 
     function isAdmin() {
       return isSignedIn() && getUserRole() == 'admin';
+    }
+    // Wave16: bare signed-in reads must not serve deactivated users.
+    // Missing profile (fresh signup) still passes — no mass lockout.
+    function isActiveSignedIn() {
+      return isSignedIn() && (!exists(/databases/$(database)/documents/users/$(request.auth.uid)) || getUserRole() != 'deactivated');
     }
 
     // ROLE PREDICATES — read together as a unit
@@ -45,23 +58,15 @@ service cloud.firestore {
     // isGCOnly() — true GC carve-out. Use for: billing writes, settings,
     // admin operations, selection-lock-break. PMs explicitly fail this.
     function isGCOnly() {
-      return isSignedIn() && (getUserRole() == 'admin' || getUserRole() == 'gc');
+      let r = getUserRole();
+      return isSignedIn() && (r == 'admin' || r == 'gc');
     }
 
     // isGC() — includes admin + gc + projectManager. The default predicate
     // for project-operational rules. Most rules in this file use this.
     function isGC() {
-      return isSignedIn() && (
-        getUserRole() == 'admin'
-        || getUserRole() == 'gc'
-        || getUserRole() == 'projectManager'
-      );
-    }
-
-    // Convenience alias — same as isGC(). Kept for clarity in newer rules
-    // that want explicit "staff" semantics (selections-design.md uses this).
-    function isStaff() {
-      return isGC();
+      let r = getUserRole();
+      return isSignedIn() && (r == 'admin' || r == 'gc' || r == 'projectManager');
     }
 
     // ── Project Manager scoping ──────────────────────────────────────────────
@@ -104,11 +109,13 @@ service cloud.firestore {
     // below. Project-owned rules additionally scope real designers/subs to
     // projects they are assigned to (isAssignedDesigner / isAssignedSub).
     function isDesigner() {
-      return isSignedIn() && (getUserRole() == 'designer' || isGCOnly());
+      let r = getUserRole();
+      return isSignedIn() && (r == 'designer' || r == 'admin' || r == 'gc');
     }
 
     function isSub() {
-      return isSignedIn() && (getUserRole() == 'sub' || isGCOnly());
+      let r = getUserRole();
+      return isSignedIn() && (r == 'sub' || r == 'admin' || r == 'gc');
     }
 
     // Strict designer role — no staff fallback.
@@ -159,9 +166,21 @@ service cloud.firestore {
     // to a DIFFERENT user. (Re-linking the caller's own contact is
     // idempotent.) Used by the users-create rule so a new account can
     // only claim a contact it actually owns.
+    // Wave17 canonical archived/blacklisted contact (mirror of
+    // functions/src/contacts/archivedContact.ts): do-not-use contacts
+    // cannot be claimed/linked or grant a portal role.
+    function contactUsableData(data) {
+      let s = data.get('status', '');
+      return data.get('isActive', true) != false
+        && data.get('active', true) != false
+        && data.get('archived', false) != true
+        && data.get('blacklisted', false) != true
+        && !((s is string ? s.lower() : '') in ['archived','deactivated','disabled','inactive','suspended','deleted']);
+    }
     function verifiedContactLink(contactId) {
       return contactId is string
         && exists(/databases/$(database)/documents/contacts/$(contactId))
+        && contactUsableData(get(/databases/$(database)/documents/contacts/$(contactId)).data)
         && emailVerified()
         && request.auth.token.email is string
         && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('email', '') is string
@@ -175,6 +194,7 @@ service cloud.firestore {
     // is the trusted attestation for a self-registered designer/sub.
     function contactRoleIs(contactId, role) {
       return exists(/databases/$(database)/documents/contacts/$(contactId))
+        && contactUsableData(get(/databases/$(database)/documents/contacts/$(contactId)).data)
         && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('role', '') is string
         && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('role', '').lower() == role;
     }
@@ -182,6 +202,7 @@ service cloud.firestore {
     // True when the contact's role is a subcontractor-type role.
     function contactRoleIsSub(contactId) {
       return exists(/databases/$(database)/documents/contacts/$(contactId))
+        && contactUsableData(get(/databases/$(database)/documents/contacts/$(contactId)).data)
         && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('role', '') is string
         && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('role', '').lower() in ['sub', 'subcontractor', 'vendor', 'supplier'];
     }
@@ -269,13 +290,17 @@ service cloud.firestore {
       return isGCOnly() || pmAssignedTo(pid);
     }
     function isAssignedDesigner(pid) {
-      return isDesignerOnly() && projectAssigned(pid);
+      // Wave 6: designer-of-record (assignedDesignerId) counts, not only assignedUserIds.
+      return isDesignerOnly() && (projectAssigned(pid)
+        || (pid is string && pid != ''
+          && exists(/databases/$(database)/documents/projects/$(pid))
+          && get(/databases/$(database)/documents/projects/$(pid)).data.get('assignedDesignerId', '') == request.auth.uid));
     }
     function isAssignedSub(pid) {
       return isSubOnly() && projectAssigned(pid);
     }
     function isAssignedMember(pid) {
-      return isSignedIn() && projectAssigned(pid);
+      return isSignedIn() && getUserRole() != 'deactivated' && projectAssigned(pid);
     }
     // Client ownership for a projectId that may be missing/empty (top-level
     // collections) — fails closed instead of erroring on get(projects/'').
@@ -283,6 +308,12 @@ service cloud.firestore {
       return isClient() && pid is string && pid != ''
         && exists(/databases/$(database)/documents/projects/$(pid))
         && clientOwnsProject(pid);
+    }
+    // Wave 9 revocation: channel/thread memberUids alone do not survive
+    // removal from the project. Portal member must still belong now.
+    function portalProjectMember(pid) {
+      return isAssignedMember(pid) || clientOwnsProjectId(pid)
+        || isAssignedDesigner(pid) || isAssignedSub(pid);
     }
 
     // ── P0 round 2 / P1 → round 3: staff WRITE scope ──────────────────────
@@ -293,6 +324,80 @@ service cloud.firestore {
     // isProjectScopedStaff(pid); kept as its own name for the write sites.
     function staffWriteScoped(pid) {
       return isGCOnly() || pmAssignedTo(pid);
+    }
+
+    // Tenancy ratchet (wave 9): a client-written orgId must match an active
+    // own membership; absent orgId = legacy dual-read shape. orgId immutable
+    // on update (backfill is server-only). Hides nothing; only denies
+    // forged/moved orgId on sensitive collections.
+    function orgIdCreateOk(data) {
+      // Wave17: charset (no '_' membership-id collision), role allowlist,
+      // org not suspended/archived (missing org doc = legacy pre-seed,
+      // mirrors server activeMemberships until Tyler-gated backfill).
+      return !('orgId' in data)
+        || (data.orgId is string && data.orgId.matches('^[A-Za-z0-9][A-Za-z0-9-]*$')
+          && exists(/databases/$(database)/documents/orgMemberships/$(data.orgId + '_' + request.auth.uid))
+          && get(/databases/$(database)/documents/orgMemberships/$(data.orgId + '_' + request.auth.uid)).data.status == 'active'
+          && get(/databases/$(database)/documents/orgMemberships/$(data.orgId + '_' + request.auth.uid)).data.orgId == data.orgId
+          && get(/databases/$(database)/documents/orgMemberships/$(data.orgId + '_' + request.auth.uid)).data.userId == request.auth.uid
+          && get(/databases/$(database)/documents/orgMemberships/$(data.orgId + '_' + request.auth.uid)).data.get('role', '')
+             in ['admin','gc','projectManager','designer','client','sub','subcontractor','vendor']
+          && (!exists(/databases/$(database)/documents/organizations/$(data.orgId))
+              || get(/databases/$(database)/documents/organizations/$(data.orgId)).data.get('status', 'active') == 'active'));
+    }
+    function orgIdImmutable() {
+      // No move/removal; stamping a legacy doc with own org allowed
+      // (upsert writers), forged stamp denied by orgIdCreateOk.
+      return !('orgId' in request.resource.data.diff(resource.data).affectedKeys())
+        || (!('orgId' in resource.data) && orgIdCreateOk(request.resource.data));
+    }
+    // Wave 13 parent join: explicit child stamp must match explicit parent
+    // stamp; absent either side = legacy dual-read, still passes.
+    function orgIdParentOk(data, parentData) {
+      return !('orgId' in data) || !('orgId' in parentData)
+        || data.orgId == parentData.orgId;
+    }
+    function projectOrgParentOk(projectId) {
+      // exists() guard: batched parent+child creates see pre-batch state.
+      return !('orgId' in request.resource.data)
+        || !exists(/databases/$(database)/documents/projects/$(projectId))
+        || orgIdParentOk(request.resource.data,
+             get(/databases/$(database)/documents/projects/$(projectId)).data);
+    }
+
+    // Wave23 template/inspiration org read: a STAMPED doc is readable only
+    // by an active member of that org (any allowlisted role, org not
+    // suspended/archived). Absent/null/empty orgId = legacy dual-read
+    // (Tyler-gated backfill/enforcement unchanged — legacy stays visible).
+    function orgMemberOf(orgId) {
+      return orgId is string && orgId.matches('^[A-Za-z0-9][A-Za-z0-9-]*$')
+        && exists(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid))
+        && get(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)).data.status == 'active'
+        && get(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)).data.orgId == orgId
+        && get(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)).data.userId == request.auth.uid
+        && get(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)).data.get('role', '')
+           in ['admin','gc','projectManager','designer','client','sub','subcontractor','vendor']
+        && (!exists(/databases/$(database)/documents/organizations/$(orgId))
+            || get(/databases/$(database)/documents/organizations/$(orgId)).data.get('status', 'active') == 'active');
+    }
+    function orgReadOk(data) {
+      return !('orgId' in data) || data.orgId == null || data.orgId == ''
+        || orgMemberOf(data.orgId);
+    }
+    // Wave23 draft templates: explicit draft (status/isDraft) is visible
+    // only to GC/admin or its creator. Absent status = legacy published.
+    function templateDraft(data) {
+      return data.get('isDraft', false) == true || data.get('status', '') == 'draft';
+    }
+    function templateVisible(data) {
+      // Creator may be a uid (Templates page) or a verified email
+      // (legacy standard-template seeders stamp createdByEmail).
+      return orgReadOk(data)
+        && (!templateDraft(data) || isGCOnly()
+            || data.get('createdBy', '') == request.auth.uid
+            || (emailVerified() && request.auth.token.email is string
+                && data.get('createdBy', '') is string
+                && data.get('createdBy', '').lower() == request.auth.token.email.lower()));
     }
 
     // Users — field-level profile ownership (SKY-003 round 4, ChatGPT
@@ -389,12 +494,22 @@ service cloud.firestore {
       // not subject to this read rule. The PM update allowlist below stays.
       allow read: if isGCOnly()
         || (clientOwns(resource.data))
-        || (isDesigner() && request.auth.uid in resource.data.assignedUserIds)
+        || (isDesigner() && (request.auth.uid in resource.data.get('assignedUserIds', []) || resource.data.get('assignedDesignerId','') == request.auth.uid))
         || (isSub() && request.auth.uid in resource.data.assignedUserIds);
       // Only admin/GC create new projects (D-001: PMs can't create/delete).
-      allow create: if isGCOnly();
-      // Admin/GC may edit any project field.
-      allow update: if isGCOnly();
+      // Tenancy prep: a client-written orgId must match an active own
+      // membership; absent orgId = legacy shape (dual-read).
+      allow create: if isGCOnly()
+        && (!('orgId' in request.resource.data)
+          || (request.resource.data.orgId is string
+            && exists(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid))
+            && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.status == 'active'
+            && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.orgId == request.resource.data.orgId
+            && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.userId == request.auth.uid));
+      // Admin/GC may edit any project field except orgId (immutable;
+      // backfill/reassignment is server-only).
+      allow update: if isGCOnly()
+        && (!('orgId' in request.resource.data.diff(resource.data).affectedKeys()));
       // P0-1 (isolation round 2 — PM privilege escalation): the old rule was
       // `isGCOnly() || pmInList(resource.data)` with NO field restriction, so
       // an assigned PM could add themselves/others to assignedUserIds on ANY
@@ -437,16 +552,23 @@ service cloud.firestore {
       // append events to ANY project. Create now requires the same
       // relationship as read.
       match /locationEvents/{eventId} {
-        allow read, create: if isProjectScopedStaff(projectId)
+        allow read: if isProjectScopedStaff(projectId)
           || clientOwnsProject(projectId)
           || isAssignedMember(projectId);
-        allow update, delete: if isProjectScopedStaff(projectId);
+        allow create: if (isProjectScopedStaff(projectId)
+          || clientOwnsProject(projectId)
+          || isAssignedMember(projectId))
+          && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+        allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
+        allow delete: if isProjectScopedStaff(projectId);
       }
     }
 
     // Contacts (subs, employees, vendors)
     match /contacts/{contactId} {
-      allow read: if isGC();
+      // Wave 11: PMs use GET /api/contacts (assigned-project DTO); direct
+      // directory read is GC/admin only. Verified-email self-read below stays.
+      allow read: if isGCOnly();
       // SKY-003 round 5 (Finding 10): first-sign-in role lookup. A new
       // user has no users/{uid} doc yet, so AuthContext resolves their
       // portal role from the contact card matching their email — but
@@ -460,12 +582,28 @@ service cloud.firestore {
       // An unverified email proves nothing (anyone can register with
       // someone else's unregistered email), so unverified users get no
       // carve-out at all.
+      // Wave17 note: no contactUsableData here — list queries by email
+      // cannot prove archive fields (rules are not filters) and would
+      // deny every first-sign-in lookup. Archived own-card read by
+      // verified owner email is the residual; link/role gates below
+      // (verifiedContactLink, self-link update) still deny archived.
       allow read: if isSignedIn()
         && request.auth.token.email_verified == true
         && request.auth.token.email is string
         && resource.data.get('email', '') is string
         && resource.data.get('email', '').lower() == request.auth.token.email.lower();
-      allow create, update: if isGC();
+      // Tenancy wave 3: orgId, when present, must match an active own
+      // membership on create and is immutable on update (absent = legacy
+      // dual-read; read enforcement is a later Tyler-gated wave).
+      allow create: if isGCOnly()
+        && (!('orgId' in request.resource.data)
+          || (request.resource.data.orgId is string
+            && exists(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid))
+            && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.status == 'active'
+            && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.orgId == request.resource.data.orgId
+            && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.userId == request.auth.uid));
+      allow update: if isGCOnly()
+        && (!('orgId' in request.resource.data.diff(resource.data).affectedKeys()));
       allow delete: if isAdmin();
       // Self-link (auto): signed-in user can stamp linkedUserId + linkedAt
       // on a contact whose email matches their auth email — covers the
@@ -485,6 +623,7 @@ service cloud.firestore {
       // profile. (Manual contact claiming is moot: its clause was
       // removed in item 2.)
       allow update: if isSignedIn()
+        && contactUsableData(resource.data)
         && request.auth.token.email_verified == true
         && resource.data.email is string
         && request.auth.token.email is string
@@ -551,7 +690,8 @@ service cloud.firestore {
             && request.auth.token.email is string
             && resource.data.get('email', '') is string
             && resource.data.get('email', '').lower() == request.auth.token.email.lower());
-      allow create, update: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
       allow delete: if isAdmin();
     }
 
@@ -559,27 +699,34 @@ service cloud.firestore {
     // public /giveaway page renders with no auth; only GC/admin can change it.
     match /public_content/{docId} {
       allow read: if true;
-      allow write: if isGC();
+      allow write: if isGCOnly();
     }
 
     // Sales-pitch one-pagers shown in the client portal before a project exists.
     // Any signed-in user (prospective clients included) can read; only staff
     // (admin/gc/pm) can curate the content from the portal.
     match /salesPitchSections/{sectionId} {
-      allow read: if isSignedIn();
-      allow write: if isGC();
+      allow read: if isActiveSignedIn();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Pending trade requests (submitted during sub registration)
     match /pendingTrades/{tradeId} {
       allow read: if isAdmin();
-      allow create: if isSignedIn();
-      allow update, delete: if isAdmin();
+      allow create: if isActiveSignedIn()
+        && request.resource.data.get('requestedByUid', '') == request.auth.uid
+        && request.resource.data.get('status', '') == 'pending'
+        && request.resource.data.keys().hasOnly(['tradeName','requestedBy','requestedByEmail','requestedByUid','status','createdAt','orgId'])
+        && orgIdCreateOk(request.resource.data);
+      allow update: if isAdmin() && orgIdImmutable();
+      allow delete: if isAdmin();
     }
 
     // Approved trades list
     match /trades/{tradeId} {
-      allow read: if isSignedIn();
+      allow read: if isActiveSignedIn();
       allow write: if isAdmin();
     }
 
@@ -589,6 +736,107 @@ service cloud.firestore {
     // never the raw master list.
     match /costCodes/{code} {
       allow read, write: if isGCOnly();
+      allow delete: if isAdmin();
+    }
+
+    // HR v1 — hiring/onboarding/training/KPI. Admin+GC only: PMs are
+    // scored here, clients/subs/designers never. No payroll/tax fields.
+    match /hrOpenings/{id} {
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isAdmin();
+    }
+    match /hrApplicants/{id} {
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isAdmin();
+    }
+    match /hrOnboarding/{id} {
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isAdmin();
+    }
+    match /hrTraining/{id} {
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isAdmin();
+    }
+    match /hrKpiAudits/{id} {
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isAdmin();
+    }
+    // Learned rates — price book decomposed from awarded/manual bids.
+    // Staff-only admin/gc (isGCOnly excludes PM per D-001; client/sub/
+    // designer get nothing — this is GC cost intelligence). Human-approved
+    // only, enforced here too: a record can only be CREATED as 'pending'
+    // with every decision stamp null, updates may touch only the decision
+    // fields (price/provenance are immutable), and an approval/rejection
+    // stamp must name the signed-in human making the decision, with a real
+    // catalog cost code. Automation can propose; it cannot approve its own
+    // proposal. Known v1 gap: rules cannot verify the copied price against
+    // the source bid — the pending/approve gate is the control.
+    match /learnedRates/{rateId} {
+      allow read: if isGCOnly();
+      allow create: if isGCOnly()
+        && rateId.matches('lr_.*')
+        && request.resource.data.status == 'pending'
+        && request.resource.data.approvedBy == null
+        && request.resource.data.approvedAt == null
+        && request.resource.data.rejectedBy == null
+        && request.resource.data.rejectedAt == null
+        && request.resource.data.rejectionReason == null
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.sourceBidId is string
+        && request.resource.data.sourceBidId.size() > 0
+        && request.resource.data.unitRate is number
+        && request.resource.data.unitRate > 0
+        && request.resource.data.lineTotal is number
+        && request.resource.data.lineTotal > 0
+        && orgIdCreateOk(request.resource.data);
+      // Only pending records may change — an approved/rejected decision is
+      // terminal (admin delete is the escape hatch; a re-scan then
+      // re-proposes it as pending). Whitelist: only decision/mapping
+      // fields may move; qty/unit/price/vendor/provenance are frozen.
+      allow update: if isGCOnly()
+        && resource.data.status == 'pending'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+             'status', 'costCode', 'costCodeItem', 'matchMethod',
+             'matchScore', 'needsMapping', 'approvedBy', 'approvedAt',
+             'rejectedBy', 'rejectedAt', 'rejectionReason', 'updatedAt'
+           ])
+        && (
+          // pending -> pending: mapping edits only, stamps stay null
+          (request.resource.data.status == 'pending'
+            && request.resource.data.approvedBy == null
+            && request.resource.data.approvedAt == null
+            && request.resource.data.rejectedBy == null
+            && request.resource.data.rejectedAt == null)
+          // pending -> approved: this human, timestamped, real cost code
+          || (request.resource.data.status == 'approved'
+            && request.resource.data.approvedBy == request.auth.uid
+            && request.resource.data.approvedAt is string
+            && request.resource.data.approvedAt.size() > 0
+            && request.resource.data.rejectedBy == null
+            && request.resource.data.rejectedAt == null
+            && request.resource.data.rejectionReason == null
+            && request.resource.data.costCode is string
+            && request.resource.data.costCode.size() > 0
+            && exists(/databases/$(database)/documents/costCodes/$(request.resource.data.costCode)))
+          // pending -> rejected: this human, timestamped, no approval stamp
+          || (request.resource.data.status == 'rejected'
+            && request.resource.data.rejectedBy == request.auth.uid
+            && request.resource.data.rejectedAt is string
+            && request.resource.data.rejectedAt.size() > 0
+            && request.resource.data.approvedBy == null
+            && request.resource.data.approvedAt == null)
+        )
+        && orgIdImmutable();
       allow delete: if isAdmin();
     }
 
@@ -602,13 +850,19 @@ service cloud.firestore {
       allow read: if isGCOnly()
         || clientOwns(resource.data)
         || (isClient() && 'projectId' in resource.data && clientOwnsProject(resource.data.projectId));
-      allow write: if isGCOnly();
-      allow delete: if isAdmin();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
 
       match /lineItems/{lineItemId} {
         allow read: if isGCOnly()
           || (isClient() && get(/databases/$(database)/documents/estimates/$(estimateId)).data.clientId == request.auth.uid);
-        allow write: if isGCOnly();
+        allow create: if isGCOnly() && orgIdCreateOk(request.resource.data)
+          && (!('orgId' in request.resource.data)
+              || !exists(/databases/$(database)/documents/estimates/$(estimateId))
+              || orgIdParentOk(request.resource.data,
+                   get(/databases/$(database)/documents/estimates/$(estimateId)).data));
+        allow update: if isGCOnly() && orgIdImmutable();
         allow delete: if isAdmin();
       }
     }
@@ -621,8 +875,9 @@ service cloud.firestore {
       allow read: if isGCOnly()
         || (clientOwns(resource.data))
         || (isSub() && resource.data.subId == request.auth.uid);
-      allow write: if isGCOnly();
-      allow delete: if isAdmin();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Client inspiration board — pre-project photos + notes a homeowner shares
@@ -630,14 +885,30 @@ service cloud.firestore {
     // own (by uid or linked contact id); GC + designers read all. The homeowner
     // creates their own items; owner or GC can remove.
     match /inspiration/{itemId} {
-      allow read: if isGC() || isDesigner()
+      // Wave17 owner-binding: client role only, contact must be the
+      // caller's linked contact (no arbitrary clientContactId spoof),
+      // owner/contact/org pinned on update, deactivated writes denied
+      // (isClient role is deactivation-stripped).
+      // Wave23: staff/designer read is org-gated on stamped docs; the
+      // owning client always reads their own.
+      allow read: if ((isGCOnly() || isDesignerOnly()) && orgReadOk(resource.data))
         || (isClient() && (
               resource.data.clientUid == request.auth.uid
               || (clientLinkedContactId() != null && resource.data.clientContactId == clientLinkedContactId())
             ));
-      allow create: if isSignedIn() && request.resource.data.clientUid == request.auth.uid;
-      allow update, delete: if isGC()
-        || (isSignedIn() && resource.data.clientUid == request.auth.uid);
+      allow create: if (isGCOnly()
+        || (isClient()
+          && request.resource.data.clientUid == request.auth.uid
+          && (!('clientContactId' in request.resource.data)
+              || request.resource.data.clientContactId == clientLinkedContactId())))
+        && orgIdCreateOk(request.resource.data);
+      allow update: if (isGCOnly() && orgReadOk(resource.data))
+        || (isClient() && resource.data.clientUid == request.auth.uid
+            && request.resource.data.clientUid == resource.data.clientUid
+            && request.resource.data.get('clientContactId', '') == resource.data.get('clientContactId', '')
+            && orgIdImmutable());
+      allow delete: if (isGCOnly() && orgReadOk(resource.data))
+        || (isClient() && resource.data.clientUid == request.auth.uid);
     }
 
     // ── Style Discovery ──────────────────────────────────────────────────────
@@ -645,20 +916,33 @@ service cloud.firestore {
     // signed-in user can read (clients see the images; the style NAME is hidden
     // in the UI, not the data). Only admins curate the pool.
     match /styleLibrary/{imageId} {
-      allow read: if isSignedIn();
-      allow create, update, delete: if isAdmin();
+      allow read: if isActiveSignedIn();
+      allow create: if isAdmin() && orgIdCreateOk(request.resource.data);
+      allow update: if isAdmin() && orgIdImmutable();
+      allow delete: if isAdmin();
     }
 
     // Per-contact like/pass reactions. Contact-scoped so leads can run Design
     // Discovery before a project exists. Mirrors /inspiration ownership.
     match /styleReactions/{reactionId} {
-      allow read: if isGC() || isDesigner()
+      allow read: if ((isGCOnly() || isDesignerOnly()) && orgReadOk(resource.data))
         || (isClient() && resource != null && (
               resource.data.clientUid == request.auth.uid
               || (clientLinkedContactId() != null && resource.data.clientContactId == clientLinkedContactId())
             ));
-      allow create, update: if isSignedIn() && request.resource.data.clientUid == request.auth.uid;
-      allow delete: if isGC() || (isSignedIn() && resource.data.clientUid == request.auth.uid);
+      allow create: if (isGCOnly()
+        || (isClient()
+          && request.resource.data.clientUid == request.auth.uid
+          && (!('clientContactId' in request.resource.data)
+              || request.resource.data.clientContactId == clientLinkedContactId())))
+        && orgIdCreateOk(request.resource.data);
+      // Wave17: update checks the EXISTING owner (was new-doc only = hijack).
+      allow update: if (isGCOnly() && orgReadOk(resource.data)) || (isClient()
+        && resource.data.clientUid == request.auth.uid
+        && request.resource.data.clientUid == resource.data.clientUid
+        && request.resource.data.get('clientContactId', '') == resource.data.get('clientContactId', '')
+        && orgIdImmutable());
+      allow delete: if (isGCOnly() && orgReadOk(resource.data)) || (isClient() && resource.data.clientUid == request.auth.uid);
     }
 
     // Computed style profile per contact (top styles + per-room lean). The
@@ -666,10 +950,23 @@ service cloud.firestore {
     // Path-based ownership clause first so reading a not-yet-created profile
     // doesn't touch a null `resource`.
     match /styleProfiles/{contactId} {
-      allow read: if isGC() || isDesigner()
+      allow read: if ((isGCOnly() || isDesignerOnly()) && (resource == null || orgReadOk(resource.data)))
         || (isClient() && clientLinkedContactId() != null && contactId == clientLinkedContactId())
         || (isClient() && resource != null && resource.data.clientUid == request.auth.uid);
-      allow create, update: if isSignedIn() && request.resource.data.clientUid == request.auth.uid;
+      // Wave17: doc id bound to the caller's linked contact.
+      allow create: if (isGCOnly()
+        || (isClient()
+          && clientLinkedContactId() != null && contactId == clientLinkedContactId()
+          && request.resource.data.clientUid == request.auth.uid
+          && request.resource.data.get('clientContactId', contactId) == contactId))
+        && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly()
+        || (isClient()
+          && clientLinkedContactId() != null && contactId == clientLinkedContactId()
+          && resource.data.clientUid == request.auth.uid
+          && request.resource.data.clientUid == resource.data.clientUid
+          && request.resource.data.get('clientContactId', contactId) == contactId
+          && orgIdImmutable());
       allow delete: if isAdmin();
     }
 
@@ -1063,28 +1360,40 @@ service cloud.firestore {
             && clientOwnsProjectId(resource.data.get('projectId', '')))
         || (isSubOnly() && resource.data.get('assignedSubId', '') == request.auth.uid);
 
-      // Assigned sub may flip the task to awaiting_signoff (submit for review)
-      // ONLY when it's currently todo or in_progress, ONLY for their own task,
-      // and ONLY touching the status + the submittedForSignoff* audit fields.
-      // The signedOff* / rejected* fields are write-locked here — they only
-      // get set by the Cloud Function path.
-      allow update: if isSub()
-        && resource.data.assignedSubId == request.auth.uid
-        && request.resource.data.assignedSubId == resource.data.assignedSubId
-        && (resource.data.status == 'todo' || resource.data.status == 'in_progress')
-        && request.resource.data.status == 'awaiting_signoff'
-        // Block clients from writing signoff-trail fields directly — server only.
-        && !('signedOffBy' in request.resource.data.diff(resource.data).affectedKeys())
-        && !('signedOffAt' in request.resource.data.diff(resource.data).affectedKeys())
-        && !('signoffNote' in request.resource.data.diff(resource.data).affectedKeys());
+      // Sub submit is server-only (POST /api/tasks/:id/submit-signoff:
+      // audit event + staff notify). No direct sub update path.
 
       // GC / admin retain full write access; a PM writes only tasks on
       // assigned projects (ISOLATION ROUND — was isGC(), any project). A PM
       // create must name an assigned project; a PM update must keep the
       // task on an assigned project (cannot move it to another project).
-      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''));
+      // Creator fields, when present, must be the caller (absent allowed:
+      // template appliers omit them). Creator never changes on update.
+      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''))
+        && (!('createdBy' in request.resource.data) || request.resource.data.createdBy == request.auth.uid)
+        && (!('createdById' in request.resource.data) || request.resource.data.createdById == request.auth.uid)
+        // Never create directly in sign-off; done only for non-sub tasks.
+        && request.resource.data.get('status', 'todo') != 'awaiting_signoff'
+        && (request.resource.data.get('status', 'todo') != 'done'
+            || request.resource.data.get('assignedSubId', '') == '')
+        && !request.resource.data.keys().hasAny(['signedOffBy','signedOffByName','signedOffAt','signoffNote','rejectedBy','rejectedByName','rejectedAt','rejectionNote','submittedForSignoffBy','submittedForSignoffAt'])
+        && orgIdCreateOk(request.resource.data);
       allow update: if isProjectScopedStaff(resource.data.get('projectId', ''))
-        && isProjectScopedStaff(request.resource.data.get('projectId', ''));
+        && isProjectScopedStaff(request.resource.data.get('projectId', ''))
+        && !request.resource.data.diff(resource.data).affectedKeys()
+             .hasAny(['createdBy', 'createdById', 'createdAt',
+                      'signedOffBy','signedOffByName','signedOffAt','signoffNote',
+                      'rejectedBy','rejectedByName','rejectedAt','rejectionNote',
+                      'submittedForSignoffBy','submittedForSignoffAt'])
+        // Sign-off transitions are server-only (audit + notify): staff may
+        // not move a task into/out of awaiting_signoff directly, nor mark
+        // a sub-assigned task done bypassing sign-off.
+        && (request.resource.data.get('status', '') == resource.data.get('status', '')
+            || (resource.data.get('status', '') != 'awaiting_signoff'
+                && request.resource.data.get('status', '') != 'awaiting_signoff'
+                && (request.resource.data.get('status', '') != 'done'
+                    || resource.data.get('assignedSubId', '') == '')))
+        && orgIdImmutable();
       allow delete: if isProjectScopedStaff(resource.data.get('projectId', ''));
     }
 
@@ -1111,8 +1420,10 @@ service cloud.firestore {
     // archive/reorder) actually run through the api Cloud Function, whose Admin
     // SDK bypasses these rules; this gate covers any direct client access.
     match /masterTasks/{taskId} {
-      allow read: if isGC();
-      allow write: if isAdmin();
+      allow read: if isGC() && templateVisible(resource.data);
+      allow create: if isAdmin() && orgIdCreateOk(request.resource.data);
+      allow update: if isAdmin() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isAdmin() && orgReadOk(resource.data);
     }
 
     // projectTasks — INDEPENDENT per-project copies. Editing one never touches
@@ -1132,9 +1443,11 @@ service cloud.firestore {
             && isAssignedSub(resource.data.get('projectId', '')))
         || (resource.data.get('designerVisible', false) == true
             && isAssignedDesigner(resource.data.get('projectId', '')));
-      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''));
+      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''))
+        && orgIdCreateOk(request.resource.data);
       allow update: if isProjectScopedStaff(resource.data.get('projectId', ''))
-        && isProjectScopedStaff(request.resource.data.get('projectId', ''));
+        && isProjectScopedStaff(request.resource.data.get('projectId', ''))
+        && orgIdImmutable();
       allow delete: if isGCOnly();
     }
 
@@ -1168,39 +1481,35 @@ service cloud.firestore {
     // treated as UNSCOPED ('') — fail closed: GC/admin only, never a PM
     // assigned to either project. A present-but-non-string projectId is
     // likewise unscoped (it can't be trusted to identify a project).
-    function commPidField(t) {
-      return t.get('projectId', '') is string ? t.get('projectId', '') : '';
-    }
-    function commRefPid(t) {
-      return t.get('subjectRef', {}).get('type', '') == 'project'
-          && t.get('subjectRef', {}).get('id', '') is string
-        ? t.get('subjectRef', {}).get('id', '')
-        : '';
-    }
     function commProjectId(t) {
-      return (t.get('projectId', null) != null && !(t.get('projectId', null) is string))
-        ? ''
-        : (commPidField(t) == ''
-            ? commRefPid(t)
-            : ((commRefPid(t) == '' || commRefPid(t) == commPidField(t))
-                ? commPidField(t)
-                : ''));
+      let rawPid = t.get('projectId', null);
+      let pid = rawPid is string ? rawPid : '';
+      let ref = t.get('subjectRef', {});
+      let refPid = (ref.get('type', '') == 'project' && ref.get('id', '') is string) ? ref.get('id', '') : '';
+      return (rawPid != null && !(rawPid is string)) ? ''
+        : (pid == '' ? refPid : ((refPid == '' || refPid == pid) ? pid : ''));
     }
-    // Staff access to a thread: admin/GC any thread; a PM only a thread of
-    // an assigned project. Unscoped (lead/client) threads are GC/admin only.
-    // (Was isGC() — every PM read/wrote every thread company-wide.)
     function commStaff(t) {
       return isGCOnly() || pmAssignedTo(commProjectId(t));
     }
-    // Explicit thread membership (portal users: client/designer/sub). A PM
-    // never gets in through membership — PM access is project-scoped only,
-    // so an unscoped thread stays GC/admin-only even if a PM is listed.
     function commMember(t) {
-      return isSignedIn() && !isProjectManager() && request.auth.uid in t.get('memberUids', []);
+      let r = getUserRole();
+      return isSignedIn() && r != 'projectManager' && r != 'deactivated' && request.auth.uid in t.get('memberUids', []);
     }
     function commCanRead(t) {
+      let pid = commProjectId(t);
       return commStaff(t)
-        || (commMember(t) && (t.visibility == 'client' || t.visibility == 'trade' || t.visibility == 'restricted'));
+        || (commMember(t)
+            && (t.visibility == 'client' || t.visibility == 'trade' || t.visibility == 'restricted')
+            && (pid == '' || portalProjectMember(pid)));
+    }
+    function commPortalCreate(d) {
+      let pid = commProjectId(d);
+      let r = getUserRole();
+      return isSignedIn() && r != 'projectManager' && r != 'deactivated'
+        && d.memberUids == [request.auth.uid] && pid != ''
+        && (clientOwnsProjectId(pid) || isAssignedDesigner(pid) || isAssignedSub(pid))
+        && (d.visibility == 'client' || d.visibility == 'trade');
     }
 
     match /communications/{threadId} {
@@ -1212,34 +1521,37 @@ service cloud.firestore {
       // never create internal/restricted threads.
       allow create: if request.resource.data.createdBy == request.auth.uid
         && (
-          commStaff(request.resource.data)
-          || (
-            isSignedIn()
-            && !isProjectManager()
-            && request.auth.uid in request.resource.data.memberUids
-            && (request.resource.data.visibility == 'client'
-                || request.resource.data.visibility == 'trade')
-          )
-        );
+          commStaff(request.resource.data) || commPortalCreate(request.resource.data)
+        )
+        && orgIdCreateOk(request.resource.data);
       // Staff edit freely (PM: assigned-project threads, and cannot move a
       // thread to another project); members may only post (last-message
       // denormalization) or be added via @mention — never change title /
       // category / visibility.
-      allow update: if (commStaff(resource.data) && commStaff(request.resource.data))
-        || (commMember(resource.data)
+      allow update: if ((commStaff(resource.data) && commStaff(request.resource.data))
+        || (commCanRead(resource.data)
             && request.resource.data.diff(resource.data).affectedKeys()
-                 .hasOnly(['memberUids', 'lastMessageAt', 'lastMessageText']));
+                 .hasOnly(['lastMessageAt', 'lastMessageText', 'memberUids'])
+            && request.resource.data.memberUids.hasAll(resource.data.memberUids)
+            && commProjectId(resource.data) != ''
+            && request.resource.data.memberUids.hasOnly(resource.data.memberUids.concat(
+                 get(/databases/$(database)/documents/projects/$(commProjectId(resource.data))).data.get('assignedUserIds', [])))))
+        && orgIdImmutable();
       allow delete: if isAdmin();
 
       match /messages/{messageId} {
         allow read: if commCanRead(commThread(threadId));
         allow create: if request.resource.data.authorUid == request.auth.uid
           && request.resource.data.source != 'ai'
-          && (commStaff(commThread(threadId)) || commMember(commThread(threadId)));
-        // A PM edits/deletes only on threads of assigned projects (staff
-        // branch); portal authors keep editing their own messages.
-        allow update, delete: if commStaff(commThread(threadId))
-          || (isSignedIn() && !isProjectManager() && resource.data.authorUid == request.auth.uid);
+          && commCanRead(commThread(threadId))
+          && orgIdCreateOk(request.resource.data);
+        allow update: if ((commStaff(commThread(threadId)) && request.resource.data.authorUid == resource.data.authorUid)
+          || (commCanRead(commThread(threadId)) && resource.data.authorUid == request.auth.uid
+              && request.resource.data.diff(resource.data).affectedKeys()
+                   .hasOnly(['text', 'attachments', 'editedAt'])))
+          && orgIdImmutable();
+        allow delete: if commStaff(commThread(threadId))
+          || (commCanRead(commThread(threadId)) && resource.data.authorUid == request.auth.uid);
       }
 
       // AI extractions: Internal-only, read by staff; writes are Cloud-Function
@@ -1262,9 +1574,11 @@ service cloud.firestore {
     match /actionItems/{itemId} {
       allow read: if isProjectScopedStaff(resource.data.get('projectId', ''));
       allow create: if staffWriteScoped(request.resource.data.get('projectId', ''))
-        && request.resource.data.createdBy == request.auth.uid;
+        && request.resource.data.createdBy == request.auth.uid
+        && orgIdCreateOk(request.resource.data);
       allow update: if staffWriteScoped(resource.data.get('projectId', ''))
-        && staffWriteScoped(request.resource.data.get('projectId', ''));
+        && staffWriteScoped(request.resource.data.get('projectId', ''))
+        && orgIdImmutable();
       allow delete: if isAdmin();
     }
 
@@ -1297,17 +1611,20 @@ service cloud.firestore {
       // PM writes scoped to assigned projects (staffWriteScoped — round 3:
       // no longer admits a PM on a doc with no projectId).
       allow create: if staffWriteScoped(request.resource.data.get('projectId', ''))
-        && request.resource.data.createdBy == request.auth.uid;
+        && request.resource.data.createdBy == request.auth.uid
+        && orgIdCreateOk(request.resource.data);
       allow update: if staffWriteScoped(resource.data.get('projectId', ''))
-        && staffWriteScoped(request.resource.data.get('projectId', ''));
+        && staffWriteScoped(request.resource.data.get('projectId', ''))
+        && orgIdImmutable();
       allow delete: if isAdmin();
     }
 
     // Financial data (bills, financial transactions). Read-blocked for PM.
     match /financials/{docId} {
       allow read: if isGCOnly();
-      allow write: if isGCOnly();
-      allow delete: if isAdmin();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Documents and photos
@@ -1323,10 +1640,31 @@ service cloud.firestore {
         // promoted into the Single Source of Truth (inSsot == true). Sub-portal
         // queries MUST filter where inSsot == true or the read is denied.
         || (resource.data.get('inSsot', false) == true
-            && isAssignedSub(resource.data.get('projectId', '')));
-      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''));
-      allow update: if isProjectScopedStaff(resource.data.get('projectId', ''))
-        && isProjectScopedStaff(request.resource.data.get('projectId', ''));
+            && isAssignedSub(resource.data.get('projectId', '')))
+        || isAssignedDesigner(resource.data.get('projectId', ''));
+      // Wave21 (Claude check): create-time flags must not bypass the
+      // update gates below — inSsot promotion is a GC update, never a
+      // create (a PM could otherwise inject straight into SSOT), and
+      // visibleToClient at create is GC-only (PM/designer upload hidden,
+      // GC publishes). uploadedBy is pinned to the caller ('' tolerated
+      // for the setup-wizard legacy writer).
+      allow create: if (isProjectScopedStaff(request.resource.data.get('projectId', ''))
+            || isAssignedDesigner(request.resource.data.get('projectId', '')))
+        && request.resource.data.get('inSsot', false) != true
+        && (request.resource.data.get('visibleToClient', false) != true || isGCOnly())
+        && request.resource.data.get('uploadedBy', '') in ['', request.auth.uid]
+        && orgIdCreateOk(request.resource.data);
+      allow update: if (((isGCOnly()
+            || (isProjectScopedStaff(resource.data.get('projectId', ''))
+                && request.resource.data.get('projectId', '') == resource.data.get('projectId', '')
+                && !request.resource.data.diff(resource.data).affectedKeys()
+                     .hasAny(['visibleToClient', 'inSsot'])))
+        && isProjectScopedStaff(request.resource.data.get('projectId', '')))
+        || (isAssignedDesigner(resource.data.get('projectId', ''))
+            && resource.data.get('uploadedBy', resource.data.get('createdBy','')) == request.auth.uid
+            && request.resource.data.get('projectId','') == resource.data.get('projectId','')
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['visibleToClient','inSsot','projectId','uploadedBy','createdBy'])))
+        && orgIdImmutable();
       allow delete: if isAdmin();
     }
 
@@ -1378,15 +1716,31 @@ service cloud.firestore {
       // (or a server sourceSelectionId link); direct updates may not
       // touch it. Legacy approved COs without the marker fail closed
       // (409) on void in the decision route — manual reconciliation.
-      allow create: if isGCOnly()
+      // Round 8: budgetApplied/budgetTrade/draw* are the same kind of
+      // server-only proof for the budget-line + draw-billing link, and
+      // tradeCategory/trade decide which budget line approval moves, so
+      // direct writes may not claim or retarget any of them after create.
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data)
         && request.resource.data.get('contractAmountApplied', false) == false
-        && !('sourceSelectionId' in request.resource.data);
+        && request.resource.data.get('budgetApplied', false) == false
+        && !('sourceSelectionId' in request.resource.data)
+        && !('contractDeltaApplied' in request.resource.data)
+        && !('budgetDeltaApplied' in request.resource.data)
+        && !('budgetTrade' in request.resource.data)
+        && !('drawPeriodId' in request.resource.data)
+        && !('drawPeriodLabel' in request.resource.data)
+        && !('drawBilledAmount' in request.resource.data)
+        && !('drawAssignedAt' in request.resource.data);
       allow update: if isGCOnly()
         && !request.resource.data.diff(resource.data).affectedKeys()
           .hasAny(['status', 'amount', 'totalAmount', 'projectId', 'origin',
                    'decidedBy', 'decidedByName', 'decidedByRole', 'decidedAt',
                    'previousStatus', 'sourceSelectionId', 'sourceOptionId',
-                   'contractAmountApplied']);
+                   'contractAmountApplied', 'contractDeltaApplied',
+                   'budgetApplied', 'budgetDeltaApplied', 'budgetTrade',
+                   'tradeCategory', 'trade',
+                   'drawPeriodId', 'drawPeriodLabel', 'drawBilledAmount',
+                   'drawAssignedAt', 'orgId']);
       allow delete: if isGCOnly();
     }
 
@@ -1397,12 +1751,14 @@ service cloud.firestore {
     // only on a project they are assigned to (and cannot move the form).
     match /safetyForms/{formId} {
       allow read: if isProjectScopedStaff(resource.data.get('projectId', ''));
-      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''))
-        || isAssignedSub(request.resource.data.get('projectId', ''));
-      allow update: if (isProjectScopedStaff(resource.data.get('projectId', ''))
+      allow create: if (isProjectScopedStaff(request.resource.data.get('projectId', ''))
+        || isAssignedSub(request.resource.data.get('projectId', '')))
+        && orgIdCreateOk(request.resource.data);
+      allow update: if ((isProjectScopedStaff(resource.data.get('projectId', ''))
             && isProjectScopedStaff(request.resource.data.get('projectId', '')))
         || (isAssignedSub(resource.data.get('projectId', ''))
-            && request.resource.data.get('projectId', '') == resource.data.get('projectId', ''));
+            && request.resource.data.get('projectId', '') == resource.data.get('projectId', '')))
+        && orgIdImmutable();
       allow delete: if isAdmin();
     }
 
@@ -1421,11 +1777,13 @@ service cloud.firestore {
       allow read: if isGCOnly()
         || pmAssignedTo(resource.data.get('projectId', ''))
         || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow create: if staffWriteScoped(request.resource.data.get('projectId', ''))
-        || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow update: if (staffWriteScoped(resource.data.get('projectId', ''))
+      allow create: if (staffWriteScoped(request.resource.data.get('projectId', ''))
+        || (isSignedIn() && resource.data.userId == request.auth.uid))
+        && orgIdCreateOk(request.resource.data);
+      allow update: if ((staffWriteScoped(resource.data.get('projectId', ''))
             && staffWriteScoped(request.resource.data.get('projectId', '')))
-        || (isSignedIn() && resource.data.userId == request.auth.uid);
+        || (isSignedIn() && resource.data.userId == request.auth.uid))
+        && orgIdImmutable();
       allow delete: if isAdmin();
     }
 
@@ -1446,7 +1804,8 @@ service cloud.firestore {
       allow read: if isProjectScopedStaff(projectId)
         || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
-      allow create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)) && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId);
     }
 
@@ -1473,19 +1832,28 @@ service cloud.firestore {
     // record couldn't be auto-linked. Per docs/decisions.md D-012-h.
     // Cloud Function writes entries; staff reads + resolves.
     match /linkReviewQueue/{entryId} {
-      allow read: if isGC() || isAdmin();
+      // Wave 7: link resolution is GC/admin only — PM read/update leaked
+      // sub-to-contact linkage internals (route guard narrowed to match).
+      allow read: if isGCOnly();
       allow create: if false;          // Cloud Function only (admin SDK)
-      allow update: if isGC() || isAdmin();   // staff marks resolved
+      allow update: if isGCOnly() && orgIdImmutable();     // GC/admin marks resolved
       allow delete: if isAdmin();
     }
 
     match /projects/{projectId}/selections/{selectionId} {
+      // INTERNAL SPLIT (Dec 16 2026): vendor/internal fields (bids[],
+      // actualCost, costSignoff, gcApproved*, preferredVendorIds,
+      // acceptedBidId, linkedEstimate*, seededBy, approvedByEmail,
+      // approvalHistory) live in
+      // the internal/data subdoc below — staff/designer only. The main doc
+      // carries spec + client-facing money only, so the owning client's
+      // direct read can no longer reach vendor money. Subs get NO direct
+      // selection read at all (was: inSsot rows, full doc incl. allowance
+      // + item costs); they read spec-only rows via
+      // GET /api/projects/:id/selections (selectionDto.ts).
       allow read: if isProjectScopedStaff(projectId)
         || isAssignedDesigner(projectId)
-        || (isClient() && clientOwnsProject(projectId))
-        // SSOT: subs on the project may read selections promoted into the SSOT.
-        || (resource.data.get('inSsot', false) == true
-            && isAssignedSub(projectId));
+        || (isClient() && clientOwnsProject(projectId));
       // P0 round 5: clients may NOT approve selections (or touch money /
       // lock / options / items) by direct write — approval is server-only
       // (selectionApproveRoute). The remaining direct client writes are
@@ -1499,17 +1867,168 @@ service cloud.firestore {
              'updatedAt'])
         && (!('lifecycle' in request.resource.data.diff(resource.data).affectedKeys())
             || request.resource.data.lifecycle == 'Client-Reviewing');
-      // GC (and an assigned PM) can always write (lock/unlock, order status, finalize)
-      allow create, update: if isProjectScopedStaff(projectId);
-      // Designer can write only when not locked
-      allow create, update: if isAssignedDesigner(projectId) && resource.data.get('locked', false) == false;
+      // GC (and an assigned PM) write (lock/unlock, order status, finalize),
+      // EXCEPT purchase authorization: only the server route
+      // (POST .../selections/:id/authorize-purchase, Admin SDK) may stamp
+      // 'authorized' or the authorized-by fields, after its vendor /
+      // known-price / changed-since-approval guards. Direct staff writes
+      // may keep an existing authorization or clear it (reopen), never set
+      // it. Moving to 'ordered' directly likewise requires authorization
+      // before and after the write.
+      allow create: if isProjectScopedStaff(projectId)
+        && request.resource.data.get('purchaseAuthorization', 'not_authorized') != 'authorized'
+        && !(request.resource.data.get('pipelineStatus', 'proposed')
+             in ['ordered', 'delivered', 'installed'])
+        && !(request.resource.data.get('designStatus', 'inReview')
+             in ['ordered', 'installed'])
+        && request.resource.data.get('purchaseAuthorizedBy', null) == null
+        && request.resource.data.get('purchaseAuthorizedByName', null) == null
+        && request.resource.data.get('purchaseAuthorizedAt', null) == null
+        && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if isProjectScopedStaff(projectId) && orgIdImmutable()
+        // Designer-edit versioning: selectionVersion may only step +1
+        // (never decrement/forge to un-stale an e-sign packet);
+        // lastProposalVersion is server-stamped on reissue only.
+        && (!('selectionVersion' in request.resource.data.diff(resource.data).affectedKeys())
+            || request.resource.data.selectionVersion
+                 == resource.data.get('selectionVersion', 0) + 1)
+        && !('lastProposalVersion' in request.resource.data.diff(resource.data).affectedKeys())
+        && (request.resource.data.get('purchaseAuthorization', 'not_authorized')
+              == resource.data.get('purchaseAuthorization', 'not_authorized')
+            || request.resource.data.get('purchaseAuthorization', 'not_authorized') == 'not_authorized')
+        // Stamps are server-written; direct writes may only null ALL of
+        // them together with the not_authorized transition (reopen).
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny([
+              'purchaseAuthorizedBy', 'purchaseAuthorizedByName', 'purchaseAuthorizedAt'])
+            || (request.resource.data.get('purchaseAuthorization', 'not_authorized') == 'not_authorized'
+                && request.resource.data.get('purchaseAuthorizedBy', null) == null
+                && request.resource.data.get('purchaseAuthorizedByName', null) == null
+                && request.resource.data.get('purchaseAuthorizedAt', null) == null))
+        // Ordered requires authorization before AND after the write —
+        // clearing authorization in the same write cannot launder an order.
+        && (!('pipelineStatus' in request.resource.data.diff(resource.data).affectedKeys())
+            || request.resource.data.get('pipelineStatus', 'proposed') != 'ordered'
+            || (resource.data.get('purchaseAuthorization', 'not_authorized') == 'authorized'
+                && request.resource.data.get('purchaseAuthorization', 'not_authorized') == 'authorized'))
+        // Once authorized (or in fulfillment), commercial fields freeze
+        // for direct writes too (the server checked vendor/price at
+        // authorization; editing them after would re-price an authorized
+        // buy). Reopening to proposed + clearing authorization lifts it.
+        && (((resource.data.get('purchaseAuthorization', 'not_authorized') != 'authorized'
+              && !(resource.data.get('pipelineStatus', 'proposed')
+                   in ['ordered', 'delivered', 'installed']))
+             || (request.resource.data.get('purchaseAuthorization', 'not_authorized') == 'not_authorized'
+                 && request.resource.data.get('pipelineStatus', 'proposed') == 'proposed'))
+            || !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+                 'unitPrice', 'selectedAmount', 'allowanceAmount', 'varianceAmount',
+                 'vendor', 'sku', 'manufacturer', 'quantity', 'orderQuantity',
+                 'sqftOrQuantity', 'items', 'options', 'selectedOptionId']));
+      // Designer can write only when not locked. Approval != purchase
+      // authorization (Slice D): a designer may propose/approve and may
+      // clear purchase authorization, but may never SET it to 'authorized'
+      // — that is a staff-only action, enforced here, not just in the UI.
+      // NO-GO fixes (Dec 17 2026): designer direct writes also may not
+      // forge the approval audit (approvalHistory/approvalVersion are
+      // server-stamped; history lives in internal/data), stamp purchase
+      // authorization (purchaseAuthorizedBy/Name/At), or move the
+      // pipeline past 'approved' — ordered/delivered/installed are staff
+      // fulfillment states, and a selection already there cannot be
+      // moved back by a designer either. Once purchase is authorized
+      // (or the selection is ordered+), commercial fields are frozen for
+      // the designer: editing price/vendor/qty after authorization would
+      // silently re-price an authorized buy. Clearing authorization is
+      // allowed only as part of reopening to 'proposed' in the same
+      // write, so clear-then-edit cannot bypass the freeze.
+      allow create: if isAssignedDesigner(projectId)
+        && request.resource.data.get('purchaseAuthorization', 'not_authorized') != 'authorized'
+        && request.resource.data.get('pipelineStatus', 'proposed') in ['proposed', 'approved']
+        && !(request.resource.data.get('designStatus', 'inReview') in ['ordered', 'installed'])
+        && request.resource.data.get('approvalHistory', []) is list
+        && request.resource.data.get('approvalHistory', []).size() == 0
+        && request.resource.data.get('approvalVersion', 0) == 0
+        && request.resource.data.get('purchaseAuthorizedBy', null) == null
+        && request.resource.data.get('purchaseAuthorizedByName', null) == null
+        && request.resource.data.get('purchaseAuthorizedAt', null) == null
+        && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if isAssignedDesigner(projectId)
+        && resource.data.get('locked', false) == false
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+             'orgId', 'approvalHistory', 'approvalVersion', 'lastProposalVersion',
+             'purchaseAuthorizedBy', 'purchaseAuthorizedByName',
+             'purchaseAuthorizedAt'])
+        && (!('selectionVersion' in request.resource.data.diff(resource.data).affectedKeys())
+            || request.resource.data.selectionVersion
+                 == resource.data.get('selectionVersion', 0) + 1)
+        && (!('pipelineStatus' in request.resource.data.diff(resource.data).affectedKeys())
+            || (request.resource.data.get('pipelineStatus', 'proposed') in ['proposed', 'approved']
+                && !(resource.data.get('pipelineStatus', 'proposed')
+                     in ['ordered', 'delivered', 'installed'])))
+        && (!('designStatus' in request.resource.data.diff(resource.data).affectedKeys())
+            || (!(request.resource.data.get('designStatus', 'inReview') in ['ordered', 'installed'])
+                && !(resource.data.get('pipelineStatus', 'proposed')
+                     in ['ordered', 'delivered', 'installed'])))
+        && (request.resource.data.get('purchaseAuthorization', 'not_authorized')
+              == resource.data.get('purchaseAuthorization', 'not_authorized')
+            || (request.resource.data.get('purchaseAuthorization', 'not_authorized') == 'not_authorized'
+                && request.resource.data.get('pipelineStatus', 'proposed') == 'proposed'
+                && 'pipelineStatus' in request.resource.data.diff(resource.data).affectedKeys()))
+        && ((resource.data.get('purchaseAuthorization', 'not_authorized') != 'authorized'
+             && !(resource.data.get('pipelineStatus', 'proposed')
+                  in ['ordered', 'delivered', 'installed']))
+            || !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+                 'unitPrice', 'selectedAmount', 'allowanceAmount', 'varianceAmount',
+                 'vendor', 'sku', 'manufacturer', 'quantity', 'orderQuantity',
+                 'sqftOrQuantity', 'items', 'options']));
       allow delete: if isProjectScopedStaff(projectId);
+
+      // Internal/vendor fields for this selection (see INTERNAL SPLIT note
+      // above). Client and sub are denied even on their own project. The
+      // selectionInternalGuard trigger (Admin SDK, bypasses rules) moves
+      // stray internal fields here. Staff write freely; an assigned
+      // designer may only touch bid-request/estimate-link fields on an
+      // UNLOCKED selection — cost sign-off / gcApproved* / acceptedBidId
+      // are staff-only integrity fields (Claude check, Dec 16).
+      match /internal/{docId} {
+        allow read: if isProjectScopedStaff(projectId)
+          || isAssignedDesigner(projectId);
+        allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+        allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
+        allow create: if isAssignedDesigner(projectId)
+          && get(/databases/$(database)/documents/projects/$(projectId)/selections/$(selectionId)).data.get('locked', false) == false
+          && request.resource.data.keys().hasOnly([
+               'bids', 'preferredVendorIds',
+               'linkedEstimateId', 'linkedEstimateLineId', 'seededBy']);
+        allow update: if isAssignedDesigner(projectId)
+          && get(/databases/$(database)/documents/projects/$(projectId)/selections/$(selectionId)).data.get('locked', false) == false
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+               'bids', 'preferredVendorIds',
+               'linkedEstimateId', 'linkedEstimateLineId', 'seededBy']);
+        allow delete: if isProjectScopedStaff(projectId);
+      }
     }
 
     // Designer Portal — mood boards (one per room; items embedded as an array).
     // GC + designer curate; the client (project owner) reads + approves/requests
     // revisions (an update). Matches the collaborative selectionRecommendations
     // pattern below.
+    // Wave25 client allowlist: the client branch used to be a bare
+    // own-project update — a homeowner could rewrite title/items/prices,
+    // forge approvedBy, or set inSsot=true + status='Approved' and make
+    // an unreviewed board sub-visible through the SSOT read above. No UI
+    // lets a client create a board (MoodBoardPanel create is canEdit-only),
+    // so create is staff/designer. Client updates are field-allowlisted
+    // to the board-level review actions the UI performs directly
+    // (setMoodBoardStatus approve/revision): status may only move
+    // Client Review/Ready For Review -> Approved/Revision Requested with
+    // approvedBy pinned to the caller.
+    // Wave26: per-item approvalStatus left the direct allowlist entirely.
+    // Rules cannot diff inside the items array, so the wave25 same-size
+    // items carve-out still let a client rewrite item title/price/image/
+    // vendor while nominally reviewing. Item review now goes through
+    // POST /api/projects/:pid/mood-boards/:boardId/items/:itemId/review
+    // (Admin SDK, preserves stored item content, stamps reviewer), and
+    // any direct client write touching items is denied. Staff/designer
+    // curation of items stays direct (branch above).
     match /projects/{projectId}/moodBoards/{boardId} {
       allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId))
@@ -1518,16 +2037,71 @@ service cloud.firestore {
         || (isAssignedSub(projectId)
             && resource.data.get('inSsot', false) == true
             && resource.data.get('status', '') == 'Approved');
-      allow create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
-        || (isClient() && clientOwnsProject(projectId));
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId))
+        && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId))
+        && orgIdImmutable();
+      allow update: if isClient() && clientOwnsProject(projectId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+             'status', 'approvedBy', 'approvedByName', 'approvedAt',
+             'revisionNotes', 'updatedBy', 'updatedAt'])
+        && (!('updatedBy' in request.resource.data.diff(resource.data).affectedKeys())
+            || request.resource.data.updatedBy == request.auth.uid)
+        // Approval stamp may only change on the approve transition itself
+        // (pinned below) — never standalone or riding a revision request.
+        && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['approvedBy', 'approvedByName', 'approvedAt'])
+            || (request.resource.data.get('status', '') == 'Approved'
+                && resource.data.get('status', '') in ['Client Review', 'Ready For Review']
+                && request.resource.data.get('approvedBy', '') == request.auth.uid))
+        // Status transition (approve / request revision) only from a
+        // review state; approval stamp must name the caller.
+        && (!('status' in request.resource.data.diff(resource.data).affectedKeys())
+            || (resource.data.get('status', '') in ['Client Review', 'Ready For Review']
+                && request.resource.data.get('status', '') in ['Approved', 'Revision Requested']
+                && (request.resource.data.get('status', '') != 'Approved'
+                    || (request.resource.data.get('approvedBy', '') == request.auth.uid
+                        && request.resource.data.get('approvedByName', '') is string
+                        && request.resource.data.get('approvedAt', null) is timestamp))
+                && (request.resource.data.get('status', '') != 'Revision Requested'
+                    || !('revisionNotes' in request.resource.data.diff(resource.data).affectedKeys())
+                    || request.resource.data.revisionNotes is string)));
       allow delete: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
     }
 
     // Designer Portal — design decisions (room-by-room). GC + designer raise +
     // resolve; the client approves / rejects / requests revisions.
+    // Wave25 client allowlist: was a bare own-project create/update — a
+    // homeowner could fabricate a decision, rewrite title/budgetImpact/
+    // requestedBy, or forge approvedBy. No UI lets a client create one
+    // (DecisionTrackerPanel create is canEdit-only), so create is
+    // staff/designer. Client updates are the review actions only
+    // (setDecisionStatus): approve from any unresolved state, reject /
+    // needsRevision only from pending (the UI offers those only there),
+    // never back to pending, approval stamp pinned to the caller.
     match /projects/{projectId}/designDecisions/{decisionId} {
-      allow read, create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+      allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId))
+        && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId))
+        && orgIdImmutable();
+      allow update: if isClient() && clientOwnsProject(projectId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+             'status', 'approvedBy', 'approvedByName', 'approvedAt',
+             'revisionNotes', 'updatedAt'])
+        && 'status' in request.resource.data.diff(resource.data).affectedKeys()
+        && ((request.resource.data.get('status', '') == 'approved'
+             && resource.data.get('status', 'pending') != 'approved'
+             && request.resource.data.get('approvedBy', '') == request.auth.uid
+             && request.resource.data.get('approvedByName', '') is string
+             && request.resource.data.get('approvedAt', null) is timestamp)
+            || (request.resource.data.get('status', '') in ['rejected', 'needsRevision']
+                && resource.data.get('status', 'pending') == 'pending'
+                && !request.resource.data.diff(resource.data).affectedKeys()
+                     .hasAny(['approvedBy', 'approvedByName', 'approvedAt'])
+                && (!('revisionNotes' in request.resource.data.diff(resource.data).affectedKeys())
+                    || request.resource.data.revisionNotes is string)));
       allow delete: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
     }
 
@@ -1535,8 +2109,12 @@ service cloud.firestore {
     // Storage under projects/{projectId}/rfis/...). Client may upload + read;
     // GC/designer manage.
     match /projects/{projectId}/designFiles/{fileId} {
-      allow read, create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+      allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId))) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId))) && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
     }
 
@@ -1546,7 +2124,9 @@ service cloud.firestore {
     match /projects/{projectId}/stylePreferences/{docId} {
       allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
-      allow write: if isProjectScopedStaff(projectId) || (isClient() && clientOwnsProject(projectId));
+      allow create: if (isProjectScopedStaff(projectId) || (isClient() && clientOwnsProject(projectId))) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || (isClient() && clientOwnsProject(projectId))) && orgIdImmutable();
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Design Style Discovery — pairwise comparison results. Client (owner)
@@ -1554,15 +2134,20 @@ service cloud.firestore {
     match /projects/{projectId}/styleComparisons/{docId} {
       allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
-      allow create, update: if isProjectScopedStaff(projectId) || (isClient() && clientOwnsProject(projectId));
+      allow create: if (isProjectScopedStaff(projectId) || (isClient() && clientOwnsProject(projectId))) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || (isClient() && clientOwnsProject(projectId))) && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Design Style Discovery — Other / Upload Inspiration submissions. Client
     // (owner) creates/reads their own; GC + designer read (+ mark reviewed).
     match /projects/{projectId}/styleInspiration/{docId} {
-      allow read, create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+      allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId))) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId))) && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId);
     }
 
@@ -1571,15 +2156,40 @@ service cloud.firestore {
     // GC + designer read + add/override. The recommendationTaskBridge Cloud
     // Function (admin SDK) creates/completes the linked client upload task.
     match /projects/{projectId}/selectionRecommendations/{docId} {
-      allow read, create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+      allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
+      // Staff/designer full; client may only create auto__ quiz cards
+      // (pending, no task link, source auto) — never forge designer cards
+      // or a taskId the bridge would complete.
+      allow create: if ((isProjectScopedStaff(projectId) || isAssignedDesigner(projectId))
+        || (isClient() && clientOwnsProject(projectId)
+            && docId.matches('auto__.*')
+            && request.resource.data.get('source', '') == 'auto'
+            && request.resource.data.get('status', '') == 'pending'
+            && request.resource.data.get('taskId', null) == null
+            && request.resource.data.get('projectId', '') == projectId
+            && request.resource.data.keys().hasOnly(['projectId','source','room','linkedSelectionId','status','clientPhotoUrl','clientPhotoPath','clientNote','clientRespondedAt','taskId','createdAt','category','title','description','styleQuestionId','styleOptionId','imageUrl','sortOrder','updatedAt','orgId'])))
+        && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      // Client updates: content refresh + own response only. taskId/source/
+      // projectId/linkedSelectionId are never client-writable.
+      allow update: if ((isProjectScopedStaff(projectId) || isAssignedDesigner(projectId))
+        || (isClient() && clientOwnsProject(projectId)
+            && request.resource.data.get('status', '') in ['pending','loved','removed','photo_added']
+            && ((docId.matches('auto__.*') && resource.data.get('source', '') == 'auto'
+                 && request.resource.data.diff(resource.data).affectedKeys()
+                      .hasOnly(['category','title','description','styleQuestionId','styleOptionId','imageUrl','sortOrder','status','clientPhotoUrl','clientPhotoPath','clientNote','clientRespondedAt','updatedAt']))
+                || request.resource.data.diff(resource.data).affectedKeys()
+                      .hasOnly(['status','clientPhotoUrl','clientPhotoPath','clientNote','clientRespondedAt','updatedAt']))))
+        && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
     }
 
     match /projects/{projectId}/schedules/{scheduleId} {
       allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
-      allow write: if isProjectScopedStaff(projectId);
+      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Project messaging (Slack-like). Visibility is by channel membership:
@@ -1588,20 +2198,42 @@ service cloud.firestore {
     // their projects' channels). This keeps the client's channels
     // centralized and subs limited to channels they're in.
     match /projects/{projectId}/channels/{channelId} {
-      allow read:   if isProjectScopedStaff(projectId) || (isSignedIn() && request.auth.uid in resource.data.memberUids);
-      allow create: if isProjectScopedStaff(projectId) || (isSignedIn() && request.auth.uid in request.resource.data.memberUids);
-      allow update: if isProjectScopedStaff(projectId) || (isSignedIn() && request.auth.uid in resource.data.memberUids);
+      allow read:   if isProjectScopedStaff(projectId) || (portalProjectMember(projectId) && request.auth.uid in resource.data.memberUids);
+      allow create: if request.resource.data.get('createdBy', request.auth.uid) == request.auth.uid
+        && (isProjectScopedStaff(projectId)
+        || ((isAssignedDesigner(projectId) || isAssignedSub(projectId)
+             || clientOwnsProjectId(projectId))
+            && request.resource.data.memberUids == [request.auth.uid]))
+        && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId)
+        || (portalProjectMember(projectId) && request.auth.uid in resource.data.memberUids
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['lastMessageAt', 'lastMessageText', 'memberUids'])
+            && request.resource.data.memberUids.hasAll(resource.data.memberUids)
+            && request.resource.data.memberUids.hasOnly(resource.data.memberUids.concat(
+                 get(/databases/$(database)/documents/projects/$(projectId)).data.get('assignedUserIds', [])))))
+        && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId);
 
       match /messages/{messageId} {
         function channelMembers() {
           return get(/databases/$(database)/documents/projects/$(projectId)/channels/$(channelId)).data.memberUids;
         }
-        allow read:   if isProjectScopedStaff(projectId) || (isSignedIn() && request.auth.uid in channelMembers());
-        allow create: if isProjectScopedStaff(projectId) || (isSignedIn()
-                          && request.auth.uid == request.resource.data.authorUid
-                          && request.auth.uid in channelMembers());
-        allow update, delete: if isProjectScopedStaff(projectId) || (isSignedIn() && resource.data.authorUid == request.auth.uid);
+        allow read:   if isProjectScopedStaff(projectId) || (portalProjectMember(projectId) && request.auth.uid in channelMembers());
+        allow create: if request.resource.data.authorUid == request.auth.uid
+                          && request.resource.data.get('source','') != 'ai'
+                          && (isProjectScopedStaff(projectId) || (portalProjectMember(projectId)
+                          && request.auth.uid in channelMembers()))
+          && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+        allow update: if ((isProjectScopedStaff(projectId) && request.resource.data.authorUid == resource.data.authorUid)
+          || (portalProjectMember(projectId) && resource.data.authorUid == request.auth.uid
+              && request.auth.uid in channelMembers()
+              && request.resource.data.diff(resource.data).affectedKeys()
+                   .hasOnly(['text', 'attachments', 'editedAt'])))
+          && orgIdImmutable();
+        allow delete: if isProjectScopedStaff(projectId)
+          || (portalProjectMember(projectId) && resource.data.authorUid == request.auth.uid
+              && request.auth.uid in channelMembers());
       }
     }
 
@@ -1613,10 +2245,12 @@ service cloud.firestore {
     // ANY sub or designer read and created RFIs on EVERY project. Now
     // project-membership scoped like the rest of this section.
     match /projects/{projectId}/rfis/{rfiId} {
-      allow read, create: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+      allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || isAssignedSub(projectId);
-      allow update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
-        || (isAssignedSub(projectId) && resource.data.get('createdByUid', '') == request.auth.uid);
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || isAssignedSub(projectId)) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isAssignedSub(projectId) && resource.data.get('createdByUid', '') == request.auth.uid)) && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId);
     }
 
@@ -1626,16 +2260,17 @@ service cloud.firestore {
     // ISOLATION ROUND: create was isGC() (a PM on any project) → assigned only.
     match /projects/{projectId}/expenses/{expenseId} {
       allow read: if isGCOnly();
-      allow create: if isProjectScopedStaff(projectId);
-      allow update: if isGCOnly();
-      allow delete: if isAdmin() || isGCOnly();
+      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Collection-group rule for collectionGroup('expenses') queries
     // (the Expenses.tsx page uses getDocs(collectionGroup(db, 'expenses'))).
     match /{path=**}/expenses/{expenseId} {
+      // Wave 13: read-only wildcard (collectionGroup); writes match the
+      // project-scoped rule above, never any-parent.
       allow read: if isGCOnly();
-      allow write: if isGCOnly();
     }
 
     // Draws (payment milestones) — clients can read their project's draws; GC manages.
@@ -1651,7 +2286,10 @@ service cloud.firestore {
     match /projects/{projectId}/draws/{drawId} {
       allow read: if isGCOnly() || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
-      allow create, update, delete: if isProjectScopedStaff(projectId);
+      // Wave24: PM cannot read draws (D-001) — no blind write/delete either.
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Budget vs Actual items per project — financial. Read-blocked for PM.
@@ -1659,28 +2297,65 @@ service cloud.firestore {
     match /projects/{projectId}/budgetItems/{itemId} {
       allow read: if isGCOnly()
         || (isClient() && clientOwnsProject(projectId));
-      allow create, update, delete: if isProjectScopedStaff(projectId);
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
+    }
+
+    // Internal Budget Baseline slots — staff-only placeholder numbers
+    // (integer cents) that hold each trade's slot until bids arrive.
+    // NEVER billable and NEVER a client allowance: no client, sub, or
+    // designer read, ever. PM see-not-edit: an assigned PM may read
+    // (isProjectScopedStaff), nobody writes directly — create/update
+    // go through the Cloud Function (budget/tradeBudgetRoutes.ts),
+    // which enforces GC/admin-only writes + integer-cent validation +
+    // append-only award. No collectionGroup wildcard on purpose:
+    // cross-project tradeBudgets queries are denied by default.
+    match /projects/{projectId}/tradeBudgets/{slotId} {
+      allow read: if isProjectScopedStaff(projectId);
+      allow create, update, delete: if false;
+    }
+
+    // Bid-award purchase orders — vendor pricing + budget commitment
+    // (amountCents, invoicedCents, remainingCommitmentCents, plus the
+    // staff-only budgetCheck/budgetOverride; see budget/poBudget.ts).
+    // Direct reads are staff-only: rules cannot field-filter, so a
+    // sub/client direct read would leak the internal baseline. The
+    // vendor sees their own PO through the API list route, which
+    // strips the budget fields from a sub's projection. Writes are
+    // Cloud-Function only (generatePo / send / acknowledge / AP match
+    // recompute all run server-side), so direct writes are denied.
+    match /projects/{projectId}/purchaseOrders/{poId} {
+      allow read: if isProjectScopedStaff(projectId);
+      allow create, update, delete: if false;
     }
 
     // Takeoffs — plan measurements scoped to a project. Anyone who can create estimates
     // (GC/admin, an assigned PM, plus the project's designers) can read/write.
     // Clients have no access.
     match /projects/{projectId}/takeoffs/{takeoffId} {
-      allow read, create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
+      allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)) && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Lumber takeoffs — semantic layer on top of measurements: which wall, which
     // beam, materials math output. GC/admin (+ assigned PM) only.
     match /projects/{projectId}/lumberTakeoffs/{lumberTakeoffId} {
-      allow read, create, update, delete: if isProjectScopedStaff(projectId);
+      allow read: if isProjectScopedStaff(projectId);
+      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Saved description templates — reusable scope-of-work text shared across
     // the company. Used by the Estimate Details line-item picker.
     match /companySettings/{settingsDoc}/descriptionTemplates/{templateId} {
-      allow read: if isSignedIn();
-      allow create, update, delete: if isGCOnly();
+      allow read: if isGC() && templateVisible(resource.data);
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isGCOnly() && orgReadOk(resource.data);
     }
 
     // Saved bid-package templates — reusable trade + scope groupings the GC
@@ -1688,20 +2363,41 @@ service cloud.firestore {
     // captured (they're per-project). Read-broad so subs can preview what
     // standard scopes look like; only GC can mutate.
     match /bidPackageTemplates/{templateId} {
-      allow read: if isSignedIn();
-      allow create, update, delete: if isGCOnly();
+      // Wave23: was any signed-in user, any org, drafts included.
+      allow read: if isActiveSignedIn() && templateVisible(resource.data);
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isGCOnly() && orgReadOk(resource.data);
     }
 
     // Sub-scoped takeoffs — each subcontractor builds their own takeoff against
     // a project's plans for bidding purposes. Per-doc isolation: a sub can only
-    // read/write their own takeoffs (matched on subUserId). GC can read all
-    // (to surface attached measurements when reviewing bids).
+    // read/write their own takeoffs (matched on subUserId). Project-scoped
+    // staff can read (to surface attached measurements when reviewing bids) —
+    // NOT every PM. Create requires a real bid invitation (same proof as the
+    // bidRequests read rule: trusted uid, or verified invited email), so an
+    // uninvited signed-in user cannot claim any projectId/bidRequestId.
+    // Identity fields are immutable on update.
     match /subTakeoffs/{takeoffId} {
-      allow read: if isGC()
+      allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
         || (isSignedIn() && resource.data.subUserId == request.auth.uid);
-      allow create: if isSignedIn()
-        && request.resource.data.subUserId == request.auth.uid;
-      allow update: if isSignedIn() && resource.data.subUserId == request.auth.uid;
+      allow create: if isSubOnly()
+        && request.resource.data.subUserId == request.auth.uid
+        && request.resource.data.get('projectId', '') is string
+        && request.resource.data.get('bidRequestId', '') is string
+        && exists(/databases/$(database)/documents/projects/$(request.resource.data.projectId)/bidRequests/$(request.resource.data.bidRequestId))
+        && (
+          request.auth.uid in get(/databases/$(database)/documents/projects/$(request.resource.data.projectId)/bidRequests/$(request.resource.data.bidRequestId)).data.get('trustedInvitedSubIds', [])
+          || (emailVerified()
+              && request.auth.token.email != null
+              && request.auth.token.email.lower() in get(/databases/$(database)/documents/projects/$(request.resource.data.projectId)/bidRequests/$(request.resource.data.bidRequestId)).data.get('invitedSubIds', []))
+        )
+        && orgIdCreateOk(request.resource.data);
+      allow update: if isSignedIn() && resource.data.subUserId == request.auth.uid
+        && request.resource.data.subUserId == resource.data.subUserId
+        && request.resource.data.get('projectId', '') == resource.data.get('projectId', '')
+        && request.resource.data.get('bidRequestId', '') == resource.data.get('bidRequestId', '')
+        && orgIdImmutable();
       allow delete: if isAdmin()
         || (isSignedIn() && resource.data.subUserId == request.auth.uid);
     }
@@ -1787,9 +2483,9 @@ service cloud.firestore {
       // migration (same flag as the bids rules above).
       allow create: if (isGCOnly() || (isProjectManager() && pmAssignedTo(projectId)))
         && !('trustedInvitedSubIds' in request.resource.data)
-        && !maintenanceOn();
+        && !maintenanceOn() && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
       allow update: if (isGCOnly() || (isProjectManager() && pmAssignedTo(projectId)))
-        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['trustedInvitedSubIds'])
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['trustedInvitedSubIds', 'orgId'])
         && !maintenanceOn();
       allow delete: if (isAdmin() || isGCOnly()) && !maintenanceOn();
     }
@@ -1806,7 +2502,9 @@ service cloud.firestore {
     match /projects/{projectId}/bidPackages/{packageId} {
       allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || isAssignedSub(projectId);
-      allow create, update, delete: if isProjectScopedStaff(projectId);
+      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Addenda — deviations from the base plans (SSOT §5). GC/designer author +
@@ -1814,22 +2512,82 @@ service cloud.firestore {
     // A sub on the project may read only PUBLISHED addenda — that's the
     // deviation list they must acknowledge before bidding. Drafts/pending stay
     // staff-side. Sub-portal queries MUST filter status == 'published'.
+    // Wave25 client allowlist: was a bare own-project create/update — a
+    // homeowner could create a deviation, flip pricingImpact off, forge
+    // gc/designer quorum approvals, or set status='published' directly
+    // (sub-visible, no quorum). No UI lets a client create one
+    // (AddendaManager is GC-side), so create is staff/designer. The
+    // client's one legitimate write is addApproval for their OWN role:
+    // status may only move draft/pending_approval -> pending_approval
+    // (never published), and approvals may only gain/replace the
+    // caller's own client entry — every pre-existing entry (the gc /
+    // designer sign-offs quorumMet trusts) must survive byte-identical,
+    // enumerated below because rules have no loops and a quorum is at
+    // most 3 entries (client + gc + designer). addApproval filters the
+    // same role out and appends, so a re-approval replaces the old
+    // client entry wherever it sat.
     match /projects/{projectId}/addenda/{addendumId} {
+      function clientApprovalEntry(e) {
+        return e is map
+          && e.keys().hasOnly(['role', 'uid', 'name', 'approvedAt', 'source',
+                               'recordedByUid', 'recordedByName', 'recordedByRole'])
+          && e.get('role', '') == 'client'
+          && e.get('uid', '') == request.auth.uid
+          && e.get('source', 'self') == 'self'
+          && e.get('recordedByUid', request.auth.uid) == request.auth.uid;
+      }
+      function approvalsGainClientEntry(oldA, newA) {
+        return oldA is list && newA is list
+          && oldA.size() <= 3 && newA.size() >= 1 && newA.size() <= 3
+          && clientApprovalEntry(newA[newA.size() - 1])
+          && (
+            // Append: prefix preserved exactly.
+            (newA.size() == oldA.size() + 1
+              && (oldA.size() < 1 || newA[0] == oldA[0])
+              && (oldA.size() < 2 || newA[1] == oldA[1])
+              && (oldA.size() < 3 || newA[2] == oldA[2]))
+            // Replace the existing client entry (same size, others shift
+            // down preserving order + content).
+            || (newA.size() == oldA.size() && oldA.size() >= 1 && (
+                  (oldA[0].get('role', '') == 'client'
+                    && (oldA.size() < 2 || newA[0] == oldA[1])
+                    && (oldA.size() < 3 || newA[1] == oldA[2]))
+               || (oldA.size() >= 2 && oldA[1].get('role', '') == 'client'
+                    && newA[0] == oldA[0]
+                    && (oldA.size() < 3 || newA[1] == oldA[2]))
+               || (oldA.size() >= 3 && oldA[2].get('role', '') == 'client'
+                    && newA[0] == oldA[0] && newA[1] == oldA[1])
+            ))
+          );
+      }
       allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId))
         || (isAssignedSub(projectId)
             && resource.data.get('status', '') == 'published');
-      allow create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
-        || (isClient() && clientOwnsProject(projectId));   // client adds their quorum approval
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId))
+        && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId))
+        && orgIdImmutable();
+      // Client adds ONLY their own quorum approval (see Wave25 note).
+      allow update: if isClient() && clientOwnsProject(projectId)
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['status', 'approvals'])
+        && resource.data.get('status', '') in ['draft', 'pending_approval']
+        && request.resource.data.get('status', '') == 'pending_approval'
+        && approvalsGainClientEntry(resource.data.get('approvals', []),
+                                    request.resource.data.get('approvals', []));
       allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Dashboard reminders (e.g., "select a designer in 7 days"). Each is
     // scoped to a single GC user via ownerUid.
     match /reminders/{reminderId} {
-      allow read: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
-      allow create: if isSignedIn();
-      allow update, delete: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow read: if isActiveSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isActiveSignedIn()
+        && request.resource.data.get('ownerUid', '') == request.auth.uid
+        && orgIdCreateOk(request.resource.data);
+      allow update, delete: if isActiveSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin())
+        && (request.method == 'delete' || request.resource.data.get('ownerUid', '') == resource.data.ownerUid);
     }
 
     // Project reviews — clients submit; GC reads + approves + can mark shared.
@@ -1840,18 +2598,24 @@ service cloud.firestore {
       // reading their own review.
       allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
         || (isSignedIn() && resource.data.clientUid == request.auth.uid);
-      allow create: if isSignedIn()
-        && request.resource.data.clientUid == request.auth.uid;
+      allow create: if isActiveSignedIn()
+        && request.resource.data.clientUid == request.auth.uid
+        && request.resource.data.get('status', '') == 'pending'
+        && request.resource.data.get('shared', false) == false
+        && orgIdCreateOk(request.resource.data);
       // approve/share by a PM only on assigned projects (staffWriteScoped).
       allow update: if staffWriteScoped(resource.data.get('projectId', ''))
-        && staffWriteScoped(request.resource.data.get('projectId', ''));
+        && staffWriteScoped(request.resource.data.get('projectId', ''))
+        && orgIdImmutable();
       allow delete: if isAdmin();
     }
 
     // Single-doc settings (e.g., settings/google with placeId). GC manages.
     match /settings/{settingId} {
-      allow read: if isSignedIn();
-      allow write: if isGCOnly();
+      allow read: if isGCOnly() || (isActiveSignedIn() && !(settingId in ['financialPosition','overhead','migrations','notificationRules']));
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Playbook — Tyler's private internal journal of best practices, delay
@@ -1859,7 +2623,10 @@ service cloud.firestore {
     // or clients happens later by reading specific entries explicitly in
     // designer/client views, not by widening these rules.
     match /playbookEntries/{entryId} {
-      allow read, write: if isGC();
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Top-level project schedule docs (Gantt module persistence). Each doc id
@@ -1873,13 +2640,17 @@ service cloud.firestore {
       allow read: if isProjectScopedStaff(projectId)
         || isAssignedMember(projectId)
         || clientOwnsProjectId(projectId);
-      allow write: if isProjectScopedStaff(projectId);
+      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Reusable schedule templates that the GC saves from the Gantt editor.
     match /scheduleTemplates/{templateId} {
-      allow read: if isSignedIn();
-      allow write: if isGC();
+      allow read: if isGC() && templateVisible(resource.data);
+      allow create: if isGC() && orgIdCreateOk(request.resource.data);
+      allow update: if isGC() && templateVisible(resource.data) && orgIdImmutable();
+      allow delete: if isGC() && templateVisible(resource.data);
     }
 
     // Portal invites — one-time tokens a GC issues so an invitee can register
@@ -1897,18 +2668,28 @@ service cloud.firestore {
     //     its redemption transaction (Admin SDK), so no client needs it.
     //   * create/update/delete unchanged for staff (isGC()).
     match /portalInvites/{inviteId} {
+      // Wave17: PM may not mint/edit/delete portal invites (any
+      // contact/email/role) — GC/admin only.
       allow read: if isGCOnly();
-      allow create, update, delete: if isGC();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Portal-invite email templates — staff-managed library of selectable
     // templates (built-in seeds + GC uploads). Read/write is GC-only; the
     // backend send route reads them with admin privileges.
     match /emailTemplates/{templateId} {
-      allow read, write: if isGC();
+      allow read: if isGCOnly() && templateVisible(resource.data);
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isGCOnly() && orgReadOk(resource.data);
     }
     match /emailTemplates_meta/{docId} {
-      allow read, write: if isGC();
+      allow read: if isGCOnly() && orgReadOk(resource.data);
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isGCOnly() && orgReadOk(resource.data);
     }
 
     // Client portal engagement log — append-only. Any signed-in portal user
@@ -1919,7 +2700,9 @@ service cloud.firestore {
     // carry no projectId today, so in practice this is GC/admin only.
     match /clientActivity/{eventId} {
       allow read: if isProjectScopedStaff(resource.data.get('projectId', ''));
-      allow create: if isSignedIn() && request.resource.data.uid == request.auth.uid;
+      allow create: if isActiveSignedIn() && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['uid','contactId','projectId','role','type','label','refType','refId','createdAt','orgId'])
+        && orgIdCreateOk(request.resource.data);
       allow update, delete: if isAdmin();
     }
 
@@ -1928,10 +2711,10 @@ service cloud.firestore {
     match /projects/{projectId}/walkthroughs/{walkthroughId} {
       allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isSubOnly() && resource.data.get('assignedToContactId', '') == request.auth.uid);
-      allow create: if isProjectScopedStaff(projectId);
-      allow update: if isProjectScopedStaff(projectId)
+      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId)
         || (isSubOnly() && resource.data.get('assignedToContactId', '') == request.auth.uid
-            && request.resource.data.assignedToContactId == resource.data.assignedToContactId);
+            && request.resource.data.assignedToContactId == resource.data.assignedToContactId)) && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId);
     }
 
@@ -1941,9 +2724,11 @@ service cloud.firestore {
     match /permits/{permitId} {
       allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
         || isAssignedSub(resource.data.get('projectId', ''));
-      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''));
+      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''))
+        && orgIdCreateOk(request.resource.data);
       allow update: if isProjectScopedStaff(resource.data.get('projectId', ''))
-        && isProjectScopedStaff(request.resource.data.get('projectId', ''));
+        && isProjectScopedStaff(request.resource.data.get('projectId', ''))
+        && orgIdImmutable();
       allow delete: if isProjectScopedStaff(resource.data.get('projectId', ''));
     }
 
@@ -1952,19 +2737,34 @@ service cloud.firestore {
     // which includes projectManager.
     match /lots/{lotId} {
       allow read: if isGCOnly();
-      allow create, update: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
+    }
+
+    // Onboarding v1 checklists — staff-only setup records (new company/
+    // project). Internal notes + progress; never client/sub/designer/PM
+    // visible, hence isGCOnly() (admin + gc), not isGC().
+    match /onboardingChecklists/{checklistId} {
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
       allow delete: if isGCOnly();
     }
 
     // Subscriptions — paid services tracker. Contains API keys → admin-only access.
     match /subscriptions/{subId} {
-      allow read, write: if isAdmin();
+      allow read: if isAdmin();
+      allow create: if isAdmin() && orgIdCreateOk(request.resource.data);
+      allow update: if isAdmin() && orgIdImmutable();
+      allow delete: if isAdmin();
     }
 
     // Content Studio drafts — GC + admin + project managers manage; designers can read.
     match /contentDrafts/{draftId} {
       allow read: if isGC() || isDesigner();
-      allow create, update: if isGC();
+      allow create: if isGC() && orgIdCreateOk(request.resource.data);
+      allow update: if isGC() && orgIdImmutable();
       allow delete: if isAdmin() || isGC();
     }
 
@@ -1972,16 +2772,40 @@ service cloud.firestore {
     // (so peer-to-peer notifications work without a backend). Updates are limited
     // to the recipient marking-as-read.
     match /notifications/{notificationId} {
-      allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow create: if isSignedIn();
-      allow update: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow delete: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow read: if isActiveSignedIn() && resource.data.userId == request.auth.uid;
+      // Client-created notifications are in-app/mention only: strict field
+      // allowlist (no channels/forceSms/email/sms overrides — those are
+      // server-only), safe same-app link, server timestamp.
+      allow create: if isActiveSignedIn()
+        && request.resource.data.keys().hasOnly(['userId','kind','title','body','link','projectId','refType','refId','fromUserId','fromUserName','read','createdAt','mirroredFromSpouseUid','orgId'])
+        && request.resource.data.userId is string
+        && request.resource.data.kind in ['message','message_mention']
+        && request.resource.data.title is string
+        && request.resource.data.title.size() <= 200
+        && request.resource.data.get('body', '') is string
+        && request.resource.data.get('body', '').size() <= 1000
+        && request.resource.data.get('fromUserName', '') is string
+        && request.resource.data.get('fromUserName', '').size() <= 120
+        && (!('link' in request.resource.data) || (request.resource.data.link is string
+            && (request.resource.data.link == '/' || request.resource.data.link.matches('^/[^/@].*'))
+            && !request.resource.data.link.matches('.*\\.*')))
+        && request.resource.data.get('read', false) == false
+        && request.resource.data.get('fromUserId','') == request.auth.uid
+        && request.resource.data.get('createdAt', request.time) == request.time
+        && orgIdCreateOk(request.resource.data);
+      // Recipient may only mark read — never rewrite content/recipient/time.
+      allow update: if isActiveSignedIn() && resource.data.userId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+        && request.resource.data.read is bool;
+      allow delete: if isAdmin() || (isActiveSignedIn() && resource.data.userId == request.auth.uid);
     }
 
     // App-wide settings (pipeline stages, etc.)
     match /settings/{docId} {
-      allow read: if isSignedIn();
-      allow write: if isGCOnly();
+      allow read: if isGCOnly() || (isActiveSignedIn() && !(docId in ['financialPosition','overhead','migrations','notificationRules']));
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Site observation logs — GC/admin see all; clients create and read their own
@@ -1998,19 +2822,23 @@ service cloud.firestore {
       allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
         || (isClient() && resource.data.get('createdBy', '') == request.auth.uid
             && clientOwnsProjectId(resource.data.get('projectId', '')));
-      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''))
+      allow create: if (isProjectScopedStaff(request.resource.data.get('projectId', ''))
         || (clientOwnsProjectId(request.resource.data.get('projectId', ''))
-            && request.resource.data.get('createdBy', '') == request.auth.uid);
+            && request.resource.data.get('createdBy', '') == request.auth.uid))
+        && orgIdCreateOk(request.resource.data);
       allow update: if isProjectScopedStaff(resource.data.get('projectId', ''))
-        && isProjectScopedStaff(request.resource.data.get('projectId', ''));   // GC marks resolved
+        && isProjectScopedStaff(request.resource.data.get('projectId', ''))
+        && orgIdImmutable();
       allow delete: if isAdmin();
 
       match /entries/{entryId} {
         allow read: if isProjectScopedStaff(siteLogDoc(logId).get('projectId', ''))
           || (isClient() && siteLogDoc(logId).get('createdBy', '') == request.auth.uid);
-        allow create: if isProjectScopedStaff(siteLogDoc(logId).get('projectId', ''))
-          || (isClient() && siteLogDoc(logId).get('createdBy', '') == request.auth.uid);
-        allow update, delete: if isProjectScopedStaff(siteLogDoc(logId).get('projectId', ''));
+        allow create: if (isProjectScopedStaff(siteLogDoc(logId).get('projectId', ''))
+          || (isClient() && siteLogDoc(logId).get('createdBy', '') == request.auth.uid))
+          && orgIdCreateOk(request.resource.data);
+        allow update: if isProjectScopedStaff(siteLogDoc(logId).get('projectId', '')) && orgIdImmutable();
+        allow delete: if isProjectScopedStaff(siteLogDoc(logId).get('projectId', ''));
       }
     }
 
@@ -2025,52 +2853,108 @@ service cloud.firestore {
         || (isDesignerOnly() && resource.data.get('designerId', '') == request.auth.uid)
         || isAssignedDesigner(resource.data.get('projectId', ''))
         || (clientOwns(resource.data));
-      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''))
-        || isAssignedDesigner(request.resource.data.get('projectId', ''));
-      allow update: if isGCOnly()
+      allow create: if (isProjectScopedStaff(request.resource.data.get('projectId', ''))
+        || (isAssignedDesigner(request.resource.data.get('projectId', ''))
+            && request.resource.data.get('designerId', request.auth.uid) == request.auth.uid))
+        && orgIdCreateOk(request.resource.data);
+      allow update: if (isGCOnly()
         || ((pmAssignedTo(resource.data.get('projectId', ''))
             || isAssignedDesigner(resource.data.get('projectId', ''))
-            || (isDesignerOnly() && resource.data.get('designerId', '') == request.auth.uid))
-          && request.resource.data.get('projectId', '') == resource.data.get('projectId', ''));
+            || (isDesignerOnly() && resource.data.get('designerId', '') == request.auth.uid
+                && isAssignedDesigner(resource.data.get('projectId', ''))))
+          && request.resource.data.get('projectId', '') == resource.data.get('projectId', '')
+          && request.resource.data.get('designerId', '') == resource.data.get('designerId', '')))
+        && orgIdImmutable();
       // (`allow write` used to grant delete to any GC/PM/designer too.)
       allow delete: if isProjectScopedStaff(resource.data.get('projectId', ''))
         || isAssignedDesigner(resource.data.get('projectId', ''));
     }
 
-    // Material catalog items
+    // Material catalog items — staff/designer only (was any signed-in
+    // client/sub could read company catalog + costs).
     match /catalogs/{itemId} {
-      allow read: if isSignedIn();
-      allow create, update: if isGC() || isDesigner();
-      allow delete: if isAdmin() || isGC();
+      allow read: if isGC() || isDesignerOnly();
+      allow create: if (isGC() || isDesignerOnly()) && orgIdCreateOk(request.resource.data);
+      allow update: if (isGC() || isDesignerOnly()) && orgIdImmutable();
+      allow delete: if isGCOnly();
+    }
+
+    // Selections catalog (previously-used finishes + costs). Direct client
+    // reads/writes were denied by catch-all while the API was auth-only;
+    // both paths now staff/designer, delete saver-or-GC only.
+    match /selectionsCatalog/{itemId} {
+      allow read: if isGC() || isDesignerOnly();
+      allow create: if (isGC() || isDesignerOnly())
+        && request.resource.data.get('savedBy', '') == request.auth.uid
+        && orgIdCreateOk(request.resource.data);
+      allow update: if (isGCOnly()
+        || (isActiveSignedIn() && (isGC() || isDesignerOnly())
+            && resource.data.get('savedBy', '') == request.auth.uid
+            && request.resource.data.get('savedBy', '') == resource.data.get('savedBy', '')))
+        && orgIdImmutable();
+      allow delete: if isGCOnly()
+        || (isActiveSignedIn() && (isGC() || isDesignerOnly())
+            && resource.data.get('savedBy', '') == request.auth.uid);
     }
 
     // Document & email templates
     match /templates/{templateId} {
-      allow read: if isSignedIn();
-      allow create, update: if isGC();
-      allow delete: if isAdmin() || isGC();
+      // Wave23 org + draft: stamped templates only for that org's members;
+      // explicit drafts only GC/admin or creator (designer/client see
+      // published + legacy-unstamped-status). Clients: style-quiz only,
+      // and their query now filters isDefault == true (published default).
+      allow read: if ((isGC() || isDesignerOnly()) && templateVisible(resource.data))
+        || (isClient() && resource.data.get('category', '') == 'styleQuiz'
+            && templateVisible(resource.data));
+      allow create: if isGC() && orgIdCreateOk(request.resource.data)
+        && (!('createdBy' in request.resource.data)
+            || request.resource.data.createdBy == null
+            || request.resource.data.createdBy == request.auth.uid
+            || (emailVerified() && request.auth.token.email is string
+                && request.resource.data.createdBy is string
+                && request.resource.data.createdBy.lower() == request.auth.token.email.lower()));
+      allow update: if isGC() && templateVisible(resource.data) && orgIdImmutable()
+        && (!('createdBy' in request.resource.data.diff(resource.data).affectedKeys()));
+      allow delete: if (isAdmin() || isGC()) && templateVisible(resource.data);
 
-      // Template subcollections (e.g. job templates' `jobTasks`). The catch-all
-      // denies these otherwise, which would break applyJobTemplate + the
-      // standard-task-list seeder.
+      // Template subcollections (e.g. job templates' `jobTasks`). Parent
+      // visibility gates children; a child stamp must not contradict the
+      // parent stamp (absent either side = legacy dual-read).
       match /{sub=**} {
-        allow read: if isSignedIn();
-        allow write: if isGC();
+        allow read: if (isGC() || isDesignerOnly())
+          && exists(/databases/$(database)/documents/templates/$(templateId))
+          && templateVisible(get(/databases/$(database)/documents/templates/$(templateId)).data)
+          && orgReadOk(resource.data);
+        allow create: if isGC() && orgIdCreateOk(request.resource.data)
+          && exists(/databases/$(database)/documents/templates/$(templateId))
+          && templateVisible(get(/databases/$(database)/documents/templates/$(templateId)).data)
+          && orgIdParentOk(request.resource.data,
+               get(/databases/$(database)/documents/templates/$(templateId)).data);
+        allow update: if isGC() && orgReadOk(resource.data) && orgIdImmutable()
+          && exists(/databases/$(database)/documents/templates/$(templateId))
+          && templateVisible(get(/databases/$(database)/documents/templates/$(templateId)).data)
+          && orgIdParentOk(request.resource.data,
+               get(/databases/$(database)/documents/templates/$(templateId)).data);
+        allow delete: if isGC() && orgReadOk(resource.data)
+          && exists(/databases/$(database)/documents/templates/$(templateId))
+          && templateVisible(get(/databases/$(database)/documents/templates/$(templateId)).data);
       }
     }
 
     // Automations
     match /automations/{autoId} {
       allow read: if isGCOnly();
-      allow create, update: if isAdmin();
+      allow create: if isAdmin() && orgIdCreateOk(request.resource.data);
+      allow update: if isAdmin() && orgIdImmutable();
       allow delete: if isAdmin();
     }
 
     // Social media posts
     match /socialPosts/{postId} {
-      allow read: if isGC();
-      allow create, update: if isGC();
-      allow delete: if isAdmin() || isGC();
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Purchase orders
@@ -2078,8 +2962,9 @@ service cloud.firestore {
     match /purchaseOrders/{poId} {
       allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
         || (isSubOnly() && resource.data.get('subId', '') == request.auth.uid);
-      allow create, update: if isGCOnly();
-      allow delete: if isAdmin() || isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Communications log
@@ -2089,9 +2974,11 @@ service cloud.firestore {
     // projectId is GC/admin only.
     match /commsLog/{logId} {
       allow read: if isProjectScopedStaff(resource.data.get('projectId', ''));
-      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''));
+      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''))
+        && orgIdCreateOk(request.resource.data);
       allow update: if isProjectScopedStaff(resource.data.get('projectId', ''))
-        && isProjectScopedStaff(request.resource.data.get('projectId', ''));
+        && isProjectScopedStaff(request.resource.data.get('projectId', ''))
+        && orgIdImmutable();
       allow delete: if isProjectScopedStaff(resource.data.get('projectId', ''));
     }
 
@@ -2103,7 +2990,16 @@ service cloud.firestore {
     match /contracts/{contractId} {
       allow read: if isGCOnly()
         || (isSignedIn() && resource.data.other.userId == request.auth.uid);
-      allow create, update: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
+    }
+
+    match /walkthroughIssues/{issueId} {
+      allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
+        || (isClient() && clientOwnsProjectId(resource.data.get('projectId', '')));
+      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', '')) && orgIdCreateOk(request.resource.data);
+      allow update: if isProjectScopedStaff(request.resource.data.get('projectId', '')) && orgIdImmutable();
       allow delete: if isAdmin();
     }
 
@@ -2111,7 +3007,9 @@ service cloud.firestore {
     match /projects/{projectId}/moveInBinder/{itemId} {
       allow read: if isProjectScopedStaff(projectId)
         || (isClient() && clientOwnsProject(projectId));
-      allow create, update, delete: if isProjectScopedStaff(projectId);
+      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // QuickBooks Online connection — single global doc holding access token,
@@ -2125,6 +3023,15 @@ service cloud.firestore {
     }
     match /qboOAuthStates/{docId} {
       allow read, write: if false; // Cloud Function only
+    }
+
+    // One-way QuickBooks export batches (qbo/exportRoutes.ts): one doc
+    // per export (counts/totals/who/when) plus a short-lived _lock doc.
+    // Finance read (admin/gc, matching requireFinance on the routes);
+    // writes only from the api Cloud Function via Admin SDK.
+    match /qbExports/{docId} {
+      allow read: if isGCOnly();
+      allow write: if false; // Cloud Function only
     }
 
     // Ingestion Lab (spike) — admin-only namespace, fully isolated from
@@ -2189,6 +3096,23 @@ service cloud.firestore {
       allow write: if false; // Cloud Function only
     }
 
+    // Invoice review queue (feat/70-ai) — extracted invoices awaiting human
+    // approve/edit/reject; approval creates the ap_invoices payable
+    // server-side. GC/admin may read for a future review UI; all writes go
+    // through the API routes (Admin SDK) so dedupe/approval stay atomic.
+    match /invoice_review_queue/{itemId} {
+      allow read: if isGCOnly();
+      allow write: if false; // Cloud Function only
+    }
+
+    // Proposal e-sign tokens (feat/70-ai) — doc id is sha256(token); the
+    // raw token exists only in the link. Clients must never read this
+    // collection directly — Cloud Functions only (bidInviteTokens pattern).
+    match /proposalSignTokens/{tokenHash} {
+      allow read: if false;
+      allow write: if false;
+    }
+
     // Notification automation job queue — delayed/multi-step notification steps
     // enqueued by fireTrigger and executed by the scheduled sweeper. Written and
     // read exclusively by Cloud Functions (Admin SDK bypasses these rules).
@@ -2250,6 +3174,56 @@ service cloud.firestore {
     match /qa_runs/{runId} {
       allow read: if isAdmin();
       allow write: if false; // Cloud Function only
+    }
+
+    // In-app marketing v1 — staff-only planning records: campaigns, content
+    // calendar, post drafts. No auto-posting/external sends exist; drafts are
+    // copied and posted by hand. Lead numbers reuse `clients` (Sales).
+    // isGCOnly() = admin + gc (PM, client, sub, designer all excluded).
+    match /marketingCampaigns/{campaignId} {
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
+    }
+    match /marketingContent/{contentId} {
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
+    }
+
+    // Multi-tenancy Phase 0: organizations + memberships. A member reads
+    // their own org/membership; only GC/admin writes (provisioning is a
+    // server/admin act). No orgId enforcement elsewhere yet.
+    match /organizations/{orgId} {
+      // Wave14: org lifecycle is server-only. Any GC client-write was a
+      // self-grant chain (create own membership in another org). No client
+      // UI writes orgs/memberships. Suspended/archived org: member read
+      // denied (status was dead code); GC legacy read kept until Tyler gate.
+      allow read: if isGCOnly() || (isActiveSignedIn() && (resource == null || resource.data.get('status','active') == 'active')
+        && exists(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid))
+        && get(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)).data.status == 'active'
+        && get(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)).data.orgId == orgId
+        && get(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)).data.userId == request.auth.uid);
+      allow write: if false;
+    }
+    match /orgMemberships/{membershipId} {
+      // Wave18: GC/admin blanket read closed. A GC reads memberships only
+      // in orgs where they hold an ACTIVE membership themselves (plus
+      // their own rows via the self branch); cross-org membership lists
+      // are denied. No client UI lists other users' memberships —
+      // AuthContext queries userId == own uid only. Legacy GCs with no
+      // membership doc yet keep self-read; provisioning stays server-side.
+      // This narrows reads only — no backfill/enforcement/Builder 2.
+      allow read: if (isActiveSignedIn() && resource.data.userId == request.auth.uid)
+        || (isGCOnly()
+          && resource.data.get('orgId', '') is string
+          && exists(/databases/$(database)/documents/orgMemberships/$(resource.data.orgId + '_' + request.auth.uid))
+          && get(/databases/$(database)/documents/orgMemberships/$(resource.data.orgId + '_' + request.auth.uid)).data.status == 'active'
+          && get(/databases/$(database)/documents/orgMemberships/$(resource.data.orgId + '_' + request.auth.uid)).data.orgId == resource.data.orgId
+          && get(/databases/$(database)/documents/orgMemberships/$(resource.data.orgId + '_' + request.auth.uid)).data.userId == request.auth.uid);
+      allow write: if false;
     }
 
     // Deny everything else
