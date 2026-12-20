@@ -68,6 +68,7 @@ import { searchContactsForCaller, callerCanAccessContact } from './contacts/cont
 import { registerContactDirectoryRoutes, registerContactCreateRoute } from './contacts/contactRoutes';
 // P0 round 4 — selection approve (Blocker C) + portal-invite resolve (Blocker A).
 import { registerSelectionApproveRoute } from './projects/selectionApproveRoute';
+import { registerSelectionEsignRoutes } from './projects/selectionEsignRoute';
 import { registerChangeOrderRoutes } from './projects/changeOrderRoutes';
 import { registerTradeBudgetRoutes } from './budget/tradeBudgetRoutes';
 import { registerPoBudgetRoutes } from './budget/poBudget';
@@ -1437,6 +1438,13 @@ app.patch('/api/projects/:projectId/selections/:selectionId', requireStaff, requ
 // approver identity from the auth uid (body approvedBy ignored); one
 // transaction + deterministic CO id so a double approve creates ONE CO.
 registerSelectionApproveRoute(app, db);
+
+// Grouped selection proposal e-sign (Dec 20 2026): staff/designer batch
+// proposals, owning-client signed approve/reject/comment with per-item
+// exceptions. Over-allowance selections fail closed to the single
+// approve route above (which owns overage CO minting); approval never
+// authorizes purchase. See projects/selectionEsignRoute.ts.
+registerSelectionEsignRoutes(app, db);
 
 // ── Change Orders ─────────────────────────────────────────────────────────────
 // P0 round 5: moved to projects/changeOrderRoutes.ts. Client decisions are
