@@ -1,8 +1,10 @@
 name: Staging Smoke (read-only)
 
-# Wave25-C: read-only GETs against the STAGING site only
-# (skyelineos-staging.web.app): hosting shell + hashed bundle,
-# /api/health, and the anonymous /api/projects auth gate (401).
+# Wave25-C/Wave27: read-only GETs against the STAGING site only
+# (skyelineos-staging.web.app): SPA deep-link shells + hashed JS/CSS,
+# /api/health, and anonymous/bogus-token 401s across representative
+# role-gated APIs (staff/gc/finance/admin/AP). Anon 401 proves the
+# outer gate only — signed-in facets need a live TEST login.
 # scripts/staging-smoke.mjs hard-refuses any project/host other than
 # skyelineos-staging, so this can never probe production.
 #

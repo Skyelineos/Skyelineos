@@ -29,6 +29,39 @@ test('staging-smoke refuses production project and host', () => {
   const badHost = run('scripts/staging-smoke.mjs', [], { STAGING_SMOKE_BASE_URL: 'https://skyelineos.web.app' });
   assert.equal(badHost.status, 2); assert.match(badHost.stderr, /host must be skyelineos-staging/);
 });
+test('staging-smoke refuses http, lookalike hosts, and plans route+role coverage', () => {
+  for (const base of ['http://skyelineos-staging.web.app',
+    'https://skyelineos-staging.web.app.evil.example',
+    'https://evil-skyelineos-staging.web.app']) {
+    const r = run('scripts/staging-smoke.mjs', [], { STAGING_SMOKE_BASE_URL: base });
+    assert.equal(r.status, 2, base); assert.match(r.stderr, /host must be skyelineos-staging/);
+  }
+  const dry = run('scripts/staging-smoke.mjs', [], { STAGING_SMOKE_DRY_RUN: '1' });
+  assert.equal(dry.status, 0);
+  const plan = JSON.parse(dry.stdout);
+  assert.equal(plan.base, 'https://skyelineos-staging.web.app');
+  for (const route of ['/sign-in', '/dashboard', '/projects/smoke-id/takeoff', '/onboarding', '/ap']) {
+    assert.ok(plan.spaRoutes.includes(route), route);
+  }
+  // One anon-401 probe per role gate: staff, gc-only, finance, admin, AP.
+  for (const api of ['/api/projects', '/api/estimates', '/api/financial/cash-wip',
+    '/api/admin/users', '/api/ap/invoices', '/api/auth/me']) {
+    assert.ok(plan.guardedApis.includes(api), api);
+  }
+});
+test('functions-emulator-smoke dry-run plans the same role-gate matrix', () => {
+  const staging = run('scripts/functions-emulator-smoke.mjs', [],
+    { FUNCTIONS_EMULATOR_BASE_URL: 'https://skyelineos-staging.web.app' });
+  assert.equal(staging.status, 2);
+  const dry = run('scripts/functions-emulator-smoke.mjs', [], { FUNCTIONS_EMULATOR_DRY_RUN: '1' });
+  assert.equal(dry.status, 0);
+  const plan = JSON.parse(dry.stdout);
+  assert.match(plan.base, /127\.0\.0\.1.*demo-skyelineos-test/);
+  for (const api of ['/api/projects', '/api/estimates', '/api/financial/cash-wip',
+    '/api/admin/users', '/api/ap/summary']) {
+    assert.ok(plan.guardedApis.includes(api), api);
+  }
+});
 test('functions-emulator-smoke refuses non-loopback and non-demo targets', () => {
   const prod = run('scripts/functions-emulator-smoke.mjs', [], { FUNCTIONS_EMULATOR_BASE_URL: 'https://skyelineos.web.app' });
   assert.equal(prod.status, 2); assert.match(prod.stderr, /loopback \+ a demo-\* project/);

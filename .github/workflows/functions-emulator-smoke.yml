@@ -4,7 +4,8 @@ name: Functions Emulator Smoke
 # (demo project only — no production, no staging, no secrets, no sign-in)
 # and asserts:
 #   GET /api/health   -> 200 status OK   (public liveness, reads Firestore)
-#   GET /api/projects -> 401             (auth gate, no token + bogus token)
+#   GET <guarded APIs> -> 401 anonymous (staff/gc/finance/admin/AP matrix)
+#   GET /api/projects|estimates|admin/users -> 401 with a bogus token
 # via scripts/functions-emulator-smoke.mjs, which itself refuses any
 # non-loopback / non-demo-* target.
 #
