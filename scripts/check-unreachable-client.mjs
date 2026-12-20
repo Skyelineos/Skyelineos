@@ -5,11 +5,18 @@
 // (client/src/main.tsx plus every test file, which legitimately imports
 // modules the app entry may not reach) and reports client .ts/.tsx files
 // that nothing reachable imports. Wave26-C reviewed the residual 44
-// allowlisted files: 41 truly dead were deleted and the one real missing
+// allowlisted files: 40 truly dead were deleted, the ambient plotly.d.ts
+// was restored under the *.d.ts exemption below, and the one real missing
 // facet (RequestBidUpdate/RequestBidUpdateAuto/usePreferredVendors) was
 // wired into SelectionsManager, so the allowlist is now EMPTY — any
 // unreachable client file fails the check, so new dead code cannot land
 // silently. `--list` prints the current unreachable set.
+//
+// Ambient *.d.ts files are exempt: tsconfig `include` picks them up
+// globally, so they are live by inclusion, not by import (e.g.
+// types/plotly.d.ts declares the react-plotly.js module). They stay in
+// the import graph as resolution targets but are never reported
+// unreachable and must not be allowlisted.
 //
 // Resolution mirrors tsconfig/vite: "@/..." -> client/src, "@shared/..." ->
 // shared, relative paths, extensionless + /index resolution. Comments are
@@ -75,7 +82,7 @@ while (stack.length) {
   stack.push(...(edges.get(file) || []));
 }
 
-const unreachable = clientFiles.filter((f) => !reachable.has(f)).sort();
+const unreachable = clientFiles.filter((f) => !f.endsWith('.d.ts') && !reachable.has(f)).sort();
 if (process.argv.includes('--list')) {
   console.log(unreachable.join('\n'));
   process.exit(0);

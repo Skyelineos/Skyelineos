@@ -750,7 +750,7 @@ export default function SelectionsManager({ projectId, projectName, designerId, 
 
                     {/* Items */}
                     <div className="space-y-2 mb-3">
-                      {sel.items.filter(i => i.status !== 'removed').map(item => (
+                      {(sel.items ?? []).filter(i => i.status !== 'removed').map(item => (
                         <div key={item.id} className={`rounded-lg border p-3 ${item.status === 'approved' ? 'border-green-300 bg-green-50' : 'border-gray-200'}`}>
                           <div className="flex gap-3">
                             {item.imageUrls?.[0] && (
@@ -823,7 +823,7 @@ export default function SelectionsManager({ projectId, projectName, designerId, 
                         selectionCategory={sel.category}
                         selectionSpecs={[
                           sel.notes,
-                          ...sel.items
+                          ...(sel.items ?? [])
                             .filter(i => i.status !== 'removed')
                             .map(i => [i.productName, i.size, i.tileLayout && `Layout: ${i.tileLayout}`, i.grout && `Grout: ${i.grout}`, i.specialNotes].filter(Boolean).join(' · ')),
                         ].filter(Boolean).join('\n')}

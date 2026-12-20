@@ -59,9 +59,12 @@ describe('wave17 X-Org threading', () => {
   test('client header builder + fetchers wired; server call sites threaded', () => {
     expect(read('client/src/lib/orgHeader.ts')).toContain("sel.status === 'active'");
     for (const f of ['client/src/lib/authFetch.ts', 'client/src/lib/queryClient.ts',
-      'client/src/lib/firestore-api.ts', 'client/src/hooks/use-auth.ts']) {
+      'client/src/hooks/use-auth.ts']) {
       expect(read(f)).toMatch(/orgHeader|applyOrgHeader/);
     }
+    // Wave26-C: lib/firestore-api.ts was unreachable dead code and deleted;
+    // pin that it stays gone rather than re-adding an unthreaded fetcher.
+    expect(fs.existsSync(path.join(root, 'client/src/lib/firestore-api.ts'))).toBe(false);
     expect(read('client/src/hooks/use-auth.ts')).toContain('Authorization');
     for (const f of ['functions/src/ap/apRoutes.ts', 'functions/src/qbo/exportRoutes.ts',
       'functions/src/qbo/reconcileRoute.ts', 'functions/src/financial/cashflowRoutes.ts',
