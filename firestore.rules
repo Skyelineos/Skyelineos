@@ -475,7 +475,18 @@ service cloud.firestore {
         && request.auth.token.email is string
         && resource.data.get('email', '') is string
         && resource.data.get('email', '').lower() == request.auth.token.email.lower();
-      allow create, update: if isGC();
+      // Tenancy wave 3: orgId, when present, must match an active own
+      // membership on create and is immutable on update (absent = legacy
+      // dual-read; read enforcement is a later Tyler-gated wave).
+      allow create: if isGC()
+        && (!('orgId' in request.resource.data)
+          || (request.resource.data.orgId is string
+            && exists(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid))
+            && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.status == 'active'
+            && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.orgId == request.resource.data.orgId
+            && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.userId == request.auth.uid));
+      allow update: if isGC()
+        && (!('orgId' in request.resource.data.diff(resource.data).affectedKeys()));
       allow delete: if isAdmin();
       // Self-link (auto): signed-in user can stamp linkedUserId + linkedAt
       // on a contact whose email matches their auth email — covers the

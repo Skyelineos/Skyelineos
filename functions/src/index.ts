@@ -838,6 +838,7 @@ app.patch('/api/contacts/:id', requireStaff, async (req: any, res: any) => {
     const updateData: Record<string, unknown> = { ...body };
     delete updateData.id;
     delete updateData.createdAt;
+    delete updateData.orgId; // tenancy: orgId immutable, body never trusted
 
     await ref.update({
       ...updateData,
@@ -2276,7 +2277,8 @@ app.post('/api/invoices/:id/payments', requireFinance, async (req: any, res: any
     const invoiceRef = db.collection('financials').doc(req.params.id);
     const invoiceSnap = await invoiceRef.get();
     if (!invoiceSnap.exists) return res.status(404).json({ error: 'Invoice not found' });
-    const payment = { ...req.body, recordedAt: admin.firestore.FieldValue.serverTimestamp() };
+    const { orgId: _fPayOrg, ...safeBody } = req.body || {};
+    const payment = { ...safeBody, recordedAt: admin.firestore.FieldValue.serverTimestamp() };
     await invoiceRef.update({
       payments: admin.firestore.FieldValue.arrayUnion(payment),
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),

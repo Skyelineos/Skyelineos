@@ -31,6 +31,7 @@ import { vendorRowIdentifiesSub } from './vendorIdentity';
 import type { VendorIdentity } from './vendorIdentity';
 import { reResolveVendorRow } from './vendorTx';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
+import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 
 interface SubmitBidPayload {
   bidRequestId: string;
@@ -372,6 +373,9 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
       // raw sub pricing in front of the client. Strip it here; only the
       // award flow may set it (SKY-006b).
       delete bidPayload.visibleToClient;
+      delete bidPayload.orgId; // tenancy: body orgId never trusted
+      const bidOrgId = await resolveOrgIdForWrite(db as any, { projectId: body.projectId });
+      if (bidOrgId) bidPayload.orgId = bidOrgId;
 
       // Sanitize sub-attached takeoff measurements: cap count, enum type,
       // finite value, bounded strings. Anything else is dropped, never stored raw.

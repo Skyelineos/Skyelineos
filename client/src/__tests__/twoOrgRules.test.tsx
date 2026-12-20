@@ -130,3 +130,25 @@ describe('two-org wave 2: status + project orgId immutability', () => {
     await assertSucceeds(setDoc(doc(as('uGc'), 'projects/pOwn'), { name: 'Y', orgId: 'orgA', assignedUserIds: [] }));
   });
 });
+
+describe('two-org wave 3: contacts orgId + token collections', () => {
+  test('GC cannot forge other-org contact or move contact orgId', async () => {
+    await assertFails(setDoc(doc(as('uGc'), 'contacts/cForge'), { name: 'X', orgId: 'orgB' }));
+    await assertSucceeds(setDoc(doc(as('uGc'), 'contacts/cOwn'), { name: 'Y', orgId: 'orgA' }));
+    await assertSucceeds(setDoc(doc(as('uGc'), 'contacts/cLegacy'), { name: 'Z' }));
+    await assertFails(updateDoc(doc(as('uGc'), 'contacts/cOwn'), { orgId: 'orgB' }));
+    await assertSucceeds(updateDoc(doc(as('uGc'), 'contacts/cOwn'), { name: 'Y2' }));
+  });
+  test('token collections deny every client, incl GC and org members', async () => {
+    for (const uid of ['uA', 'uGc', 'uShared']) {
+      await assertFails(getDoc(doc(as(uid), 'bidInviteTokens/tokA')));
+      await assertFails(getDoc(doc(as(uid), 'proposalSignTokens/hashA')));
+      await assertFails(setDoc(doc(as(uid), 'bidInviteTokens/tokEvil'), { orgId: 'orgA' }));
+      await assertFails(getDocs(collection(as(uid), 'bidInviteTokens')));
+    }
+  });
+  test('portalInvites: sub/member denied direct read', async () => {
+    await assertFails(getDoc(doc(as('uA'), 'portalInvites/invA')));
+    await assertFails(getDocs(collection(as('uShared'), 'portalInvites')));
+  });
+});
