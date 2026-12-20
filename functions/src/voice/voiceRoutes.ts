@@ -17,6 +17,7 @@
 
 import type { Express, Request, Response } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import type { Firestore } from 'firebase-admin/firestore';
 import twilio from 'twilio';
 import { findContactByPhone } from '../sms/smsService';
@@ -256,7 +257,7 @@ export function registerVoiceRoutes(app: Express, db: Firestore): void {
             title: '🚨 Urgent call coming in',
             body: `${contact?.name || from}: ${aiResponse.transferReason || 'urgent transfer'}`,
             audienceRole: 'admin',
-            createdAt: admin.firestore.FieldValue.serverTimestamp(),
+            createdAt: FieldValue.serverTimestamp(),
             read: false,
           }).catch(() => { /* best-effort */ });
           res.send(transferToTyler(aiResponse.spokenResponse));

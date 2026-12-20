@@ -40,6 +40,7 @@
 //     review only, never purchase authorization.
 
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { requireRole } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
 
@@ -202,7 +203,7 @@ export function registerMoodBoardItemReviewRoute(
           tx.update(boardRef, {
             items,
             updatedBy: uid,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           });
           return item;
         });

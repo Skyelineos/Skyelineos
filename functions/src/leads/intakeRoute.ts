@@ -18,6 +18,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 
 interface LeadIntakePayload {
   formResponseId?: string;
@@ -153,7 +154,7 @@ async function createLead(
   const baseTags = ['Lead Form', ...(sourceDetail ? [sourceDetail] : [])];
   const tags = Array.from(new Set([...baseTags, ...(p.tags || [])])).slice(0, 25);
 
-  const now = admin.firestore.FieldValue.serverTimestamp();
+  const now = FieldValue.serverTimestamp();
   const ref = await db.collection('clients').add({
     name: fullName,
     firstName,

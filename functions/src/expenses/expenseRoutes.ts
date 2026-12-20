@@ -16,6 +16,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import Anthropic from '@anthropic-ai/sdk';
 import { assignExpenseToDrawPeriod, removeExpenseFromAnyOpenDrawPeriod } from './drawRoutes';
 import { pushExpenseToQbo } from '../qbo/expenseSync';
@@ -64,11 +65,11 @@ interface ExpenseRecord {
   receiptStoragePath: string | null;
   status: ExpenseStatus;
   qboTransactionId: string | null;
-  qboMatchedAt: admin.firestore.Timestamp | null;
+  qboMatchedAt: Timestamp | null;
   qboSynced: boolean;
   qboSyncError: string | null;
   capturedBy: string;
-  capturedAt: admin.firestore.Timestamp;
+  capturedAt: Timestamp;
   notes: string;
   lineItems: ExpenseLineItem[];
 }
@@ -419,7 +420,7 @@ export function registerExpenseRoutes(
         qboSynced: false,
         qboSyncError: null,
         capturedBy: uid,
-        capturedAt: admin.firestore.FieldValue.serverTimestamp() as any,
+        capturedAt: FieldValue.serverTimestamp() as any,
         notes,
         lineItems,
       };
@@ -568,7 +569,7 @@ export function registerExpenseRoutes(
         res.status(400).json({ error: 'Invalid status' });
         return;
       }
-      update.updatedAt = admin.firestore.FieldValue.serverTimestamp();
+      update.updatedAt = FieldValue.serverTimestamp();
       update.updatedBy = uid;
 
       const ref = db
@@ -662,8 +663,8 @@ export function registerExpenseRoutes(
         await ref.update({
           status: 'reconciled',
           qboTransactionId,
-          qboMatchedAt: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          qboMatchedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
           updatedBy: uid,
         });
         const after = await ref.get();

@@ -52,6 +52,11 @@ import { registerAwardBidRoute } from '../awardBidRoute';
 // --- firebase-admin mock ---
 // Same pattern as submitBidRoute.test.ts: the verifyIdToken mock is stashed
 // on globalThis so individual tests can change the authenticated identity.
+jest.mock('firebase-admin/firestore', () => ({
+  FieldValue: { serverTimestamp: () => 'SERVER_TIMESTAMP' },
+  Timestamp: { now: () => 'NOW', fromMillis: (ms: number) => ms },
+}));
+
 jest.mock('firebase-admin', () => {
   const verifyIdToken = jest.fn(async (_token: string) => ({
     auth_time: 1796582401,

@@ -18,6 +18,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { activeMemberships, requestedOrgIdFromReq, TenantAuthError } from '../lib/tenantAuth';
 
 /** Wave23 signoff org enforcement. Effective org = task orgId, else the
@@ -82,7 +83,7 @@ async function notify(db: admin.firestore.Firestore, userIds: string[], payload:
   if (!ids.length) return;
   const batch = db.batch();
   ids.forEach((userId) => batch.set(db.collection('notifications').doc(), {
-    userId, read: false, createdAt: admin.firestore.FieldValue.serverTimestamp(), ...payload,
+    userId, read: false, createdAt: FieldValue.serverTimestamp(), ...payload,
   }));
   await batch.commit().catch((e) => console.warn('[task-signoff] notify failed', e?.message));
 }
@@ -117,7 +118,7 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
         if (data.status !== 'todo' && data.status !== 'in_progress') {
           throw new Error(`Task cannot be submitted from status ${data.status || 'unknown'}`);
         }
-        const now = admin.firestore.FieldValue.serverTimestamp();
+        const now = FieldValue.serverTimestamp();
         tx.update(taskRef, {
           status: 'awaiting_signoff', submittedForSignoffAt: now,
           submittedForSignoffBy: uid, updatedAt: now,
@@ -241,7 +242,7 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
           throw new Error('You cannot sign off your own work.');
         }
 
-        const now = admin.firestore.FieldValue.serverTimestamp();
+        const now = FieldValue.serverTimestamp();
         const eventRef = eventsCol.doc();
         const eventPayload = {
           action,
@@ -264,12 +265,12 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
             signedOffAt: now,
             signoffNote: note || null,
             // Clear any prior rejection trail so the parent doc is the latest snapshot.
-            rejectedBy: admin.firestore.FieldValue.delete(),
-            rejectedByName: admin.firestore.FieldValue.delete(),
-            rejectedAt: admin.firestore.FieldValue.delete(),
-            rejectionNote: admin.firestore.FieldValue.delete(),
-            submittedForSignoffAt: admin.firestore.FieldValue.delete(),
-            submittedForSignoffBy: admin.firestore.FieldValue.delete(),
+            rejectedBy: FieldValue.delete(),
+            rejectedByName: FieldValue.delete(),
+            rejectedAt: FieldValue.delete(),
+            rejectionNote: FieldValue.delete(),
+            submittedForSignoffAt: FieldValue.delete(),
+            submittedForSignoffBy: FieldValue.delete(),
             updatedAt: now,
           });
         } else {
@@ -281,12 +282,12 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
             rejectionNote: note,
             // Clear any stale approval/submission snapshot so the parent doc
             // never shows a prior sign-off beside a fresh rejection.
-            signedOffBy: admin.firestore.FieldValue.delete(),
-            signedOffByName: admin.firestore.FieldValue.delete(),
-            signedOffAt: admin.firestore.FieldValue.delete(),
-            signoffNote: admin.firestore.FieldValue.delete(),
-            submittedForSignoffAt: admin.firestore.FieldValue.delete(),
-            submittedForSignoffBy: admin.firestore.FieldValue.delete(),
+            signedOffBy: FieldValue.delete(),
+            signedOffByName: FieldValue.delete(),
+            signedOffAt: FieldValue.delete(),
+            signoffNote: FieldValue.delete(),
+            submittedForSignoffAt: FieldValue.delete(),
+            submittedForSignoffBy: FieldValue.delete(),
             updatedAt: now,
           });
         }

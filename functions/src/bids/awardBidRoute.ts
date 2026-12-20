@@ -20,6 +20,7 @@
 import type { Express } from 'express';
 import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { Resend } from 'resend';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { fireTrigger } from '../notifications/fireTrigger';
@@ -789,16 +790,16 @@ async function executeAward(
             // already-selected bid must not overwrite the original.
             ...(txBid.status === 'received' || txBid.status === 'pending_review'
               ? { previousStatus: txBid.status } : {}),
-            selectedAt: admin.firestore.FieldValue.serverTimestamp(),
+            selectedAt: FieldValue.serverTimestamp(),
             selectedByUserId: reviewerUid,
             paperworkMissingItems: check.missingItems,
-            paperworkRequestedAt: admin.firestore.FieldValue.serverTimestamp(),
+            paperworkRequestedAt: FieldValue.serverTimestamp(),
           });
           tx.update(selReqRef, {
             status: SELECTED_PENDING_PAPERWORK,
             selectedBidId: data.bidId,
             paperworkMissingItems: check.missingItems,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           });
         });
       } catch (selErr: any) {
@@ -835,7 +836,7 @@ async function executeAward(
           });
           if (error) throw new Error(error.message);
           emailSent = true;
-          await bidRef.update({ paperworkEmailSentAt: admin.firestore.FieldValue.serverTimestamp(), paperworkEmailTo: to });
+          await bidRef.update({ paperworkEmailSentAt: FieldValue.serverTimestamp(), paperworkEmailTo: to });
         }
       } catch (mailErr) {
         console.warn('[awardBid] paperwork request email failed (non-blocking):', mailErr);
@@ -968,16 +969,16 @@ async function executeAward(
         // previousStatus stamped at selection time.
         ...(txBid.status === 'received' || txBid.status === 'pending_review'
           ? { previousStatus: txBid.status } : {}),
-        awardedAt: admin.firestore.FieldValue.serverTimestamp(),
+        awardedAt: FieldValue.serverTimestamp(),
         awardedByUserId: reviewerUid,
-        complianceVerifiedAt: admin.firestore.FieldValue.serverTimestamp(),
+        complianceVerifiedAt: FieldValue.serverTimestamp(),
         paperworkMissingItems: [],
       });
       tx.update(bidRequestRef, {
         status: 'awarded',
         awardedBidId: data.bidId,
         paperworkMissingItems: [],
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       });
       return { bid: txBid, trade: txCanonicalTrade };
     });
@@ -1057,7 +1058,7 @@ async function executeAward(
       }
       if (updated) {
         const totalSubCost = lineItems.reduce((sum: number, li: any) => sum + (Number(li.subCost) || 0), 0);
-        await estDoc.ref.set({ lineItems, totalSubCost, updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+        await estDoc.ref.set({ lineItems, totalSubCost, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
       }
     }
   } catch (estErr) {
@@ -1068,7 +1069,7 @@ async function executeAward(
   try {
     const projectRef = db.collection('projects').doc(effectiveProjectId);
     await projectRef.set(
-      { budget: { [trade]: awardedAmount }, updatedAt: admin.firestore.FieldValue.serverTimestamp() },
+      { budget: { [trade]: awardedAmount }, updatedAt: FieldValue.serverTimestamp() },
       { merge: true },
     );
     const budgetItemOrgId = await resolveOrgIdForWrite(db as any, { projectId: effectiveProjectId });
@@ -1077,7 +1078,7 @@ async function executeAward(
         ...(budgetItemOrgId ? { orgId: budgetItemOrgId } : {}),
         trade,
         budgetedCost: awardedAmount,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
         source: 'bid_award',
         bidId: data.bidId,
       }, { merge: true });
@@ -1114,10 +1115,10 @@ async function executeAward(
       poBudgetStatus: po.budgetStatus,
       poBudgetSlotId: po.budgetSlotId,
       poGenerationError: null,
-      poStampedAt: admin.firestore.FieldValue.serverTimestamp(),
+      poStampedAt: FieldValue.serverTimestamp(),
     } : {
       poGenerationError: poError,
-      poStampedAt: admin.firestore.FieldValue.serverTimestamp(),
+      poStampedAt: FieldValue.serverTimestamp(),
     });
   } catch (stampErr) {
     console.warn('[awardBid] PO audit stamp failed (non-blocking):', stampErr);
@@ -1231,7 +1232,7 @@ export function registerAwardBidRoute(
           requestedByUid: reviewerUid,
           requestedByName: reviewerData?.name || decoded.email || 'Project Manager',
           status: 'pending',
-          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+          createdAt: FieldValue.serverTimestamp(),
         });
         return res.json({ pendingApproval: true, requestId: reqRef.id });
       }
@@ -1297,7 +1298,7 @@ export function registerAwardBidRoute(
       await reqRef.update({
         status: 'approved',
         resolvedByUid: approverUid,
-        resolvedAt: admin.firestore.FieldValue.serverTimestamp(),
+        resolvedAt: FieldValue.serverTimestamp(),
         awardedSubUid: result.awardedSubUid,
         pendingPaperwork: !!result.pendingPaperwork,
       });
@@ -1341,7 +1342,7 @@ export function registerAwardBidRoute(
       await reqRef.update({
         status: 'denied',
         resolvedByUid: approverUid,
-        resolvedAt: admin.firestore.FieldValue.serverTimestamp(),
+        resolvedAt: FieldValue.serverTimestamp(),
         denyReason: (req.body || {}).reason || null,
       });
       return res.json({ ok: true });

@@ -21,6 +21,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 
 interface SubmitPayload {
@@ -143,7 +144,7 @@ export function registerSubmitInvoiceRoute(
       } catch { /* non-fatal */ }
 
       // ── Write to /financials so GC's Bills page picks it up ──────────
-      const now = admin.firestore.FieldValue.serverTimestamp();
+      const now = FieldValue.serverTimestamp();
       const billDoc: Record<string, any> = {
         type: 'bill',
         vendor: subContactName,

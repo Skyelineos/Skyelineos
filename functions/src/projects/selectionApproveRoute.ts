@@ -41,6 +41,7 @@
 //     (selections/{id}/internal/data), never on the client-readable doc.
 
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { requireRole } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
 import { sanitizeSelectionForRole } from './selectionDto';
@@ -326,8 +327,8 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
               ...(optionId ? { sourceOptionId: optionId } : {}),
               initiatedBy: uid,
               initiatedByName: approver.approvedByName,
-              createdAt: admin.firestore.FieldValue.serverTimestamp(),
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              createdAt: FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
             });
           }
 
@@ -357,14 +358,14 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
             ...approverMain,
             ...auditMain,
             ...(Object.prototype.hasOwnProperty.call(sel, 'approvalHistory')
-              ? { approvalHistory: admin.firestore.FieldValue.delete() }
+              ? { approvalHistory: FieldValue.delete() }
               : {}),
-            approvedAt: admin.firestore.FieldValue.serverTimestamp(),
+            approvedAt: FieldValue.serverTimestamp(),
             clientApprovalStatus: 'Approved',
             status: changeOrderId && !coAlreadyApproved ? 'pending_change_order' : 'approved',
             changeOrderId,
             approvedOverage: Math.max(0, overage),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           };
           if (optionId) update.selectedOptionId = optionId;
           if (Array.isArray(sel.items)) {
@@ -485,8 +486,8 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
                   decidedByName: String(req.userProfile?.name || req.user?.name || ''),
                   decidedByRole: role,
                   decisionNote: 'Selection deselected',
-                  decidedAt: admin.firestore.FieldValue.serverTimestamp(),
-                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                  decidedAt: FieldValue.serverTimestamp(),
+                  updatedAt: FieldValue.serverTimestamp(),
                 });
                 voidedChangeOrderId = sel.changeOrderId;
               }
@@ -499,7 +500,7 @@ export function registerSelectionApproveRoute(app: any, db: admin.firestore.Fire
             }
           }
 
-          const ts = admin.firestore.FieldValue.serverTimestamp();
+          const ts = FieldValue.serverTimestamp();
           tx.update(selRef, {
             status: 'pending_approval',
             // Pipeline reopens to proposed; approval history is kept for

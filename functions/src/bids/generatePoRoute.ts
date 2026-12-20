@@ -10,6 +10,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { Resend } from 'resend';
 import { requireBidsStaff } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
@@ -54,7 +55,7 @@ export interface PurchaseOrder {
   bidId: string;
   status: 'draft' | 'sent' | 'signed' | 'void';
   lineItems: any[];
-  createdAt: admin.firestore.FieldValue;
+  createdAt: FieldValue;
   sentAt: null;
   signedAt: null;
   signedByName: null;
@@ -236,7 +237,7 @@ export async function generatePo(
       bidId,
       status: 'draft',
       lineItems: Array.isArray(bid.lineItems) ? bid.lineItems : [],
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
       sentAt: null,
       signedAt: null,
       signedByName: null,
@@ -391,14 +392,14 @@ export function registerPoRoutes(
         }
         tx.update(poRef, {
           status: 'sent',
-          sentAt: admin.firestore.FieldValue.serverTimestamp(),
+          sentAt: FieldValue.serverTimestamp(),
           sentByUid: decoded?.uid || null,
           budgetSlotId: budgetCheck.slotId,
           budgetCheck: { ...budgetCheck, checkedAt: new Date().toISOString() },
           // Clear whichever stamp does not apply, so a re-issue never
           // carries a stale override/ack from an earlier claim.
-          budgetOverride: budgetOverride ?? admin.firestore.FieldValue.delete(),
-          budgetAck: budgetAck ?? admin.firestore.FieldValue.delete(),
+          budgetOverride: budgetOverride ?? FieldValue.delete(),
+          budgetAck: budgetAck ?? FieldValue.delete(),
         });
         return { code: 200, body: null, po, budgetCheck, budgetOverride, alreadyIssued: false };
       });
@@ -474,9 +475,9 @@ export function registerPoRoutes(
               && cur.sentByUid === (decoded?.uid || null)) {
               tx.update(poRef, {
                 status: 'draft', sentAt: null, sentByUid: null,
-                budgetCheck: admin.firestore.FieldValue.delete(),
-                budgetOverride: admin.firestore.FieldValue.delete(),
-                budgetAck: admin.firestore.FieldValue.delete(),
+                budgetCheck: FieldValue.delete(),
+                budgetOverride: FieldValue.delete(),
+                budgetAck: FieldValue.delete(),
               });
             }
           }).catch(() => { /* claim stays sent; staff can re-send */ });
@@ -532,7 +533,7 @@ export function registerPoRoutes(
 
         tx.update(poRef, {
           status: 'signed',
-          signedAt: admin.firestore.FieldValue.serverTimestamp(),
+          signedAt: FieldValue.serverTimestamp(),
           signedByUid: uid,
           signedByName: req.userProfile?.name || req.user?.name || po.vendorName,
           signedByEmail: callerEmail || po.vendorEmail,

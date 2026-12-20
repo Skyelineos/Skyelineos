@@ -1,5 +1,12 @@
 import { describe, test, expect, jest } from '@jest/globals';
 
+jest.mock('firebase-admin/firestore', () => ({
+  FieldValue: {
+    serverTimestamp: () => 'SERVER_TS',
+    delete: () => 'DELETE',
+  },
+}));
+
 jest.mock('firebase-admin', () => ({
   firestore: {
     FieldValue: {

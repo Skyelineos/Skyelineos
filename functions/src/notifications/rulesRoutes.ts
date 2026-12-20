@@ -11,6 +11,7 @@
 import type { Express } from 'express';
 import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { TRIGGER_CATALOG, AUDIENCES, defaultFlow, getTrigger, Audience } from './triggerCatalog';
 import { fireTrigger } from './fireTrigger';
@@ -99,7 +100,7 @@ export function registerNotificationRulesRoutes(app: Express, db: admin.firestor
     }
     await ref.set({
       flows,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
       updatedBy: uid,
     }, { merge: true });
     return res.json({ ok: true, flows });

@@ -14,6 +14,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { scanInvoices } from './invoiceEmailScanner';
 import { extractInvoiceFromStoragePath } from './pdfExtractor';
 import { isGcOrAdmin } from '../middleware/projectScope';
@@ -84,7 +85,7 @@ export function registerApRoutes(
           const extracted = await extractInvoiceFromStoragePath(pdfPath, admin.storage());
           if (!extracted || !extracted.amount) { failed += 1; continue; }
 
-          const patch: Record<string, any> = { updatedAt: admin.firestore.FieldValue.serverTimestamp() };
+          const patch: Record<string, any> = { updatedAt: FieldValue.serverTimestamp() };
           patch.amount = extracted.amount;
           if (extracted.invoiceDate && !inv.invoiceDate) patch.invoiceDate = extracted.invoiceDate;
           if (extracted.dueDate     && !inv.dueDate)     patch.dueDate     = extracted.dueDate;
@@ -188,7 +189,7 @@ export function registerApRoutes(
       return res.status(400).json({ error: 'projectId must be a non-empty string or null (null unassigns)' });
     }
 
-    const patch: Record<string, any> = { updatedAt: admin.firestore.FieldValue.serverTimestamp() };
+    const patch: Record<string, any> = { updatedAt: FieldValue.serverTimestamp() };
 
     if (jobName !== undefined) patch.jobName = jobName || null;
     if (trade !== undefined) patch.trade = trade;
@@ -200,7 +201,7 @@ export function registerApRoutes(
       patch.status = status;
       if (status === 'approved' || status === 'rejected') {
         patch.reviewedBy = req.user?.uid || 'web';
-        patch.reviewedAt = admin.firestore.Timestamp.now();
+        patch.reviewedAt = Timestamp.now();
       }
     }
     if (notes !== undefined) patch.aiNotes = notes;
@@ -208,7 +209,7 @@ export function registerApRoutes(
     if (lienWaiverReceived !== undefined) {
       patch.lienWaiverReceived = lienWaiverReceived === true;
       if (patch.lienWaiverReceived) {
-        patch.lienWaiverReceivedAt = admin.firestore.FieldValue.serverTimestamp();
+        patch.lienWaiverReceivedAt = FieldValue.serverTimestamp();
         patch.lienWaiverReceivedBy = req.user?.uid || null;
       }
     }
@@ -372,7 +373,7 @@ export function registerApRoutes(
           }
           patch.lienWaiverOverrideReason = reason.slice(0, 500);
           patch.lienWaiverOverrideBy = req.user?.uid || null;
-          patch.lienWaiverOverrideAt = admin.firestore.FieldValue.serverTimestamp();
+          patch.lienWaiverOverrideAt = FieldValue.serverTimestamp();
         }
       }
       // ── PO match ──────────────────────────────────────────────────────
@@ -555,7 +556,7 @@ export function registerApRoutes(
                       qboSynced: false,
                       qboSyncError: null,
                       capturedBy: req.user?.uid || 'ap_auto',
-                      capturedAt: admin.firestore.Timestamp.now(),
+                      capturedAt: Timestamp.now(),
                       notes: `Auto-created from AP invoice ${id}`,
                       lineItems: [],
                       source: 'ap_invoice',

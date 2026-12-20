@@ -24,6 +24,7 @@
 import type { Express } from 'express';
 import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { fireTrigger } from '../notifications/fireTrigger';
 import { computeBidPricing } from './bidPricing';
@@ -358,7 +359,7 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
         bidRequestId: body.bidRequestId,
         projectId: body.projectId,
         submittedByUid: submitterUid,
-        submittedAt: admin.firestore.FieldValue.serverTimestamp(),
+        submittedAt: FieldValue.serverTimestamp(),
         status: 'received',
       };
       // Don't let the caller override the security-relevant fields.
@@ -603,7 +604,7 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
           }
           tx.set(bidRef, bidPayload);
           const brUpdate: Record<string, any> = {
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           };
           let allResponsesIn = false;
           if (txIdx >= 0) {
@@ -611,7 +612,7 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
               ...freshVendors[txIdx],
               bidStatus: 'submitted',
               bidResponseId: bidRef.id,
-              respondedAt: admin.firestore.Timestamp.now(),
+              respondedAt: Timestamp.now(),
             };
             // Check if every vendor has now responded (submitted or declined).
             // We treat 'expired' as still open (Tyler can re-invite) and

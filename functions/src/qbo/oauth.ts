@@ -11,6 +11,7 @@
 import { onRequest } from 'firebase-functions/v2/https';
 import { defineSecret } from 'firebase-functions/params';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import express from 'express';
 
 if (!admin.apps.length) admin.initializeApp();
@@ -43,7 +44,7 @@ app.get('/start', async (req: any, res: any) => {
     const state = Math.random().toString(36).slice(2) + Date.now().toString(36);
     // Store the state ephemerally so the callback can verify it. 10-minute window.
     await db.collection('qboOAuthStates').doc(state).set({
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
       origin: req.query.origin || APP_BASE_URL,
     });
     const params = new URLSearchParams({
@@ -113,8 +114,8 @@ app.get('/callback', async (req: any, res: any) => {
       tokenType: tokens.token_type,
       env: QBO_ENV.value(),
       scope: 'com.intuit.quickbooks.accounting',
-      connectedAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      connectedAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
 
     res.send(`

@@ -12,6 +12,7 @@
 
 import type { Express, Request, Response } from 'express';
 import type { firestore as adminFirestore } from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 import { adminOnly } from '../ingestionLab/adminAuth';
 import { extractInboxItem } from './extract';
@@ -94,7 +95,7 @@ export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Fir
       await configRef(db).set(
         {
           mailboxes,
-          mailboxesUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          mailboxesUpdatedAt: FieldValue.serverTimestamp(),
           mailboxesUpdatedByUid: req.user.uid,
         },
         { merge: true },
@@ -124,7 +125,7 @@ export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Fir
       if (item.qboSyncStatus === 'synced' && item.qboEntityId) {
         await ref.set({
           reviewStatus: wasCorrected ? 'corrected' : 'approved',
-          reviewedAt: admin.firestore.FieldValue.serverTimestamp(),
+          reviewedAt: FieldValue.serverTimestamp(),
           reviewedByUid: req.user.uid,
           ...(wasCorrected ? { correction, extraction: finalExtraction } : {}),
         }, { merge: true });
@@ -150,14 +151,14 @@ export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Fir
 
       await ref.set({
         reviewStatus: wasCorrected ? 'corrected' : 'approved',
-        reviewedAt: admin.firestore.FieldValue.serverTimestamp(),
+        reviewedAt: FieldValue.serverTimestamp(),
         reviewedByUid: req.user.uid,
         ...(wasCorrected ? { correction, extraction: finalExtraction, category: finalExtraction.category, projectId: finalExtraction.projectId, amountUsd: finalExtraction.amountUsd } : {}),
         qboSyncStatus: syncStatus,
         ...(syncResult?.entityType ? { qboEntityType: syncResult.entityType } : {}),
         ...(syncResult?.entityId ? { qboEntityId: syncResult.entityId } : {}),
-        ...(syncStatus === 'synced' ? { qboSyncedAt: admin.firestore.FieldValue.serverTimestamp() } : {}),
-        ...(syncError ? { qboSyncError: syncError } : { qboSyncError: admin.firestore.FieldValue.delete() }),
+        ...(syncStatus === 'synced' ? { qboSyncedAt: FieldValue.serverTimestamp() } : {}),
+        ...(syncError ? { qboSyncError: syncError } : { qboSyncError: FieldValue.delete() }),
       }, { merge: true });
 
       if (syncStatus === 'error') {
@@ -184,7 +185,7 @@ export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Fir
       if (!snap.exists) return res.status(404).json({ error: 'Item not found' });
       await ref.set({
         reviewStatus: 'rejected',
-        reviewedAt: admin.firestore.FieldValue.serverTimestamp(),
+        reviewedAt: FieldValue.serverTimestamp(),
         reviewedByUid: req.user.uid,
         ...(req.body?.reason ? { rejectReason: String(req.body.reason).slice(0, 500) } : {}),
       }, { merge: true });
@@ -246,8 +247,8 @@ export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Fir
         inputTokens: result.inputTokens,
         outputTokens: result.outputTokens,
         costUsd: result.costUsd,
-        processedAt: admin.firestore.FieldValue.serverTimestamp(),
-        processingError: admin.firestore.FieldValue.delete(),
+        processedAt: FieldValue.serverTimestamp(),
+        processingError: FieldValue.delete(),
         ...(req.body?.clarificationAnswer ? { clarificationAnswer: String(req.body.clarificationAnswer).slice(0, 1000) } : {}),
       }, { merge: true });
       return res.json({ ok: true, lane, category: x.category, projectId: x.projectId });

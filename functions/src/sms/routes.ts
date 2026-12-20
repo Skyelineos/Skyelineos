@@ -27,6 +27,7 @@
 
 import type { Express, Request, Response } from 'express';
 import type { firestore as adminFirestore } from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 import {
   sendSms,
@@ -563,7 +564,7 @@ function buildExpenseDocData(args: {
     qboTransactionId: null,
     qboMatchedAt: null,
     lineItems: [],
-    capturedAt: admin.firestore.Timestamp.now(),
+    capturedAt: Timestamp.now(),
   };
 }
 
@@ -662,7 +663,7 @@ async function logProjectStatus(
     contactRole: contact.role,
     body: messageBody.slice(0, 1000),
     language,
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    createdAt: FieldValue.serverTimestamp(),
   });
 }
 
@@ -755,7 +756,7 @@ export function registerSmsStaffRoutes(app: Express, db: adminFirestore.Firestor
         notes: body.notes ? String(body.notes) : null,
         linkedContactId: body.linkedContactId ? String(body.linkedContactId) : null,
         createdBy: req.user?.uid || 'system',
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       };
 
       const existing = await db.collection(SMS_COLLECTIONS.contacts)
@@ -768,7 +769,7 @@ export function registerSmsStaffRoutes(app: Express, db: adminFirestore.Firestor
       }
       const ref = await db.collection(SMS_COLLECTIONS.contacts).add({
         ...payload,
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
       });
       const fresh = await ref.get();
       return res.status(201).json({ contact: { id: fresh.id, ...serializeTimestamps(fresh.data() as any) } });

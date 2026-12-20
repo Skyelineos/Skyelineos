@@ -15,6 +15,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { Timestamp } from 'firebase-admin/firestore';
 import { parseExpiryMs } from '../lib/expiry';
 import { isBidsWriteSuspended } from '../lib/maintenance';
 
@@ -151,7 +152,7 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
           error: 'This bid invitation has no valid expiry and can no longer be used. Contact Skyeline Homes to have the invitation reissued.',
         });
       }
-      const now = admin.firestore.Timestamp.now();
+      const now = Timestamp.now();
       const tokenExpired = expiryMs < now.toMillis();
 
       // Load the bid request
@@ -204,7 +205,7 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
         vendorsArr[vendorIndex] = {
           ...vendor,
           bidStatus: 'viewed',
-          viewedAt: admin.firestore.Timestamp.now(),
+          viewedAt: Timestamp.now(),
         };
         await bidRequestRef.update({ vendors: vendorsArr });
       }

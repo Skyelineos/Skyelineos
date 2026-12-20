@@ -59,6 +59,7 @@
 // the steps.
 
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 import { requireRole, requireFinance } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
@@ -152,7 +153,7 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
           tx.update(ref, {
             contractAmount: value,
             contractAmountRecordedBy: req.user.uid,
-            contractAmountRecordedAt: admin.firestore.FieldValue.serverTimestamp(),
+            contractAmountRecordedAt: FieldValue.serverTimestamp(),
           });
           return { contractAmount: value };
         });
@@ -221,8 +222,8 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
           drawPeriodId: null,
           drawPeriodLabel: null,
           createdBy: req.user.uid,
-          createdAt: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         });
         const doc = await ref.get();
         res.status(201).json({ id: doc.id, ...doc.data() });
@@ -464,14 +465,14 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
             decidedByName: String(req.userProfile?.name || req.user?.name || ''),
             decidedByRole: role,
             ...(typeof note === 'string' && note ? { decisionNote: note } : {}),
-            decidedAt: admin.firestore.FieldValue.serverTimestamp(),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            decidedAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           });
 
           if (projSnap && projSnap.exists && contractDelta !== 0 && contractBase !== null) {
             tx.update(projectRef, {
               contractAmount: contractBase + contractDelta,
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
             });
           }
 
@@ -484,7 +485,7 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
               tx.update(budgetItemRef, {
                 changeOrderAmount: budgetItemBase + budgetDelta,
                 lastChangeOrderId: coId,
-                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
               });
             } else {
               tx.set(budgetItemRef, {
@@ -493,8 +494,8 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
                 changeOrderAmount: budgetItemBase + budgetDelta,
                 source: 'change_order',
                 lastChangeOrderId: coId,
-                createdAt: admin.firestore.FieldValue.serverTimestamp(),
-                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                createdAt: FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
               });
             }
           }
@@ -502,7 +503,7 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
           if (selectionRef && selectionLinked && decision === 'approved') {
             tx.update(selectionRef, {
               status: 'approved',
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
             });
           }
           if (selectionRef && selectionLinked && decision === 'voided' && co.status === 'approved') {
@@ -517,7 +518,7 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
               ...(Array.isArray(sel.items)
                 ? { items: sel.items.map((i: any) => (i?.status === 'approved' ? { ...i, status: 'proposed' } : i)) }
                 : {}),
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
             });
           }
           return {
@@ -582,8 +583,8 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
                   drawPeriodId: assignment.periodId,
                   drawPeriodLabel: assignment.periodLabel,
                   drawBilledAmount: result.delta,
-                  drawAssignedAt: admin.firestore.FieldValue.serverTimestamp(),
-                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                  drawAssignedAt: FieldValue.serverTimestamp(),
+                  updatedAt: FieldValue.serverTimestamp(),
                 });
                 return true;
               });

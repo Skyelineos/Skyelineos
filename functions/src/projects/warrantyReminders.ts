@@ -10,6 +10,7 @@
 
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 
 if (!admin.apps.length) admin.initializeApp();
 const db = admin.firestore();
@@ -75,14 +76,14 @@ export const createWarrantyReminders = onDocumentWritten(
           ownerUid,
           dueAt: addMonths(moveInDate, m.months),
           status: 'open',
-          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+          createdAt: FieldValue.serverTimestamp(),
           createdBy: 'system:warrantyReminders',
         });
       }
       // Tag the project so subsequent writes don't re-run this work.
       await event.data!.after!.ref.update({
         warrantyRemindersCreatedForMoveIn: moveInDate,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       });
     } catch (e) {
       console.error('[warrantyReminders] failed to create reminders:', e);

@@ -77,6 +77,7 @@
 //    user-agent. GET is read-only and writes no audit row.
 
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { createHash, randomUUID } from 'crypto';
 import { requireRole } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
@@ -454,7 +455,7 @@ export function registerSelectionEsignRoutes(
     actorIp: clientIp(req),
     actorUserAgent: cleanStr(req?.headers?.['user-agent'], 512),
     recordedAtIso: new Date().toISOString(),
-    recordedAt: admin.firestore.FieldValue.serverTimestamp(),
+    recordedAt: FieldValue.serverTimestamp(),
   });
 
   const sendError = (res: any, e: any, fallback: string) => {
@@ -594,7 +595,7 @@ export function registerSelectionEsignRoutes(
             createdByName: actor.name,
             createdByRole: actor.role,
             createdAtIso: now.toISOString(),
-            createdAt: admin.firestore.FieldValue.serverTimestamp(),
+            createdAt: FieldValue.serverTimestamp(),
             expiresAtIso: new Date(now.getTime() + expiresInDays * 24 * 3600 * 1000).toISOString(),
             decision: null,
             decidedAtIso: null,
@@ -609,7 +610,7 @@ export function registerSelectionEsignRoutes(
             version: 1,
             supersedesProposalId: null,
             supersededByProposalId: null,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           };
           tx.create(proposalRef, proposal);
           tx.create(
@@ -815,7 +816,7 @@ export function registerSelectionEsignRoutes(
             // throwing here would roll the writes back.
             tx.update(proposalRef, {
               status: 'expired',
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
             });
             tx.create(
               proposalRef.collection('audit').doc('expired'),
@@ -955,12 +956,12 @@ export function registerSelectionEsignRoutes(
                 tx.update(selRef, {
                   ...auditMain,
                   ...(Object.prototype.hasOwnProperty.call(sel, 'approvalHistory')
-                    ? { approvalHistory: admin.firestore.FieldValue.delete() }
+                    ? { approvalHistory: FieldValue.delete() }
                     : {}),
                   approvedBy: signer.uid,
                   approvedByName: signer.name,
                   approvedByRole: 'client',
-                  approvedAt: admin.firestore.FieldValue.serverTimestamp(),
+                  approvedAt: FieldValue.serverTimestamp(),
                   clientApprovalStatus: 'Approved',
                   status: 'approved',
                   changeOrderId: null,
@@ -977,7 +978,7 @@ export function registerSelectionEsignRoutes(
                   ...(Array.isArray(sel.items)
                     ? { items: sel.items.map((i: any) => (i?.status === 'proposed' ? { ...i, status: 'approved' } : i)) }
                     : {}),
-                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                  updatedAt: FieldValue.serverTimestamp(),
                 });
               } else if (decision === 'reject' || exception?.action === 'reject') {
                 // Rejected (whole proposal or one exception): back to
@@ -996,7 +997,7 @@ export function registerSelectionEsignRoutes(
                   esignDecisionHash: decisionHash,
                   esignDecidedAtIso: decidedAtIso,
                   esignComment: exception?.comment ?? comment,
-                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                  updatedAt: FieldValue.serverTimestamp(),
                 });
               } else if (exception?.action === 'comment') {
                 // Comment exception: selection stays awaiting the
@@ -1006,7 +1007,7 @@ export function registerSelectionEsignRoutes(
                   esignDecision: 'commented',
                   esignComment: exception.comment,
                   esignDecidedAtIso: decidedAtIso,
-                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                  updatedAt: FieldValue.serverTimestamp(),
                 });
               }
             });
@@ -1023,7 +1024,7 @@ export function registerSelectionEsignRoutes(
             ? {
                 commentCount: (Number(proposal.commentCount) || 0) + 1,
                 lastCommentAtIso: decidedAtIso,
-                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
               }
             : isPartialSignature
               ? {
@@ -1033,7 +1034,7 @@ export function registerSelectionEsignRoutes(
                   pendingComment: comment,
                   signerName: signer.name,
                   firstDecisionHash: decisionHash,
-                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                  updatedAt: FieldValue.serverTimestamp(),
                 }
               : {
                   status: nextStatus,
@@ -1046,7 +1047,7 @@ export function registerSelectionEsignRoutes(
                   signatures: decision === 'approve'
                     ? [...priorSignatures, signatureRecord]
                     : priorSignatures,
-                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                  updatedAt: FieldValue.serverTimestamp(),
                 };
           tx.update(proposalRef, proposalUpdate);
           tx.create(auditRef, auditRecord(req, {
@@ -1129,7 +1130,7 @@ export function registerSelectionEsignRoutes(
           const update = {
             status: 'revoked',
             revokedAtIso: new Date().toISOString(),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           };
           tx.update(proposalRef, update);
           tx.create(
@@ -1260,7 +1261,7 @@ export function registerSelectionEsignRoutes(
             createdByName: actor.name,
             createdByRole: actor.role,
             createdAtIso: now.toISOString(),
-            createdAt: admin.firestore.FieldValue.serverTimestamp(),
+            createdAt: FieldValue.serverTimestamp(),
             expiresAtIso: new Date(now.getTime() + expiresInDays * 24 * 3600 * 1000).toISOString(),
             decision: null,
             decidedAtIso: null,
@@ -1275,7 +1276,7 @@ export function registerSelectionEsignRoutes(
             version,
             supersedesProposalId: proposalId,
             supersededByProposalId: null,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           };
           // Resolve re-notify recipients BEFORE any write (Firestore
           // transactions require all reads first). Uids come only from
@@ -1332,7 +1333,7 @@ export function registerSelectionEsignRoutes(
             status: 'superseded',
             supersededByProposalId: newId,
             supersededAtIso: now.toISOString(),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           });
           tx.create(oldRef.collection('audit').doc('superseded'), auditRecord(req, {
             action: 'superseded',
@@ -1352,7 +1353,7 @@ export function registerSelectionEsignRoutes(
             tx.update(selectionRef(projectId, c.selectionId), {
               needsReNotify: false,
               lastProposalVersion: version,
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
             });
           });
           let notifiedCount = 0;
@@ -1370,7 +1371,7 @@ export function registerSelectionEsignRoutes(
               emailBody: `${title || 'A selection proposal'} was updated (version ${version}). Please review and sign the updated version in your client portal. Any earlier signature on the old version no longer applies.`,
               hidden: false,
               read: false,
-              createdAt: admin.firestore.FieldValue.serverTimestamp(),
+              createdAt: FieldValue.serverTimestamp(),
             });
             notifiedCount += 1;
           }

@@ -578,3 +578,50 @@ root `tsc --noEmit` clean; unreachable-client check OK (590 reachable,
   dispatch paths never send to them before any solicitation use.
 - Tyler-gated/held unchanged: backfill/enforcement, Builder 2, Stripe,
   Nicole pilot, legal, backup, password, iPhone/iPad audit, Sam takeoff.
+
+# Wave28 continuation — Dec 20, 2026 (base `4c0de2c`, PR #176 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation, Gardanier approval/purchase changes.
+
+## FieldValue sweep (the 73 files)
+Wave27 root-caused the emulator subdocs 500: firebase-tools proxies
+firebase-admin and `admin.firestore` arrives as a bound function
+without its statics, so `admin.firestore.FieldValue` is undefined in
+the emulator (production unaffected). Wave28 swept every remaining
+runtime use: 76 server files now import `FieldValue` / `Timestamp` /
+`FieldPath` from `firebase-admin/firestore` (73 FieldValue files
+incl. `index.ts`, plus Timestamp-only and the `FieldPath.documentId`
+call in requireProjectAccess; two `const FieldValue = admin...`
+aliases removed). Only comment mentions remain. Regression guard
+`wave28FieldValueSweep` scans all non-test server source so the
+pattern cannot creep back; 3 suites that mocked the old admin shape
+gained matching modular mocks. Scripts under `scripts/` still use
+`admin.firestore.FieldValue` — they run outside the emulator with
+real admin, left as-is.
+
+## Facet gaps closed (wave27 deferred list)
+1. **Compliance trigger** — `POST /api/compliance/upload` never fired
+   `compliance_doc_uploaded` (TODO since Dispatch 6), so staff were
+   not told when a sub uploaded W-9/COI/license paperwork. Now fires
+   best-effort after commit to staff_on_project (admins/GCs/project
+   PM, deactivated/archived dropped), uploader excluded, doc-kind
+   label + contact link; notification failure never fails the upload.
+2. **Seed placeholder emails** — Utah County solicitation seeds are
+   fabricated `info@<slug>.com` addresses and `sendAllQueued` would
+   email them via Resend (some domains may be real companies). Queue
+   now stamps `emailIsPlaceholder`; send refuses flagged rows AND
+   pre-flag rows matching the seed set (`skippedReason:
+   placeholder_email`); panel badges placeholder rows, disables
+   their send/remind/resend, and send-all reports skips distinctly.
+
+Deferred unchanged: Tools/ImportCenter honest "Coming soon" cards,
+style-quiz/sales-pitch placeholders, bank-pay (Stripe hold) —
+product/Tyler calls. Tyler-gated/held unchanged.
+
+## Suites run locally (direct binaries, no `npx`)
+Functions 68 suites / 1013 tests passed (incl. new sweep guard 2,
+compliance notify 3, placeholder guard 5); client unit 32/304;
+root + functions `tsc --noEmit` clean. Emulator proof is CI
+(functions-emulator smoke exercises the swept routes' boot path).

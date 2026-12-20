@@ -14,6 +14,7 @@
 // stored on the connection doc and overridden by QBO_ENV env var if absent.
 
 import type { firestore as adminFirestore } from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 import { getValidToken, qbo, qboApiBase, type QboToken } from './client';
 
@@ -109,7 +110,7 @@ export async function refreshQboToken(
       refreshToken: next.refreshToken,
       accessTokenExpiresAt: next.accessTokenExpiresAt,
       refreshTokenExpiresAt: next.refreshTokenExpiresAt,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     },
     { merge: true },
   );

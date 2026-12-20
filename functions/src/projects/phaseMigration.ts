@@ -12,6 +12,7 @@
 
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 
 if (!admin.apps.length) admin.initializeApp();
 const db = admin.firestore();
@@ -89,7 +90,7 @@ export const oneShotPhaseMigration = onSchedule(
         if (mapped === current) { unchanged += 1; continue; } // already correct
         await docSnap.ref.update({
           currentPhase: mapped,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         });
         updated += 1;
       } catch (e) {
@@ -100,7 +101,7 @@ export const oneShotPhaseMigration = onSchedule(
 
     await markerRef.set({
       completed: errors === 0,
-      completedAt: admin.firestore.FieldValue.serverTimestamp(),
+      completedAt: FieldValue.serverTimestamp(),
       processed: snap.size,
       updated,
       unchanged,

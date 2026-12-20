@@ -4,6 +4,7 @@
 //   POST /api/projects/:projectId/invoice-build/submit    finance: encapsulate + close
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { requireFinance, requireProjectFinanceRead } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
 import { getOrCreateDrawPeriod } from '../expenses/drawRoutes';
@@ -92,7 +93,7 @@ export function registerInvoiceBuilderRoutes(app: Express, db: admin.firestore.F
         }
         const patch: Record<string, any> = {
           invoiceIds: ids,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         };
         if (req.body?.feePct !== undefined) {
           const fee = req.body.feePct;

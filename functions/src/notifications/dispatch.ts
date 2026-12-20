@@ -10,6 +10,7 @@
 import { onDocumentCreated } from 'firebase-functions/v2/firestore';
 import { defineSecret } from 'firebase-functions/params';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { Resend } from 'resend';
 import twilio from 'twilio';
 import { toE164, isSmsOptedOut } from './sms';
@@ -151,8 +152,8 @@ export const dispatchNotification = onDocumentCreated(
         emailSent,
         smsSent,
         pushSent,
-        errors: errors.length ? errors : admin.firestore.FieldValue.delete(),
-        dispatchedAt: admin.firestore.FieldValue.serverTimestamp(),
+        errors: errors.length ? errors : FieldValue.delete(),
+        dispatchedAt: FieldValue.serverTimestamp(),
       });
     } catch (e) {
       console.error('[dispatch] failed to update notification', e);
@@ -294,7 +295,7 @@ async function sendAll(
           const ref = userSnap.exists
             ? userRef
             : db.collection('contacts').doc(notif.userId);
-          await ref.update({ fcmTokens: admin.firestore.FieldValue.arrayRemove(...dead) });
+          await ref.update({ fcmTokens: FieldValue.arrayRemove(...dead) });
         } catch (e: any) {
           console.warn('[dispatch] pruning dead tokens failed', e?.message);
         }

@@ -14,11 +14,11 @@
 
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { isDeactivatedProfile } from '../middleware/authMiddleware';
 
 if (!admin.apps.length) admin.initializeApp();
 const db = admin.firestore();
-const FieldValue = admin.firestore.FieldValue;
 
 /** Notify only this project's assigned staff/designer (never company-wide). */
 async function notifyDesigners(opts: {

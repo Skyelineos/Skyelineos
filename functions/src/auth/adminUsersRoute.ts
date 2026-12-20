@@ -25,6 +25,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import {
   isSessionAfterCutoff,
   isDeactivatedProfile,
@@ -143,7 +144,7 @@ async function countActiveAdmins(
 
 function audit(caller: Caller): Record<string, any> {
   return {
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
     updatedBy: caller.uid,
   };
 }
@@ -307,7 +308,7 @@ export function registerAdminUsersRoutes(app: Express, db: admin.firestore.Fires
       await target.ref.update({
         role,
         permissions: permissionsForRole(role),
-        roleUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        roleUpdatedAt: FieldValue.serverTimestamp(),
         roleUpdatedBy: caller.uid,
         ...audit(caller),
       });
@@ -341,15 +342,15 @@ export function registerAdminUsersRoutes(app: Express, db: admin.firestore.Fires
         && (await countActiveAdmins(db, caller.orgId)) <= 1) {
         return res.status(409).json({ error: 'Cannot deactivate the last active admin' });
       }
-      const now = admin.firestore.FieldValue.serverTimestamp();
+      const now = FieldValue.serverTimestamp();
       await target.ref.update(isActive
         ? {
           isActive: true,
           active: true,
           archived: false,
           status: 'active',
-          deactivatedAt: admin.firestore.FieldValue.delete(),
-          deactivatedBy: admin.firestore.FieldValue.delete(),
+          deactivatedAt: FieldValue.delete(),
+          deactivatedBy: FieldValue.delete(),
           statusUpdatedAt: now,
           statusUpdatedBy: caller.uid,
           ...audit(caller),

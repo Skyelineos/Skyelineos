@@ -17,6 +17,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { Resend } from 'resend';
 import twilio from 'twilio';
@@ -48,10 +49,10 @@ interface VendorRecipientInput {
 
 interface VendorRecipientStored extends VendorRecipientInput {
   inviteToken: string;
-  inviteTokenExpiresAt: admin.firestore.Timestamp;
+  inviteTokenExpiresAt: Timestamp;
   bidStatus: 'pending' | 'viewed' | 'submitted' | 'declined' | 'expired';
-  viewedAt?: admin.firestore.Timestamp;
-  respondedAt?: admin.firestore.Timestamp;
+  viewedAt?: Timestamp;
+  respondedAt?: Timestamp;
   bidResponseId?: string;
 }
 
@@ -637,7 +638,7 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
       const augmentedVendors: VendorRecipientStored[] = data.vendors.map(v => ({
         ...v,
         inviteToken: generateInviteToken(),
-        inviteTokenExpiresAt: admin.firestore.Timestamp.fromDate(tokenExpiresAt),
+        inviteTokenExpiresAt: Timestamp.fromDate(tokenExpiresAt),
         bidStatus: 'pending',
       }));
 
@@ -839,9 +840,9 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
           stage,
           vendors: persistedVendors,
           customMessage: data.customMessage || null,
-          dueByDate: admin.firestore.Timestamp.fromDate(replyByDate),
+          dueByDate: Timestamp.fromDate(replyByDate),
           requestedBy: uid,
-          requestedAt: admin.firestore.FieldValue.serverTimestamp(),
+          requestedAt: FieldValue.serverTimestamp(),
           parentBidRequestId: data.parentBidRequestId || null,
           results,
 
@@ -865,8 +866,8 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
           invitedByUserId: uid,
           invitedByName: data.requesterName || null,
           status: 'open',
-          createdAt: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         });
 
       // Write root-level token lookup docs for O(1) public resolution.
@@ -882,8 +883,8 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
           vendorName: v.vendorName,
           contactId: v.contactId || null,
           vendorEmail: v.email || null,
-          expiresAt: admin.firestore.Timestamp.fromDate(tokenExpiresAt),
-          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+          expiresAt: Timestamp.fromDate(tokenExpiresAt),
+          createdAt: FieldValue.serverTimestamp(),
         }),
       );
       try {

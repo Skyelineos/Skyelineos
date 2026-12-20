@@ -17,6 +17,7 @@
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { defineSecret } from 'firebase-functions/params';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { google } from 'googleapis';
 // Anthropic import removed — scanner is now zero-token (uses deterministic classifyInvoice)
 import { getAuthorizedClient } from '../ingestionLab/googleClient';
@@ -118,10 +119,10 @@ export interface ApInvoice {
   fromName: string;
   attachmentPaths: string[];
   rawBodySnippet: string;
-  createdAt: admin.firestore.FieldValue;
-  updatedAt: admin.firestore.FieldValue;
+  createdAt: FieldValue;
+  updatedAt: FieldValue;
   reviewedBy: string | null;
-  reviewedAt: admin.firestore.Timestamp | null;
+  reviewedAt: Timestamp | null;
 }
 
 // ── Claude AI classification ──────────────────────────────────────────────────

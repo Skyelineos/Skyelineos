@@ -26,6 +26,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { resolveUserProfile } from '../middleware/authMiddleware';
 
@@ -61,7 +62,7 @@ export function registerProfileRoute(app: Express, db: admin.firestore.Firestore
           name: name || decodedToken.name || decodedToken.email,
           role: 'client',
           permissions: ['read'],
-          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+          createdAt: FieldValue.serverTimestamp(),
         });
       }
       const updated = await resolveUserProfile(db, decodedToken);

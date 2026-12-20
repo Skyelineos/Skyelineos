@@ -9,6 +9,7 @@
 //                                          header/body logging) — registerContactCreateRoute
 
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { requireStaff } from '../middleware/rbac';
 import { resolveOrgIdForWrite, requestedOrgIdFromReq, TenantAuthError } from '../lib/tenantAuth';
 import { contactsForCaller, listUnclaimedSubsForCaller, listMineForCaller, pmContactCreateAllowed, preferredVendorsForCaller } from './contactScope';
@@ -186,8 +187,8 @@ export function registerContactCreateRoute(
       const docRef = await db.collection('contacts').add({
         ...safeContact,
         ...(contactOrgId ? { orgId: contactOrgId } : {}),
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       });
 
       const contactDoc = await docRef.get();

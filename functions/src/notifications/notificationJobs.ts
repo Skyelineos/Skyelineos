@@ -8,6 +8,7 @@
 
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { buildNotificationDoc, evalCondition } from './fireTrigger';
 import { FlowStep, FlowCondition } from './triggerCatalog';
 
@@ -45,7 +46,7 @@ export const notificationJobSweep = onSchedule(
   { schedule: 'every 5 minutes', timeZone: 'America/Denver', memory: '512MiB' },
   async () => {
     const db = admin.firestore();
-    const now = admin.firestore.Timestamp.now();
+    const now = Timestamp.now();
 
     const dueSnap = await db
       .collection('notificationJobs')
@@ -77,13 +78,13 @@ export const notificationJobSweep = onSchedule(
         created += 1;
         batch.update(jobDoc.ref, {
           status: 'done',
-          executedAt: admin.firestore.FieldValue.serverTimestamp(),
+          executedAt: FieldValue.serverTimestamp(),
         });
       } else {
         skipped += 1;
         batch.update(jobDoc.ref, {
           status: 'skipped',
-          executedAt: admin.firestore.FieldValue.serverTimestamp(),
+          executedAt: FieldValue.serverTimestamp(),
         });
       }
     }
