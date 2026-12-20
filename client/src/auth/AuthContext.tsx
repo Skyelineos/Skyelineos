@@ -179,7 +179,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setOrgStatus(res.status);
       if (res.activeOrgId) localStorage.setItem('activeOrgId', res.activeOrgId);
       else localStorage.removeItem('activeOrgId');
-    }, () => { setMemberships([]); setActiveOrgId(null); setOrgStatus('deny'); });
+    }, () => { setMemberships([]); setActiveOrgId(null); setOrgStatus('deny'); localStorage.removeItem('activeOrgId'); });
   }, [firebaseUser]);
 
   // SKY-003 round 5 (Finding 10): the verified-later link recovery
@@ -214,7 +214,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       if (userDoc.exists()) {
         const data = userDoc.data();
-        const deactivated = data.active === false || data.isActive === false || data.archived === true || ['deactivated','disabled','inactive','suspended'].includes(String(data.status || '').toLowerCase());
+        const deactivated = data.active === false || data.isActive === false || data.archived === true || ['deactivated','disabled','inactive','suspended','archived'].includes(String(data.status || '').toLowerCase());
         const role = deactivated ? 'deactivated' : (data.role || 'client');
         setUser({
           id: 0,

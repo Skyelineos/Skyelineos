@@ -283,8 +283,8 @@ async function orgFilterRows<T extends { orgId?: unknown }>(uid: string, rows: T
   const orgId = await resolveCallerOrgId(db as any, uid);
   return filterDocsForOrg(rows, orgId);
 }
-// Wave 9 financial shadow filter: project-org inheritance for unstamped
-// financial rows; legacy mode (no memberships) unchanged, no extra read.
+// Wave 9/15 financial shadow filter: project-org inheritance; legacy-null
+// keeps unstamped/legacy rows, drops other-org stamped/inherited rows.
 async function orgFilterFinancial<T extends { orgId?: unknown; projectId?: unknown }>(uid: string, rows: T[]): Promise<T[]> {
   const orgId = await resolveCallerOrgId(db as any, uid);
   const projSnap = await db.collection('projects').select('orgId').get();

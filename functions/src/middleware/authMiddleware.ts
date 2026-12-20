@@ -35,7 +35,7 @@ export function isSessionAfterCutoff(decodedToken: any): boolean {
  * Legacy docs missing active/status stay active (no mass lockout). */
 export function isDeactivatedProfile(data: any): boolean {
   return data?.active === false || data?.isActive === false || data?.archived === true
-    || ['deactivated','disabled','inactive','suspended'].includes(String(data?.status || '').toLowerCase());
+    || ['deactivated','disabled','inactive','suspended','archived'].includes(String(data?.status || '').toLowerCase());
 }
 /** Wave15: the ONLY raw-profile role read. Archived/deactivated => 'deactivated'. */
 export function effectiveRole(data: any): string {
