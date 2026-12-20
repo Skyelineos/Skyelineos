@@ -136,3 +136,6 @@ jobs:
 
       - name: Wave24 rules test (Firestore emulator)
         run: npm run test:wave24-rules
+
+      - name: Wave25 client allowlist rules (moodBoards/designDecisions/addenda)
+        run: npm run test:wave25-rules

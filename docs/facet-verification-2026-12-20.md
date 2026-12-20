@@ -462,3 +462,37 @@ pending UI role + authMiddleware central block; branding/default-
 agreement/admin-create/contact-import dead routes (implement or hide);
 dead-code clusters (~152 client files); functions-emulator smoke;
 staging smoke workflow; fake project progress 0%.
+
+# Wave25 continuation — Dec 20, 2026 (base `e3804ef`, PR #165 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation. Closes the wave24 "Remaining buildable" list:
+
+1. **Client field allowlists** (PR #168): moodBoards/designDecisions/
+   addenda client writes are review-actions only (approve/revision,
+   own quorum entry); create staff/designer; approval stamp only on
+   the approve transition, pinned to caller (Claude NO-GO fix).
+   `wave25Rules` emulator suite wired into CI.
+2. **Deactivated/pending**: authMiddleware central 403
+   (`account_deactivated`/`account_pending_approval`) with auth
+   allowlist; ProtectedRoute walls pending_team/deactivated;
+   portalTypes no longer promotes them to client.
+3. **Dead routes** (PR #166): branding + default-agreement real,
+   org-scoped, signed URLs, admin/gc write, SVG excluded; contact
+   CSV import real (admin/gc, dedupe, caps, per-row errors);
+   admin-create removed honestly (no password endpoint — hold).
+   Flagged next: EditUserModal PATCH admin users + DocumentSetup
+   contacts documents/custom-agreement/setup still dead.
+4. **Fake progress 0%** (PR #166): unknown = "Not set" everywhere
+   (Projects, Overview, client portal, Reports WIP, accounting,
+   slip alarm); measured 0 still renders 0%.
+5. **Smoke** (PR #167): functions-emulator smoke (loopback/demo
+   guard, CI) + staging read-only smoke (exact staging host,
+   manual+daily, no deploy/secrets).
+6. **Dead code** (PR #167): 70 unreachable client files deleted
+   (14,645 lines) via import-graph checker now in CI; 44 allowlisted
+   remain (shadcn/auth/Dec-touched) for later facet-by-facet review.
+
+Claude opus check: A NO-GO fixed (stamp forge), B conditional GO
+(org-scope + SVG verified), C GO. CI is emulator proof.

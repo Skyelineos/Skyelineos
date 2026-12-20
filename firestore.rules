@@ -2011,6 +2011,22 @@ service cloud.firestore {
     // GC + designer curate; the client (project owner) reads + approves/requests
     // revisions (an update). Matches the collaborative selectionRecommendations
     // pattern below.
+    // Wave25 client allowlist: the client branch used to be a bare
+    // own-project update — a homeowner could rewrite title/items/prices,
+    // forge approvedBy, or set inSsot=true + status='Approved' and make
+    // an unreviewed board sub-visible through the SSOT read above. No UI
+    // lets a client create a board (MoodBoardPanel create is canEdit-only),
+    // so create is staff/designer. Client updates are field-allowlisted
+    // to the review actions the UI actually performs
+    // (setMoodBoardStatus approve/revision + per-item approvalStatus):
+    // status may only move Client Review/Ready For Review -> Approved/
+    // Revision Requested with approvedBy pinned to the caller, and an
+    // items write may not add/remove items, may not ride along with a
+    // status transition, and is frozen once staff promote the board
+    // into the SSOT. Residual: rules cannot diff inside the items array,
+    // so pre-promotion a client can still edit item content (not just
+    // approvalStatus) on their own board — staff see the current items
+    // before promoting, and promotion is the sub-visibility gate.
     match /projects/{projectId}/moodBoards/{boardId} {
       allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId))
@@ -2019,22 +2035,80 @@ service cloud.firestore {
         || (isAssignedSub(projectId)
             && resource.data.get('inSsot', false) == true
             && resource.data.get('status', '') == 'Approved');
-      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
-        || (isClient() && clientOwnsProject(projectId))) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
-      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
-        || (isClient() && clientOwnsProject(projectId))) && orgIdImmutable();
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId))
+        && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId))
+        && orgIdImmutable();
+      allow update: if isClient() && clientOwnsProject(projectId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+             'status', 'approvedBy', 'approvedByName', 'approvedAt',
+             'revisionNotes', 'items', 'updatedBy', 'updatedAt'])
+        && (!('updatedBy' in request.resource.data.diff(resource.data).affectedKeys())
+            || request.resource.data.updatedBy == request.auth.uid)
+        // Approval stamp may only change on the approve transition itself
+        // (pinned below) — never standalone or riding a revision request.
+        && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['approvedBy', 'approvedByName', 'approvedAt'])
+            || (request.resource.data.get('status', '') == 'Approved'
+                && resource.data.get('status', '') in ['Client Review', 'Ready For Review']
+                && request.resource.data.get('approvedBy', '') == request.auth.uid))
+        // Status transition (approve / request revision) only from a
+        // review state; approval stamp must name the caller.
+        && (!('status' in request.resource.data.diff(resource.data).affectedKeys())
+            || (resource.data.get('status', '') in ['Client Review', 'Ready For Review']
+                && request.resource.data.get('status', '') in ['Approved', 'Revision Requested']
+                && (request.resource.data.get('status', '') != 'Approved'
+                    || (request.resource.data.get('approvedBy', '') == request.auth.uid
+                        && request.resource.data.get('approvedByName', '') is string
+                        && request.resource.data.get('approvedAt', null) is timestamp))
+                && (request.resource.data.get('status', '') != 'Revision Requested'
+                    || !('revisionNotes' in request.resource.data.diff(resource.data).affectedKeys())
+                    || request.resource.data.revisionNotes is string)))
+        // Item review (approvalStatus) only: same item count, never in
+        // the same write as a status transition, frozen after SSOT
+        // promotion (inSsot boards are what subs read).
+        && (!('items' in request.resource.data.diff(resource.data).affectedKeys())
+            || (!('status' in request.resource.data.diff(resource.data).affectedKeys())
+                && resource.data.get('inSsot', false) != true
+                && resource.data.get('items', []) is list
+                && request.resource.data.items is list
+                && request.resource.data.items.size() == resource.data.get('items', []).size()));
       allow delete: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
     }
 
     // Designer Portal — design decisions (room-by-room). GC + designer raise +
     // resolve; the client approves / rejects / requests revisions.
+    // Wave25 client allowlist: was a bare own-project create/update — a
+    // homeowner could fabricate a decision, rewrite title/budgetImpact/
+    // requestedBy, or forge approvedBy. No UI lets a client create one
+    // (DecisionTrackerPanel create is canEdit-only), so create is
+    // staff/designer. Client updates are the review actions only
+    // (setDecisionStatus): approve from any unresolved state, reject /
+    // needsRevision only from pending (the UI offers those only there),
+    // never back to pending, approval stamp pinned to the caller.
     match /projects/{projectId}/designDecisions/{decisionId} {
       allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
-      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
-        || (isClient() && clientOwnsProject(projectId))) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
-      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
-        || (isClient() && clientOwnsProject(projectId))) && orgIdImmutable();
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId))
+        && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId))
+        && orgIdImmutable();
+      allow update: if isClient() && clientOwnsProject(projectId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+             'status', 'approvedBy', 'approvedByName', 'approvedAt',
+             'revisionNotes', 'updatedAt'])
+        && 'status' in request.resource.data.diff(resource.data).affectedKeys()
+        && ((request.resource.data.get('status', '') == 'approved'
+             && resource.data.get('status', 'pending') != 'approved'
+             && request.resource.data.get('approvedBy', '') == request.auth.uid
+             && request.resource.data.get('approvedByName', '') is string
+             && request.resource.data.get('approvedAt', null) is timestamp)
+            || (request.resource.data.get('status', '') in ['rejected', 'needsRevision']
+                && resource.data.get('status', 'pending') == 'pending'
+                && !request.resource.data.diff(resource.data).affectedKeys()
+                     .hasAny(['approvedBy', 'approvedByName', 'approvedAt'])
+                && (!('revisionNotes' in request.resource.data.diff(resource.data).affectedKeys())
+                    || request.resource.data.revisionNotes is string)));
       allow delete: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
     }
 
@@ -2445,15 +2519,70 @@ service cloud.firestore {
     // A sub on the project may read only PUBLISHED addenda — that's the
     // deviation list they must acknowledge before bidding. Drafts/pending stay
     // staff-side. Sub-portal queries MUST filter status == 'published'.
+    // Wave25 client allowlist: was a bare own-project create/update — a
+    // homeowner could create a deviation, flip pricingImpact off, forge
+    // gc/designer quorum approvals, or set status='published' directly
+    // (sub-visible, no quorum). No UI lets a client create one
+    // (AddendaManager is GC-side), so create is staff/designer. The
+    // client's one legitimate write is addApproval for their OWN role:
+    // status may only move draft/pending_approval -> pending_approval
+    // (never published), and approvals may only gain/replace the
+    // caller's own client entry — every pre-existing entry (the gc /
+    // designer sign-offs quorumMet trusts) must survive byte-identical,
+    // enumerated below because rules have no loops and a quorum is at
+    // most 3 entries (client + gc + designer). addApproval filters the
+    // same role out and appends, so a re-approval replaces the old
+    // client entry wherever it sat.
     match /projects/{projectId}/addenda/{addendumId} {
+      function clientApprovalEntry(e) {
+        return e is map
+          && e.keys().hasOnly(['role', 'uid', 'name', 'approvedAt', 'source',
+                               'recordedByUid', 'recordedByName', 'recordedByRole'])
+          && e.get('role', '') == 'client'
+          && e.get('uid', '') == request.auth.uid
+          && e.get('source', 'self') == 'self'
+          && e.get('recordedByUid', request.auth.uid) == request.auth.uid;
+      }
+      function approvalsGainClientEntry(oldA, newA) {
+        return oldA is list && newA is list
+          && oldA.size() <= 3 && newA.size() >= 1 && newA.size() <= 3
+          && clientApprovalEntry(newA[newA.size() - 1])
+          && (
+            // Append: prefix preserved exactly.
+            (newA.size() == oldA.size() + 1
+              && (oldA.size() < 1 || newA[0] == oldA[0])
+              && (oldA.size() < 2 || newA[1] == oldA[1])
+              && (oldA.size() < 3 || newA[2] == oldA[2]))
+            // Replace the existing client entry (same size, others shift
+            // down preserving order + content).
+            || (newA.size() == oldA.size() && oldA.size() >= 1 && (
+                  (oldA[0].get('role', '') == 'client'
+                    && (oldA.size() < 2 || newA[0] == oldA[1])
+                    && (oldA.size() < 3 || newA[1] == oldA[2]))
+               || (oldA.size() >= 2 && oldA[1].get('role', '') == 'client'
+                    && newA[0] == oldA[0]
+                    && (oldA.size() < 3 || newA[1] == oldA[2]))
+               || (oldA.size() >= 3 && oldA[2].get('role', '') == 'client'
+                    && newA[0] == oldA[0] && newA[1] == oldA[1])
+            ))
+          );
+      }
       allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId))
         || (isAssignedSub(projectId)
             && resource.data.get('status', '') == 'published');
-      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
-        || (isClient() && clientOwnsProject(projectId))) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
-      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
-        || (isClient() && clientOwnsProject(projectId))) && orgIdImmutable();   // client adds their quorum approval
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId))
+        && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId))
+        && orgIdImmutable();
+      // Client adds ONLY their own quorum approval (see Wave25 note).
+      allow update: if isClient() && clientOwnsProject(projectId)
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['status', 'approvals'])
+        && resource.data.get('status', '') in ['draft', 'pending_approval']
+        && request.resource.data.get('status', '') == 'pending_approval'
+        && approvalsGainClientEntry(resource.data.get('approvals', []),
+                                    request.resource.data.get('approvals', []));
       allow delete: if isProjectScopedStaff(projectId);
     }
 
