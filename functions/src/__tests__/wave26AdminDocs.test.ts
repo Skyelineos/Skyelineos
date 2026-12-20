@@ -16,6 +16,13 @@ import {
 const POST_CUTOFF = 1796582401;
 const DELETE_SENTINEL = { __delete: true };
 
+jest.mock('firebase-admin/firestore', () => ({
+  FieldValue: {
+    serverTimestamp: () => 'SERVER_TS',
+    delete: () => ({ __delete: true }),
+  },
+}));
+
 jest.mock('firebase-admin', () => {
   const verifyIdToken = jest.fn(async (_t: string) => ({
     auth_time: 1796582401, uid: 'admin-1', email: 'admin@test.local', email_verified: true,
@@ -745,5 +752,24 @@ describe('subcontractor documents', () => {
     expect(b.req.body.documentType).toBe('w9');
     expect(b.req.file.originalname).toBe('w9.pdf');
     expect(isPdfUpload(b.req.file)).toBe(true);
+  });
+});
+
+describe('wave27 subdocs FieldValue regression guard', () => {
+  test('route uses modular FieldValue, never admin.firestore.FieldValue', () => {
+    // The functions emulator proxies firebase-admin and returns
+    // admin.firestore as a bound function without its statics, so
+    // admin.firestore.FieldValue is undefined there and POST 500'd
+    // ('reading delete') after the Storage save succeeded. The
+    // emulator smoke in CI is the end-to-end proof; this pins the
+    // import shape so it cannot regress silently.
+    const fs = require('fs');
+    const path = require('path');
+    const src = fs.readFileSync(
+      path.join(__dirname, '..', 'contacts', 'subcontractorDocumentsRoute.ts'), 'utf8',
+    );
+    expect(src).toContain("import { FieldValue } from 'firebase-admin/firestore';");
+    const code = src.split('\n').filter((l: string) => !l.trim().startsWith('//')).join('\n');
+    expect(code).not.toContain('admin.firestore.FieldValue');
   });
 });
