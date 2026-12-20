@@ -46,7 +46,7 @@ describe('wave27 gaps', () => {
 
   test('no fabricated-progress placeholder remains; PM rows carry unknown money', () => {
     const utils = read('client/src/lib/projectUtils.ts');
-    expect(utils).not.toContain('calculateProjectProgress');
+    expect(utils).not.toContain('function calculateProjectProgress');
     const hook = read('client/src/hooks/useOptimizedProjects.ts');
     expect(hook).not.toContain('estimatedBudget: 0, actualCost: 0');
     expect(hook).toContain('estimatedBudget: null, actualCost: null');

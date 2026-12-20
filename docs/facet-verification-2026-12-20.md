@@ -523,3 +523,58 @@ CI verify + listener-lifecycle + functions-emulator-smoke green all PRs.
 Remaining: dep prune for deleted UI, emulator subdocs POST in Java env,
 Tyler gates (backfill/enforcement/Builder 2/Stripe/Nicole/legal/backup/
 password/iPhone-iPad audit).
+
+# Wave27 continuation — Dec 20, 2026 (base `e932c40`, PR #172 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation, Gardanier approval/purchase changes. Gaps hunt
+(TODO/fake/mock/coming-soon/dead `/api`/unrouted/$0-unknown) — cluster
+fixed: fake/dead surfaces that lied instead of erroring or saying unknown.
+
+## Gaps found and fixed
+
+1. **Fabricated project progress/$0** — `calculateProjectProgress()`
+   placeholder returned 0 for every project, so the Projects list view
+   showed 0% (defeating wave25 unknown-progress rendering, which treats
+   numeric 0 as measured) and progress sort was meaningless;
+   `budget`/`spent` defaulted unknown to $0 (list even rendered NaN%
+   when budget was 0; PM sanitized rows fabricated $0/$0).
+   `TransformedProject.progress/budget/spent` are now `number | null`:
+   stored in-range progress only, budget 0 = not set, recorded spent 0
+   stays real, unknown renders "Not set"/"Budget not set"/"Spent
+   unknown", unknown sorts last, search/metrics average over known only.
+2. **Mock-data fallback** — `queryClient` invented projects, contacts,
+   and $2.45M dashboard revenue on API failure in "local development"
+   (which included `replit.dev`). Removed entirely: failures throw and
+   surface honestly in every environment.
+3. **Designer AI always 401** — `runAiAction` used a bare `fetch` with
+   no Authorization against `POST /api/designer/ai/:action`
+   (requireRole admin/gc/designer + project access), so all 10 designer
+   AI actions were dead despite the server route existing. Now
+   `authFetch` (token + X-Org-Id); stale "placeholder" docs corrected.
+4. **Dead auth session stubs** — `logoutAllDevices`/`getUserSessions`/
+   `revokeSession` called `/api/auth/logout-all|sessions` routes that
+   never existed and silently returned fake `{0,0}`/`[]`/`false`; no UI
+   consumed them. Retired honestly; a real revoke-all needs server
+   route + UI built together.
+
+## Suites run locally (direct binaries, no `npx`)
+
+Client unit 32 suites / 304 tests passed (incl. new `wave27Gaps` 5);
+root `tsc --noEmit` clean; unreachable-client check OK (590 reachable,
+0 allowlisted). Functions untouched this wave.
+
+## Gaps deferred (found, not fixed)
+
+- Compliance upload never fires `compliance_doc_uploaded` trigger
+  (catalog entry exists; recipient resolution needs a deliberate design).
+- Tools page Tile/Millwork/Concrete + ImportCenter future imports are
+  honest "Coming soon" cards (no fake function) — build or remove is a
+  product call.
+- Style-quiz rendering placeholders, sales-pitch "video coming soon",
+  bank-pay coming-soon (Stripe hold) — honest empty states, Tyler-gated.
+- Utah County contractor seed contacts are placeholder emails — verify
+  dispatch paths never send to them before any solicitation use.
+- Tyler-gated/held unchanged: backfill/enforcement, Builder 2, Stripe,
+  Nicole pilot, legal, backup, password, iPhone/iPad audit, Sam takeoff.
