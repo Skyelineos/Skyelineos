@@ -21,5 +21,5 @@ test('tenant-backup-rehearsal refuses non-staging and execute', () => {
   const bad = run('scripts/tenant-backup-rehearsal.mjs', [], { TENANT_STAGING_PROJECT:'skyelineos' });
   assert.equal(bad.status, 2); assert.match(bad.stderr, /restore target must be exactly skyelineos-staging/);
   const exec = run('scripts/tenant-backup-rehearsal.mjs', ['--execute'], { TENANT_STAGING_PROJECT:'skyelineos-staging' });
-  assert.equal(exec.status, 0); assert.match(exec.stdout, /dry-run-only/);
+  assert.equal(exec.status, 2); assert.match(exec.stdout, /dry-run-only/); assert.match(exec.stderr, /rehearsal execution is gated/);
 });
