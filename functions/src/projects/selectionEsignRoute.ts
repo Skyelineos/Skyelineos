@@ -1196,10 +1196,10 @@ export function registerSelectionEsignRoutes(
               };
             }
           }
-          const expiresMs = parseExpiryMs(old.expiresAtIso);
+          // Decided proposals are signed records — never reissuable, even
+          // after their expiry time passes.
           const reissuable = OPEN_PROPOSAL_STATUSES.has(old.status)
-            || old.status === 'expired' || old.status === 'revoked'
-            || (expiresMs !== null && expiresMs < Date.now());
+            || old.status === 'expired' || old.status === 'revoked';
           if (!reissuable) {
             throw esignError(409, `Proposal is ${old.status} and cannot be reissued`, {
               code: 'PROPOSAL_NOT_REISSUABLE',
@@ -1277,6 +1277,41 @@ export function registerSelectionEsignRoutes(
             supersededByProposalId: null,
             updatedAt: admin.firestore.FieldValue.serverTimestamp(),
           };
+          // Resolve re-notify recipients BEFORE any write (Firestore
+          // transactions require all reads first). Uids come only from
+          // the project + linked contacts; body recipients never trusted.
+          const notifyTargets: Array<{ uid: string; ref: any }> = [];
+          if (notify) {
+            const projectSnap = await tx.get(db.collection('projects').doc(projectId));
+            const project = projectSnap.exists ? projectSnap.data() || {} : {};
+            const clientUids = new Set<string>();
+            for (const key of ['clientUid', 'clientUserId']) {
+              if (typeof project[key] === 'string' && project[key]) clientUids.add(project[key]);
+            }
+            const contactIds = new Set<string>();
+            const rawIds = project.clientIds;
+            const idList = Array.isArray(rawIds) ? rawIds.map(String)
+              : typeof rawIds === 'string'
+                ? (() => { try { const p = JSON.parse(rawIds); return Array.isArray(p) ? p.map(String) : rawIds.split(',').map((s: string) => s.trim()); } catch { return rawIds.split(',').map((s: string) => s.trim()); } })()
+                : [];
+            idList.filter(Boolean).forEach((id) => contactIds.add(id));
+            for (const key of ['clientId', 'clientContactId']) {
+              if (typeof project[key] === 'string' && project[key]) contactIds.add(project[key]);
+            }
+            const contactSnaps = await Promise.all(
+              [...contactIds].map((id) => tx.get(db.collection('contacts').doc(id))),
+            );
+            contactSnaps.forEach((snap: any) => {
+              const linked = snap.exists ? snap.data()?.linkedUserId : null;
+              if (typeof linked === 'string' && linked) clientUids.add(linked);
+            });
+            for (const uid of clientUids) {
+              const ref = db.collection('notifications')
+                .doc(`selprop-${sha256Hex(`${newId}:${uid}`).slice(0, 40)}`);
+              const existing = await tx.get(ref);
+              if (!existing.exists) notifyTargets.push({ uid, ref });
+            }
+          }
           tx.create(newRef, proposal);
           tx.create(newRef.collection('audit').doc('created'), auditRecord(req, {
             action: 'created',
@@ -1320,55 +1355,24 @@ export function registerSelectionEsignRoutes(
               updatedAt: admin.firestore.FieldValue.serverTimestamp(),
             });
           });
-          // Re-notify owning clients. Uids resolved server-side from the
-          // project + linked contacts; body recipients are never trusted.
           let notifiedCount = 0;
-          if (notify) {
-            const projectSnap = await tx.get(db.collection('projects').doc(projectId));
-            const project = projectSnap.exists ? projectSnap.data() || {} : {};
-            const clientUids = new Set<string>();
-            for (const key of ['clientUid', 'clientUserId']) {
-              if (typeof project[key] === 'string' && project[key]) clientUids.add(project[key]);
-            }
-            const contactIds = new Set<string>();
-            const rawIds = project.clientIds;
-            const idList = Array.isArray(rawIds) ? rawIds.map(String)
-              : typeof rawIds === 'string'
-                ? (() => { try { const p = JSON.parse(rawIds); return Array.isArray(p) ? p.map(String) : rawIds.split(',').map((s: string) => s.trim()); } catch { return rawIds.split(',').map((s: string) => s.trim()); } })()
-                : [];
-            idList.filter(Boolean).forEach((id) => contactIds.add(id));
-            for (const key of ['clientId', 'clientContactId']) {
-              if (typeof project[key] === 'string' && project[key]) contactIds.add(project[key]);
-            }
-            const contactSnaps = await Promise.all(
-              [...contactIds].map((id) => tx.get(db.collection('contacts').doc(id))),
-            );
-            contactSnaps.forEach((snap: any) => {
-              const linked = snap.exists ? snap.data()?.linkedUserId : null;
-              if (typeof linked === 'string' && linked) clientUids.add(linked);
+          for (const { uid, ref } of notifyTargets) {
+            tx.create(ref, {
+              userId: uid,
+              kind: 'selection_proposal_reissued',
+              title: 'Updated selections need your signature',
+              body: `${title || 'Selection proposal'} was updated (version ${version}) and needs a fresh signature.`,
+              link: '/client-portal/selections',
+              projectId,
+              fromUserName: actor.name,
+              channels: { inApp: true, email: true, sms: false, push: true },
+              emailSubject: 'Updated selections need your signature',
+              emailBody: `${title || 'A selection proposal'} was updated (version ${version}). Please review and sign the updated version in your client portal. Any earlier signature on the old version no longer applies.`,
+              hidden: false,
+              read: false,
+              createdAt: admin.firestore.FieldValue.serverTimestamp(),
             });
-            for (const uid of clientUids) {
-              const notifRef = db.collection('notifications')
-                .doc(`selprop-${sha256Hex(`${newId}:${uid}`).slice(0, 40)}`);
-              const existing = await tx.get(notifRef);
-              if (existing.exists) continue;
-              tx.create(notifRef, {
-                userId: uid,
-                kind: 'selection_proposal_reissued',
-                title: 'Updated selections need your signature',
-                body: `${title || 'Selection proposal'} was updated (version ${version}) and needs a fresh signature.`,
-                link: '/client-portal/selections',
-                projectId,
-                fromUserName: actor.name,
-                channels: { inApp: true, email: true, sms: false, push: true },
-                emailSubject: 'Updated selections need your signature',
-                emailBody: `${title || 'A selection proposal'} was updated (version ${version}). Please review and sign the updated version in your client portal. Any earlier signature on the old version no longer applies.`,
-                hidden: false,
-                read: false,
-                createdAt: admin.firestore.FieldValue.serverTimestamp(),
-              });
-              notifiedCount += 1;
-            }
+            notifiedCount += 1;
           }
           return { proposal, proposalId: newId, replay: false, notifiedCount };
         });

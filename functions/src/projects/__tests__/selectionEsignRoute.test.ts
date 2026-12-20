@@ -771,3 +771,58 @@ describe('reissue: designer edit while awaiting client', () => {
     expect([...db.store.keys()].filter((k) => k.startsWith('notifications/'))).toHaveLength(0);
   });
 });
+
+describe('wave19 Claude NO-GO fixes', () => {
+  test('decided proposal past expiry still cannot be reissued', async () => {
+    const app = makeApp();
+    const created = await createProposal(app, [{ selectionId: 'sel1' }]);
+    await call(app, DECIDE, makeReq('client', {
+      params: { proposalId: created.body.id },
+      body: signedApprove({ decision: 'reject', comment: 'No' }),
+    }));
+    const path = `projects/projA/selectionProposals/${created.body.id}`;
+    db.store.set(path, { ...db.store.get(path), expiresAtIso: new Date(Date.now() - 1000).toISOString() });
+    const out = await call(app, REISSUE, makeReq('designer', {
+      params: { proposalId: created.body.id }, body: {},
+    }));
+    expect(out.status).toBe(409);
+    expect(out.body.code).toBe('PROPOSAL_NOT_REISSUABLE');
+    expect(db.store.get(path).status).toBe('rejected');
+  });
+
+  test('legacy pre-wave19 proposal hash (no requiredSigners/selectionVersion) still verifies', async () => {
+    const app = makeApp();
+    const canonicalItem = {
+      selectionId: 'sel1', optionId: null, itemName: null, room: 'Kitchen',
+      area: null, category: 'Tile', subcategory: null, vendor: null,
+      manufacturer: null, sku: null, optionName: null, optionDescription: null,
+      imageUrl: null, allowanceAmount: 5000, selectedAmount: 3000,
+      overageAmount: 0,
+      items: [{ id: 'i1', productName: 'Marble tile', status: 'proposed', totalCost: 3000 }],
+      unitPrice: null, quantity: null, optionTotalCost: null,
+    };
+    const legacyHash = sha256Hex(canonicalJson({
+      projectId: 'projA', title: 'Legacy packet',
+      consentVersion: ESIGN_CONSENT_VERSION, items: [canonicalItem],
+    }));
+    db.store.set('projects/projA/selectionProposals/prop-legacy1', {
+      projectId: 'projA', title: 'Legacy packet', status: 'pending',
+      items: [{ ...canonicalItem, unitPrice: undefined }],
+      itemCount: 1, totalAllowanceAmount: 5000, totalSelectedAmount: 3000,
+      totalOverageAmount: 0, snapshotHash: legacyHash,
+      consentVersion: ESIGN_CONSENT_VERSION,
+      createdByUid: UID.designer, createdByName: 'Name designer',
+      createdAtIso: new Date().toISOString(),
+      expiresAtIso: new Date(Date.now() + 86400000).toISOString(),
+      decision: null, decidedAtIso: null, signerName: null, decisionHash: null,
+      exceptions: [], approvedSelectionIds: [], commentCount: 0,
+      // deliberately NO requiredSigners / signatures / version fields
+    });
+    const out = await call(app, DECIDE, makeReq('client', {
+      params: { proposalId: 'prop-legacy1' }, body: signedApprove(),
+    }));
+    expect(out.status).toBe(200);
+    expect(out.body.status).toBe('approved');
+    expect(sel('sel1').clientApprovalStatus).toBe('Approved');
+  });
+});
