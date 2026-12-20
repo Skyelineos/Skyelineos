@@ -250,6 +250,25 @@ service firebase.storage {
       // the project client count as current members.
       return isAssigned(projectId) || isProjectClient(projectId);
     }
+    // Single function with lets: repeated predicate calls in the
+    // create allow blew the cross-service get() budget (emulator
+    // denied the uploader's own overwrite).
+    function projectFolderCreateOk(projectId, folder) {
+      let staff = isProjectStaff(projectId);
+      let assigned = isAssigned(projectId);
+      let role = userRole();
+      let client = isProjectClient(projectId);
+      let overwriteOk = resource == null || staff
+        || ((assigned || client) && isUploader());
+      let folderOk = staff
+        || (folder in ['takeoffs', 'rfis', 'channels', 'documents']
+            && role == 'designer'
+            && (assigned || project(projectId).get('assignedDesignerId', '') == request.auth.uid))
+        || (folder in ['rfis', 'channels', 'compliance', 'sub-invoices']
+            && role == 'sub' && assigned)
+        || (folder in ['recommendationPhotos', 'channels'] && client);
+      return overwriteOk && folderOk;
+    }
     match /projects/{projectId}/{folder}/{allPaths=**} {
       allow read: if isProjectStaff(projectId)
         || (!sensitiveProjectFolder(folder)
@@ -261,11 +280,7 @@ service firebase.storage {
       // metadata-only), so the overwrite guard lives here: replacing
       // an existing object (resource != null) is staff/uploader only.
       allow create: if uploaderUidBound() && sizeUnderMB(100) && isProjectFile()
-        && (resource == null || isProjectStaff(projectId) || (isProjectMember(projectId) && isUploader()))
-        && (isProjectStaff(projectId)
-        || (folder in ['takeoffs', 'rfis', 'channels', 'documents'] && isAssignedDesigner(projectId))
-        || (folder in ['rfis', 'channels', 'compliance', 'sub-invoices'] && isAssignedSub(projectId))
-        || (folder in ['recommendationPhotos', 'channels'] && isProjectClient(projectId)));
+        && projectFolderCreateOk(projectId, folder);
       // Wave35 overwrite-split: update (destroy/tamper existing) is
       // staff or the object's uploader — folder scope alone let any
       // assigned sub/designer/client overwrite anyone else's file.
