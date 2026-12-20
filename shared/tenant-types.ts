@@ -157,8 +157,10 @@ export function assertOrgIdImmutable(
 export function dualReadVisible(
   doc: TenantOwned, orgId: string, opts: { legacyOrgId?: string } = {},
 ): boolean {
-  if (!orgId) return false;
-  if (doc.orgId) return doc.orgId === orgId;
+  if (!orgId || !doc) return false;
+  if (doc.orgId != null && doc.orgId !== '') {
+    return typeof doc.orgId === 'string' && doc.orgId === orgId;
+  }
   return !!opts.legacyOrgId && orgId === opts.legacyOrgId;
 }
 
@@ -191,4 +193,58 @@ export function tenantQueryPlan(
     dualReadMerge: !!opts.dualRead,
     requiredIndexFields: ['orgId', 'createdAt'],
   };
+}
+
+export const LEGACY_ORG_ID = 'skyeline';
+
+export interface MembershipDoc extends OrgMembership { id: string }
+export type ClientOrgResolution =
+  | { status: 'legacy'; activeOrgId: string; memberships: MembershipDoc[] }
+  | { status: 'active'; activeOrgId: string; memberships: MembershipDoc[] }
+  | { status: 'needs-selection'; activeOrgId: null; memberships: MembershipDoc[] }
+  | { status: 'deny'; activeOrgId: null; memberships: MembershipDoc[] };
+
+/** Wave 13 client resolver: mirrors server activeMemberships filters.
+ * Zero memberships = legacy only when caller explicitly enables legacy
+ * mode; many = needs-selection (never first-doc); forged request = deny. */
+export function resolveClientOrg(
+  docs: MembershipDoc[], uid: string,
+  opts: { requestedOrgId?: unknown; legacyMode?: boolean } = {},
+): ClientOrgResolution {
+  const seen = new Set<string>();
+  const memberships = (docs || []).filter((m) => {
+    if (!m || m.status !== 'active' || m.userId !== uid) return false;
+    if (typeof m.orgId !== 'string' || !m.orgId || m.orgId.includes('_')) return false;
+    if (m.id !== orgMembershipId(m.orgId, uid)) return false;
+    if (seen.has(m.orgId)) return false;
+    seen.add(m.orgId); return true;
+  });
+  if (opts.requestedOrgId != null) {
+    const req = opts.requestedOrgId;
+    if (typeof req !== 'string' || !memberships.some((m) => m.orgId === req)) {
+      return { status: 'deny', activeOrgId: null, memberships };
+    }
+    return { status: 'active', activeOrgId: req, memberships };
+  }
+  if (memberships.length === 1) return { status: 'active', activeOrgId: memberships[0].orgId, memberships };
+  if (memberships.length > 1) return { status: 'needs-selection', activeOrgId: null, memberships };
+  if (opts.legacyMode) return { status: 'legacy', activeOrgId: LEGACY_ORG_ID, memberships };
+  return { status: 'deny', activeOrgId: null, memberships };
+}
+
+/** Merge dual-read rows: dedupe by id, drop other-org/malformed, legacy
+ * rows only for the legacy org. */
+export function mergeDualRead<T extends TenantOwned & { id: string }>(
+  orgRows: T[], legacyRows: T[], activeOrgId: string,
+): T[] {
+  const out = new Map<string, T>();
+  for (const r of orgRows || []) {
+    if (r && typeof r.orgId === 'string' && r.orgId === activeOrgId) out.set(r.id, r);
+  }
+  if (activeOrgId === LEGACY_ORG_ID) {
+    for (const r of legacyRows || []) {
+      if (r && (r.orgId == null || r.orgId === '') && !out.has(r.id)) out.set(r.id, r);
+    }
+  }
+  return [...out.values()];
 }

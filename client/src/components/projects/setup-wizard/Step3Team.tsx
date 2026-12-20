@@ -84,8 +84,8 @@ export function Step3Team({ draft, onChange }: Props) {
     // queries (selections curation, task auto-assign, etc.) keep working
     // without learning about the `team[]` array.
     if (role === 'designer') {
-      next.designerContactId = contact?.id;
-      next.designerName = contact?.name;
+      next.designerContactId = contact?.id ?? '';
+      next.designerName = contact?.name ?? '';
     }
     if (role === 'projectManager') {
       next.projectManagerId = contact?.id;

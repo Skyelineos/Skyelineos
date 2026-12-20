@@ -38,3 +38,40 @@ describe('dual-read + query plan prep', () => {
     expect(() => tenantQueryPlan('projects', '')).toThrow();
   });
 });
+
+import { resolveClientOrg, mergeDualRead, LEGACY_ORG_ID } from '../../../../shared/tenant-types';
+import { designerClearingFields, designerUidToRemove, shouldClearDesignerAuth } from '../designerRemoval';
+describe('wave13 client membership resolver', () => {
+  const m = (orgId: string, over: any = {}) => ({ id: `${orgId}_u1`, orgId, userId: 'u1', role: 'gc', status: 'active', ...over });
+  test('0 legacy only explicit, 1 active, many needs-selection, forged deny', () => {
+    expect(resolveClientOrg([], 'u1').status).toBe('deny');
+    expect(resolveClientOrg([], 'u1', { legacyMode: true })).toMatchObject({ status: 'legacy', activeOrgId: LEGACY_ORG_ID });
+    expect(resolveClientOrg([m('orgA')], 'u1').activeOrgId).toBe('orgA');
+    expect(resolveClientOrg([m('orgA'), m('orgB')], 'u1').status).toBe('needs-selection');
+    expect(resolveClientOrg([m('orgA'), m('orgB')], 'u1', { requestedOrgId: 'orgB' }).activeOrgId).toBe('orgB');
+    expect(resolveClientOrg([m('orgA')], 'u1', { requestedOrgId: 'orgB' }).status).toBe('deny');
+    expect(resolveClientOrg([m('orgA')], 'u1', { requestedOrgId: 42 }).status).toBe('deny');
+  });
+  test('disabled/invited/malformed/mismatch/duplicate filtered', () => {
+    const docs: any[] = [m('orgA', { status: 'disabled' }), m('orgB', { status: 'invited' }),
+      { id: 'wrong', orgId: 'orgC', userId: 'u1', role: 'gc', status: 'active' },
+      m('orgD', { userId: 'u2' }), m('orgE'), m('orgE')];
+    const r = resolveClientOrg(docs, 'u1');
+    expect(r.memberships.map(x => x.orgId)).toEqual(['orgE']);
+  });
+  test('mergeDualRead dedupes, drops other/malformed, legacy only legacy org', () => {
+    const org: any[] = [{ id: '1', orgId: 'skyeline' }, { id: '2', orgId: 'orgB' }, { id: '3', orgId: 7 }];
+    const leg: any[] = [{ id: '1' }, { id: '4' }, { id: '5', orgId: 'orgB' }];
+    expect(mergeDualRead(org, leg, 'skyeline').map(x => x.id)).toEqual(['1', '4']);
+    expect(mergeDualRead(org, leg, 'orgB').map(x => x.id)).toEqual(['2']);
+    expect(dualReadVisible({ orgId: 7 as any }, 'orgA', { legacyOrgId: 'orgA' })).toBe(false);
+    expect(dualReadVisible(null as any, 'orgA')).toBe(false);
+  });
+  test('designer removal clears auth representations', () => {
+    expect(designerClearingFields({})).toEqual({ assignedDesignerId: null, assignedDesignerName: '', designerId: null });
+    expect(designerUidToRemove({ assignedDesignerId: 'd1', designerId: 'd2' })).toBe('d1');
+    expect(shouldClearDesignerAuth('none', 'c1', '')).toBe(true);
+    expect(shouldClearDesignerAuth('select', 'c1', 'c2')).toBe(true);
+    expect(shouldClearDesignerAuth('select', 'c1', 'c1')).toBe(false);
+  });
+});

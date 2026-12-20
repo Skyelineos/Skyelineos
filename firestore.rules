@@ -326,6 +326,16 @@ service cloud.firestore {
     function orgIdImmutable() {
       return !('orgId' in request.resource.data.diff(resource.data).affectedKeys());
     }
+    // Wave 13 parent join: explicit child stamp must match explicit parent
+    // stamp; absent either side = legacy dual-read, still passes.
+    function orgIdParentOk(data, parentData) {
+      return !('orgId' in data) || !('orgId' in parentData)
+        || data.orgId == parentData.orgId;
+    }
+    function projectOrgParentOk(projectId) {
+      return orgIdParentOk(request.resource.data,
+        get(/databases/$(database)/documents/projects/$(projectId)).data);
+    }
 
     // Users — field-level profile ownership (SKY-003 round 4, ChatGPT
     // third review, Finding 1).
@@ -479,10 +489,15 @@ service cloud.firestore {
       // append events to ANY project. Create now requires the same
       // relationship as read.
       match /locationEvents/{eventId} {
-        allow read, create: if isProjectScopedStaff(projectId)
+        allow read: if isProjectScopedStaff(projectId)
           || clientOwnsProject(projectId)
           || isAssignedMember(projectId);
-        allow update, delete: if isProjectScopedStaff(projectId);
+        allow create: if (isProjectScopedStaff(projectId)
+          || clientOwnsProject(projectId)
+          || isAssignedMember(projectId))
+          && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+        allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
+        allow delete: if isProjectScopedStaff(projectId);
       }
     }
 
@@ -769,7 +784,10 @@ service cloud.firestore {
       match /lineItems/{lineItemId} {
         allow read: if isGCOnly()
           || (isClient() && get(/databases/$(database)/documents/estimates/$(estimateId)).data.clientId == request.auth.uid);
-        allow write: if isGCOnly();
+        allow create: if isGCOnly() && orgIdCreateOk(request.resource.data)
+          && orgIdParentOk(request.resource.data,
+               get(/databases/$(database)/documents/estimates/$(estimateId)).data);
+        allow update: if isGCOnly() && orgIdImmutable();
         allow delete: if isAdmin();
       }
     }
@@ -1405,7 +1423,7 @@ service cloud.firestore {
       // thread to another project); members may only post (last-message
       // denormalization) or be added via @mention — never change title /
       // category / visibility.
-      allow update: if (commStaff(resource.data) && commStaff(request.resource.data))
+      allow update: if ((commStaff(resource.data) && commStaff(request.resource.data))
         || (commCanRead(resource.data)
             && request.resource.data.diff(resource.data).affectedKeys()
                  .hasOnly(['lastMessageAt', 'lastMessageText', 'memberUids'])
@@ -1674,7 +1692,8 @@ service cloud.firestore {
       allow read: if isProjectScopedStaff(projectId)
         || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
-      allow create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)) && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId);
     }
 
@@ -1737,7 +1756,8 @@ service cloud.firestore {
         && (!('lifecycle' in request.resource.data.diff(resource.data).affectedKeys())
             || request.resource.data.lifecycle == 'Client-Reviewing');
       // GC (and an assigned PM) can always write (lock/unlock, order status, finalize)
-      allow create, update: if isProjectScopedStaff(projectId);
+      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
       // Designer can write only when not locked. Approval != purchase
       // authorization (Slice D): a designer may propose/approve and may
       // clear purchase authorization, but may never SET it to 'authorized'
@@ -1763,11 +1783,12 @@ service cloud.firestore {
         && request.resource.data.get('approvalVersion', 0) == 0
         && request.resource.data.get('purchaseAuthorizedBy', null) == null
         && request.resource.data.get('purchaseAuthorizedByName', null) == null
-        && request.resource.data.get('purchaseAuthorizedAt', null) == null;
+        && request.resource.data.get('purchaseAuthorizedAt', null) == null
+        && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
       allow update: if isAssignedDesigner(projectId)
         && resource.data.get('locked', false) == false
         && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-             'approvalHistory', 'approvalVersion',
+             'orgId', 'approvalHistory', 'approvalVersion',
              'purchaseAuthorizedBy', 'purchaseAuthorizedByName',
              'purchaseAuthorizedAt'])
         && (!('pipelineStatus' in request.resource.data.diff(resource.data).affectedKeys())
@@ -1802,7 +1823,8 @@ service cloud.firestore {
       match /internal/{docId} {
         allow read: if isProjectScopedStaff(projectId)
           || isAssignedDesigner(projectId);
-        allow create, update: if isProjectScopedStaff(projectId);
+        allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+        allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
         allow create: if isAssignedDesigner(projectId)
           && get(/databases/$(database)/documents/projects/$(projectId)/selections/$(selectionId)).data.get('locked', false) == false
           && request.resource.data.keys().hasOnly([
@@ -1829,16 +1851,22 @@ service cloud.firestore {
         || (isAssignedSub(projectId)
             && resource.data.get('inSsot', false) == true
             && resource.data.get('status', '') == 'Approved');
-      allow create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
-        || (isClient() && clientOwnsProject(projectId));
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId))) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId))) && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
     }
 
     // Designer Portal — design decisions (room-by-room). GC + designer raise +
     // resolve; the client approves / rejects / requests revisions.
     match /projects/{projectId}/designDecisions/{decisionId} {
-      allow read, create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+      allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId))) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId))) && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
     }
 
@@ -1846,8 +1874,12 @@ service cloud.firestore {
     // Storage under projects/{projectId}/rfis/...). Client may upload + read;
     // GC/designer manage.
     match /projects/{projectId}/designFiles/{fileId} {
-      allow read, create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+      allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId))) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId))) && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
     }
 
@@ -1857,7 +1889,9 @@ service cloud.firestore {
     match /projects/{projectId}/stylePreferences/{docId} {
       allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
-      allow write: if isProjectScopedStaff(projectId) || (isClient() && clientOwnsProject(projectId));
+      allow create: if (isProjectScopedStaff(projectId) || (isClient() && clientOwnsProject(projectId))) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || (isClient() && clientOwnsProject(projectId))) && orgIdImmutable();
+      allow delete: if isProjectScopedStaff(projectId) || (isClient() && clientOwnsProject(projectId));
     }
 
     // Design Style Discovery — pairwise comparison results. Client (owner)
@@ -1865,15 +1899,20 @@ service cloud.firestore {
     match /projects/{projectId}/styleComparisons/{docId} {
       allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
-      allow create, update: if isProjectScopedStaff(projectId) || (isClient() && clientOwnsProject(projectId));
+      allow create: if (isProjectScopedStaff(projectId) || (isClient() && clientOwnsProject(projectId))) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || (isClient() && clientOwnsProject(projectId))) && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Design Style Discovery — Other / Upload Inspiration submissions. Client
     // (owner) creates/reads their own; GC + designer read (+ mark reviewed).
     match /projects/{projectId}/styleInspiration/{docId} {
-      allow read, create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+      allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId))) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId))) && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId);
     }
 
@@ -1882,15 +1921,21 @@ service cloud.firestore {
     // GC + designer read + add/override. The recommendationTaskBridge Cloud
     // Function (admin SDK) creates/completes the linked client upload task.
     match /projects/{projectId}/selectionRecommendations/{docId} {
-      allow read, create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+      allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId))) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId))) && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
     }
 
     match /projects/{projectId}/schedules/{scheduleId} {
       allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
-      allow write: if isProjectScopedStaff(projectId);
+      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Project messaging (Slack-like). Visibility is by channel membership:
@@ -1904,14 +1949,16 @@ service cloud.firestore {
         && (isProjectScopedStaff(projectId)
         || ((isAssignedDesigner(projectId) || isAssignedSub(projectId)
              || clientOwnsProjectId(projectId))
-            && request.resource.data.memberUids == [request.auth.uid]));
-      allow update: if isProjectScopedStaff(projectId)
+            && request.resource.data.memberUids == [request.auth.uid]))
+        && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId)
         || (portalProjectMember(projectId) && request.auth.uid in resource.data.memberUids
             && request.resource.data.diff(resource.data).affectedKeys()
                  .hasOnly(['lastMessageAt', 'lastMessageText', 'memberUids'])
             && request.resource.data.memberUids.hasAll(resource.data.memberUids)
             && request.resource.data.memberUids.hasOnly(resource.data.memberUids.concat(
-                 get(/databases/$(database)/documents/projects/$(projectId)).data.get('assignedUserIds', []))));
+                 get(/databases/$(database)/documents/projects/$(projectId)).data.get('assignedUserIds', []))))
+        && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId);
 
       match /messages/{messageId} {
@@ -1923,7 +1970,7 @@ service cloud.firestore {
                           && request.resource.data.get('source','') != 'ai'
                           && (isProjectScopedStaff(projectId) || (portalProjectMember(projectId)
                           && request.auth.uid in channelMembers()))
-          && orgIdCreateOk(request.resource.data);
+          && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
         allow update: if ((isProjectScopedStaff(projectId) && request.resource.data.authorUid == resource.data.authorUid)
           || (portalProjectMember(projectId) && resource.data.authorUid == request.auth.uid
               && request.auth.uid in channelMembers()
@@ -1944,10 +1991,12 @@ service cloud.firestore {
     // ANY sub or designer read and created RFIs on EVERY project. Now
     // project-membership scoped like the rest of this section.
     match /projects/{projectId}/rfis/{rfiId} {
-      allow read, create: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+      allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || isAssignedSub(projectId);
-      allow update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
-        || (isAssignedSub(projectId) && resource.data.get('createdByUid', '') == request.auth.uid);
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || isAssignedSub(projectId)) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isAssignedSub(projectId) && resource.data.get('createdByUid', '') == request.auth.uid)) && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId);
     }
 
@@ -1957,7 +2006,7 @@ service cloud.firestore {
     // ISOLATION ROUND: create was isGC() (a PM on any project) → assigned only.
     match /projects/{projectId}/expenses/{expenseId} {
       allow read: if isGCOnly();
-      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data);
+      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
       allow update: if isGCOnly() && orgIdImmutable();
       allow delete: if isGCOnly();
     }
@@ -1965,10 +2014,9 @@ service cloud.firestore {
     // Collection-group rule for collectionGroup('expenses') queries
     // (the Expenses.tsx page uses getDocs(collectionGroup(db, 'expenses'))).
     match /{path=**}/expenses/{expenseId} {
+      // Wave 13: read-only wildcard (collectionGroup); writes match the
+      // project-scoped rule above, never any-parent.
       allow read: if isGCOnly();
-      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgIdImmutable();
-      allow delete: if isGCOnly();
     }
 
     // Draws (payment milestones) — clients can read their project's draws; GC manages.
@@ -1984,7 +2032,7 @@ service cloud.firestore {
     match /projects/{projectId}/draws/{drawId} {
       allow read: if isGCOnly() || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
-      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data);
+      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
       allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId);
     }
@@ -1994,7 +2042,7 @@ service cloud.firestore {
     match /projects/{projectId}/budgetItems/{itemId} {
       allow read: if isGCOnly()
         || (isClient() && clientOwnsProject(projectId));
-      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data);
+      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
       allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId);
     }
@@ -2031,21 +2079,28 @@ service cloud.firestore {
     // (GC/admin, an assigned PM, plus the project's designers) can read/write.
     // Clients have no access.
     match /projects/{projectId}/takeoffs/{takeoffId} {
-      allow read, create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
+      allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)) && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Lumber takeoffs — semantic layer on top of measurements: which wall, which
     // beam, materials math output. GC/admin (+ assigned PM) only.
     match /projects/{projectId}/lumberTakeoffs/{lumberTakeoffId} {
-      allow read, create, update, delete: if isProjectScopedStaff(projectId);
+      allow read: if isProjectScopedStaff(projectId);
+      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Saved description templates — reusable scope-of-work text shared across
     // the company. Used by the Estimate Details line-item picker.
     match /companySettings/{settingsDoc}/descriptionTemplates/{templateId} {
       allow read: if isSignedIn();
-      allow create, update, delete: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Saved bid-package templates — reusable trade + scope groupings the GC
@@ -2172,9 +2227,9 @@ service cloud.firestore {
       // migration (same flag as the bids rules above).
       allow create: if (isGCOnly() || (isProjectManager() && pmAssignedTo(projectId)))
         && !('trustedInvitedSubIds' in request.resource.data)
-        && !maintenanceOn();
+        && !maintenanceOn() && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
       allow update: if (isGCOnly() || (isProjectManager() && pmAssignedTo(projectId)))
-        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['trustedInvitedSubIds'])
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['trustedInvitedSubIds', 'orgId'])
         && !maintenanceOn();
       allow delete: if (isAdmin() || isGCOnly()) && !maintenanceOn();
     }
@@ -2191,7 +2246,9 @@ service cloud.firestore {
     match /projects/{projectId}/bidPackages/{packageId} {
       allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || isAssignedSub(projectId);
-      allow create, update, delete: if isProjectScopedStaff(projectId);
+      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Addenda — deviations from the base plans (SSOT §5). GC/designer author +
@@ -2204,8 +2261,10 @@ service cloud.firestore {
         || (isClient() && clientOwnsProject(projectId))
         || (isAssignedSub(projectId)
             && resource.data.get('status', '') == 'published');
-      allow create, update: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
-        || (isClient() && clientOwnsProject(projectId));   // client adds their quorum approval
+      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId))) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
+        || (isClient() && clientOwnsProject(projectId))) && orgIdImmutable();   // client adds their quorum approval
       allow delete: if isProjectScopedStaff(projectId);
     }
 
@@ -2266,7 +2325,9 @@ service cloud.firestore {
       allow read: if isProjectScopedStaff(projectId)
         || isAssignedMember(projectId)
         || clientOwnsProjectId(projectId);
-      allow write: if isProjectScopedStaff(projectId);
+      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Reusable schedule templates that the GC saves from the Gantt editor.
@@ -2332,10 +2393,10 @@ service cloud.firestore {
     match /projects/{projectId}/walkthroughs/{walkthroughId} {
       allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isSubOnly() && resource.data.get('assignedToContactId', '') == request.auth.uid);
-      allow create: if isProjectScopedStaff(projectId);
-      allow update: if isProjectScopedStaff(projectId)
+      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if (isProjectScopedStaff(projectId)
         || (isSubOnly() && resource.data.get('assignedToContactId', '') == request.auth.uid
-            && request.resource.data.assignedToContactId == resource.data.assignedToContactId);
+            && request.resource.data.assignedToContactId == resource.data.assignedToContactId)) && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId);
     }
 
@@ -2446,7 +2507,8 @@ service cloud.firestore {
         allow create: if (isProjectScopedStaff(siteLogDoc(logId).get('projectId', ''))
           || (isClient() && siteLogDoc(logId).get('createdBy', '') == request.auth.uid))
           && orgIdCreateOk(request.resource.data);
-        allow update, delete: if isProjectScopedStaff(siteLogDoc(logId).get('projectId', ''));
+        allow update: if isProjectScopedStaff(siteLogDoc(logId).get('projectId', '')) && orgIdImmutable();
+        allow delete: if isProjectScopedStaff(siteLogDoc(logId).get('projectId', ''));
       }
     }
 
@@ -2514,7 +2576,9 @@ service cloud.firestore {
       // standard-task-list seeder.
       match /{sub=**} {
         allow read: if isGC() || isDesignerOnly();
-        allow write: if isGC();
+        allow create: if isGC() && orgIdCreateOk(request.resource.data);
+        allow update: if isGC() && orgIdImmutable();
+        allow delete: if isGC();
       }
     }
 
@@ -2575,7 +2639,8 @@ service cloud.firestore {
     match /walkthroughIssues/{issueId} {
       allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
         || (isClient() && clientOwnsProjectId(resource.data.get('projectId', '')));
-      allow create, update: if isProjectScopedStaff(request.resource.data.get('projectId', ''));
+      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', '')) && orgIdCreateOk(request.resource.data);
+      allow update: if isProjectScopedStaff(request.resource.data.get('projectId', '')) && orgIdImmutable();
       allow delete: if isAdmin();
     }
 
@@ -2583,7 +2648,9 @@ service cloud.firestore {
     match /projects/{projectId}/moveInBinder/{itemId} {
       allow read: if isProjectScopedStaff(projectId)
         || (isClient() && clientOwnsProject(projectId));
-      allow create, update, delete: if isProjectScopedStaff(projectId);
+      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // QuickBooks Online connection — single global doc holding access token,
