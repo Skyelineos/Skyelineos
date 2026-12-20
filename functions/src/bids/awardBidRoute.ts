@@ -27,6 +27,7 @@ import { isPmAssignedToProject } from './pmAssignment';
 import { vendorRowIdentifiesSub } from './vendorIdentity';
 import type { VendorIdentity } from './vendorIdentity';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
+import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 
 interface AwardPayload {
   bidId: string;
@@ -1069,8 +1070,10 @@ async function executeAward(
       { budget: { [trade]: awardedAmount }, updatedAt: admin.firestore.FieldValue.serverTimestamp() },
       { merge: true },
     );
+    const budgetItemOrgId = await resolveOrgIdForWrite(db as any, { projectId: effectiveProjectId });
     await db.collection('projects').doc(effectiveProjectId)
       .collection('budgetItems').doc(trade || data.bidId).set({
+        ...(budgetItemOrgId ? { orgId: budgetItemOrgId } : {}),
         trade,
         budgetedCost: awardedAmount,
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),

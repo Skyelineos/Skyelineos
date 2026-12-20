@@ -63,7 +63,8 @@ export function registerApRoutes(
   app.post('/api/ap/ocr-backfill', requireApAdmin, async (req: any, res: any) => {
     try {
       const snap = await db.collection('ap_invoices').get();
-      const candidates = snap.docs.filter((d) => {
+      const ocrScope = await financialOrgScope(db as any, req.user?.uid || '');
+      const candidates = snap.docs.filter((d) => financialRowInOrg({ id: d.id, ...d.data() }, ocrScope.orgId, ocrScope.projectOrgById)).filter((d) => {
         const inv = d.data();
         const amt = Number(inv.amount);
         return (amt === 0 || !inv.amount) && (inv.attachmentPaths || []).length > 0;

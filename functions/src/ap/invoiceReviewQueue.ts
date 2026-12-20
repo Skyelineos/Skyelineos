@@ -30,7 +30,7 @@ import type { Express } from 'express';
 import * as admin from 'firebase-admin';
 import { createHash } from 'crypto';
 import { attributeByJobName, type ProjectRef } from './projectAttribution';
-import { resolveOrgIdForWrite } from '../lib/tenantAuth';
+import { resolveOrgIdForWrite, financialOrgScope, financialRowInOrg } from '../lib/tenantAuth';
 
 export const REVIEW_QUEUE_COLLECTION = 'invoice_review_queue';
 
@@ -209,8 +209,11 @@ export async function enqueueExtractedInvoice(
   const dedupeKey = invoiceDedupeKey(x.vendor, x.invoiceNumber, x.amount);
   const attribution = await resolveJobAttribution(db, x);
   const now = admin.firestore.FieldValue.serverTimestamp();
+  const queueOrgId = attribution.projectId
+    ? await resolveOrgIdForWrite(db as any, { projectId: attribution.projectId }) : undefined;
 
   const doc: Record<string, any> = {
+    ...(queueOrgId ? { orgId: queueOrgId } : {}),
     status: 'pending_review' as ReviewStatus,
     source,
     vendor: x.vendor,
@@ -499,7 +502,10 @@ export function registerInvoiceReviewRoutes(app: Express, db: admin.firestore.Fi
         .orderBy('createdAt', 'desc')
         .limit(limit)
         .get();
-      return res.json({ ok: true, items: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
+      const scope = await financialOrgScope(db as any, req.user?.uid || '');
+      const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+        .filter((row: any) => financialRowInOrg(row, scope.orgId, scope.projectOrgById));
+      return res.json({ ok: true, items });
     } catch (e: any) {
       return sendError(res, e);
     }

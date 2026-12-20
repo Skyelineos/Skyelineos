@@ -623,14 +623,17 @@ service cloud.firestore {
     // (admin/gc/pm) can curate the content from the portal.
     match /salesPitchSections/{sectionId} {
       allow read: if isSignedIn();
-      allow write: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Pending trade requests (submitted during sub registration)
     match /pendingTrades/{tradeId} {
       allow read: if isAdmin();
-      allow create: if isSignedIn();
-      allow update, delete: if isAdmin();
+      allow create: if isSignedIn() && orgIdCreateOk(request.resource.data);
+      allow update: if isAdmin() && orgIdImmutable();
+      allow delete: if isAdmin();
     }
 
     // Approved trades list
@@ -650,11 +653,36 @@ service cloud.firestore {
 
     // HR v1 — hiring/onboarding/training/KPI. Admin+GC only: PMs are
     // scored here, clients/subs/designers never. No payroll/tax fields.
-    match /hrOpenings/{id} { allow read, create, update: if isGCOnly(); allow delete: if isAdmin(); }
-    match /hrApplicants/{id} { allow read, create, update: if isGCOnly(); allow delete: if isAdmin(); }
-    match /hrOnboarding/{id} { allow read, create, update: if isGCOnly(); allow delete: if isAdmin(); }
-    match /hrTraining/{id} { allow read, create, update: if isGCOnly(); allow delete: if isAdmin(); }
-    match /hrKpiAudits/{id} { allow read, create, update: if isGCOnly(); allow delete: if isAdmin(); }
+    match /hrOpenings/{id} {
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isAdmin();
+    }
+    match /hrApplicants/{id} {
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isAdmin();
+    }
+    match /hrOnboarding/{id} {
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isAdmin();
+    }
+    match /hrTraining/{id} {
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isAdmin();
+    }
+    match /hrKpiAudits/{id} {
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isAdmin();
+    }
     // Learned rates — price book decomposed from awarded/manual bids.
     // Staff-only admin/gc (isGCOnly excludes PM per D-001; client/sub/
     // designer get nothing — this is GC cost intelligence). Human-approved
@@ -780,7 +808,9 @@ service cloud.firestore {
     // in the UI, not the data). Only admins curate the pool.
     match /styleLibrary/{imageId} {
       allow read: if isSignedIn();
-      allow create, update, delete: if isAdmin();
+      allow create: if isAdmin() && orgIdCreateOk(request.resource.data);
+      allow update: if isAdmin() && orgIdImmutable();
+      allow delete: if isAdmin();
     }
 
     // Per-contact like/pass reactions. Contact-scoped so leads can run Design
@@ -791,7 +821,8 @@ service cloud.firestore {
               resource.data.clientUid == request.auth.uid
               || (clientLinkedContactId() != null && resource.data.clientContactId == clientLinkedContactId())
             ));
-      allow create, update: if isSignedIn() && request.resource.data.clientUid == request.auth.uid;
+      allow create: if isSignedIn() && request.resource.data.clientUid == request.auth.uid && orgIdCreateOk(request.resource.data);
+      allow update: if isSignedIn() && request.resource.data.clientUid == request.auth.uid && orgIdImmutable();
       allow delete: if isGCOnly() || (isSignedIn() && resource.data.clientUid == request.auth.uid);
     }
 
@@ -803,7 +834,8 @@ service cloud.firestore {
       allow read: if isGCOnly() || isDesigner()
         || (isClient() && clientLinkedContactId() != null && contactId == clientLinkedContactId())
         || (isClient() && resource != null && resource.data.clientUid == request.auth.uid);
-      allow create, update: if isSignedIn() && request.resource.data.clientUid == request.auth.uid;
+      allow create: if isSignedIn() && request.resource.data.clientUid == request.auth.uid && orgIdCreateOk(request.resource.data);
+      allow update: if isSignedIn() && request.resource.data.clientUid == request.auth.uid && orgIdImmutable();
       allow delete: if isAdmin();
     }
 
@@ -1249,7 +1281,9 @@ service cloud.firestore {
     // SDK bypasses these rules; this gate covers any direct client access.
     match /masterTasks/{taskId} {
       allow read: if isGC();
-      allow write: if isAdmin();
+      allow create: if isAdmin() && orgIdCreateOk(request.resource.data);
+      allow update: if isAdmin() && orgIdImmutable();
+      allow delete: if isAdmin();
     }
 
     // projectTasks — INDEPENDENT per-project copies. Editing one never touches
@@ -1671,7 +1705,7 @@ service cloud.firestore {
       // sub-to-contact linkage internals (route guard narrowed to match).
       allow read: if isGCOnly();
       allow create: if false;          // Cloud Function only (admin SDK)
-      allow update: if isGCOnly();     // GC/admin marks resolved
+      allow update: if isGCOnly() && orgIdImmutable();     // GC/admin marks resolved
       allow delete: if isAdmin();
     }
 
@@ -2020,7 +2054,9 @@ service cloud.firestore {
     // standard scopes look like; only GC can mutate.
     match /bidPackageTemplates/{templateId} {
       allow read: if isSignedIn();
-      allow create, update, delete: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Sub-scoped takeoffs — each subcontractor builds their own takeoff against
@@ -2203,7 +2239,9 @@ service cloud.firestore {
     // Single-doc settings (e.g., settings/google with placeId). GC manages.
     match /settings/{settingId} {
       allow read: if isGCOnly() || (isSignedIn() && !(settingId in ['financialPosition','overhead','migrations']));
-      allow write: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Playbook — Tyler's private internal journal of best practices, delay
@@ -2211,7 +2249,10 @@ service cloud.firestore {
     // or clients happens later by reading specific entries explicitly in
     // designer/client views, not by widening these rules.
     match /playbookEntries/{entryId} {
-      allow read, write: if isGCOnly();
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Top-level project schedule docs (Gantt module persistence). Each doc id
@@ -2231,7 +2272,9 @@ service cloud.firestore {
     // Reusable schedule templates that the GC saves from the Gantt editor.
     match /scheduleTemplates/{templateId} {
       allow read: if isSignedIn();
-      allow write: if isGC();
+      allow create: if isGC() && orgIdCreateOk(request.resource.data);
+      allow update: if isGC() && orgIdImmutable();
+      allow delete: if isGC();
     }
 
     // Portal invites — one-time tokens a GC issues so an invitee can register
@@ -2250,17 +2293,25 @@ service cloud.firestore {
     //   * create/update/delete unchanged for staff (isGC()).
     match /portalInvites/{inviteId} {
       allow read: if isGCOnly();
-      allow create, update, delete: if isGC();
+      allow create: if isGC() && orgIdCreateOk(request.resource.data);
+      allow update: if isGC() && orgIdImmutable();
+      allow delete: if isGC();
     }
 
     // Portal-invite email templates — staff-managed library of selectable
     // templates (built-in seeds + GC uploads). Read/write is GC-only; the
     // backend send route reads them with admin privileges.
     match /emailTemplates/{templateId} {
-      allow read, write: if isGCOnly();
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
     match /emailTemplates_meta/{docId} {
-      allow read, write: if isGCOnly();
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Client portal engagement log — append-only. Any signed-in portal user
@@ -2307,7 +2358,8 @@ service cloud.firestore {
     // which includes projectManager.
     match /lots/{lotId} {
       allow read: if isGCOnly();
-      allow create, update: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
       allow delete: if isGCOnly();
     }
 
@@ -2316,19 +2368,24 @@ service cloud.firestore {
     // visible, hence isGCOnly() (admin + gc), not isGC().
     match /onboardingChecklists/{checklistId} {
       allow read: if isGCOnly();
-      allow create, update: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
       allow delete: if isGCOnly();
     }
 
     // Subscriptions — paid services tracker. Contains API keys → admin-only access.
     match /subscriptions/{subId} {
-      allow read, write: if isAdmin();
+      allow read: if isAdmin();
+      allow create: if isAdmin() && orgIdCreateOk(request.resource.data);
+      allow update: if isAdmin() && orgIdImmutable();
+      allow delete: if isAdmin();
     }
 
     // Content Studio drafts — GC + admin + project managers manage; designers can read.
     match /contentDrafts/{draftId} {
       allow read: if isGC() || isDesigner();
-      allow create, update: if isGC();
+      allow create: if isGC() && orgIdCreateOk(request.resource.data);
+      allow update: if isGC() && orgIdImmutable();
       allow delete: if isAdmin() || isGC();
     }
 
@@ -2355,7 +2412,9 @@ service cloud.firestore {
     // App-wide settings (pipeline stages, etc.)
     match /settings/{docId} {
       allow read: if isGCOnly() || (isSignedIn() && !(docId in ['financialPosition','overhead','migrations']));
-      allow write: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Site observation logs — GC/admin see all; clients create and read their own
@@ -2420,7 +2479,8 @@ service cloud.firestore {
     // client/sub could read company catalog + costs).
     match /catalogs/{itemId} {
       allow read: if isGC() || isDesignerOnly();
-      allow create, update: if isGC() || isDesignerOnly();
+      allow create: if (isGC() || isDesignerOnly()) && orgIdCreateOk(request.resource.data);
+      allow update: if (isGC() || isDesignerOnly()) && orgIdImmutable();
       allow delete: if isGCOnly();
     }
 
@@ -2430,9 +2490,11 @@ service cloud.firestore {
     match /selectionsCatalog/{itemId} {
       allow read: if isGC() || isDesignerOnly();
       allow create: if (isGC() || isDesignerOnly())
-        && request.resource.data.get('savedBy', '') == request.auth.uid;
-      allow update: if isGCOnly()
-        || resource.data.get('savedBy', '') == request.auth.uid;
+        && request.resource.data.get('savedBy', '') == request.auth.uid
+        && orgIdCreateOk(request.resource.data);
+      allow update: if (isGCOnly()
+        || resource.data.get('savedBy', '') == request.auth.uid)
+        && orgIdImmutable();
       allow delete: if isGCOnly()
         || resource.data.get('savedBy', '') == request.auth.uid;
     }
@@ -2443,7 +2505,8 @@ service cloud.firestore {
       // (their portal query filters category == 'styleQuiz').
       allow read: if isGC() || isDesignerOnly()
         || resource.data.get('category', '') == 'styleQuiz';
-      allow create, update: if isGC();
+      allow create: if isGC() && orgIdCreateOk(request.resource.data);
+      allow update: if isGC() && orgIdImmutable();
       allow delete: if isAdmin() || isGC();
 
       // Template subcollections (e.g. job templates' `jobTasks`). The catch-all
@@ -2458,14 +2521,16 @@ service cloud.firestore {
     // Automations
     match /automations/{autoId} {
       allow read: if isGCOnly();
-      allow create, update: if isAdmin();
+      allow create: if isAdmin() && orgIdCreateOk(request.resource.data);
+      allow update: if isAdmin() && orgIdImmutable();
       allow delete: if isAdmin();
     }
 
     // Social media posts
     match /socialPosts/{postId} {
       allow read: if isGCOnly();
-      allow create, update: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
       allow delete: if isGCOnly();
     }
 
@@ -2690,10 +2755,16 @@ service cloud.firestore {
     // copied and posted by hand. Lead numbers reuse `clients` (Sales).
     // isGCOnly() = admin + gc (PM, client, sub, designer all excluded).
     match /marketingCampaigns/{campaignId} {
-      allow read, write: if isGCOnly();
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
     match /marketingContent/{contentId} {
-      allow read, write: if isGCOnly();
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Multi-tenancy Phase 0: organizations + memberships. A member reads
