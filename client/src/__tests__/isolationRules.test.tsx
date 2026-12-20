@@ -966,7 +966,7 @@ describe('P0 round 4', () => {
     await fs('gc').doc('settings/overhead').set({ total: 1 });
     await fs('gc').doc('settings/google').set({ placeId: 'x' });
     const pb = await fs('gc').collection('playbookEntries').add({ title: 'private' });
-    const ins = await fs('gc').collection('inspiration').add({ clientUid: UID.clientA });
+    const ins = await fs('gc').collection('inspiration').add({ clientUid: UID.gc });
     const sp = await fs('gc').collection('socialPosts').add({ title: 'x' });
     const et = await fs('gc').collection('emailTemplates').add({ title: 'x' });
     for (const who of ['pmA','clientA','subA'] as Who[]) {
