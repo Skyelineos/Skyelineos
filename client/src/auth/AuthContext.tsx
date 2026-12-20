@@ -10,6 +10,7 @@ import { logClientActivity } from "@/lib/clientActivity";
 import { setActiveOrgSelection, clearActiveOrgSelection } from "@/lib/orgHeader";
 import { isUsableContact } from "@shared/contactArchive";
 import { hasCanonicalRole } from "@shared/roleNormalize";
+import { isDevTestMode } from "@/lib/testMode";
 
 // Portal (non-staff) roles whose engagement we log for the GC's activity view.
 const PORTAL_ROLES = new Set(["client", "designer", "sub"]);
@@ -110,12 +111,11 @@ const AuthCtx = createContext<AuthContextType>({
 // Activating in dev: localStorage.setItem('testMode', 'true'); localStorage.setItem('testUser', JSON.stringify({ role: 'admin', email: 'me@dev.local' }));
 const getInitialTestModeState = (): { isTestMode: boolean; testUser: BackendUser | null } => {
   // Hard gate: only available in development builds.
-  if (!import.meta.env.DEV) {
+  if (!isDevTestMode()) {
     return { isTestMode: false, testUser: null };
   }
   try {
-    const testMode = localStorage.getItem('testMode') === 'true';
-    if (testMode) {
+    {
       const testUserData = localStorage.getItem('testUser');
       if (testUserData) {
         const parsedUser = JSON.parse(testUserData);
@@ -380,8 +380,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // Handle Firebase auth state changes
   useEffect(() => {
     // Skip Firebase auth listener if test mode is active
-    const testMode = localStorage.getItem('testMode') === 'true';
-    if (testMode) {
+    if (isDevTestMode()) {
       console.log('🧪 Skipping Firebase auth listener (test mode active)');
       return;
     }
@@ -392,7 +391,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (firebaseUser) {
         await loadUserProfile(firebaseUser);
       } else {
-        if (localStorage.getItem('testMode') !== 'true') {
+        if (!isDevTestMode()) {
           setUser(null);
           setAuthLoading(false);
         }
@@ -506,18 +505,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // Use the clear auth function for complete cleanup
       await clearAuth();
       
-      // Optionally call backend logout
-      try {
-        const response = await fetch('/api/auth/logout', {
-          method: 'POST',
-        });
-        
-        if (response.ok) {
-          console.log('✅ Backend logout successful');
-        }
-      } catch (backendError) {
-        console.warn('Backend logout failed:', backendError);
-      }
+      // Wave33: no backend logout call — it ran after sign-out with
+      // no token against an auth-gated no-op handler (401 every time).
     } catch (error) {
       console.error('Logout error:', error);
       // Clear state even if request fails for security

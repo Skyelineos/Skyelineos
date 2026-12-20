@@ -10,10 +10,9 @@
 // on 5xx and the call hangs. We catch every error and emit a valid TwiML
 // fallback (usually "Let me grab Tyler").
 //
-// Signature validation mirrors smsService.ts: trust the TWILIO_WEBHOOK_URL env
-// when set, fall back to the host header. On signature failure we log + allow
-// through (same as SMS — once the URL is locked in we can flip it to a hard
-// reject).
+// Signature validation mirrors smsService.ts. Wave33: invalid
+// signature is a hard 403 (was log + allow through — anyone could
+// forge call turns / recording callbacks).
 
 import type { Express, Request, Response } from 'express';
 import * as admin from 'firebase-admin';
@@ -138,9 +137,9 @@ export function registerVoiceRoutes(app: Express, db: Firestore): void {
     res.set('Content-Type', 'text/xml');
     try {
       if (!verifyTwilioVoiceSignature(req)) {
-        // Log but allow through — same posture as the SMS webhook until URL
-        // is locked in. Flip this to a hard reject once verified in prod.
-        console.warn('[voice/inbound] signature invalid — allowing through for debug');
+        console.warn('[voice] signature invalid — rejecting with 403');
+        res.status(403).type('text/plain').send('invalid signature');
+        return;
       }
 
       const body = (req.body || {}) as Record<string, string>;
@@ -186,7 +185,9 @@ export function registerVoiceRoutes(app: Express, db: Firestore): void {
     res.set('Content-Type', 'text/xml');
     try {
       if (!verifyTwilioVoiceSignature(req)) {
-        console.warn('[voice/gather] signature invalid — allowing through for debug');
+        console.warn('[voice] signature invalid — rejecting with 403');
+        res.status(403).type('text/plain').send('invalid signature');
+        return;
       }
 
       const body = (req.body || {}) as Record<string, string>;
@@ -294,7 +295,9 @@ export function registerVoiceRoutes(app: Express, db: Firestore): void {
     res.set('Content-Type', 'text/xml');
     try {
       if (!verifyTwilioVoiceSignature(req)) {
-        console.warn('[voice/recording-complete] signature invalid — allowing through for debug');
+        console.warn('[voice] signature invalid — rejecting with 403');
+        res.status(403).type('text/plain').send('invalid signature');
+        return;
       }
       const body = (req.body || {}) as Record<string, string>;
       const callSid = String(body.CallSid || '');
@@ -319,7 +322,9 @@ export function registerVoiceRoutes(app: Express, db: Firestore): void {
     res.set('Content-Type', 'text/xml');
     try {
       if (!verifyTwilioVoiceSignature(req)) {
-        console.warn('[voice/transcription-complete] signature invalid — allowing through for debug');
+        console.warn('[voice] signature invalid — rejecting with 403');
+        res.status(403).type('text/plain').send('invalid signature');
+        return;
       }
       const body = (req.body || {}) as Record<string, string>;
       const callSid = String(body.CallSid || '');

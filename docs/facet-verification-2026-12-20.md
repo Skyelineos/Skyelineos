@@ -768,3 +768,66 @@ rules say `write: false`, so it always failed.
 wave32ConnectionStatus 5/5; client unit 36 suites / 345 tests; root +
 functions `tsc --noEmit` clean; staging smoke OK (above). Emulator
 rules suites: CI is proof (no Java locally).
+
+# Wave33 continuation — Dec 20, 2026 (base `427e824`, PR #181 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation, Gardanier approval/purchase changes. Three parallel
+read-only audits (rules/tokens, facet/dead surfaces, route authz).
+
+## Critical/high security closed
+1. **QBO OAuth hijack** — public `GET /qbo/oauth/start` let anyone mint
+   state, authorize their own Intuit company, overwrite
+   `qboConnections/global`. Now admin-only `POST /api/qbo/oauth/start`,
+   crypto state bound to admin uid + 10-min expiry, GET start 410,
+   callback HTML escaped, dead duplicate `qbo/oauth.ts` deleted.
+   Google OAuth state likewise crypto + expiry.
+2. **Extract-estimate arbitrary storage read** — auth-only + caller
+   storagePath via Admin SDK. Now GC/admin + `estimateImport` path
+   policy (projects/{pid}/estimate-imports only) + 25 MB cap.
+3. **Estimate send/sign PM forgery** — PM assignment gate on
+   send-to-client (pdf path under project, recipient override
+   GC/admin only), sign-link issue/revoke; client-response staff
+   bypass removed (staff could forge client acceptance).
+4. **Twilio fail-open** — voice signature invalid now hard 403 (4
+   routes); legacy SMS inbound unsigned opt-out poisoning now
+   signature-verified.
+5. **PM residuals** — approved-estimates list finance-only; PO
+   by-sub/send PM assignment-scoped; QBO customers/import/reconcile
+   GC/admin only, sync-status staff-gated; commence PM assignment;
+   portal-invite send GC/admin + token/recipient validation.
+6. **testMode backdoor** — ProtectedRoute/AuthContext read
+   localStorage flag with no DEV gate (unauthenticated protected
+   render, pending/deactivated bypass). Single localhost-gated
+   `lib/testMode.ts`; role check no longer skips null user.
+7. **Template stored XSS** — GC-writable template HTML seeded via
+   innerHTML/print unsanitized. Allowlist sanitizer on seed/save/
+   print; fake John Smith preview replaced with placeholders.
+8. **Rules** — settings denylist → allowlist (staff all; portal
+   companyInfo/google/pipeline); catalogs write GC-only;
+   contentDrafts staff-only + delete GC-only; template/
+   scheduleTemplate delete GC-only; timesheet owner cannot
+   self-approve/edit approved (create resource.data bug fixed);
+   storage public-read folders write GC-only. `wave33Rules`
+   emulator suite wired into CI.
+
+## Facet/fake-success closed
+Archive project persists (was no-op success); schedule/generate
+honest 501; 17 list routes no longer swallow errors as `[]` ($0);
+project-managers + notifications stubs real; dead Export buttons
+wired to CSV (formula-injection guarded); dead Message/Filter/
+Settings buttons removed; logout dead call + apiCache prefetch trap
+retired; BudgetTab/LiveBudget/PaymentDashboard/Reports/accounting
+tabs show unknown-not-$0 error states with retry.
+
+## Suites run locally (direct binaries, no npx)
+Client unit 37 suites / 357+ tests; functions 69 / 1018; root +
+functions tsc clean; vite build ok; unreachable 605/0. Emulator
+rules: CI is proof (no Java locally).
+
+## Remaining (next waves / held)
+Org isolation handler-optional (Builder-2 gate), rate limiting on
+public/paid routes, storage delete-split + size/type caps,
+bid-token hash-at-rest, lead-intake constant-time compare.
+Tyler-gated/held unchanged.

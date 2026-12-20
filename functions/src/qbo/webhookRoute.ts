@@ -69,11 +69,10 @@ interface IntuitWebhookPayload {
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
+// Wave33: QBO finance is GC/admin only (D-001 — PM excluded).
 const STAFF_ROLES = new Set([
   'admin',
   'gc',
-  'projectmanager',
-  'pm',
   'owner',
   'superadmin',
 ]);

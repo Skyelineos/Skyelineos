@@ -76,7 +76,7 @@ export default function BudgetTab({ projectId }: BudgetTabProps) {
   }
 
   const pid = String(projectId);
-  const { data: clientPayments = [], isLoading: paymentsLoading } = useQuery<any[]>({
+  const { data: clientPayments = [], isLoading: paymentsLoading, isError: paymentsError, refetch: refetchPayments } = useQuery<any[]>({
     queryKey: ['/api/projects', projectId, 'client-payments'],
     queryFn: async () => {
       const rows = await apiRequest('/api/client-payments');
@@ -84,7 +84,7 @@ export default function BudgetTab({ projectId }: BudgetTabProps) {
     },
     enabled: !!projectId,
   });
-  const { data: subInvoices = [], isLoading: invoicesLoading } = useQuery<any[]>({
+  const { data: subInvoices = [], isLoading: invoicesLoading, isError: invoicesError, refetch: refetchInvoices } = useQuery<any[]>({
     queryKey: ['/api/projects', projectId, 'invoices'],
     queryFn: async () => {
       const rows = await apiRequest(`/api/invoices/project/${encodeURIComponent(pid)}`);
@@ -92,7 +92,7 @@ export default function BudgetTab({ projectId }: BudgetTabProps) {
     },
     enabled: !!projectId,
   });
-  const { data: approvedEstimates = [], isLoading: summaryLoading } = useQuery<any[]>({
+  const { data: approvedEstimates = [], isLoading: summaryLoading, isError: summaryError, refetch: refetchSummary } = useQuery<any[]>({
     queryKey: ['/api/projects', projectId, 'estimates-approved'],
     queryFn: async () => {
       const rows = await apiRequest(`/api/estimates/approved/${encodeURIComponent(pid)}`);
@@ -234,8 +234,16 @@ export default function BudgetTab({ projectId }: BudgetTabProps) {
     );
   }
 
+  const budgetError = paymentsError || invoicesError || summaryError;
   return (
     <div className="space-y-6">
+      {budgetError && (
+        <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800 flex items-center justify-between gap-3">
+          <span>Couldn't load budget records — totals below are unknown, not $0.</span>
+          <button type="button" className="underline font-medium"
+            onClick={() => { refetchPayments(); refetchInvoices(); refetchSummary(); }}>Retry</button>
+        </div>
+      )}
       {/* Budget Summary Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         <Card className="bg-gray-50">

@@ -5,6 +5,7 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useToast } from '@/hooks/use-toast';
+import { sanitizeTemplateHtml } from '@/lib/templates/sanitizeHtml';
 import {
   ChevronLeft, ChevronDown, ChevronUp, Download, Trash2, Save,
   Bold, Italic, Underline, List, ListOrdered, Image, Table, Type, X,
@@ -161,14 +162,16 @@ export function DocumentTemplateEditor({
   // Seed editor content once
   useEffect(() => {
     if (editorRef.current && template.content) {
-      editorRef.current.innerHTML = template.content;
+      // Stored template HTML is GC-writable: sanitize before it
+      // touches innerHTML (stored-XSS guard, wave33).
+      editorRef.current.innerHTML = sanitizeTemplateHtml(template.content);
     }
   }, []);
 
   const handleSave = useCallback(async () => {
     setSaving(true);
     try {
-      const content = editorRef.current?.innerHTML || '';
+      const content = sanitizeTemplateHtml(editorRef.current?.innerHTML || '');
       await onSave({ name: setup.name, content, description: setup.description });
       toast({ title: 'Template saved' });
     } catch {
@@ -181,7 +184,7 @@ export function DocumentTemplateEditor({
   const handleDownload = () => {
     // Real export: open a print window with the template content; the
     // browser's Save-as-PDF is the PDF path (no fake download).
-    const content = editorRef.current?.innerHTML || template.content || '';
+    const content = sanitizeTemplateHtml(editorRef.current?.innerHTML || template.content || '');
     const w = window.open('', '_blank');
     if (!w) { toast({ title: 'Pop-up blocked', description: 'Allow pop-ups to export PDF.', variant: 'destructive' }); return; }
     const esc = (t: string) => t.replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c] as string));
@@ -230,15 +233,15 @@ export function DocumentTemplateEditor({
               {[
                 {
                   label: 'Client',
-                  lines: ['John Smith', '207 Greenhill Rd', 'Mapil', 'SA 5072', 'john.smith@jack.com'],
+                  lines: ['[Client name]', '[Client address]', '[Client email]'],
                 },
                 {
                   label: 'Site',
-                  lines: ['123 Job Street', 'Adelaide', 'SA 5000'],
+                  lines: ['[Site address]'],
                 },
                 {
                   label: 'Document Details',
-                  pairs: [['Document ID:', '1001'], ['Date:', today]],
+                  pairs: [['Document ID:', '—'], ['Date:', today]],
                 },
               ].map(box => (
                 <div key={box.label} className="border-r last:border-r-0 border-gray-200">
@@ -275,7 +278,7 @@ export function DocumentTemplateEditor({
                 <p className="text-xs font-medium text-gray-500 uppercase tracking-wide">Name</p>
                 <div className="border-b border-gray-400 pb-1 w-64" />
                 <p className="text-sm text-gray-700 pt-1">
-                  {setup.showRecipientName ? 'John Smith' : ''}
+                  {setup.showRecipientName ? '[Recipient name]' : ''}
                 </p>
               </div>
               {setup.countersign && (

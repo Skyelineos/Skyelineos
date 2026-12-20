@@ -405,7 +405,9 @@ export type StoragePathPolicy =
   | 'contentMedia'
   /** /api/expenses/capture — expenses/{projectId}/** or
    *  projects/{projectId}/** of the (already access-checked) project. */
-  | 'expenseReceipt';
+  | 'expenseReceipt'
+  /** /api/extract-estimate — GC/admin, projects/{pid}/estimate-imports/** only. */
+  | 'estimateImport';
 
 export type StoragePathDecision =
   | { ok: true; path: string; projectId?: string }
@@ -436,6 +438,14 @@ export async function checkStoragePath(
       return { ok: false, status: 403, error: 'storagePath must live under bills/' };
     }
     return { ok: true, path };
+  }
+
+  if (policy === 'estimateImport') {
+    if (!GC_ROLES.has(role)) return { ok: false, status: 403, error: 'Insufficient permissions' };
+    if (!(segs[0] === 'projects' && segs.length >= 4 && segs[2] === 'estimate-imports')) {
+      return { ok: false, status: 403, error: 'storagePath must live under projects/{projectId}/estimate-imports/' };
+    }
+    return { ok: true, path, projectId: segs[1] };
   }
 
   if (policy === 'expenseReceipt') {

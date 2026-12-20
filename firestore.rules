@@ -1774,15 +1774,25 @@ service cloud.firestore {
     // branch, so no live query loses access. Every timesheet carries
     // projectId (Timesheet.tsx save() requires it).
     match /timesheets/{sheetId} {
+      // Wave33: owner branch was unrestricted (self-approve, inflate
+      // hours after approval, rewrite userId/projectId; deactivated
+      // kept access) and create referenced resource.data (null on
+      // create — self-create always failed). Owner: active only,
+      // own uid pinned, status draft/submitted only, no edit once
+      // approved. Staff branch unchanged (approval path).
       allow read: if isGCOnly()
         || pmAssignedTo(resource.data.get('projectId', ''))
-        || (isSignedIn() && resource.data.userId == request.auth.uid);
+        || (isActiveSignedIn() && resource.data.userId == request.auth.uid);
       allow create: if (staffWriteScoped(request.resource.data.get('projectId', ''))
-        || (isSignedIn() && resource.data.userId == request.auth.uid))
+        || (isActiveSignedIn() && request.resource.data.get('userId', '') == request.auth.uid
+            && request.resource.data.get('status', 'draft') in ['draft', 'submitted']))
         && orgIdCreateOk(request.resource.data);
       allow update: if ((staffWriteScoped(resource.data.get('projectId', ''))
             && staffWriteScoped(request.resource.data.get('projectId', '')))
-        || (isSignedIn() && resource.data.userId == request.auth.uid))
+        || (isActiveSignedIn() && resource.data.userId == request.auth.uid
+            && request.resource.data.get('userId', '') == request.auth.uid
+            && resource.data.get('status', 'draft') != 'approved'
+            && request.resource.data.get('status', 'draft') in ['draft', 'submitted']))
         && orgIdImmutable();
       allow delete: if isAdmin();
     }
@@ -2612,7 +2622,10 @@ service cloud.firestore {
 
     // Single-doc settings (e.g., settings/google with placeId). GC manages.
     match /settings/{settingId} {
-      allow read: if isGCOnly() || (isActiveSignedIn() && !(settingId in ['financialPosition','overhead','migrations','notificationRules']));
+      // Wave33 allowlist (was denylist: any future settings doc was
+      // born readable by every signed-in role). GC/admin read all;
+      // portal roles only the three docs their surfaces use.
+      allow read: if isGCOnly() || (isGC() && settingId in ['companyInfo','google','pipeline','projectDefaults']) || (isActiveSignedIn() && settingId in ['companyInfo','google','pipeline']);
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
       allow update: if isGCOnly() && orgIdImmutable();
       allow delete: if isGCOnly();
@@ -2650,7 +2663,7 @@ service cloud.firestore {
       allow read: if isGC() && templateVisible(resource.data);
       allow create: if isGC() && orgIdCreateOk(request.resource.data);
       allow update: if isGC() && templateVisible(resource.data) && orgIdImmutable();
-      allow delete: if isGC() && templateVisible(resource.data);
+      allow delete: if isGCOnly() && templateVisible(resource.data);
     }
 
     // Portal invites — one-time tokens a GC issues so an invitee can register
@@ -2762,10 +2775,11 @@ service cloud.firestore {
 
     // Content Studio drafts — GC + admin + project managers manage; designers can read.
     match /contentDrafts/{draftId} {
-      allow read: if isGC() || isDesigner();
+      // Wave33: staff only (any designer read all drafts; PM delete).
+      allow read: if isGC();
       allow create: if isGC() && orgIdCreateOk(request.resource.data);
       allow update: if isGC() && orgIdImmutable();
-      allow delete: if isAdmin() || isGC();
+      allow delete: if isGCOnly();
     }
 
     // Notifications — each user reads only their own. Any signed-in user can write
@@ -2802,7 +2816,7 @@ service cloud.firestore {
 
     // App-wide settings (pipeline stages, etc.)
     match /settings/{docId} {
-      allow read: if isGCOnly() || (isActiveSignedIn() && !(docId in ['financialPosition','overhead','migrations','notificationRules']));
+      allow read: if isGCOnly() || (isGC() && docId in ['companyInfo','google','pipeline','projectDefaults']) || (isActiveSignedIn() && docId in ['companyInfo','google','pipeline']);
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
       allow update: if isGCOnly() && orgIdImmutable();
       allow delete: if isGCOnly();
@@ -2873,9 +2887,11 @@ service cloud.firestore {
     // Material catalog items — staff/designer only (was any signed-in
     // client/sub could read company catalog + costs).
     match /catalogs/{itemId} {
+      // Wave33: designer/PM read; only GC/admin write (any designer
+      // could reprice the company catalog).
       allow read: if isGC() || isDesignerOnly();
-      allow create: if (isGC() || isDesignerOnly()) && orgIdCreateOk(request.resource.data);
-      allow update: if (isGC() || isDesignerOnly()) && orgIdImmutable();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
       allow delete: if isGCOnly();
     }
 
@@ -2915,7 +2931,7 @@ service cloud.firestore {
                 && request.resource.data.createdBy.lower() == request.auth.token.email.lower()));
       allow update: if isGC() && templateVisible(resource.data) && orgIdImmutable()
         && (!('createdBy' in request.resource.data.diff(resource.data).affectedKeys()));
-      allow delete: if (isAdmin() || isGC()) && templateVisible(resource.data);
+      allow delete: if isGCOnly() && templateVisible(resource.data);
 
       // Template subcollections (e.g. job templates' `jobTasks`). Parent
       // visibility gates children; a child stamp must not contradict the
@@ -2935,7 +2951,9 @@ service cloud.firestore {
           && templateVisible(get(/databases/$(database)/documents/templates/$(templateId)).data)
           && orgIdParentOk(request.resource.data,
                get(/databases/$(database)/documents/templates/$(templateId)).data);
-        allow delete: if isGC() && orgReadOk(resource.data)
+        // Wave33: GC-only — {sub=**} also matches the parent doc
+        // itself, so isGC here let PM delete templates.
+        allow delete: if isGCOnly() && orgReadOk(resource.data)
           && exists(/databases/$(database)/documents/templates/$(templateId))
           && templateVisible(get(/databases/$(database)/documents/templates/$(templateId)).data);
       }

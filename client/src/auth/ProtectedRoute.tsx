@@ -1,6 +1,7 @@
 import { ReactNode, useEffect, useState } from 'react';
 import { Redirect } from "wouter";
 import { useAuth } from "./AuthContext";
+import { isDevTestMode } from "@/lib/testMode";
 
 interface ProtectedRouteProps {
   children: ReactNode;
@@ -17,8 +18,9 @@ export default function ProtectedRoute({
 }: ProtectedRouteProps) {
   const { user, loading, isAuthenticated, hasRole, logout } = useAuth();
 
-  // Check for test mode directly from localStorage (synchronous check)
-  const isTestMode = typeof window !== 'undefined' && localStorage.getItem('testMode') === 'true';
+  // DEV-only test mode (wave33: was a raw localStorage read, so the
+  // flag bypassed requireAuth/role/pending/deactivated walls in prod).
+  const isTestMode = isDevTestMode();
 
   // Safety net: if auth hasn't resolved after 8 seconds, treat it as a stuck
   // load and force a re-flow. Common cause: stale Firebase cache from a
@@ -138,11 +140,11 @@ export default function ProtectedRoute({
   }
 
   // If specific roles are required, check user role
-  if (allowedRoles.length > 0 && user) {
+  if (allowedRoles.length > 0) {
     const hasPermission = allowedRoles.some(role => hasRole(role));
     
     if (!hasPermission) {
-      console.debug(`ProtectedRoute: User role '${user.role}' not in allowed roles [${allowedRoles.join(', ')}]`);
+      console.debug(`ProtectedRoute: User role '${user?.role ?? 'none'}' not in allowed roles [${allowedRoles.join(', ')}]`);
       return fallbackComponent || <Redirect to="/not-authorized" />;
     }
   }

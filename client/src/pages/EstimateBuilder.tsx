@@ -33,7 +33,7 @@ import {
   CheckCircle2, XCircle, Clock, Copy, X, Building2, Mail,
   Hammer, Zap, Droplets, Paintbrush, Thermometer, Package,
   TreePine, Layers, Grid3X3, ShieldCheck, Ruler, Scissors,
-  Palette, AlertCircle, SlidersHorizontal, Lock, Eye, TrendingUp,
+  Palette, AlertCircle, Lock, Eye, TrendingUp,
   Check, FileSignature, Upload,
 } from 'lucide-react';
 import { lazy, Suspense } from 'react';
@@ -2243,9 +2243,6 @@ export function EstimateBuilderContent({ projectId, projectName, embedded = fals
                   viewMode === 'list' ? 'bg-gray-900 text-white' : 'bg-white text-gray-600 hover:bg-gray-50'
                 }`}>List</button>
             </div>
-            <Button variant="outline" className="flex items-center gap-1.5 px-3">
-              <SlidersHorizontal className="h-4 w-4" /> Filter
-            </Button>
             <Button onClick={() => { setEditing(null); setModalOpen(true); }}
               className="flex items-center gap-2"
               style={{ backgroundColor: '#C9A96E', color: '#141414', borderColor: '#C9A96E' }}>

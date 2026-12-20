@@ -31,6 +31,7 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { createHash, randomBytes } from 'crypto';
 import { parseExpiryMs } from '../lib/expiry';
 import { resolveOrgIdForWrite } from '../lib/tenantAuth';
+import { staffProjectAccess } from '../bids/pmAssignment';
 
 export const SIGN_TOKEN_COLLECTION = 'proposalSignTokens';
 const STAFF_ROLES = new Set(['admin', 'gc', 'projectmanager']);
@@ -110,6 +111,10 @@ export function registerProposalSignStaffRoutes(app: Express, db: admin.firestor
       const estSnap = await db.collection('estimates').doc(id).get();
       if (!estSnap.exists) return res.status(404).json({ error: 'Estimate not found' });
       const estimate = estSnap.data() as any;
+      // Wave33: PM must be assigned (unassigned PM could mint a link
+      // and sign as the client).
+      const access = await staffProjectAccess(db, uid, String(estimate.projectId || ''));
+      if (!access.allowed) return res.status(403).json({ error: 'Not assigned to this project' });
       if (estimate.status !== 'sent') {
         return res.status(409).json({
           error: `Proposal must be sent before a sign link can be issued (current: ${estimate.status || 'unknown'}).`,
@@ -171,6 +176,10 @@ export function registerProposalSignStaffRoutes(app: Express, db: admin.firestor
     try {
       const id = String(req.params.id || '').trim();
       if (!id) return res.status(400).json({ error: 'estimate id required' });
+      const estSnap = await db.collection('estimates').doc(id).get();
+      if (!estSnap.exists) return res.status(404).json({ error: 'Estimate not found' });
+      const access = await staffProjectAccess(db, req.user?.uid || '', String((estSnap.data() as any).projectId || ''));
+      if (!access.allowed) return res.status(403).json({ error: 'Not assigned to this project' });
       const revoked = await revokePendingTokens(db, id, req.user?.uid || 'web');
       return res.json({ ok: true, revoked });
     } catch (e: any) {

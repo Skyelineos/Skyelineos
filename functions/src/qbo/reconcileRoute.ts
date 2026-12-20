@@ -31,11 +31,10 @@ import { financialOrgScope, financialRowInOrg, requestedOrgIdFromReq, TenantAuth
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
+// Wave33: QBO finance is GC/admin only (D-001 — PM excluded).
 const STAFF_ROLES = new Set([
   'admin',
   'gc',
-  'projectmanager',
-  'pm',
   'owner',
   'superadmin',
 ]);
@@ -137,7 +136,12 @@ export function registerQboSyncRoutes(
   db: adminFirestore.Firestore,
 ): void {
   // GET /api/qbo/sync-status — connection + token + last-sync snapshot.
-  app.get('/api/qbo/sync-status', async (_req: Request, res: Response) => {
+  app.get('/api/qbo/sync-status', async (req: any, res: Response) => {
+    // Wave33: realmId + token expiry windows are staff-only.
+    if (!req.user?.uid || !(await callerIsStaff(db, req.user.uid))) {
+      res.status(403).json({ error: 'Staff role required' });
+      return;
+    }
     try {
       const conn = await getQboConnection(db);
       if (!conn) {

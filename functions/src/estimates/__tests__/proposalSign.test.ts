@@ -69,6 +69,7 @@ const ESTIMATE = {
 
 function setup(seed: Record<string, any> = {}, role = 'gc') {
   const db = makeDb({
+    'users/tyler-1': { role },
     'projects/p1': { name: 'Gardanier Residence' },
     'estimates/est-1': { ...ESTIMATE },
     ...seed,

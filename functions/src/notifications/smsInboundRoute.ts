@@ -18,6 +18,7 @@
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
 import { classifySmsKeyword, applySmsKeyword } from './sms';
+import { verifyTwilioSignature } from '../sms/smsService';
 
 const HELP_REPLY =
   'Skyeline Homes alerts. Reply STOP to unsubscribe, START to resubscribe. Msg & data rates may apply. Questions: call your Skyeline contact.';
@@ -39,6 +40,13 @@ function twiml(message?: string): string {
 
 export function registerSmsInboundRoute(app: Express, db: admin.firestore.Firestore) {
   app.post('/api/sms/inbound', async (req: any, res: any) => {
+    // Wave33: was unsigned — anyone could poison the opt-out ledger
+    // (STOP a victim / START after a real STOP). Same hard reject as
+    // /api/sms/webhook.
+    if (!verifyTwilioSignature(req)) {
+      console.warn('[sms-inbound] signature invalid — rejecting with 403');
+      return res.status(403).type('text/plain').send('invalid signature');
+    }
     try {
       const from = String(req.body?.From || '').trim();
       const body = String(req.body?.Body || '');

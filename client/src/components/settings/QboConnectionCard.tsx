@@ -10,7 +10,7 @@ import { QboCustomerImportDialog } from './QboCustomerImportDialog';
 // server endpoints — the card no longer reads qboConnections/global (which
 // holds Intuit tokens) or writes it directly (rules denied that write, so
 // the old Disconnect button always failed).
-// "Connect" button redirects to /qbo/oauth/start which Intuit then bounces
+// "Connect" POSTs /api/qbo/oauth/start (admin) for the Intuit URL, which bounces
 // back to /qbo/oauth/callback (served by the api Cloud Function).
 export function QboConnectionCard() {
   const [conn, setConn] = useState<any>(null);
@@ -41,11 +41,17 @@ export function QboConnectionCard() {
   };
   useEffect(() => { loadStatus(); }, []);
 
-  const connect = () => {
-    // Bounce to the OAuth start endpoint — Cloud Function-served, will
-    // redirect to Intuit's consent screen, which then comes back to
-    // /qbo/oauth/callback to land the tokens.
-    window.location.href = 'https://skyelineos.web.app/qbo/oauth/start';
+  const connect = async () => {
+    // Wave33: admin-authed POST mints the state (the old public GET
+    // start let anyone replace the company QBO connection).
+    try {
+      const res = await authFetch('/api/qbo/oauth/start', { method: 'POST' });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok || !body?.url) throw new Error(body?.error || `Server error ${res.status}`);
+      window.location.href = body.url;
+    } catch (e: any) {
+      alert(`Connect failed: ${e?.message || 'unknown'}`);
+    }
   };
 
   const disconnect = async () => {

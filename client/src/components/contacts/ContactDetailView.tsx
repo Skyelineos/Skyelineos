@@ -679,10 +679,6 @@ export default function ContactDetailView({
                         </Button>
                       </>
                     )}
-                    <Button variant="outline" size="sm">
-                      <MessageSquare className="h-4 w-4 mr-2" />
-                      Message
-                    </Button>
                   </div>
                 </div>
               </CardHeader>
