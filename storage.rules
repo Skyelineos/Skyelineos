@@ -244,8 +244,11 @@ service firebase.storage {
     // Uploader grant requires CURRENT project membership — removal
     // from the project revokes read/overwrite/delete of own uploads.
     function isProjectMember(projectId) {
-      return isProjectStaff(projectId) || isAssignedDesigner(projectId)
-        || isAssignedSub(projectId) || isProjectClient(projectId);
+      // Lean on purpose: cross-service get() budget. Staff reach the
+      // uploader branch via isProjectStaff in each allow; here only
+      // assigned members (PM/designer/sub in assignedUserIds) and
+      // the project client count as current members.
+      return isAssigned(projectId) || isProjectClient(projectId);
     }
     match /projects/{projectId}/{folder}/{allPaths=**} {
       allow read: if isProjectStaff(projectId)
@@ -375,8 +378,7 @@ service firebase.storage {
       }
       allow read: if isGCOnly() || commMember();
       allow create: if uploaderUidBound() && sizeUnderMB(100) && isProjectFile()
-        && (resource == null || isGCOnly() || (commMember() && isUploader()))
-        && (isGCOnly() || commMember());
+        && (isGCOnly() || (commMember() && (resource == null || isUploader())));
       allow update: if uploaderUidBound() && sizeUnderMB(100) && isProjectFile()
         && (isGCOnly() || (commMember() && isUploader()));
       allow delete: if isGCOnly() || (commMember() && isUploader());
