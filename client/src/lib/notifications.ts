@@ -71,6 +71,7 @@ export async function createNotification(p: NotificationPayload) {
   try {
     await addDoc(collection(db, 'notifications'), {
       ...p,
+      fromUserId: auth.currentUser?.uid || p.fromUserId || '',
       read: false,
       createdAt: serverTimestamp(),
     });
@@ -79,6 +80,7 @@ export async function createNotification(p: NotificationPayload) {
     if (spouseUid && spouseUid !== p.userId) {
       await addDoc(collection(db, 'notifications'), {
         ...p,
+        fromUserId: auth.currentUser?.uid || p.fromUserId || '',
         userId: spouseUid,
         read: false,
         createdAt: serverTimestamp(),
@@ -114,7 +116,7 @@ export async function createNotificationsBatch(payloads: NotificationPayload[]) 
     for (const p of all) {
       if (!p.userId) continue;
       const ref = doc(col);
-      batch.set(ref, { ...p, read: false, createdAt: serverTimestamp() });
+      batch.set(ref, { ...p, fromUserId: auth.currentUser?.uid || p.fromUserId || '', read: false, createdAt: serverTimestamp() });
     }
     await batch.commit();
   } catch (e) {

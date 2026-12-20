@@ -876,4 +876,33 @@ describe('P0 round 4', () => {
     await assertFails(as('gc', CUTOFF - 60).firestore().doc('portalInvites/r4Inv').get());
     await assertFails(as('clientA', CUTOFF - 60).firestore().collection('changeOrders').add(validCo()));
   });
+
+  // Wave4 facet scope
+  test('wave4 channels: outsider cannot create, member cannot add members/rewrite author', async () => {
+    await assertFails(fs('clientB').collection('projects/projA/channels').add({name:'x',kind:'custom',memberUids:[UID.clientB],createdBy:UID.clientB}));
+    const ref=await fs('gc').collection('projects/projA/channels').add({name:'w4',kind:'custom',memberUids:[UID.clientA],createdBy:UID.gc});
+    await assertFails(fs('clientA').doc(`projects/projA/channels/${ref.id}`).update({memberUids:[UID.clientA,UID.clientB]}));
+    await assertSucceeds(fs('clientA').doc(`projects/projA/channels/${ref.id}`).update({lastMessageText:'hi'}));
+    const m=await fs('clientA').collection(`projects/projA/channels/${ref.id}/messages`).add({authorUid:UID.clientA,text:'hi'});
+    await assertFails(fs('clientA').doc(`projects/projA/channels/${ref.id}/messages/${m.id}`).update({authorUid:UID.gc}));
+    await assertSucceeds(fs('clientA').doc(`projects/projA/channels/${ref.id}/messages/${m.id}`).update({text:'edited'}));
+  });
+  test('wave4 comm: portal create only own project solo, internal member cannot post', async () => {
+    await assertFails(fs('clientB').collection('communications').add({subjectRef:{type:'project',id:'projA'},visibility:'client',memberUids:[UID.clientB],createdBy:UID.clientB}));
+    await assertFails(fs('clientA').collection('communications').add({subjectRef:{type:'project',id:'projA'},visibility:'client',memberUids:[UID.clientA,UID.gc],createdBy:UID.clientA}));
+    await assertSucceeds(fs('clientA').collection('communications').add({subjectRef:{type:'project',id:'projA'},visibility:'client',memberUids:[UID.clientA],createdBy:UID.clientA}));
+    const t=await fs('gc').collection('communications').add({subjectRef:{type:'project',id:'projA'},visibility:'internal',memberUids:[UID.clientA],createdBy:UID.gc});
+    await assertFails(fs('clientA').collection(`communications/${t.id}/messages`).add({authorUid:UID.clientA,text:'x',source:'human'}));
+  });
+  test('wave4 documents/contacts/sales: designer assigned, PM protected denied', async () => {
+    const d=await fs('designerA').collection('documents').add({projectId:'projA',name:'design doc'});
+    await assertSucceeds(fs('designerA').doc(`documents/${d.id}`).get());
+    await assertFails(fs('designerA').collection('documents').add({projectId:'projB',name:'x'}));
+    await assertFails(fs('pmA').doc(`documents/${d.id}`).update({visibleToClient:true}));
+    const c=await fs('gc').collection('contacts').add({name:'W4',email:'w4@test',role:'sub'});
+    await assertFails(fs('pmA').doc(`contacts/${c.id}`).update({email:'evil@test'}));
+    await assertFails(fs('pmA').doc(`contacts/${c.id}`).update({linkedUserId:UID.pmA}));
+    await assertFails(fs('pmA').collection('salesPitchSections').add({title:'x'}));
+    await assertFails(fs('pmA').collection('public_content').add({title:'x'}));
+  });
 });

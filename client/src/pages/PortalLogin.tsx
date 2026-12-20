@@ -110,13 +110,6 @@ export default function PortalLogin() {
     loginMutation.mutate({ email, password });
   };
 
-  // Quick test login buttons for demonstration
-  const quickLogin = (testEmail: string, testPassword: string) => {
-    setEmail(testEmail);
-    setPassword(testPassword);
-    setLoginError('');
-    loginMutation.mutate({ email: testEmail, password: testPassword });
-  };
 
   return (
     <div className="min-h-screen min-h-[100dvh] flex flex-col items-center justify-start sm:justify-center bg-gray-50 py-8 sm:py-12 px-4 sm:px-6 lg:px-8 overflow-y-auto">
@@ -184,91 +177,6 @@ export default function PortalLogin() {
               </Button>
             </form>
 
-            {import.meta.env.DEV && (
-            <div className="mt-6 pt-6 border-t border-gray-200">
-              <p className="text-sm text-gray-600 mb-3">
-                Test portal access with these demo accounts:
-              </p>
-              
-              <div className="grid grid-cols-1 gap-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => quickLogin('admin@skylinehomes.com', 'AdminPass123')}
-                  className="w-full text-xs"
-                  disabled={loginMutation.isPending}
-                >
-                  Admin Portal (System Administrator)
-                </Button>
-                
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => quickLogin('pm@skylinehomes.com', 'PMPass456')}
-                  className="w-full text-xs"
-                  disabled={loginMutation.isPending}
-                >
-                  Project Manager Portal
-                </Button>
-                
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => quickLogin('mjohnson@email.com', 'ClientPass123')}
-                  className="w-full text-xs"
-                  disabled={loginMutation.isPending}
-                >
-                  Client Portal (Michael & Sarah Johnson)
-                </Button>
-                
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => quickLogin('info@eliteelectrical.com', 'SubPass456')}
-                  className="w-full text-xs"
-                  disabled={loginMutation.isPending}
-                >
-                  Subcontractor Portal (Elite Electrical)
-                </Button>
-                
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => quickLogin('sarah@austininteriors.com', 'DesignPass789')}
-                  className="w-full text-xs"
-                  disabled={loginMutation.isPending}
-                >
-                  Designer Portal (Sarah Mitchell)
-                </Button>
-
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => quickLogin('accountant@skylinehomes.com', 'AcctPass789')}
-                  className="w-full text-xs"
-                  disabled={loginMutation.isPending}
-                >
-                  Accountant Portal
-                </Button>
-              </div>
-              
-              <div className="mt-4 p-3 bg-blue-50 rounded-lg">
-                <p className="text-xs text-blue-800 font-medium mb-2">
-                  Or try these universal demo credentials:
-                </p>
-                <div className="grid grid-cols-2 gap-2 text-xs">
-                  <div>
-                    <strong>Email:</strong> test@test.com<br/>
-                    <strong>Password:</strong> Password123
-                  </div>
-                  <div>
-                    <strong>Email:</strong> user@example.com<br/>
-                    <strong>Password:</strong> Password123
-                  </div>
-                </div>
-              </div>
-            </div>
-            )}
           </CardContent>
         </Card>
       </div>
