@@ -20,15 +20,22 @@ if (!admin.apps.length) admin.initializeApp();
 const db = admin.firestore();
 const FieldValue = admin.firestore.FieldValue;
 
-/** Notify every admin + designer about a client recommendation event. */
+/** Notify only this project's assigned staff/designer (never company-wide). */
 async function notifyDesigners(opts: {
   projectId: string; title: string; body: string; link: string; recId: string;
 }): Promise<void> {
-  const snap = await db.collection('users').where('role', 'in', ['admin', 'designer', 'gc', 'projectManager']).get();
-  if (snap.empty) return;
+  const proj = await db.collection('projects').doc(opts.projectId).get();
+  if (!proj.exists) return;
+  const p: any = proj.data() || {};
+  const uids = [...new Set([
+    ...(Array.isArray(p.assignedUserIds) ? p.assignedUserIds : []),
+    p.assignedDesignerId,
+  ].filter((u: any) => typeof u === 'string' && u))];
+  if (!uids.length) return;
+  const snaps = await db.getAll(...uids.map(u => db.collection('users').doc(u)));
   const batch = db.batch();
   const col = db.collection('notifications');
-  snap.docs.filter(u => !isDeactivatedProfile(u.data())).forEach(u => {
+  snaps.filter(u => u.exists && !isDeactivatedProfile(u.data())).forEach(u => {
     batch.set(col.doc(), {
       userId: u.id,
       kind: 'system',
@@ -113,7 +120,7 @@ export const recommendationTaskBridge = onDocumentWritten(
         projectId,
         title: 'Client redirected a recommendation',
         body: `They set aside "${rec.title}" for ${label} and will upload a photo of what they'd like.`,
-        link: '/client-portal/design',
+        link: `/projects/${projectId}/design`,
         recId,
       });
       return;
@@ -124,12 +131,19 @@ export const recommendationTaskBridge = onDocumentWritten(
     if (photoJustAdded) {
       if (rec.taskId) {
         try {
-          await db.collection('projectTasks').doc(rec.taskId).update({
+          const taskRef = db.collection('projectTasks').doc(rec.taskId);
+          const taskSnap = await taskRef.get();
+          const t: any = taskSnap.exists ? taskSnap.data() : null;
+          // Never complete a task that is not this recommendation's own
+          // upload task on this project (forged taskId guard).
+          if (t && t.projectId === projectId && t.recommendationId === recId) {
+            await taskRef.update({
             status: 'Complete',
             completedAt: FieldValue.serverTimestamp(),
-            uploadedPhotos: FieldValue.arrayUnion({ url: rec.clientPhotoUrl, path: rec.clientPhotoPath || '' }),
-            updatedAt: FieldValue.serverTimestamp(),
-          });
+              uploadedPhotos: FieldValue.arrayUnion({ url: rec.clientPhotoUrl, path: rec.clientPhotoPath || '' }),
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+          }
         } catch (e) {
           console.warn('[recommendationTaskBridge] could not complete task', rec.taskId, e);
         }
@@ -138,7 +152,7 @@ export const recommendationTaskBridge = onDocumentWritten(
         projectId,
         title: 'Client uploaded a photo',
         body: `For ${label}: ${rec.clientNote ? `"${rec.clientNote}"` : 'see their photo in the Design Studio.'}`,
-        link: '/client-portal/design',
+        link: `/projects/${projectId}/design`,
         recId,
       });
       return;
@@ -147,10 +161,15 @@ export const recommendationTaskBridge = onDocumentWritten(
     // ── 3. Client undid a removal before uploading → skip the dangling task ──
     if (before?.status === 'removed' && rec.status !== 'removed' && !rec.clientPhotoUrl && rec.taskId) {
       try {
-        await db.collection('projectTasks').doc(rec.taskId).update({
-          status: 'Skipped',
-          updatedAt: FieldValue.serverTimestamp(),
-        });
+        const taskRef = db.collection('projectTasks').doc(rec.taskId);
+        const taskSnap = await taskRef.get();
+        const t: any = taskSnap.exists ? taskSnap.data() : null;
+        if (t && t.projectId === projectId && t.recommendationId === recId) {
+          await taskRef.update({
+            status: 'Skipped',
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
       } catch (e) {
         console.warn('[recommendationTaskBridge] could not skip task', rec.taskId, e);
       }

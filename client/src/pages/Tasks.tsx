@@ -1124,11 +1124,6 @@ function TaskActions({
         >
           Mark In Progress
         </DropdownMenuItem>
-        <DropdownMenuItem
-          onClick={() => onStatusChange(task.id, 'awaiting_signoff')}
-        >
-          Mark Ready for Review
-        </DropdownMenuItem>
         <DropdownMenuItem onClick={() => onStatusChange(task.id, 'done')}>
           Mark Done
         </DropdownMenuItem>

@@ -48,12 +48,91 @@ function canSignoff(role: string): boolean {
   return role === 'admin' || role === 'gc' || role === 'projectManager';
 }
 
+const TASK_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+async function notify(db: admin.firestore.Firestore, userIds: string[], payload: Record<string, any>) {
+  const ids = [...new Set(userIds.filter(Boolean))];
+  if (!ids.length) return;
+  const batch = db.batch();
+  ids.forEach((userId) => batch.set(db.collection('notifications').doc(), {
+    userId, read: false, createdAt: admin.firestore.FieldValue.serverTimestamp(), ...payload,
+  }));
+  await batch.commit().catch((e) => console.warn('[task-signoff] notify failed', e?.message));
+}
+
 export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Firestore): void {
+  // Sub submits own task for sign-off (server-only: audit event + notify
+  // assigned staff). Idempotent when already awaiting by same sub.
+  app.post('/api/tasks/:taskId/submit-signoff', async (req: any, res: any) => {
+    try {
+      const taskId = String(req.params.taskId || '').trim();
+      if (!TASK_ID_RE.test(taskId)) return res.status(400).json({ error: 'Invalid taskId' });
+      const uid: string = req.user?.uid;
+      if (!uid) return res.status(401).json({ error: 'No uid' });
+      const role = normalizeRole(req.userProfile?.role);
+      if (role !== 'sub' && role !== 'subcontractor') {
+        return res.status(403).json({ error: 'Only the assigned subcontractor can submit for sign-off.' });
+      }
+      const byName = req.userProfile?.name || req.userProfile?.displayName || req.user?.email || 'Subcontractor';
+      const taskRef = db.collection('tasks').doc(taskId);
+      const result = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(taskRef);
+        if (!snap.exists) throw new Error('Task not found');
+        const data = snap.data() as any;
+        if (String(data.assignedSubId || '') !== uid) throw new Error('Not your task');
+        if (data.status === 'awaiting_signoff' && data.submittedForSignoffBy === uid) {
+          return { alreadySubmitted: true, projectId: data.projectId || null, title: data.title || data.name || taskId };
+        }
+        if (data.status !== 'todo' && data.status !== 'in_progress') {
+          throw new Error(`Task cannot be submitted from status ${data.status || 'unknown'}`);
+        }
+        const now = admin.firestore.FieldValue.serverTimestamp();
+        tx.update(taskRef, {
+          status: 'awaiting_signoff', submittedForSignoffAt: now,
+          submittedForSignoffBy: uid, updatedAt: now,
+        });
+        tx.set(taskRef.collection('signoffEvents').doc(), {
+          action: 'submit', by: uid, byName, byRole: 'sub', at: now, note: null,
+          projectId: data.projectId || null,
+          orgId: typeof data.orgId === 'string' ? data.orgId : null,
+          previousStatus: data.status,
+        });
+        return { alreadySubmitted: false, projectId: data.projectId || null, title: data.title || data.name || taskId };
+      });
+      try {
+      if (!result.alreadySubmitted && result.projectId) {
+        const proj = await db.collection('projects').doc(String(result.projectId)).get();
+        const assigned: string[] = Array.isArray(proj.data()?.assignedUserIds) ? proj.data()!.assignedUserIds : [];
+        const staff: string[] = [];
+        if (assigned.length) {
+          const snaps = await db.getAll(...assigned.map((u) => db.collection('users').doc(u)));
+          snaps.forEach((u) => {
+            const r = normalizeRole((u.data() as any)?.role);
+            if (u.exists && canSignoff(r)) staff.push(u.id);
+          });
+        }
+        await notify(db, staff, {
+          kind: 'task_completed', title: 'Task awaiting sign-off',
+          body: `${byName} submitted "${result.title}" for your review.`,
+          link: `/projects/${result.projectId}/tasks`, projectId: result.projectId,
+          refType: 'task', refId: taskId, fromUserId: uid, fromUserName: byName,
+        });
+      }
+      } catch (e) { console.warn('[task-signoff] submit notify failed', (e as any)?.message); }
+      return res.json({ ok: true, taskId, status: 'awaiting_signoff', alreadySubmitted: result.alreadySubmitted });
+    } catch (e: any) {
+      const msg = e?.message || 'Submit failed';
+      const status = msg === 'Task not found' || msg === 'Not your task' ? 404
+        : msg.startsWith('Task cannot') ? 409 : 400;
+      return res.status(status).json({ error: status === 400 ? 'Submit failed' : msg });
+    }
+  });
+
   app.post('/api/tasks/:taskId/signoff', async (req: any, res: any) => {
     try {
       const taskId = String(req.params.taskId || '').trim();
-      if (!taskId) {
-        res.status(400).json({ error: 'taskId required' });
+      if (!TASK_ID_RE.test(taskId)) {
+        res.status(400).json({ error: 'Invalid taskId' });
         return;
       }
       const body: SignoffRequestBody = req.body || {};
@@ -62,7 +141,15 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
         res.status(400).json({ error: "action must be 'approve' or 'reject'" });
         return;
       }
+      if (body.note != null && typeof body.note !== 'string') {
+        res.status(400).json({ error: 'note must be a string' });
+        return;
+      }
       const note = typeof body.note === 'string' ? body.note.trim() : '';
+      if (note.length > 2000) {
+        res.status(400).json({ error: 'Note is too long (2000 characters max).' });
+        return;
+      }
       if (action === 'reject' && note.length === 0) {
         res.status(400).json({ error: 'A reason is required when rejecting.' });
         return;
@@ -94,20 +181,26 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
         if (!snap.exists) throw new Error('Task not found');
         const data = snap.data() as any;
         const currentStatus = String(data.status || '');
+        const projectId = data.projectId ? String(data.projectId) : '';
+
+        // PM membership FIRST (no existence/status oracle for unassigned PMs).
+        if (role === 'projectManager') {
+          if (!projectId) throw new Error('Task not found');
+          const projSnap = await tx.get(db.collection('projects').doc(projectId));
+          const assigned = projSnap.exists ? (projSnap.data()?.assignedUserIds || []) : [];
+          if (!Array.isArray(assigned) || !assigned.includes(uid)) {
+            throw new Error('Task not found');
+          }
+        }
         if (currentStatus !== 'awaiting_signoff') {
           throw new Error(`Task is not awaiting sign-off (current: ${currentStatus})`);
         }
-
-        // PMs must be on the project team. Admin + GC bypass this.
-        const projectId = data.projectId ? String(data.projectId) : '';
-        if (role === 'projectManager') {
-          if (!projectId) throw new Error('Cannot verify PM membership: task has no projectId');
-          const projSnap = await tx.get(db.collection('projects').doc(projectId));
-          if (!projSnap.exists) throw new Error('Project not found');
-          const assigned = projSnap.data()?.assignedUserIds || [];
-          if (!Array.isArray(assigned) || !assigned.includes(uid)) {
-            throw new Error('You are not assigned to this project.');
-          }
+        // Legacy awaiting tasks may lack submittedForSignoffBy — fall back
+        // to the assigned sub rather than stranding them forever.
+        const submitter = data.submittedForSignoffBy || data.assignedSubId;
+        if (!submitter) throw new Error('Task has no recorded submitter');
+        if (uid === submitter || uid === data.assignedSubId) {
+          throw new Error('You cannot sign off your own work.');
         }
 
         const now = admin.firestore.FieldValue.serverTimestamp();
@@ -116,8 +209,13 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
           action,
           by: uid,
           byName,
+          byRole: role,
           at: now,
           note: note || null,
+          projectId: projectId || null,
+          orgId: typeof data.orgId === 'string' ? data.orgId : null,
+          submittedForSignoffBy: data.submittedForSignoffBy || data.assignedSubId || null,
+          previousStatus: currentStatus,
         };
 
         if (action === 'approve') {
@@ -129,8 +227,11 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
             signoffNote: note || null,
             // Clear any prior rejection trail so the parent doc is the latest snapshot.
             rejectedBy: admin.firestore.FieldValue.delete(),
+            rejectedByName: admin.firestore.FieldValue.delete(),
             rejectedAt: admin.firestore.FieldValue.delete(),
             rejectionNote: admin.firestore.FieldValue.delete(),
+            submittedForSignoffAt: admin.firestore.FieldValue.delete(),
+            submittedForSignoffBy: admin.firestore.FieldValue.delete(),
             updatedAt: now,
           });
         } else {
@@ -140,7 +241,14 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
             rejectedByName: byName,
             rejectedAt: now,
             rejectionNote: note,
-            // Don't clear signedOff* — task was never approved; those fields shouldn't be set.
+            // Clear any stale approval/submission snapshot so the parent doc
+            // never shows a prior sign-off beside a fresh rejection.
+            signedOffBy: admin.firestore.FieldValue.delete(),
+            signedOffByName: admin.firestore.FieldValue.delete(),
+            signedOffAt: admin.firestore.FieldValue.delete(),
+            signoffNote: admin.firestore.FieldValue.delete(),
+            submittedForSignoffAt: admin.firestore.FieldValue.delete(),
+            submittedForSignoffBy: admin.firestore.FieldValue.delete(),
             updatedAt: now,
           });
         }
@@ -151,7 +259,7 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
           newStatus: action === 'approve' ? 'done' : 'in_progress',
           action,
           eventId: eventRef.id,
-          assignedToId: data.assignedToId || data.assignedSubId || null,
+          assignedToId: data.assignedSubId || data.assignedToId || null,
           assignedToName: data.assignedToName || data.assignedSubName || null,
           projectId: projectId || null,
           projectName: data.projectName || null,
@@ -166,6 +274,18 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
       //   SignoffActions component / sub-portal submit handler), so the sub
       //   still gets notified.
 
+      if (result.assignedToId) {
+        await notify(db, [String(result.assignedToId)], {
+          kind: 'task_completed',
+          title: action === 'approve' ? 'Task signed off' : 'Task sent back',
+          body: action === 'approve'
+            ? `"${result.title}" was signed off${note ? `: ${note}` : '.'}`
+            : `"${result.title}" was sent back: ${note}`,
+          link: '/subcontractor-portal/schedule',
+          projectId: result.projectId, refType: 'task', refId: taskId,
+          fromUserId: uid, fromUserName: byName,
+        });
+      }
       res.json({ ok: true, ...result });
     } catch (e: any) {
       const msg = e?.message || 'Sign-off failed';
@@ -174,10 +294,11 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
         msg.startsWith('Task is not awaiting') ? 409 :
         msg.startsWith('You are not assigned') ? 403 :
         msg.startsWith('Only GC') ? 403 :
-        msg.startsWith('Cannot verify') ? 400 :
+        msg.startsWith('You cannot sign off') ? 403 :
+        msg.startsWith('Task has no recorded') ? 409 :
         400;
       console.error('[task-signoff]', msg, e?.stack);
-      res.status(status).json({ error: msg });
+      res.status(status).json({ error: status === 400 ? 'Sign-off failed' : msg });
     }
   });
 }

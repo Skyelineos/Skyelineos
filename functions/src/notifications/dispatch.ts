@@ -219,7 +219,7 @@ async function sendAll(
       } else if (sid && token && fromNumber) {
         const client = twilio(sid, token);
         const link = notif.link
-          ? ` ${APP_BASE_URL.value() || 'https://skyelineos.web.app'}${notif.link}`
+          ? ` ${safeAppLink(APP_BASE_URL.value() || 'https://skyelineos.web.app', notif.link)}`
           : '';
         // Prefer the admin's rendered SMS template; the link is already baked
         // into the template when desired, so only append the deep link if the
@@ -247,9 +247,7 @@ async function sendAll(
   const pushAllowedByOrg = notif.channels?.push !== false;
   if (tokens.length > 0 && pushAllowedByOrg && shouldSendPush(recipient, notif.kind)) {
     try {
-      const link = notif.link
-        ? `${APP_BASE_URL.value() || 'https://skyelineos.web.app'}${notif.link}`
-        : `${APP_BASE_URL.value() || 'https://skyelineos.web.app'}/`;
+      const link = safeAppLink(APP_BASE_URL.value() || 'https://skyelineos.web.app', notif.link);
       const message = {
         tokens,
         notification: {
@@ -315,9 +313,7 @@ async function sendAll(
   const pushAllowedByOrg2 = notif.channels?.push !== false;
   if (pushAllowedByOrg2 && shouldSendPush(recipient, notif.kind) && notif.userId) {
     try {
-      const link = notif.link
-        ? `${APP_BASE_URL.value() || 'https://skyelineos.web.app'}${notif.link}`
-        : `${APP_BASE_URL.value() || 'https://skyelineos.web.app'}/`;
+      const link = safeAppLink(APP_BASE_URL.value() || 'https://skyelineos.web.app', notif.link);
       await sendPushNotification(db, [notif.userId], {
         title: notif.title,
         body: notif.body || '',
@@ -336,20 +332,30 @@ async function sendAll(
   onResult({ email: emailSent, sms: smsSent, push: pushSent });
 }
 
+export function safeAppLink(base: string, link?: string): string {
+  const b = (base || 'https://skyelineos.web.app').replace(/\/$/, '');
+  // Only same-app absolute paths; '@evil'/'//evil' would change the host.
+  if (!link || !/^\/(?![/@\\])/.test(link)) return `${b}/`;
+  return `${b}${link}`;
+}
+export function escapeHtml(v: unknown): string {
+  return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
 function buildEmailHtml(notif: NotificationDoc, link?: string): string {
   const buttonHtml = link ? `
     <p style="margin:24px 0;">
-      <a href="${link}" style="background:#C9A96E;color:#141414;text-decoration:none;padding:12px 24px;border-radius:6px;font-weight:600;display:inline-block;">View in Skyeline OS</a>
+      <a href="${escapeHtml(link)}" style="background:#C9A96E;color:#141414;text-decoration:none;padding:12px 24px;border-radius:6px;font-weight:600;display:inline-block;">View in Skyeline OS</a>
     </p>` : '';
-  const fromLine = notif.fromUserName ? `<p style="color:#666;font-size:13px;margin:0 0 16px 0;">From: ${notif.fromUserName}</p>` : '';
+  const fromLine = notif.fromUserName ? `<p style="color:#666;font-size:13px;margin:0 0 16px 0;">From: ${escapeHtml(notif.fromUserName)}</p>` : '';
 
   return `
     <div style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px;">
       <div style="border-bottom: 3px solid #C9A96E; padding-bottom: 12px; margin-bottom: 20px;">
-        <h2 style="margin:0;color:#141414;font-size:18px;">${notif.title}</h2>
+        <h2 style="margin:0;color:#141414;font-size:18px;">${escapeHtml(notif.title)}</h2>
       </div>
       ${fromLine}
-      ${notif.body ? `<p style="color:#222;font-size:15px;line-height:1.5;">${notif.body}</p>` : ''}
+      ${notif.body ? `<p style="color:#222;font-size:15px;line-height:1.5;">${escapeHtml(notif.body)}</p>` : ''}
       ${buttonHtml}
       <hr style="border:none;border-top:1px solid #eee;margin:32px 0 12px 0;">
       <p style="font-size:11px;color:#999;text-align:center;margin:0;">Skyeline Homes · This is an automated notification.</p>

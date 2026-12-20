@@ -159,19 +159,22 @@ export function WalkthroughCapture({ projectId, projectName, buttonLabel = 'Capt
         priority,
         status: 'open',
         createdAt: serverTimestamp(),
-        createdBy: user.id?.toString() || user.email || 'unknown',
+        createdBy: user.firebaseUid || user.id?.toString() || null,
       });
 
       // Mirror to Tasks collection so it shows in the assignee's task list
       if (assigneeId) {
         const taskRef = doc(collection(db, 'tasks'));
         batch.set(taskRef, {
+          title: note.trim() || 'Site walkthrough item',
           name: note.trim() || 'Site walkthrough item',
           description: note.trim(),
           projectId,
           projectName: projectName || '',
           category: 'walkthrough',
-          assignedSubId: assigneeId,
+          // assignedSubId is the Firebase uid (portal/rules key); contact id separate.
+          assignedSubId: sub?.linkedUserId?.trim() || null,
+          assignedToContactId: assigneeId,
           assignedTo: sub?.name || '',
           trade: trade.trim() || '',
           priority,
@@ -182,7 +185,7 @@ export function WalkthroughCapture({ projectId, projectName, buttonLabel = 'Capt
           sourceWalkthroughId: walkRef.id,
           visibleToClient: false,
           createdAt: serverTimestamp(),
-          createdBy: user.id?.toString() || user.email || 'unknown',
+          createdBy: user.firebaseUid || user.id?.toString() || null,
         });
       }
 

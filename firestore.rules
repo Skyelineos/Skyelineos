@@ -1325,30 +1325,39 @@ service cloud.firestore {
             && clientOwnsProjectId(resource.data.get('projectId', '')))
         || (isSubOnly() && resource.data.get('assignedSubId', '') == request.auth.uid);
 
-      // Assigned sub may flip the task to awaiting_signoff (submit for review)
-      // ONLY when it's currently todo or in_progress, ONLY for their own task,
-      // and ONLY touching the status + the submittedForSignoff* audit fields.
-      // The signedOff* / rejected* fields are write-locked here — they only
-      // get set by the Cloud Function path.
-      allow update: if isSub()
-        && resource.data.assignedSubId == request.auth.uid
-        && request.resource.data.assignedSubId == resource.data.assignedSubId
-        && (resource.data.status == 'todo' || resource.data.status == 'in_progress')
-        && request.resource.data.status == 'awaiting_signoff'
-        // Block clients from writing signoff-trail fields directly — server only.
-        && !('signedOffBy' in request.resource.data.diff(resource.data).affectedKeys())
-        && !('signedOffAt' in request.resource.data.diff(resource.data).affectedKeys())
-        && !('signoffNote' in request.resource.data.diff(resource.data).affectedKeys())
-        && orgIdImmutable();
+      // Sub submit is server-only (POST /api/tasks/:id/submit-signoff:
+      // audit event + staff notify). No direct sub update path.
 
       // GC / admin retain full write access; a PM writes only tasks on
       // assigned projects (ISOLATION ROUND — was isGC(), any project). A PM
       // create must name an assigned project; a PM update must keep the
       // task on an assigned project (cannot move it to another project).
+      // Creator fields, when present, must be the caller (absent allowed:
+      // template appliers omit them). Creator never changes on update.
       allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''))
+        && (!('createdBy' in request.resource.data) || request.resource.data.createdBy == request.auth.uid)
+        && (!('createdById' in request.resource.data) || request.resource.data.createdById == request.auth.uid)
+        // Never create directly in sign-off; done only for non-sub tasks.
+        && request.resource.data.get('status', 'todo') != 'awaiting_signoff'
+        && (request.resource.data.get('status', 'todo') != 'done'
+            || request.resource.data.get('assignedSubId', '') == '')
+        && !request.resource.data.keys().hasAny(['signedOffBy','signedOffByName','signedOffAt','signoffNote','rejectedBy','rejectedByName','rejectedAt','rejectionNote','submittedForSignoffBy','submittedForSignoffAt'])
         && orgIdCreateOk(request.resource.data);
       allow update: if isProjectScopedStaff(resource.data.get('projectId', ''))
         && isProjectScopedStaff(request.resource.data.get('projectId', ''))
+        && !request.resource.data.diff(resource.data).affectedKeys()
+             .hasAny(['createdBy', 'createdById', 'createdAt',
+                      'signedOffBy','signedOffByName','signedOffAt','signoffNote',
+                      'rejectedBy','rejectedByName','rejectedAt','rejectionNote',
+                      'submittedForSignoffBy','submittedForSignoffAt'])
+        // Sign-off transitions are server-only (audit + notify): staff may
+        // not move a task into/out of awaiting_signoff directly, nor mark
+        // a sub-assigned task done bypassing sign-off.
+        && (request.resource.data.get('status', '') == resource.data.get('status', '')
+            || (resource.data.get('status', '') != 'awaiting_signoff'
+                && request.resource.data.get('status', '') != 'awaiting_signoff'
+                && (request.resource.data.get('status', '') != 'done'
+                    || resource.data.get('assignedSubId', '') == '')))
         && orgIdImmutable();
       allow delete: if isProjectScopedStaff(resource.data.get('projectId', ''));
     }
@@ -2015,7 +2024,7 @@ service cloud.firestore {
         || (isClient() && clientOwnsProject(projectId));
       allow create: if (isProjectScopedStaff(projectId) || (isClient() && clientOwnsProject(projectId))) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
       allow update: if (isProjectScopedStaff(projectId) || (isClient() && clientOwnsProject(projectId))) && orgIdImmutable();
-      allow delete: if isProjectScopedStaff(projectId) || (isClient() && clientOwnsProject(projectId));
+      allow delete: if isProjectScopedStaff(projectId);
     }
 
     // Design Style Discovery — pairwise comparison results. Client (owner)
@@ -2047,10 +2056,29 @@ service cloud.firestore {
     match /projects/{projectId}/selectionRecommendations/{docId} {
       allow read: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
-      allow create: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
-        || (isClient() && clientOwnsProject(projectId))) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
-      allow update: if (isProjectScopedStaff(projectId) || isAssignedDesigner(projectId)
-        || (isClient() && clientOwnsProject(projectId))) && orgIdImmutable();
+      // Staff/designer full; client may only create auto__ quiz cards
+      // (pending, no task link, source auto) — never forge designer cards
+      // or a taskId the bridge would complete.
+      allow create: if ((isProjectScopedStaff(projectId) || isAssignedDesigner(projectId))
+        || (isClient() && clientOwnsProject(projectId)
+            && docId.matches('auto__.*')
+            && request.resource.data.get('source', '') == 'auto'
+            && request.resource.data.get('status', '') == 'pending'
+            && request.resource.data.get('taskId', null) == null
+            && request.resource.data.get('projectId', '') == projectId
+            && request.resource.data.keys().hasOnly(['projectId','source','room','linkedSelectionId','status','clientPhotoUrl','clientPhotoPath','clientNote','clientRespondedAt','taskId','createdAt','category','title','description','styleQuestionId','styleOptionId','imageUrl','sortOrder','updatedAt','orgId'])))
+        && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      // Client updates: content refresh + own response only. taskId/source/
+      // projectId/linkedSelectionId are never client-writable.
+      allow update: if ((isProjectScopedStaff(projectId) || isAssignedDesigner(projectId))
+        || (isClient() && clientOwnsProject(projectId)
+            && request.resource.data.get('status', '') in ['pending','loved','removed','photo_added']
+            && ((docId.matches('auto__.*') && resource.data.get('source', '') == 'auto'
+                 && request.resource.data.diff(resource.data).affectedKeys()
+                      .hasOnly(['category','title','description','styleQuestionId','styleOptionId','imageUrl','sortOrder','status','clientPhotoUrl','clientPhotoPath','clientNote','clientRespondedAt','updatedAt']))
+                || request.resource.data.diff(resource.data).affectedKeys()
+                      .hasOnly(['status','clientPhotoUrl','clientPhotoPath','clientNote','clientRespondedAt','updatedAt'])))
+        && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);
     }
 
@@ -2580,20 +2608,31 @@ service cloud.firestore {
     // (so peer-to-peer notifications work without a backend). Updates are limited
     // to the recipient marking-as-read.
     match /notifications/{notificationId} {
-      allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow create: if isSignedIn()
+      allow read: if isActiveSignedIn() && resource.data.userId == request.auth.uid;
+      // Client-created notifications are in-app/mention only: strict field
+      // allowlist (no channels/forceSms/email/sms overrides — those are
+      // server-only), safe same-app link, server timestamp.
+      allow create: if isActiveSignedIn()
+        && request.resource.data.keys().hasOnly(['userId','kind','title','body','link','projectId','refType','refId','fromUserId','fromUserName','read','createdAt','mirroredFromSpouseUid','orgId'])
         && request.resource.data.userId is string
-        && request.resource.data.kind is string
+        && request.resource.data.kind in ['message','message_mention']
         && request.resource.data.title is string
         && request.resource.data.title.size() <= 200
         && request.resource.data.get('body', '') is string
         && request.resource.data.get('body', '').size() <= 1000
+        && request.resource.data.get('fromUserName', '') is string
+        && request.resource.data.get('fromUserName', '').size() <= 120
+        && (!('link' in request.resource.data) || (request.resource.data.link is string
+            && request.resource.data.link.matches('^/([^/@\\].*)?$')))
         && request.resource.data.get('read', false) == false
         && request.resource.data.get('fromUserId','') == request.auth.uid
+        && request.resource.data.get('createdAt', request.time) == request.time
         && orgIdCreateOk(request.resource.data);
-      allow update: if isSignedIn() && resource.data.userId == request.auth.uid
-        && orgIdImmutable();
-      allow delete: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      // Recipient may only mark read — never rewrite content/recipient/time.
+      allow update: if isActiveSignedIn() && resource.data.userId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+        && request.resource.data.read is bool;
+      allow delete: if isAdmin() || (isActiveSignedIn() && resource.data.userId == request.auth.uid);
     }
 
     // App-wide settings (pipeline stages, etc.)

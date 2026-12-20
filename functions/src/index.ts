@@ -1279,11 +1279,23 @@ app.post('/api/tasks', requireStaff, async (req: any, res: any) => {
       return res.status(denied.status).json({ error: denied.error });
     }
 
-    const { orgId: _tOrg, ...safeTask } = taskData;
+    // createdBy/createdAt are server-stamped from the verified token —
+    // a body-supplied creator (legacy ScheduleEditor sent createdBy: 1)
+    // is never trusted. Sign-off trail fields are server-only too.
+    const {
+      orgId: _tOrg, createdBy: _tCreatedBy, createdById: _tCreatedById, createdByName: _tCreatedByName, createdAt: _tCreatedAt,
+      signedOffBy: _tS1, signedOffByName: _tS2, signedOffAt: _tS3, signoffNote: _tS4,
+      rejectedBy: _tR1, rejectedByName: _tR2, rejectedAt: _tR3, rejectionNote: _tR4,
+      submittedForSignoffAt: _tSub1, submittedForSignoffBy: _tSub2,
+      ...safeTask
+    } = taskData;
     const taskOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user.uid, projectId: taskData.projectId });
     const docRef = await db.collection('tasks').add({
       ...safeTask,
       ...(taskOrgId ? { orgId: taskOrgId } : {}),
+      createdBy: req.user.uid,
+      createdById: req.user.uid,
+      createdByName: req.userProfile?.name || req.userProfile?.displayName || req.user?.email || null,
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
     });

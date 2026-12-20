@@ -308,3 +308,49 @@ Buildable: other unrouted legacy components facet-by-facet; two
 takeoff, authenticated mobile audit, backfill/enforcement, Builder 2,
 public signup, Stripe/money, Nicole pilot, legal, backup, password
 rotation.
+
+# Wave22 continuation — Dec 20, 2026 (base `01147ad`, PR #162 merged)
+
+Honest ~93% unchanged. Holds unchanged.
+
+## Gaps closed in wave22 (StyleQuiz, DependencyManager, ScheduleEditor createdBy, SubPortal signoff)
+
+1. **StyleQuiz**: real auth uid (was contact id as `updatedByUid`), save
+   failure blocks advance/completion, load error shows retry (not fake
+   "coming soon"), restart clears answers/profile/completion, pairwise
+   empty-pairs no render-phase setState, recommendations load live
+   (quiz completion generates cards in-session), generate is batched and
+   resets a responded card when the answer changed. Security:
+   recommendation bridge verifies the linked task belongs to the
+   recommendation/project before completing/skipping and notifies only
+   assigned staff/designer (was company-wide); client recommendation
+   writes are field-allowlisted in rules (no forged `taskId`/designer
+   cards); client cannot delete style preferences.
+2. **DependencyManager + ScheduleEditor/timeline retired**: DependencyManager
+   had zero importers. ScheduleEditor's only surface (`/timeline` →
+   AdvancedTimelineBuilder) was fake end-to-end (NaN projectId, POST/PUT
+   to non-existent endpoints, no-op drag/dependencies, `createdBy: 1`).
+   Deleted both + exclusive children; `/timeline` redirects to
+   `/schedule`; Schedule shortcut removed. Server `POST /api/tasks`
+   strips body creator/sign-off fields and stamps
+   `createdBy`/`createdById`/`createdByName` from the token; rules
+   require creator == caller when present and creator immutable.
+3. **SubPortal signoff**: server submit endpoint
+   (`POST /api/tasks/:id/submit-signoff`, sub-only own task, idempotent,
+   audit `submit` event, notifies assigned staff); approve/reject
+   notifies the sub; self-approval denied; PM membership checked before
+   status (404, no oracle); note/taskId validation; admin view-as is
+   read-only; busy guard; rejection note shown; `title || name`;
+   listener errors surfaced. Walkthrough tasks stamp `assignedSubId` as
+   the linked Firebase uid (was contact id — sub never saw the task).
+   Staff direct writes cannot enter/exit `awaiting_signoff` or mark a
+   sub task done (server-only, audited); trail fields immutable direct.
+4. **Notifications hardening**: client create is field/kind/link
+   allowlisted (no `channels`/`forceSms`/email overrides), recipient
+   update is read-flag only; dispatcher HTML-escapes email and only
+   builds same-app links (`@evil`/`//evil` dropped).
+
+Residuals: template org-scoping/draft visibility (Builder-2 gate),
+inspiration/comparisons designer read surface, fireTrigger route role
+gating, signoff org enforcement, queue ordering index. Tyler-gated/held
+unchanged.
