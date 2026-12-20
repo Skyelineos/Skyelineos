@@ -110,11 +110,13 @@ service cloud.firestore {
     // below. Project-owned rules additionally scope real designers/subs to
     // projects they are assigned to (isAssignedDesigner / isAssignedSub).
     function isDesigner() {
-      return isSignedIn() && (getUserRole() == 'designer' || isGCOnly());
+      let r = getUserRole();
+      return isSignedIn() && (r == 'designer' || r == 'admin' || r == 'gc');
     }
 
     function isSub() {
-      return isSignedIn() && (getUserRole() == 'sub' || isGCOnly());
+      let r = getUserRole();
+      return isSignedIn() && (r == 'sub' || r == 'admin' || r == 'gc');
     }
 
     // Strict designer role — no staff fallback.
@@ -1395,7 +1397,8 @@ service cloud.firestore {
     // never gets in through membership — PM access is project-scoped only,
     // so an unscoped thread stays GC/admin-only even if a PM is listed.
     function commMember(t) {
-      return isSignedIn() && !isProjectManager() && getUserRole() != 'deactivated' && request.auth.uid in t.get('memberUids', []);
+      let r = getUserRole();
+      return isSignedIn() && r != 'projectManager' && r != 'deactivated' && request.auth.uid in t.get('memberUids', []);
     }
     function commCanRead(t) {
       return commStaff(t)
