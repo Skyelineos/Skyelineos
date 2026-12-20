@@ -171,7 +171,7 @@ describe('wave17 signup + rules static gates', () => {
     expect(r).toContain('isActiveSignedIn() && resource.data.userId == request.auth.uid');
     expect(r).toContain("request.resource.data.get('designerId', '') == resource.data.get('designerId', '')");
     const s = read('storage.rules');
-    expect(s).toMatch(/match \/styleLibrary\/\{allPaths=\*\*\} \{\s+allow read: if true;\s+\/\/ Wave17[^\n]*\n\s+allow write: if isGCOnly\(\)/);
+    expect(s).toMatch(/match \/styleLibrary\/\{allPaths=\*\*\} \{\s+allow read: if true;\s+\/\/ Wave17[^\n]*\n\s+allow create, update: if isGCOnly\(\)/); // Wave34 delete-split
   });
   test('archive UI auth + restore + filter; dispatch/audience gates', () => {
     const d = read('client/src/components/contacts/ContactDetailView.tsx');

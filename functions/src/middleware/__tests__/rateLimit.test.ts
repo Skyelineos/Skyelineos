@@ -1,0 +1,85 @@
+/**
+ * Wave34 rate-limit + token-hash regression tests.
+ */
+import { describe, test, expect } from '@jest/globals';
+import { createRateLimiter, clientIp } from '../rateLimit';
+import { hashBearerToken, timingSafeStringEqual } from '../../lib/tokenHash';
+
+function req(method: string, path: string, ip = '1.2.3.4', auth?: string) {
+  return {
+    method,
+    path,
+    headers: {
+      'x-forwarded-for': `${ip}, 10.0.0.1`,
+      ...(auth ? { authorization: auth } : {}),
+    },
+  };
+}
+
+describe('rate limiter buckets', () => {
+  test('public token endpoint: 60/10min per IP, then 429 decision with retry', () => {
+    let t = 1_000_000;
+    const rl = createRateLimiter(() => t);
+    for (let i = 0; i < 60; i++) {
+      expect(rl.check(req('GET', '/api/bid-requests/by-token/abc')).allowed).toBe(true);
+    }
+    const blocked = rl.check(req('GET', '/api/bid-requests/by-token/abc'));
+    expect(blocked.allowed).toBe(false);
+    expect(blocked.bucket).toBe('public-token');
+    expect(blocked.retryAfterSec).toBeGreaterThan(0);
+    // Different IP unaffected; window expiry resets.
+    expect(rl.check(req('GET', '/api/bid-requests/by-token/abc', '5.6.7.8')).allowed).toBe(true);
+    t += 10 * 60_000 + 1;
+    expect(rl.check(req('GET', '/api/bid-requests/by-token/abc')).allowed).toBe(true);
+  });
+
+  test('public forms capped at 20/hour; secret intake separate bucket', () => {
+    const rl = createRateLimiter(() => 2_000_000);
+    for (let i = 0; i < 20; i++) {
+      expect(rl.check(req('POST', '/api/leads/public-intake')).allowed).toBe(true);
+    }
+    expect(rl.check(req('POST', '/api/contact')).allowed).toBe(false);
+    // Secret-gated intake is its own bucket (Apps Script shared IP).
+    expect(rl.check(req('POST', '/api/leads/intake')).allowed).toBe(true);
+  });
+
+  test('paid AI keyed by caller, not IP; places has its own generous bucket', () => {
+    const rl = createRateLimiter(() => 3_000_000);
+    for (let i = 0; i < 120; i++) {
+      expect(rl.check(req('POST', '/api/ai/render', '1.1.1.1', 'Bearer aaa')).allowed).toBe(true);
+    }
+    expect(rl.check(req('POST', '/api/analyze-bill', '2.2.2.2', 'Bearer aaa')).allowed).toBe(false);
+    expect(rl.check(req('POST', '/api/ai/render', '1.1.1.1', 'Bearer bbb')).allowed).toBe(true);
+    expect(rl.check(req('GET', '/api/places/autocomplete', '1.1.1.1', 'Bearer aaa')).allowed).toBe(true);
+  });
+
+  test('ordinary authenticated routes are not limited', () => {
+    const rl = createRateLimiter(() => 4_000_000);
+    for (let i = 0; i < 500; i++) {
+      expect(rl.check(req('GET', '/api/projects')).allowed).toBe(true);
+    }
+  });
+
+  test('clientIp takes first x-forwarded-for entry', () => {
+    expect(clientIp(req('GET', '/x', '9.9.9.9'))).toBe('9.9.9.9');
+    expect(clientIp({ headers: {}, ip: '8.8.8.8' })).toBe('8.8.8.8');
+  });
+});
+
+describe('token hash + constant-time compare', () => {
+  test('hashBearerToken is sha256 hex, deterministic, not the token', () => {
+    const h = hashBearerToken('some-token-value-123456');
+    expect(h).toMatch(/^[0-9a-f]{64}$/);
+    expect(h).toBe(hashBearerToken('some-token-value-123456'));
+    expect(h).not.toContain('some-token');
+  });
+
+  test('timingSafeStringEqual: exact only, fail closed on missing', () => {
+    expect(timingSafeStringEqual('secret-value', 'secret-value')).toBe(true);
+    expect(timingSafeStringEqual('secret-value', 'secret-valuf')).toBe(false);
+    expect(timingSafeStringEqual('secret', 'secret-value')).toBe(false);
+    expect(timingSafeStringEqual(undefined, 'secret-value')).toBe(false);
+    expect(timingSafeStringEqual('', '')).toBe(false);
+    expect(timingSafeStringEqual(null, null)).toBe(false);
+  });
+});

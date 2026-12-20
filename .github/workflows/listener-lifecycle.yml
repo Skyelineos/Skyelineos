@@ -145,3 +145,6 @@ jobs:
 
       - name: Wave33 rules test (settings/catalogs/timesheets)
         run: npm run test:wave33-rules
+
+      - name: Wave34 storage caps/delete-split (Firestore + Storage emulators)
+        run: npm run test:wave34-rules

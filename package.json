@@ -33,7 +33,7 @@
     "test:verify-indexes": "node --test scripts/verify-firestore-indexes.test.mjs",
     "test:onboarding-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore \"jest client/src/__tests__/onboardingRules.test.tsx --runInBand\"",
     "test:two-org-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore,storage \"jest client/src/__tests__/twoOrgRules.test.tsx --runInBand\"",
-    "test:client-unit": "./node_modules/.bin/jest --runInBand --testPathIgnorePatterns='isolationRules|onboardingRules|twoOrgRules|bidsRules|sessionCutoff|listenerLifecycle|wave24Rules|wave25Rules|wave29Rules|wave33Rules'",
+    "test:client-unit": "./node_modules/.bin/jest --runInBand --testPathIgnorePatterns='isolationRules|onboardingRules|twoOrgRules|bidsRules|sessionCutoff|listenerLifecycle|wave24Rules|wave25Rules|wave29Rules|wave33Rules|wave34StorageRules'",
     "test:wave24-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore \"jest client/src/__tests__/wave24Rules.test.tsx --runInBand\"",
     "test:wave25-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore \"jest client/src/__tests__/wave25Rules.test.tsx --runInBand\"",
     "test:wave29-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore \"jest client/src/__tests__/wave29Rules.test.tsx --runInBand\"",
@@ -41,7 +41,8 @@
     "test:subdocs-emulator-smoke": "./node_modules/.bin/tsc -p functions/tsconfig.json && FUNCTIONS_DISCOVERY_TIMEOUT=120 ./node_modules/.bin/firebase emulators:exec --project demo-skyelineos-test --only functions,firestore,auth,storage \"node scripts/subcontractor-documents-emulator-smoke.mjs\"",
     "test:staging-smoke": "node scripts/staging-smoke.mjs",
     "check:unreachable-client": "node scripts/check-unreachable-client.mjs",
-    "test:wave33-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore \"jest client/src/__tests__/wave33Rules.test.tsx --runInBand\""
+    "test:wave33-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore \"jest client/src/__tests__/wave33Rules.test.tsx --runInBand\"",
+    "test:wave34-rules": "firebase emulators:exec --project demo-skyelineos-test --only firestore,storage \"jest client/src/__tests__/wave34StorageRules.test.tsx --runInBand\""
   },
   "dependencies": {
     "@fullcalendar/daygrid": "^6.1.18",

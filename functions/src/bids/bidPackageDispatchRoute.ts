@@ -37,6 +37,7 @@ import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance
 import { staffProjectAccess } from './pmAssignment';
 import { blacklistedVendorIndexes } from './blacklist';
 import { resolveOrgIdForWrite } from '../lib/tenantAuth';
+import { hashBearerToken } from '../lib/tokenHash';
 
 interface DispatchPayload {
   projectId: string;
@@ -399,12 +400,17 @@ export function registerBidPackageDispatchRoute(
           if (blockedIdx.has(i)) continue;
           const v = vendors[i];
           let token = String(v.inviteToken || '').trim();
-          if (!token) {
-            token = generateInviteToken();
+          if (!token) token = generateInviteToken();
+          {
+            // Wave34 hash-at-rest + legacy migration: always (re)write
+            // the lookup doc keyed by sha256(token) with no plaintext,
+            // including for a reused legacy row token — a resend then
+            // migrates that link off its plaintext doc. Expiry refresh
+            // on resend is intentional (new email, new 90 days).
             tokenWrites.push(
-              db.collection('bidInviteTokens').doc(token).set({
+              db.collection('bidInviteTokens').doc(hashBearerToken(token)).set({
                 ...(tokenOrgId ? { orgId: tokenOrgId } : {}),
-                token,
+                tokenHash: hashBearerToken(token),
                 projectId: data.projectId,
                 bidRequestId: doc.id,
                 vendorIndex: i,

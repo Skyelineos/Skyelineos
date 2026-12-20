@@ -100,6 +100,7 @@ function makeDb(seedDocs: Record<string, any> = {}) {
     update: async (data: any) => {
       store.set(path, { ...(store.get(path) || {}), ...data });
     },
+    delete: async () => { store.delete(path); },
     collection: (name: string) => collectionRef(`${path}/${name}`),
   });
   const collectionRef = (path: string) => ({
@@ -216,6 +217,36 @@ describe('GET /api/bid-requests/by-token/:token', () => {
     const { req, res } = makeReqRes({ token: 'token-unknown-123456789' });
     await handler(req, res);
     expect(res._get().statusCode).toBe(404);
+  });
+
+  test('Wave34: hashed lookup doc resolves; legacy plaintext migrates on use', async () => {
+    const { createHash } = require('crypto');
+    const hashedToken = 'hashed-token-1234567890';
+    const h = createHash('sha256').update(hashedToken).digest('hex');
+    const seed = {
+      ...defaultSeedDocs,
+      [`bidInviteTokens/${h}`]: { ...tokenDoc({ toMillis: () => Date.parse('2027-06-01T00:00:00Z') }), tokenHash: h },
+      'bidInviteTokens/legacy-token-123456789': { ...tokenDoc({ toMillis: () => Date.parse('2027-06-01T00:00:00Z') }), token: 'legacy-token-123456789' },
+    };
+    const { db, handler } = setup(seed);
+    const r1 = makeReqRes({ token: hashedToken });
+    await handler(r1.req, r1.res);
+    expect(r1.res._get().statusCode).toBe(200);
+    // Legacy link still works once, then plaintext doc is gone and the
+    // hashed doc (no token field) carries the invitation.
+    const r2 = makeReqRes({ token: 'legacy-token-123456789' });
+    await handler(r2.req, r2.res);
+    expect(r2.res._get().statusCode).toBe(200);
+    expect(db.store.has('bidInviteTokens/legacy-token-123456789')).toBe(false);
+    const lh = createHash('sha256').update('legacy-token-123456789').digest('hex');
+    const migrated = db.store.get(`bidInviteTokens/${lh}`);
+    expect(migrated).toBeDefined();
+    expect(migrated.token).toBeUndefined();
+    expect(migrated.tokenHash).toBe(lh);
+    // Second use resolves via the hashed doc.
+    const r3 = makeReqRes({ token: 'legacy-token-123456789' });
+    await handler(r3.req, r3.res);
+    expect(r3.res._get().statusCode).toBe(200);
   });
 
   test('malformed (short) token is 400', async () => {

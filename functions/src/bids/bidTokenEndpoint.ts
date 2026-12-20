@@ -18,6 +18,7 @@ import * as admin from 'firebase-admin';
 import { Timestamp } from 'firebase-admin/firestore';
 import { parseExpiryMs } from '../lib/expiry';
 import { isBidsWriteSuspended } from '../lib/maintenance';
+import { hashBearerToken } from '../lib/tokenHash';
 
 interface PublicBidPlan {
   name: string;
@@ -121,7 +122,26 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
       // would write a bearer capability into Cloud Function logs. The
       // first/last 4 chars + length are enough to cross-reference a
       // 404/410 against bidInviteTokens with staff help.
-      const tokenSnap = await db.collection('bidInviteTokens').doc(token).get();
+      // Wave34 hash-at-rest: new docs are keyed by sha256(token).
+      // Dual-read the legacy plaintext doc so already-emailed links
+      // keep working, and migrate it on use (copy hashed, delete
+      // plaintext) so the capability leaves storage. Best-effort:
+      // a migration failure never blocks the sub's view.
+      const tokenHash = hashBearerToken(token);
+      let tokenSnap = await db.collection('bidInviteTokens').doc(tokenHash).get();
+      if (!tokenSnap.exists && tokenHash !== token) {
+        const legacySnap = await db.collection('bidInviteTokens').doc(token).get();
+        if (legacySnap.exists) {
+          tokenSnap = legacySnap;
+          try {
+            const { token: _plaintext, ...rest } = (legacySnap.data() || {}) as any;
+            await db.collection('bidInviteTokens').doc(tokenHash).set({ ...rest, tokenHash });
+            await db.collection('bidInviteTokens').doc(token).delete();
+          } catch (e: any) {
+            console.warn('[bidToken] legacy token migration failed:', e?.message || e);
+          }
+        }
+      }
       if (!tokenSnap.exists) {
         console.warn('[bidToken] No bidInviteTokens entry for token=' + redactToken(token));
         return res.status(404).json({

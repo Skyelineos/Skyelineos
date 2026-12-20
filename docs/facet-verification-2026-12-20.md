@@ -831,3 +831,43 @@ Org isolation handler-optional (Builder-2 gate), rate limiting on
 public/paid routes, storage delete-split + size/type caps,
 bid-token hash-at-rest, lead-intake constant-time compare.
 Tyler-gated/held unchanged.
+
+# Wave34 continuation — Dec 20, 2026 (on wave33 branch)
+
+Honest ~93% unchanged. Holds unchanged. Closed the wave33 remaining
+list except org isolation handler-optional (Builder-2 gate, held):
+
+1. **Rate limiting** (`functions/src/middleware/rateLimit.ts`, mounted
+   before public routes): public token endpoints 60/10min/IP, public
+   forms 20/hr/IP, secret lead intake 120/hr/IP, signed webhooks
+   600/10min/IP, Anthropic-backed routes 120/hr/caller, Places
+   600/hr/caller. 429 + Retry-After. Honest limit: per-instance
+   in-memory counters (Cloud Functions scales out) — first line, not
+   a global cap; App Check/Cloud Armor remains Tyler-gated infra.
+2. **Storage caps + delete-split** (`storage.rules`): every tree
+   create/update size-capped (25MB users/bids/bills, 50MB takeoffs,
+   100MB projects/communications/public assets, 250MB site-log/
+   content video) and content-type allowlisted; HTML/SVG/XHTML never
+   servable, incl. public-read trees. Deletes split from `write` and
+   narrowed: project staff or the object's uploader; site-log staff
+   only; public/bills/content GC only. Octet-stream allowed (SDK
+   default, served as download). `wave34StorageRules` emulator suite
+   wired into CI.
+3. **Bid-token hash-at-rest**: new lookup docs keyed
+   `bidInviteTokens/{sha256(token)}`, no plaintext field; dispatch
+   resend migrates reused legacy tokens; public endpoint dual-reads
+   legacy plaintext docs and migrates on use (copy hashed, delete
+   plaintext) so emailed links keep working.
+4. **Lead-intake constant-time compare**: shared-secret check via
+   hashed `timingSafeEqual`, fail-closed on missing header.
+
+## Suites run locally (direct binaries, no npx)
+Functions 70 suites / 1026 tests; client unit 37 / 361; root +
+functions tsc clean. Emulator rules (wave33 + wave34 storage): CI is
+proof (no Java locally).
+
+## Remaining (held)
+Org isolation handler-optional (Builder-2 gate). Tyler-gated/held
+unchanged: no prod backfill/enforcement, Builder 2, public signup,
+money/Stripe, Nicole pilot, legal, backup, password rotation,
+Gardanier approval/purchase changes.

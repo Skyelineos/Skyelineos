@@ -143,10 +143,62 @@ service firebase.storage {
                     || linkedContactId() in project(projectId).get('clientIds', []))));
     }
 
+
+    // ── Wave34 size/type caps + delete-split ─────────────────────────────
+    // Every create/update is size-capped and content-type allowlisted so
+    // a compromised or careless account cannot park multi-GB or active
+    // content (HTML/SVG script) in the bucket — public-read trees in
+    // particular must never serve attacker HTML. Deletes are split out
+    // of `write` and narrowed per tree below: being able to upload to a
+    // shared folder no longer implies being able to delete everyone
+    // else's files in it.
+    function sizeUnderMB(mb) {
+      return request.resource.size < mb * 1024 * 1024;
+    }
+    function notActiveContent() {
+      return request.resource.contentType != 'text/html'
+        && request.resource.contentType != 'image/svg+xml'
+        && request.resource.contentType != 'application/xhtml+xml';
+    }
+    // application/octet-stream is allowed alongside the typed forms:
+    // it is the SDK default when no type is set (compat put(), some
+    // blobs) and is served as a download, never rendered as active
+    // content. Content type is client-declared regardless — the cap's
+    // job is that nothing is ever SERVED as html/svg/script.
+    function isMedia() {
+      return notActiveContent()
+        && (request.resource.contentType.matches('image/.*|video/.*|audio/.*')
+            || request.resource.contentType == 'application/octet-stream');
+    }
+    function isPdfOrImage() {
+      return notActiveContent()
+        && (request.resource.contentType == 'application/pdf'
+            || request.resource.contentType == 'application/octet-stream'
+            || request.resource.contentType.matches('image/.*'));
+    }
+    // Project files: media, PDFs, office docs, CSV/text, CAD (dwg/dxf
+    // arrive as octet-stream or vnd.*), zip plan sets.
+    function isProjectFile() {
+      return notActiveContent() && (isMedia()
+        || request.resource.contentType in [
+          'application/pdf', 'application/octet-stream',
+          'application/msword',
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          'application/vnd.ms-excel',
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'application/vnd.dwg', 'application/acad', 'image/vnd.dwg',
+          'image/x-dwg', 'application/dxf', 'image/vnd.dxf',
+          'text/csv', 'text/plain', 'application/zip',
+          'application/x-zip-compressed']);
+    }
+
     // ── User-owned scratch space ──────────────────────────────────────────────
     match /users/{userId}/{allPaths=**} {
       allow read: if isSignedIn() && request.auth.uid == userId;
-      allow write: if isSignedIn() && request.auth.uid == userId && uploaderUidBound();
+      allow create, update: if isSignedIn() && request.auth.uid == userId
+        && uploaderUidBound() && sizeUnderMB(25)
+        && (isMedia() || request.resource.contentType == 'application/pdf');
+      allow delete: if isSignedIn() && request.auth.uid == userId;
     }
 
     // ── Project files ─────────────────────────────────────────────────────────
@@ -182,10 +234,14 @@ service firebase.storage {
                 || isAssignedSub(projectId)
                 || isProjectClient(projectId)))
         || (isSignedIn() && isUploader());
-      allow write: if uploaderUidBound() && (isProjectStaff(projectId)
+      allow create, update: if uploaderUidBound() && sizeUnderMB(100) && isProjectFile()
+        && (isProjectStaff(projectId)
         || (folder in ['takeoffs', 'rfis', 'channels', 'documents'] && isAssignedDesigner(projectId))
         || (folder in ['rfis', 'channels', 'compliance', 'sub-invoices'] && isAssignedSub(projectId))
         || (folder in ['recommendationPhotos', 'channels'] && isProjectClient(projectId)));
+      // Delete-split: project staff, or the uploader of that object.
+      allow delete: if isProjectStaff(projectId)
+        || (isSignedIn() && isUploader());
     }
 
     // ── Bid attachments — staff + the OWNING sub only ─────────────────────────
@@ -198,8 +254,11 @@ service firebase.storage {
     match /bids/{projectId}/{subId}/{allPaths=**} {
       allow read: if isProjectStaff(projectId)
         || (isSignedIn() && userRole() == 'sub' && request.auth.uid == subId);
-      allow write: if uploaderUidBound() && (isProjectStaff(projectId)
+      allow create, update: if uploaderUidBound() && sizeUnderMB(25) && isPdfOrImage()
+        && (isProjectStaff(projectId)
         || (isSignedIn() && userRole() == 'sub' && request.auth.uid == subId));
+      allow delete: if isProjectStaff(projectId)
+        || (isSignedIn() && userRole() == 'sub' && request.auth.uid == subId);
     }
 
     // ── Site-log media ────────────────────────────────────────────────────────
@@ -211,8 +270,10 @@ service firebase.storage {
     // is readable by admin/GC only (isGCOnly short-circuits).
     match /site-logs/{projectId}/{allPaths=**} {
       allow read: if isProjectStaff(projectId) || isProjectClient(projectId);
-      allow write: if uploaderUidBound()
+      // 250MB: phone walkthrough video. Media only.
+      allow create, update: if uploaderUidBound() && sizeUnderMB(250) && isMedia()
         && (isProjectStaff(projectId) || isProjectClient(projectId));
+      allow delete: if isProjectStaff(projectId);
     }
 
     // ── Vendor bills — GC/admin only ──────────────────────────────────────────
@@ -222,7 +283,9 @@ service firebase.storage {
     // Bills are company financials (Firestore: financials is isGCOnly()).
     match /bills/{allPaths=**} {
       allow read: if isGCOnly();
-      allow write: if isGCOnly() && uploaderUidBound();
+      allow create, update: if isGCOnly() && uploaderUidBound()
+        && sizeUnderMB(25) && isPdfOrImage();
+      allow delete: if isGCOnly();
     }
 
     // ── Sub takeoff PDFs — the owning sub + GC ────────────────────────────────
@@ -235,11 +298,17 @@ service firebase.storage {
       allow read: if isGCOnly() || (isSignedIn() && isUploader());
       allow create: if isSignedIn()
         && (userRole() == 'sub' || isGCOnly())
+        && sizeUnderMB(50)
+        && (request.resource.contentType == 'application/pdf'
+            || request.resource.contentType == 'application/octet-stream')
         && request.resource.metadata != null
         && request.resource.metadata.get('uploaderUid', '') == request.auth.uid;
-      allow update, delete: if uploaderUidBound() && (isGCOnly() || (isSignedIn() && isUploader()
-        && (request.resource == null
-            || request.resource.metadata.get('uploaderUid', '') == request.auth.uid)));
+      allow update: if uploaderUidBound() && sizeUnderMB(50)
+        && (request.resource.contentType == 'application/pdf'
+            || request.resource.contentType == 'application/octet-stream')
+        && (isGCOnly() || (isSignedIn() && isUploader()
+        && request.resource.metadata.get('uploaderUid', '') == request.auth.uid));
+      allow delete: if isGCOnly() || (isSignedIn() && isUploader());
     }
 
     // ── Content Studio media ──────────────────────────────────────────────────
@@ -247,7 +316,9 @@ service firebase.storage {
     // Staff-only both ways; the project-scoped branch follows project staff.
     match /content/{allPaths=**} {
       allow read: if isGCOnly();
-      allow write: if isGCOnly() && uploaderUidBound();
+      allow create, update: if isGCOnly() && uploaderUidBound() && sizeUnderMB(250)
+        && (isMedia() || request.resource.contentType == 'application/pdf');
+      allow delete: if isGCOnly();
     }
 
     // ── Communication Center attachments ─────────────────────────────────────
@@ -265,10 +336,12 @@ service firebase.storage {
         || (isSignedIn() && userRole() != 'deactivated'
             && firestore.exists(/databases/(default)/documents/communications/$(threadId))
             && request.auth.uid in commThread(threadId).get('memberUids', []));
-      allow write: if uploaderUidBound() && (isStaff()
+      allow create, update: if uploaderUidBound() && sizeUnderMB(100) && isProjectFile()
+        && (isStaff()
         || (isSignedIn() && userRole() != 'deactivated'
             && firestore.exists(/databases/(default)/documents/communications/$(threadId))
             && request.auth.uid in commThread(threadId).get('memberUids', [])));
+      allow delete: if isStaff() || (isSignedIn() && isUploader());
     }
 
     // ── Subcontractor documents (W-9 / insurance / agreement) ───────────────
@@ -290,31 +363,41 @@ service firebase.storage {
     match /styleQuiz/{allPaths=**} {
       allow read: if true;
       // Wave33: GC/admin write (public-read assets; PM excluded).
-      allow write: if isGCOnly() && uploaderUidBound();
+      allow create, update: if isGCOnly() && uploaderUidBound() && sizeUnderMB(100)
+        && (isMedia() || request.resource.contentType == 'application/pdf');
+      allow delete: if isGCOnly();
     }
 
     match /styleLibrary/{allPaths=**} {
       allow read: if true;
       // Wave17: admin/GC only write/delete (PM excluded).
-      allow write: if isGCOnly() && uploaderUidBound();
+      allow create, update: if isGCOnly() && uploaderUidBound() && sizeUnderMB(100)
+        && (isMedia() || request.resource.contentType == 'application/pdf');
+      allow delete: if isGCOnly();
     }
 
     match /public/{allPaths=**} {
       allow read: if true;
       // Wave33: GC/admin write (public-read assets; PM excluded).
-      allow write: if isGCOnly() && uploaderUidBound();
+      allow create, update: if isGCOnly() && uploaderUidBound() && sizeUnderMB(100)
+        && (isMedia() || request.resource.contentType == 'application/pdf');
+      allow delete: if isGCOnly();
     }
 
     match /branding/{allPaths=**} {
       allow read: if true;
       // Wave33: GC/admin write (public-read assets; PM excluded).
-      allow write: if isGCOnly() && uploaderUidBound();
+      allow create, update: if isGCOnly() && uploaderUidBound() && sizeUnderMB(100)
+        && (isMedia() || request.resource.contentType == 'application/pdf');
+      allow delete: if isGCOnly();
     }
 
     match /salesPitch/{allPaths=**} {
       allow read: if true;
       // Wave33: GC/admin write (public-read assets; PM excluded).
-      allow write: if isGCOnly() && uploaderUidBound();
+      allow create, update: if isGCOnly() && uploaderUidBound() && sizeUnderMB(100)
+        && (isMedia() || request.resource.contentType == 'application/pdf');
+      allow delete: if isGCOnly();
     }
   }
 }

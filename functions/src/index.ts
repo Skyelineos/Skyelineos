@@ -103,6 +103,12 @@ app.use(express.json({
 // Twilio inbound webhooks (STOP/HELP) post application/x-www-form-urlencoded.
 app.use(express.urlencoded({ extended: false }));
 
+// Wave34 rate limiting on public + paid routes — mounted before every
+// route registration (public allowlist included). See
+// middleware/rateLimit.ts for buckets + the per-instance limitation.
+import { rateLimitMiddleware } from './middleware/rateLimit';
+app.use(rateLimitMiddleware);
+
 // ── Auth middleware helper ────────────────────────────────────────────────────
 // Verifies the caller's Firebase ID token and populates req.user + req.userProfile.
 // Declared up here (rather than inline at first use) so that `app.use('/api', authMiddleware)`
