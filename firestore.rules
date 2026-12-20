@@ -479,6 +479,7 @@ service cloud.firestore {
       // membership on create and is immutable on update (absent = legacy
       // dual-read; read enforcement is a later Tyler-gated wave).
       allow create: if isGC()
+        && (isGCOnly() || !request.resource.data.keys().hasAny(['linkedUserId','linkedVia','linkedAt','claimedBy','compliance','portalAccess','portalRole']))
         && (!('orgId' in request.resource.data)
           || (request.resource.data.orgId is string
             && exists(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid))
@@ -486,6 +487,8 @@ service cloud.firestore {
             && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.orgId == request.resource.data.orgId
             && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.userId == request.auth.uid));
       allow update: if isGC()
+        && (isGCOnly() || !request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['linkedUserId','linkedVia','linkedAt','claimedBy','role','type','email','additionalEmails','compliance','portalAccess','portalRole','associatedProjects','projectIds']))
         && (!('orgId' in request.resource.data.diff(resource.data).affectedKeys()));
       allow delete: if isAdmin();
       // Self-link (auto): signed-in user can stamp linkedUserId + linkedAt
@@ -580,7 +583,7 @@ service cloud.firestore {
     // public /giveaway page renders with no auth; only GC/admin can change it.
     match /public_content/{docId} {
       allow read: if true;
-      allow write: if isGC();
+      allow write: if isGCOnly();
     }
 
     // Sales-pitch one-pagers shown in the client portal before a project exists.
@@ -588,7 +591,7 @@ service cloud.firestore {
     // (admin/gc/pm) can curate the content from the portal.
     match /salesPitchSections/{sectionId} {
       allow read: if isSignedIn();
-      allow write: if isGC();
+      allow write: if isGCOnly();
     }
 
     // Pending trade requests (submitted during sub registration)
@@ -1311,7 +1314,11 @@ service cloud.firestore {
           || (
             isSignedIn()
             && !isProjectManager()
-            && request.auth.uid in request.resource.data.memberUids
+            && request.resource.data.memberUids == [request.auth.uid]
+            && commProjectId(request.resource.data) != ''
+            && (clientOwnsProjectId(commProjectId(request.resource.data))
+                || isAssignedDesigner(commProjectId(request.resource.data))
+                || isAssignedSub(commProjectId(request.resource.data)))
             && (request.resource.data.visibility == 'client'
                 || request.resource.data.visibility == 'trade')
           )
@@ -1323,18 +1330,24 @@ service cloud.firestore {
       allow update: if (commStaff(resource.data) && commStaff(request.resource.data))
         || (commMember(resource.data)
             && request.resource.data.diff(resource.data).affectedKeys()
-                 .hasOnly(['memberUids', 'lastMessageAt', 'lastMessageText']));
+                 .hasOnly(['lastMessageAt', 'lastMessageText', 'memberUids'])
+            && request.resource.data.memberUids.hasAll(resource.data.memberUids)
+            && commProjectId(resource.data) != ''
+            && request.resource.data.memberUids.hasOnly(resource.data.memberUids.concat(
+                 get(/databases/$(database)/documents/projects/$(commProjectId(resource.data))).data.get('assignedUserIds', []))));
       allow delete: if isAdmin();
 
       match /messages/{messageId} {
         allow read: if commCanRead(commThread(threadId));
         allow create: if request.resource.data.authorUid == request.auth.uid
           && request.resource.data.source != 'ai'
-          && (commStaff(commThread(threadId)) || commMember(commThread(threadId)));
-        // A PM edits/deletes only on threads of assigned projects (staff
-        // branch); portal authors keep editing their own messages.
-        allow update, delete: if commStaff(commThread(threadId))
-          || (isSignedIn() && !isProjectManager() && resource.data.authorUid == request.auth.uid);
+          && commCanRead(commThread(threadId));
+        allow update: if commStaff(commThread(threadId))
+          || (commCanRead(commThread(threadId)) && resource.data.authorUid == request.auth.uid
+              && request.resource.data.diff(resource.data).affectedKeys()
+                   .hasOnly(['text', 'attachments', 'editedAt']));
+        allow delete: if commStaff(commThread(threadId))
+          || (commCanRead(commThread(threadId)) && resource.data.authorUid == request.auth.uid);
       }
 
       // AI extractions: Internal-only, read by staff; writes are Cloud-Function
@@ -1418,10 +1431,22 @@ service cloud.firestore {
         // promoted into the Single Source of Truth (inSsot == true). Sub-portal
         // queries MUST filter where inSsot == true or the read is denied.
         || (resource.data.get('inSsot', false) == true
-            && isAssignedSub(resource.data.get('projectId', '')));
-      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''));
-      allow update: if isProjectScopedStaff(resource.data.get('projectId', ''))
-        && isProjectScopedStaff(request.resource.data.get('projectId', ''));
+            && isAssignedSub(resource.data.get('projectId', '')))
+        || isAssignedDesigner(resource.data.get('projectId', ''));
+      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''))
+        || (isAssignedDesigner(request.resource.data.get('projectId', ''))
+            && request.resource.data.get('visibleToClient', false) != true
+            && request.resource.data.get('inSsot', false) != true);
+      allow update: if (isGCOnly()
+            || (isProjectScopedStaff(resource.data.get('projectId', ''))
+                && request.resource.data.get('projectId', '') == resource.data.get('projectId', '')
+                && !request.resource.data.diff(resource.data).affectedKeys()
+                     .hasAny(['visibleToClient', 'inSsot'])))
+        && isProjectScopedStaff(request.resource.data.get('projectId', ''))
+        || (isAssignedDesigner(resource.data.get('projectId', ''))
+            && resource.data.get('uploadedBy', resource.data.get('createdBy','')) == request.auth.uid
+            && request.resource.data.get('projectId','') == resource.data.get('projectId','')
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['visibleToClient','inSsot','projectId','uploadedBy','createdBy']));
       allow delete: if isAdmin();
     }
 
@@ -1781,8 +1806,18 @@ service cloud.firestore {
     // centralized and subs limited to channels they're in.
     match /projects/{projectId}/channels/{channelId} {
       allow read:   if isProjectScopedStaff(projectId) || (isSignedIn() && request.auth.uid in resource.data.memberUids);
-      allow create: if isProjectScopedStaff(projectId) || (isSignedIn() && request.auth.uid in request.resource.data.memberUids);
-      allow update: if isProjectScopedStaff(projectId) || (isSignedIn() && request.auth.uid in resource.data.memberUids);
+      allow create: if isProjectScopedStaff(projectId)
+        || ((isAssignedDesigner(projectId) || isAssignedSub(projectId)
+             || clientOwnsProjectId(projectId))
+            && request.auth.uid in request.resource.data.memberUids
+            && request.resource.data.get('createdBy', request.auth.uid) == request.auth.uid);
+      allow update: if isProjectScopedStaff(projectId)
+        || (isSignedIn() && request.auth.uid in resource.data.memberUids
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['lastMessageAt', 'lastMessageText', 'memberUids'])
+            && request.resource.data.memberUids.hasAll(resource.data.memberUids)
+            && request.resource.data.memberUids.hasOnly(resource.data.memberUids.concat(
+                 get(/databases/$(database)/documents/projects/$(projectId)).data.get('assignedUserIds', []))));
       allow delete: if isProjectScopedStaff(projectId);
 
       match /messages/{messageId} {
@@ -1793,7 +1828,14 @@ service cloud.firestore {
         allow create: if isProjectScopedStaff(projectId) || (isSignedIn()
                           && request.auth.uid == request.resource.data.authorUid
                           && request.auth.uid in channelMembers());
-        allow update, delete: if isProjectScopedStaff(projectId) || (isSignedIn() && resource.data.authorUid == request.auth.uid);
+        allow update: if isProjectScopedStaff(projectId)
+          || (isSignedIn() && resource.data.authorUid == request.auth.uid
+              && request.auth.uid in channelMembers()
+              && request.resource.data.diff(resource.data).affectedKeys()
+                   .hasOnly(['text', 'attachments', 'editedAt']));
+        allow delete: if isProjectScopedStaff(projectId)
+          || (isSignedIn() && resource.data.authorUid == request.auth.uid
+              && request.auth.uid in channelMembers());
       }
     }
 
@@ -2218,7 +2260,15 @@ service cloud.firestore {
     // to the recipient marking-as-read.
     match /notifications/{notificationId} {
       allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow create: if isSignedIn();
+      allow create: if isSignedIn()
+        && request.resource.data.userId is string
+        && request.resource.data.kind is string
+        && request.resource.data.title is string
+        && request.resource.data.title.size() <= 200
+        && request.resource.data.get('body', '') is string
+        && request.resource.data.get('body', '').size() <= 1000
+        && request.resource.data.get('read', false) == false
+        && request.resource.data.get('fromUserId','') == request.auth.uid;
       allow update: if isSignedIn() && resource.data.userId == request.auth.uid;
       allow delete: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
     }

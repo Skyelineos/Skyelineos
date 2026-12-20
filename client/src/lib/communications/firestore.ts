@@ -300,6 +300,7 @@ export async function notifyThreadMentions(opts: {
     title: `${opts.fromName} mentioned you in "${opts.threadTitle}"`,
     body: opts.text.slice(0, 140),
     fromUserName: opts.fromName,
+    fromUserId: opts.fromUid,
     link: `/communications?thread=${opts.threadId}`,
     read: false,
     createdAt: serverTimestamp(),

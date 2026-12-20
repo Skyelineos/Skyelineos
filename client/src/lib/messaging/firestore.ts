@@ -207,6 +207,7 @@ export async function notifyMentions(opts: {
     title: `${opts.fromName} mentioned you in #${opts.channelName}`,
     body: opts.text.slice(0, 140),
     fromUserName: opts.fromName,
+    fromUserId: opts.fromUid,
     link: '/',
     read: false,
     createdAt: serverTimestamp(),
