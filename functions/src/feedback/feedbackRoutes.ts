@@ -23,6 +23,7 @@
 
 import type { Express, Request, Response } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import multer from 'multer';
 import { sendAdminEmail } from '../notifications/adminEmail';
 
@@ -135,7 +136,7 @@ export function registerFeedbackRoutes(app: Express): void {
           screenshotPath,
           submittedBy,
           status: 'pending',
-          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+          createdAt: FieldValue.serverTimestamp(),
           reviewedAt: null,
         });
 
@@ -202,7 +203,7 @@ export function registerGuestFeedbackRoute(app: Express): void {
         screenshotPath: null,
         submittedBy,
         status: 'pending',
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
         reviewedAt: null,
       });
 

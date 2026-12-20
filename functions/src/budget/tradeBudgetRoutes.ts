@@ -62,6 +62,7 @@
 //   PATCH /api/projects/:projectId/trade-budgets/:slotId
 
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { requireRole, requireGcOnly } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
 import { resolveOrgIdForWrite, requestedOrgIdFromReq } from '../lib/tenantAuth';
@@ -366,8 +367,8 @@ export function registerTradeBudgetRoutes(
           revision: 1,
           createdBy: req.user.uid,
           updatedBy: req.user.uid,
-          createdAt: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         };
         await ref.set(doc);
         const saved = await ref.get();
@@ -410,7 +411,7 @@ export function registerTradeBudgetRoutes(
             ...fields,
             revision: (Number.isInteger(current.revision) ? current.revision : 1) + 1,
             updatedBy: req.user.uid,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           };
           // Keep the reconcile key in sync with trade/costCode edits.
           if (fields.trade !== undefined || fields.costCode !== undefined) {

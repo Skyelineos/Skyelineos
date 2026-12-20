@@ -15,6 +15,7 @@
 
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import {
   hasSelectionInternalFields,
   splitSelectionInternal,
@@ -49,11 +50,11 @@ export const selectionInternalGuard = onDocumentWritten(
       );
       tx.set(internalRef, {
         ...merged,
-        internalMovedAt: admin.firestore.FieldValue.serverTimestamp(),
+        internalMovedAt: FieldValue.serverTimestamp(),
       });
       const deletions: Record<string, any> = {};
       for (const f of Object.keys(stray)) {
-        deletions[f] = admin.firestore.FieldValue.delete();
+        deletions[f] = FieldValue.delete();
       }
       tx.update(after.ref, deletions);
     });

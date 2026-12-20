@@ -24,6 +24,7 @@
 import type { Express, Request, Response } from 'express';
 import { effectiveRole } from '../middleware/authMiddleware';
 import type { firestore as adminFirestore } from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 import { qboRequest, getQboConnection } from './qboClient';
 import { financialOrgScope, financialRowInOrg, requestedOrgIdFromReq, TenantAuthError } from '../lib/tenantAuth';
@@ -353,8 +354,8 @@ export function registerQboSyncRoutes(
             await best.ref.update({
               status: 'reconciled',
               qboTransactionId: String(p.Id),
-              qboMatchedAt: admin.firestore.FieldValue.serverTimestamp(),
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              qboMatchedAt: FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
               updatedBy: 'qbo-reconcile',
             });
           } catch (err: any) {

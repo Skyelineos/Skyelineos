@@ -27,6 +27,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { createHash, randomBytes } from 'crypto';
 import { parseExpiryMs } from '../lib/expiry';
 import { resolveOrgIdForWrite } from '../lib/tenantAuth';
@@ -91,7 +92,7 @@ async function revokePendingTokens(
     .where('estimateId', '==', estimateId)
     .where('status', '==', 'pending')
     .get();
-  const now = admin.firestore.FieldValue.serverTimestamp();
+  const now = FieldValue.serverTimestamp();
   await Promise.all(
     snap.docs.map((d) => d.ref.update({ status: 'revoked', revokedAt: now, revokedBy: byUid })),
   );
@@ -126,7 +127,7 @@ export function registerProposalSignStaffRoutes(app: Express, db: admin.firestor
 
       const token = randomBytes(32).toString('base64url');
       const tokenHash = hashSignToken(token);
-      const now = admin.firestore.FieldValue.serverTimestamp();
+      const now = FieldValue.serverTimestamp();
       const tokenOrgId = await resolveOrgIdForWrite(db as any, {
         parentOrgId: estimate.orgId, projectId: estimate.projectId || null, uid,
       });
@@ -140,14 +141,14 @@ export function registerProposalSignStaffRoutes(app: Express, db: admin.firestor
         contentHash: proposalContentHash(estimate),
         totalAmount: Number(estimate.totalAmount || 0),
         title: String(estimate.title || 'Proposal'),
-        expiresAt: admin.firestore.Timestamp.fromMillis(expiresAtMs),
+        expiresAt: Timestamp.fromMillis(expiresAtMs),
         issuedBy: uid,
         issuedAt: now,
         signedAt: null,
       });
       await db.collection('estimates').doc(id).update({
         signLinkIssuedAt: now,
-        signLinkExpiresAt: admin.firestore.Timestamp.fromMillis(expiresAtMs),
+        signLinkExpiresAt: Timestamp.fromMillis(expiresAtMs),
         updatedAt: now,
       });
 
@@ -268,7 +269,7 @@ export function registerProposalSignPublicRoutes(app: Express, db: admin.firesto
       const estimateId = String(r.tokenData.estimateId);
       const tokenRef = db.collection(SIGN_TOKEN_COLLECTION).doc(r.tokenHash);
       const estRef = db.collection('estimates').doc(estimateId);
-      const now = admin.firestore.FieldValue.serverTimestamp();
+      const now = FieldValue.serverTimestamp();
       const ip = String(
         req.ip || String(req.headers?.['x-forwarded-for'] || '').split(',')[0] || '',
       ).trim() || null;

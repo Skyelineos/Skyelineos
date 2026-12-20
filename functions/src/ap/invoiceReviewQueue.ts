@@ -28,6 +28,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { createHash } from 'crypto';
 import { attributeByJobName, type ProjectRef } from './projectAttribution';
 import { resolveOrgIdForWrite, financialOrgScope, financialRowInOrg, requestedOrgIdFromReq, TenantAuthError } from '../lib/tenantAuth';
@@ -208,7 +209,7 @@ export async function enqueueExtractedInvoice(
   const x = normalizeExtraction(input);
   const dedupeKey = invoiceDedupeKey(x.vendor, x.invoiceNumber, x.amount);
   const attribution = await resolveJobAttribution(db, x);
-  const now = admin.firestore.FieldValue.serverTimestamp();
+  const now = FieldValue.serverTimestamp();
   const queueOrgId = attribution.projectId
     ? await resolveOrgIdForWrite(db as any, { projectId: attribution.projectId }) : undefined;
 
@@ -362,7 +363,7 @@ export async function approveQueueItem(
   const apRef = dedupeKey
     ? db.collection('ap_invoices').doc(apDocIdForKey(dedupeKey))
     : db.collection('ap_invoices').doc(`apq_${id}`);
-  const now = admin.firestore.FieldValue.serverTimestamp();
+  const now = FieldValue.serverTimestamp();
   const apOrgId = attribution.projectId
     ? await resolveOrgIdForWrite(db as any, { projectId: attribution.projectId }) : undefined;
 
@@ -405,7 +406,7 @@ export async function approveQueueItem(
       fromName: item.fromName ?? null,
       rawBodySnippet: item.rawBodySnippet ?? null,
       reviewedBy: reviewerUid,
-      reviewedAt: admin.firestore.Timestamp.now(),
+      reviewedAt: Timestamp.now(),
       createdAt: now,
       updatedAt: now,
     });
@@ -424,7 +425,7 @@ export async function approveQueueItem(
       dedupeKey,
       apInvoiceId: apRef.id,
       reviewedBy: reviewerUid,
-      reviewedAt: admin.firestore.Timestamp.now(),
+      reviewedAt: Timestamp.now(),
       updatedAt: now,
     });
   });
@@ -451,8 +452,8 @@ export async function rejectQueueItem(
     status: 'rejected',
     rejectReason: cleanStr(reason, 500),
     reviewedBy: reviewerUid,
-    reviewedAt: admin.firestore.Timestamp.now(),
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    reviewedAt: Timestamp.now(),
+    updatedAt: FieldValue.serverTimestamp(),
   });
   return { alreadyRejected: false };
 }
@@ -542,7 +543,7 @@ export function registerInvoiceReviewRoutes(app: Express, db: admin.firestore.Fi
         description: merged.description ?? null,
         dedupeKey,
         editedBy: req.user?.uid || 'web',
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       });
       const after = await ref.get();
       return res.json({ ok: true, item: { id: after.id, ...after.data() } });

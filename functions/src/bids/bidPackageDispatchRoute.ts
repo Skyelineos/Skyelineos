@@ -26,6 +26,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { Resend } from 'resend';
 import twilio from 'twilio';
@@ -381,7 +382,7 @@ export function registerBidPackageDispatchRoute(
       // onto the vendors[] array. A resend therefore mints a fresh
       // token each time; earlier tokens stay valid via their lookup
       // docs until expiry (90 days).
-      const tokenExpiresAt = admin.firestore.Timestamp.fromDate(new Date(Date.now() + 90 * 86_400_000));
+      const tokenExpiresAt = Timestamp.fromDate(new Date(Date.now() + 90 * 86_400_000));
       const tokenOrgId = await resolveOrgIdForWrite(db as any, { projectId: data.projectId, uid: senderUid });
       const tokenWrites: Promise<any>[] = [];
       const bundles = new Map<string, VendorBundle>();
@@ -411,7 +412,7 @@ export function registerBidPackageDispatchRoute(
                 contactId: v.contactId || null,
                 vendorEmail: v.email || null,
                 expiresAt: tokenExpiresAt,
-                createdAt: admin.firestore.FieldValue.serverTimestamp(),
+                createdAt: FieldValue.serverTimestamp(),
               }),
             );
           }
@@ -653,7 +654,7 @@ export function registerBidPackageDispatchRoute(
 
       // Persist dispatch summary on the bidPackage doc for audit / dashboard.
       await pkgRef.set({
-        dispatchedAt: admin.firestore.FieldValue.serverTimestamp(),
+        dispatchedAt: FieldValue.serverTimestamp(),
         dispatchedBy: senderUid,
         dispatchSummary: {
           uniqueVendors: bundles.size,

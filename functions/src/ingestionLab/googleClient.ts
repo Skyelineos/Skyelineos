@@ -4,6 +4,7 @@
 // token + expiry back to Firestore so the next call doesn't re-refresh.
 
 import * as admin from 'firebase-admin';
+import { Timestamp } from 'firebase-admin/firestore';
 import { google } from 'googleapis';
 
 // Bind the OAuth2 type to whichever google-auth-library version `googleapis`
@@ -57,7 +58,7 @@ export async function getAuthorizedClient(
     const patch: any = {};
     if (tokens.access_token) patch.accessToken = tokens.access_token;
     if (tokens.expiry_date) {
-      patch.expiresAt = admin.firestore.Timestamp.fromMillis(tokens.expiry_date);
+      patch.expiresAt = Timestamp.fromMillis(tokens.expiry_date);
     }
     if (tokens.refresh_token) patch.refreshToken = tokens.refresh_token;
     if (Object.keys(patch).length > 0) {

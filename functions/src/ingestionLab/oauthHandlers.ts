@@ -22,6 +22,7 @@
 //   https://skyelineos.web.app/api/ingestionLab/oauth/calendar/callback
 
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import type { Express } from 'express';
 import { adminOnly } from './adminAuth';
 
@@ -84,7 +85,7 @@ function registerProviderRoutes(
         state,
         provider,
         adminUid: req.user.uid,
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
       });
       const params = new URLSearchParams({
         client_id: googleClientId(),
@@ -188,10 +189,10 @@ function registerProviderRoutes(
           [provider]: {
             refreshToken,
             accessToken: tokens.access_token,
-            expiresAt: admin.firestore.Timestamp.fromMillis(expiresAtMs),
+            expiresAt: Timestamp.fromMillis(expiresAtMs),
             email: connectedEmail,
             scope: tokens.scope || SCOPES[provider],
-            connectedAt: admin.firestore.FieldValue.serverTimestamp(),
+            connectedAt: FieldValue.serverTimestamp(),
             connectedByUid: stateData.adminUid || null,
           },
         },

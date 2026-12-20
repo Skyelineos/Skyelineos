@@ -11,6 +11,7 @@
 //      checking ourselves avoids wasted sends and keeps our own record.
 
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 
 export const SMS_OPT_OUT_COLLECTION = 'sms_opt_outs';
 
@@ -91,13 +92,13 @@ export async function applySmsKeyword(
     await ref.set({
       phone: e164,
       optedOut: true,
-      optedOutAt: admin.firestore.FieldValue.serverTimestamp(),
+      optedOutAt: FieldValue.serverTimestamp(),
     }, { merge: true });
   } else if (keyword === 'start') {
     await ref.set({
       phone: e164,
       optedOut: false,
-      optedInAt: admin.firestore.FieldValue.serverTimestamp(),
+      optedInAt: FieldValue.serverTimestamp(),
     }, { merge: true });
   }
 }

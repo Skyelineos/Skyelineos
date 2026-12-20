@@ -63,6 +63,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff, isDeactivatedProfile } from '../middleware/authMiddleware';
 import { isUsableContact } from '../contacts/archivedContact';
 import { isInviteExpired } from '../lib/expiry';
@@ -191,7 +192,7 @@ export function registerPostSignupLinkRoute(
             if (String(inv.email || '').toLowerCase().trim() !== email) return;
             tx.update(ref, {
               status: 'used',
-              claimedAt: admin.firestore.FieldValue.serverTimestamp(),
+              claimedAt: FieldValue.serverTimestamp(),
               claimedByUid: uid,
             });
           });
@@ -250,11 +251,11 @@ export function registerPostSignupLinkRoute(
             tx.update(contactDoc.ref, {
               linkedUserId: uid,
               linkedVia,
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
             });
             const userUpdate: Record<string, any> = {
               linkedContactId: contactDoc.id,
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
             };
             let role: string | null = currentUser?.role || null;
             if (newRole && newRole !== 'client' && currentUser?.role === 'client') {
@@ -283,12 +284,12 @@ export function registerPostSignupLinkRoute(
           candidates,
           status: 'pending',
           source,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         };
         await db.runTransaction(async (tx: any) => {
           const cur = await tx.get(ref);
           if (!cur.exists) {
-            tx.set(ref, { ...data, createdAt: admin.firestore.FieldValue.serverTimestamp() });
+            tx.set(ref, { ...data, createdAt: FieldValue.serverTimestamp() });
           } else if ((cur.data() as any)?.status === 'pending') {
             tx.update(ref, data);
           } else {
@@ -298,9 +299,9 @@ export function registerPostSignupLinkRoute(
               .doc(`signup_${uid}_h${Date.now()}`);
             tx.set(hist, {
               ...(cur.data() as any),
-              archivedAt: admin.firestore.FieldValue.serverTimestamp(),
+              archivedAt: FieldValue.serverTimestamp(),
             });
-            tx.set(ref, { ...data, createdAt: admin.firestore.FieldValue.serverTimestamp() });
+            tx.set(ref, { ...data, createdAt: FieldValue.serverTimestamp() });
           }
         });
         return ref.id;
@@ -505,7 +506,7 @@ export function registerPostSignupLinkRoute(
                   const contactUpdate: Record<string, any> = {
                     linkedUserId: uid,
                     linkedVia: 'invite',
-                    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                    updatedAt: FieldValue.serverTimestamp(),
                   };
                   // Wave17: invite role stamp allowlist — never raw
                   // (an invite with role 'admin' must not stamp admin).
@@ -514,7 +515,7 @@ export function registerPostSignupLinkRoute(
                   tx.update(contactRef, contactUpdate);
                   const userUpdate: Record<string, any> = {
                     linkedContactId: contactId,
-                    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                    updatedAt: FieldValue.serverTimestamp(),
                   };
                   let role: string | null = currentUser?.role || null;
                   if (newRole && newRole !== 'client' && currentUser?.role === 'client') {
@@ -525,7 +526,7 @@ export function registerPostSignupLinkRoute(
                   // Consume the invite so the one-time token cannot be reused.
                   tx.update(inviteDoc.ref, {
                     status: 'used',
-                    claimedAt: admin.firestore.FieldValue.serverTimestamp(),
+                    claimedAt: FieldValue.serverTimestamp(),
                     claimedByUid: uid,
                   });
                   return { contactId: contactId as string, contactName: contactData.name, role };

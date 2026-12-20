@@ -17,6 +17,7 @@
 import type { Express } from 'express';
 import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { roleFromContactRole } from './postSignupLinkRoute';
 import { isUsableContact } from '../contacts/archivedContact';
@@ -88,7 +89,7 @@ export function registerLinkQueueResolveRoute(
       }
 
       const subUid: string = queue.userId;
-      const now = admin.firestore.FieldValue.serverTimestamp();
+      const now = FieldValue.serverTimestamp();
 
       // SKY-003 round 6 (P2d): staff approval also upgrades the user's
       // role — the same rule as postSignupLinkRoute's linkContact: a user

@@ -19,6 +19,7 @@
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 import { defineSecret } from 'firebase-functions/params';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { Resend } from 'resend';
 import { isUsableContact } from '../contacts/archivedContact';
 
@@ -179,14 +180,14 @@ export const ensureContactAuthAccount = onDocumentWritten(
         linkedContactId: event.params.contactId,
         active: true,
         status: 'active',
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
         createdBy: 'system:ensureContactAuth',
       });
     } else if (!(userSnap.data() as any).linkedContactId) {
       await userRef.set(
         {
           linkedContactId: event.params.contactId,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true },
       );
@@ -203,7 +204,7 @@ export const ensureContactAuthAccount = onDocumentWritten(
       linkedUserId: uid,
       linkedVia: createdByTrigger ? 'staff' : 'verified_email',
       hasPortalAccess: true,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
   },
 );

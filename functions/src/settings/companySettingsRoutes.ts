@@ -29,6 +29,7 @@
 // is not a member of is a hard 403 via resolveCallerOrgId.
 
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import multer from 'multer';
 import { requireGcOnly } from '../middleware/rbac';
 import {
@@ -162,7 +163,7 @@ export function registerCompanySettingsRoutes(
       await ref.set({
         logoPath: path,
         ...(scope !== 'legacy' ? { orgId: scope } : {}),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
         updatedBy: req.user?.uid || null,
       }, { merge: true });
       if (typeof prior === 'string' && prior && prior !== path) {
@@ -184,7 +185,7 @@ export function registerCompanySettingsRoutes(
       const prior = (await ref.get()).data()?.logoPath;
       await ref.set({
         logoPath: null,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
         updatedBy: req.user?.uid || null,
       }, { merge: true });
       if (typeof prior === 'string' && prior) {
@@ -237,7 +238,7 @@ export function registerCompanySettingsRoutes(
       await ref.set({
         defaultAgreementPath: path,
         ...(scope !== 'legacy' ? { orgId: scope } : {}),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
         updatedBy: req.user?.uid || null,
       }, { merge: true });
       if (typeof prior === 'string' && prior && prior !== path) {
@@ -259,7 +260,7 @@ export function registerCompanySettingsRoutes(
       const prior = (await ref.get()).data()?.defaultAgreementPath;
       await ref.set({
         defaultAgreementPath: null,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
         updatedBy: req.user?.uid || null,
       }, { merge: true });
       if (typeof prior === 'string' && prior) {

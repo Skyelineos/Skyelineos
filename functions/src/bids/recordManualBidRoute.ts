@@ -45,6 +45,7 @@
 import type { Express } from 'express';
 import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { isPmAssignedToProject } from './pmAssignment';
 import { reResolveVendorRow } from './vendorTx';
@@ -440,8 +441,8 @@ export function registerRecordManualBidRoute(app: Express, db: admin.firestore.F
             submissionMethod: 'manual',
             submittedByUid: callerUid,
             submittedByName: callerName,
-            recordedAt: admin.firestore.FieldValue.serverTimestamp(),
-            submittedAt: admin.firestore.FieldValue.serverTimestamp(),
+            recordedAt: FieldValue.serverTimestamp(),
+            submittedAt: FieldValue.serverTimestamp(),
             status: 'pending_review',
           };
 
@@ -453,7 +454,7 @@ export function registerRecordManualBidRoute(app: Express, db: admin.firestore.F
               ...freshVendors[txIdx],
               bidStatus: 'submitted',
               bidResponseId: bidRef.id,
-              respondedAt: admin.firestore.Timestamp.now(),
+              respondedAt: Timestamp.now(),
             };
             allResponsesIn = freshVendors.length > 0 && freshVendors.every((v) =>
               v && (v.bidStatus === 'submitted' || v.bidStatus === 'declined'),
@@ -461,7 +462,7 @@ export function registerRecordManualBidRoute(app: Express, db: admin.firestore.F
           }
 
           const brUpdate: Record<string, any> = {
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           };
           if (txIdx >= 0) brUpdate.vendors = freshVendors;
           if (allResponsesIn) brUpdate.allResponsesIn = true;

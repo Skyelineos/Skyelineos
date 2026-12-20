@@ -24,6 +24,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { requireFinance, requireProjectFinanceRead } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
 import {
@@ -93,9 +94,9 @@ async function syncDrawPaidFromInvoice(
     if (period.status !== 'submitted') return; // open/paid/reconciled: leave it
     tx.update(ref, {
       status: 'paid',
-      paidAt: admin.firestore.FieldValue.serverTimestamp(),
+      paidAt: FieldValue.serverTimestamp(),
       paidAmount: centsToDollars(invoice.amountDueCents),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
   });
 }

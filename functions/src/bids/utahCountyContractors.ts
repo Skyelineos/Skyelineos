@@ -216,3 +216,19 @@ export function getSeedContractors(trade: TradeSlug): SeedContractor[] {
 export function getTradeMeta(trade: TradeSlug): TradeMeta | undefined {
   return TRADES.find((t) => t.slug === trade);
 }
+
+/**
+ * Wave28: every seed email above is fabricated (`info@<slug>.com`) and
+ * some of those domains may belong to real companies. Dispatch must
+ * never email them — sendSolicitationEmail refuses any address in
+ * this set (which also covers solicitations queued before the
+ * emailIsPlaceholder flag existed). Replace with a real address in
+ * the UI / override list to make a contractor sendable.
+ */
+export const PLACEHOLDER_SEED_EMAILS: ReadonlySet<string> = new Set(
+  UTAH_COUNTY_CONTRACTORS.map((c) => c.email.toLowerCase()),
+);
+
+export function isPlaceholderSeedEmail(email: string | undefined | null): boolean {
+  return !!email && PLACEHOLDER_SEED_EMAILS.has(email.trim().toLowerCase());
+}

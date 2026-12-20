@@ -16,6 +16,7 @@
 // fee blocks submit until Tyler sets it (0 is a valid explicit choice).
 
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { dollarsToCents, centsToDollars, invoiceIdForDraw } from './clientInvoice';
 import { poAmountCents, VOID_PO_STATUSES } from '../budget/poBudget';
 import { resolveOrgIdForWrite } from '../lib/tenantAuth';
@@ -214,7 +215,7 @@ export async function submitInvoiceBuild(
     if (totals.totalCents === null) {
       return { ok: false, code: 'fee_unknown', error: 'Set the contract fee % (0 if none) before submitting — it is not on the project' };
     }
-    const now = admin.firestore.FieldValue.serverTimestamp();
+    const now = FieldValue.serverTimestamp();
     // Client-facing snapshot: client-safe lines only. Full internal lines
     // (PO amount/refs/attachments) go to a staff-only subdoc — Firestore
     // rules default-deny clientInvoices, but defense in depth.

@@ -39,6 +39,7 @@
 import type { Express } from 'express';
 import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
 import { SELECTED_PENDING_PAPERWORK } from './awardBidRoute';
@@ -182,7 +183,7 @@ export function registerDeselectBidRoute(
         const budgetItemSnap = budgetItemRef ? await tx.get(budgetItemRef) : null;
 
         // ── Writes ──
-        const ts = admin.firestore.FieldValue.serverTimestamp();
+        const ts = FieldValue.serverTimestamp();
         const revertStatus = REVERTABLE.has(txBid.previousStatus) ? txBid.previousStatus : 'received';
         tx.update(bidRef, {
           status: revertStatus,

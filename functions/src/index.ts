@@ -3,6 +3,7 @@ const express = require("express");
 const cors = require("cors");
 const admin = require("firebase-admin");
 import { registerIngestionLabOAuth } from './ingestionLab/oauthHandlers';
+import { FieldValue } from 'firebase-admin/firestore';
 import { registerGmailIngester } from './ingestionLab/gmailIngester';
 import { registerDriveIngester } from './ingestionLab/driveIngester';
 import { registerUploadEndpoint } from './ingestionLab/uploadEndpoint';
@@ -606,7 +607,7 @@ app.post('/api/projects/:id/photos', requireProjectAccess, async (req:any,res:an
     if(typeof storagePath!=='string'||!storagePath.startsWith(`projects/${req.params.id}/photos/`)) return res.status(400).json({error:'Photo storagePath mismatch'});
     const staff=['admin','gc','projectManager'].includes(req.projectRole);
     const orgId=await resolveOrgIdForWrite(db as any,{uid:req.user?.uid,projectId:req.params.id});
-    const ref=await db.collection('photos').add({projectId:req.params.id,url,storagePath:typeof storagePath==='string'?storagePath:null,caption:String(caption||'').slice(0,500),category:String(category||'Progress').slice(0,80),fileName:String(fileName||'photo').slice(0,200),fileSize:Number(fileSize)||0,visibleToClient:staff?visibleToClient!==false:false,approvedByAdmin:staff,uploadedBy:req.user?.uid||null,role:req.projectRole||null,...(orgId?{orgId}:{}),createdAt:admin.firestore.FieldValue.serverTimestamp(),updatedAt:admin.firestore.FieldValue.serverTimestamp()});
+    const ref=await db.collection('photos').add({projectId:req.params.id,url,storagePath:typeof storagePath==='string'?storagePath:null,caption:String(caption||'').slice(0,500),category:String(category||'Progress').slice(0,80),fileName:String(fileName||'photo').slice(0,200),fileSize:Number(fileSize)||0,visibleToClient:staff?visibleToClient!==false:false,approvedByAdmin:staff,uploadedBy:req.user?.uid||null,role:req.projectRole||null,...(orgId?{orgId}:{}),createdAt:FieldValue.serverTimestamp(),updatedAt:FieldValue.serverTimestamp()});
     res.status(201).json({id:ref.id});
   }catch(e){res.status(500).json({error:'Failed to save photo'});}
 });
@@ -622,8 +623,8 @@ async function photoStaffGate(req:any,res:any){
   }
   return snap;
 }
-app.patch('/api/photos/:id/visibility', async(req:any,res:any)=>{const s=await photoStaffGate(req,res);if(!s)return;await s.ref.update({visibleToClient:req.body?.visibleToClient===true,updatedAt:admin.firestore.FieldValue.serverTimestamp()});res.json({success:true});});
-app.patch('/api/photos/:id/approve', async(req:any,res:any)=>{const s=await photoStaffGate(req,res);if(!s)return;await s.ref.update({approvedByAdmin:true,approvedBy:req.user?.uid||null,updatedAt:admin.firestore.FieldValue.serverTimestamp()});res.json({success:true});});
+app.patch('/api/photos/:id/visibility', async(req:any,res:any)=>{const s=await photoStaffGate(req,res);if(!s)return;await s.ref.update({visibleToClient:req.body?.visibleToClient===true,updatedAt:FieldValue.serverTimestamp()});res.json({success:true});});
+app.patch('/api/photos/:id/approve', async(req:any,res:any)=>{const s=await photoStaffGate(req,res);if(!s)return;await s.ref.update({approvedByAdmin:true,approvedBy:req.user?.uid||null,updatedAt:FieldValue.serverTimestamp()});res.json({success:true});});
 app.delete('/api/photos/:id', async(req:any,res:any)=>{const s=await photoStaffGate(req,res);if(!s)return;await s.ref.delete();res.json({success:true});});
 app.post('/api/bids/request-revision', requireGcOnly, async(req:any,res:any)=>{
   const bidId=req.body?.bidId; if(!bidId) return res.status(400).json({error:'Missing bidId'});
@@ -631,7 +632,7 @@ app.post('/api/bids/request-revision', requireGcOnly, async(req:any,res:any)=>{
   if(!snap.exists) return res.status(404).json({error:'Bid not found'});
   if(req.body?.projectId && snap.data()?.projectId!==req.body.projectId) return res.status(400).json({error:'Project mismatch'});
   if(['awarded','selected_pending_paperwork'].includes(snap.data()?.status)) return res.status(409).json({error:'Awarded bid cannot request revision; deselect first'});
-  await ref.update({status:'revision_requested',revisionRequestedAt:admin.firestore.FieldValue.serverTimestamp(),revisionRequestedBy:req.user?.uid||null,updatedAt:admin.firestore.FieldValue.serverTimestamp()});
+  await ref.update({status:'revision_requested',revisionRequestedAt:FieldValue.serverTimestamp(),revisionRequestedBy:req.user?.uid||null,updatedAt:FieldValue.serverTimestamp()});
   res.json({ok:true});
 });
 
@@ -765,7 +766,7 @@ app.get('/api/trades', requireRole('admin','gc','projectManager','designer'), as
         const tradeRef = db.collection('trades').doc();
         batch.set(tradeRef, {
           ...trade,
-          createdAt: admin.firestore.FieldValue.serverTimestamp()
+          createdAt: FieldValue.serverTimestamp()
         });
       });
       await batch.commit();
@@ -799,8 +800,8 @@ app.post('/api/trades', requireStaff, async (req: any, res: any) => {
     const docRef = await db.collection('trades').add({
       ...tradeData,
       isActive: tradeData.isActive !== false,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp()
     });
     
     const tradeDoc = await docRef.get();
@@ -825,7 +826,7 @@ app.patch('/api/trades/:id', requireStaff, async (req: any, res: any) => {
     
     await db.collection('trades').doc(tradeId).update({
       ...tradeData,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      updatedAt: FieldValue.serverTimestamp()
     });
     
     console.log(`✅ Updated trade: ${tradeId}`);
@@ -903,7 +904,7 @@ app.patch('/api/contacts/:id', requireStaff, async (req: any, res: any) => {
 
     await ref.update({
       ...updateData,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      updatedAt: FieldValue.serverTimestamp()
     });
     
     console.log(`✅ Updated contact: ${contactId}`);
@@ -1087,8 +1088,8 @@ app.post('/api/projects', requireGcOnly, async (req: any, res: any) => {
     const docRef = await db.collection('projects').add({
       ...safeProjectData,
       ...(projectOrgId ? { orgId: projectOrgId } : {}),
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp()
     });
     
     const projectDoc = await docRef.get();
@@ -1128,7 +1129,7 @@ app.patch('/api/projects/:id', requireStaff, requireProjectAccess, async (req: a
 
     await db.collection('projects').doc(projectId).update({
       ...allowed,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      updatedAt: FieldValue.serverTimestamp()
     });
     
     console.log(`✅ Updated project: ${projectId}`);
@@ -1160,8 +1161,8 @@ app.post('/api/estimates', requireGcOnly, async (req: any, res: any) => {
     const docRef = await db.collection('estimates').add({
       ...safeEstimate,
       ...(estimateOrgId ? { orgId: estimateOrgId } : {}),
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp()
     });
     
     const estimateDoc = await docRef.get();
@@ -1255,7 +1256,7 @@ app.put('/api/estimates/:id', requireGcOnly, async (req: any, res: any) => {
       });
     }
 
-    updateData.updatedAt = admin.firestore.FieldValue.serverTimestamp();
+    updateData.updatedAt = FieldValue.serverTimestamp();
 
     await estRef.update(updateData);
 
@@ -1303,8 +1304,8 @@ app.post('/api/tasks', requireStaff, async (req: any, res: any) => {
       createdBy: req.user.uid,
       createdById: req.user.uid,
       createdByName: req.userProfile?.name || req.userProfile?.displayName || req.user?.email || null,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp()
     });
     
     const taskDoc = await docRef.get();
@@ -1459,8 +1460,8 @@ app.post('/api/projects/:projectId/selections', requireStaff, requireProjectAcce
       approvedAt: null,
       changeOrderId: null,
       status: 'pending_selection',
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
     if (Object.keys(internal).length > 0) {
       await selectionInternalRef(db, projectId, ref.id).set(internal, { merge: true });
@@ -1476,7 +1477,7 @@ app.patch('/api/projects/:projectId/selections/:selectionId', requireStaff, requ
     const { projectId, selectionId } = req.params;
     const ref = db.collection('projects').doc(projectId).collection('selections').doc(selectionId);
     const { main, internal } = splitSelectionInternal(req.body || {});
-    await ref.update({ ...main, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+    await ref.update({ ...main, updatedAt: FieldValue.serverTimestamp() });
     if (Object.keys(internal).length > 0) {
       await selectionInternalRef(db, projectId, selectionId).set(internal, { merge: true });
     }
@@ -1646,7 +1647,7 @@ app.post('/api/contacts/claim', authMiddleware, async (req: any, res: any) => {
     if (emailVerified && contactEmail && contactEmail === email) {
       await ref.update({
         linkedUserId: uid,
-        linkedAt: admin.firestore.FieldValue.serverTimestamp(),
+        linkedAt: FieldValue.serverTimestamp(),
         linkedVia: 'verified_email',
         claimedBy: email,
       });
@@ -1674,7 +1675,7 @@ app.post('/api/contacts/claim', authMiddleware, async (req: any, res: any) => {
       source: 'contact_claim',
       requestedContactId: contactId,
       requestedMode: mode,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
     });
     return res.status(202).json({
       ok: true,
@@ -1890,7 +1891,7 @@ app.post('/api/designer/request-access', authMiddleware, async (req: any, res: a
       designerName,
       designerEmail,
       status: 'pending',
-      requestedAt: admin.firestore.FieldValue.serverTimestamp(),
+      requestedAt: FieldValue.serverTimestamp(),
     });
 
     res.status(201).json({ id: docRef.id });
@@ -1952,7 +1953,7 @@ app.patch('/api/designer/access-requests/:reqId', authMiddleware, async (req: an
     await db.collection('accessRequests').doc(req.params.reqId).update({
       status,
       resolvedBy: req.user.uid,
-      resolvedAt: admin.firestore.FieldValue.serverTimestamp(),
+      resolvedAt: FieldValue.serverTimestamp(),
     });
 
     // Wave15 B4: approve replaces previous designer (strip membership);
@@ -1963,18 +1964,18 @@ app.patch('/api/designer/access-requests/:reqId', authMiddleware, async (req: an
       const upd: any = {
         assignedDesignerId: data.designerId,
         assignedDesignerName: data.designerName,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       };
       if (prevDesigner && prevDesigner !== data.designerId) {
-        upd.assignedUserIds = admin.firestore.FieldValue.arrayRemove(prevDesigner);
+        upd.assignedUserIds = FieldValue.arrayRemove(prevDesigner);
       }
       await db.collection('projects').doc(targetProjectId).update(upd);
     } else if (status === 'denied' && data.status === 'approved' && prevDesigner === data.designerId) {
       await db.collection('projects').doc(targetProjectId).update({
         assignedDesignerId: null,
         assignedDesignerName: null,
-        assignedUserIds: admin.firestore.FieldValue.arrayRemove(data.designerId),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        assignedUserIds: FieldValue.arrayRemove(data.designerId),
+        updatedAt: FieldValue.serverTimestamp(),
       });
     }
 
@@ -2003,7 +2004,7 @@ app.post('/api/catalog', authMiddleware, requireRole('admin','gc','projectManage
       ...safeItem,
       ...(catalogOrgId ? { orgId: catalogOrgId } : {}),
       savedBy: req.user.uid,
-      savedAt: admin.firestore.FieldValue.serverTimestamp(),
+      savedAt: FieldValue.serverTimestamp(),
       usedCount: item.usedCount ?? 1,
       projectNames: item.projectNames ?? [],
       tags: item.tags ?? [],
@@ -2044,7 +2045,7 @@ app.get('/qbo/oauth/start', async (req: any, res: any) => {
   try {
     const state = Math.random().toString(36).slice(2) + Date.now().toString(36);
     await db.collection('qboOAuthStates').doc(state).set({
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
     });
     // .trim() — Secret Manager values often have a trailing \n that breaks
     // both the authorize URL and the token exchange Basic auth header.
@@ -2118,8 +2119,8 @@ app.get('/qbo/oauth/callback', async (req: any, res: any) => {
       tokenType: tokens.token_type,
       env: process.env.QBO_ENV || 'sandbox',
       scope: 'com.intuit.quickbooks.accounting',
-      connectedAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      connectedAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
 
     res.send(`
@@ -2416,10 +2417,10 @@ app.post('/api/invoices/:id/payments', requireFinance, async (req: any, res: any
     const invoiceSnap = await invoiceRef.get();
     if (!invoiceSnap.exists) return res.status(404).json({ error: 'Invoice not found' });
     const { orgId: _fPayOrg, ...safeBody } = req.body || {};
-    const payment = { ...safeBody, recordedAt: admin.firestore.FieldValue.serverTimestamp() };
+    const payment = { ...safeBody, recordedAt: FieldValue.serverTimestamp() };
     await invoiceRef.update({
-      payments: admin.firestore.FieldValue.arrayUnion(payment),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      payments: FieldValue.arrayUnion(payment),
+      updatedAt: FieldValue.serverTimestamp(),
     });
     res.status(201).json({ success: true, payment });
   } catch (e) { res.status(500).json({ error: 'Failed to record payment' }); }
@@ -2429,7 +2430,7 @@ app.post('/api/invoices/:id/link-po/:poId', requireFinance, async (req: any, res
   try {
     await db.collection('financials').doc(req.params.id).update({
       linkedPoId: req.params.poId,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ error: 'Failed to link PO' }); }
@@ -2500,8 +2501,8 @@ app.post('/api/purchase-orders/:poId/send', requireStaff, async (req: any, res: 
   try {
     await db.collection('purchaseOrders').doc(req.params.poId).update({
       status: 'sent',
-      sentAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      sentAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ error: 'Failed to send PO' }); }
@@ -2538,10 +2539,10 @@ app.post('/api/purchase-orders/:poId/sign', requirePoProjectAccess, async (req: 
     }
     await db.collection('purchaseOrders').doc(req.po.id).update({
       status: 'signed',
-      signedAt: admin.firestore.FieldValue.serverTimestamp(),
+      signedAt: FieldValue.serverTimestamp(),
       signedBy: uid,
       signedOnBehalf: onBehalf,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ error: 'Failed to sign PO' }); }
@@ -2567,8 +2568,8 @@ app.post('/api/client-payments', requireFinance, async (req: any, res: any) => {
       ...safePayment,
       ...(paymentOrgId ? { orgId: paymentOrgId } : {}),
       type: 'client-payment',
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
     const doc = await ref.get();
     res.status(201).json({ id: doc.id, ...doc.data() });
@@ -2580,7 +2581,7 @@ app.put('/api/client-payments/:id', requireFinance, async (req: any, res: any) =
     const { orgId: _fpOrg, ...safePaymentUpdate } = req.body || {};
     await db.collection('financials').doc(req.params.id).update({
       ...safePaymentUpdate,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ error: 'Failed to update payment' }); }

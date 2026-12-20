@@ -22,6 +22,7 @@
 import type { Express, Request, Response } from 'express';
 import { effectiveRole } from '../middleware/authMiddleware';
 import type { firestore as adminFirestore } from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 
@@ -84,7 +85,7 @@ async function getValidToken(db: adminFirestore.Firestore): Promise<QboToken> {
     refreshToken: tokens.refresh_token || data.refreshToken,
     accessTokenExpiresAt: now + tokens.expires_in * 1000,
     refreshTokenExpiresAt: now + (tokens.x_refresh_token_expires_in || 8640000) * 1000,
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   }, { merge: true });
   return { accessToken: tokens.access_token, realmId: data.realmId, env };
 }
@@ -224,7 +225,7 @@ export function registerQboPaymentLink(app: Express, db: adminFirestore.Firestor
       if (draw.qboInvoiceId) {
         const { link: cached } = await getInvoiceLink(token, draw.qboInvoiceId);
         if (cached) {
-          await drawRef.set({ paymentLinkUrl: cached, updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+          await drawRef.set({ paymentLinkUrl: cached, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
           return res.json({ url: cached, reused: true });
         }
       }
@@ -255,8 +256,8 @@ export function registerQboPaymentLink(app: Express, db: adminFirestore.Firestor
       await drawRef.set({
         qboInvoiceId: invoiceId,
         paymentLinkUrl: link || null,
-        paymentLinkCreatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        paymentLinkCreatedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       }, { merge: true });
 
       if (!link) {

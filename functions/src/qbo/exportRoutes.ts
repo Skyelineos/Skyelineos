@@ -26,6 +26,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { requireFinance } from '../middleware/rbac';
 import {
   buildQbExport,
@@ -173,7 +174,7 @@ export function registerQbExportRoutes(
       const result = buildQbExport(await loadExportInput(db, include, uid, requestedOrgIdFromReq(req)));
       const batchOrgId = await resolveCallerOrgId(db as any, uid, requestedOrgIdFromReq(req));
       const batchId = `qbexp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-      const exportedAt = admin.firestore.FieldValue.serverTimestamp();
+      const exportedAt = FieldValue.serverTimestamp();
       const body = format === 'csv' ? renderQbCsv(result.rows) : renderQbIif(result.rows);
       // Batch first, pending, with content stored for re-download
       // when it fits comfortably in a Firestore doc (< ~900KB).

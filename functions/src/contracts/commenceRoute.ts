@@ -18,6 +18,7 @@
 import type { Express } from 'express';
 import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { fireTrigger } from '../notifications/fireTrigger';
 
@@ -121,7 +122,7 @@ export function registerCommenceRoute(
         project.estimatedScheduleStartDate || schedule?.startDate ||
         new Date().toISOString().slice(0, 10);
 
-      const now = admin.firestore.FieldValue.serverTimestamp();
+      const now = FieldValue.serverTimestamp();
 
       // ── 1 + 2: activate and seed tasks (atomic) ────────────────────────────
       const batch = db.batch();

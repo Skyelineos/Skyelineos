@@ -27,6 +27,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { Resend } from 'resend';
 import { pushDrawToQbo } from '../qbo/expenseSync';
 import {
@@ -71,14 +72,14 @@ export interface DrawPeriod {
   invoiceIds: string[];
   changeOrderIds: string[];
   tradeLineItems: DrawTradeItem[];
-  submittedAt: admin.firestore.Timestamp | null;
-  paidAt: admin.firestore.Timestamp | null;
+  submittedAt: Timestamp | null;
+  paidAt: Timestamp | null;
   paidAmount: number | null;
   qboInvoiceId: string | null;
-  reconciledAt: admin.firestore.Timestamp | null;
+  reconciledAt: Timestamp | null;
   notes: string;
-  createdAt: admin.firestore.Timestamp;
-  updatedAt: admin.firestore.Timestamp;
+  createdAt: Timestamp;
+  updatedAt: Timestamp;
 }
 
 // ── Date helpers ─────────────────────────────────────────────────────────────
@@ -239,7 +240,7 @@ export async function getOrCreateDrawPeriod(
   } catch (e) {
     console.warn('[getOrCreateDrawPeriod] drawNumber count failed:', e);
   }
-  const now = admin.firestore.FieldValue.serverTimestamp();
+  const now = FieldValue.serverTimestamp();
   const drawOrgId = await resolveOrgIdForWrite(db as any, { projectId });
   const doc: Omit<DrawPeriod, 'id'> = {
     ...(drawOrgId ? { orgId: drawOrgId } : {}),
@@ -492,7 +493,7 @@ async function assignToDrawPeriod(
         [bucket.idsField]: [...ids, itemId],
         [bucket.totalField]: next[bucket.totalField],
         totalDraw: drawTotal(next),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       });
       return 'assigned' as const;
     });
@@ -608,7 +609,7 @@ async function removeFromOpenDrawPeriod(
       [bucket.idsField]: ids.filter((x) => x !== itemId),
       [bucket.totalField]: next[bucket.totalField],
       totalDraw: drawTotal(next),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
     return 'removed' as const;
   });
@@ -842,7 +843,7 @@ export function registerDrawRoutes(
               }
               : {}),
             tradeLineItems,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           });
         }
 
@@ -1192,14 +1193,14 @@ export function registerDrawRoutes(
           }
           tx.update(ref, {
             status: 'submitted',
-            submittedAt: admin.firestore.FieldValue.serverTimestamp(),
+            submittedAt: FieldValue.serverTimestamp(),
             totalExpenses: recomputedTotal,
             totalChangeOrders,
             changeOrderIds: coItems.map((c) => c.id),
             totalDraw,
             drawNumber,
             tradeLineItems,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           });
           return true;
         });
@@ -1240,7 +1241,7 @@ export function registerDrawRoutes(
         if (emailError) {
           await ref.update({
             notes: (period.notes || '') + `\n[submit] ${emailError}`,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           });
         }
 
@@ -1377,10 +1378,10 @@ export function registerDrawRoutes(
 
         const update: Record<string, any> = {
           status: 'paid',
-          paidAt: admin.firestore.FieldValue.serverTimestamp(),
+          paidAt: FieldValue.serverTimestamp(),
           paidAmount,
           paidDate,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         };
         if (notes) {
           update.notes = (period.notes || '') + `\n[mark-paid] ${notes}`;
@@ -1483,9 +1484,9 @@ export function registerDrawRoutes(
 
         await ref.update({
           status: 'reconciled',
-          reconciledAt: admin.firestore.FieldValue.serverTimestamp(),
+          reconciledAt: FieldValue.serverTimestamp(),
           qboInvoiceId,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         });
         const after = await ref.get();
         res.json(serializePeriod(after.id, after.data()));

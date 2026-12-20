@@ -24,6 +24,7 @@
 //   under the root eslint import-plugin config (false positive); tsc validates them.
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { Resend } from 'resend';
 import { fireTriggerForMany } from '../notifications/fireTrigger';
 import { resolveClientOfProject } from '../notifications/audienceResolvers';
@@ -332,7 +333,7 @@ export function registerEstimateRoutes(
       }
 
       // Update estimate doc.
-      const now = admin.firestore.FieldValue.serverTimestamp();
+      const now = FieldValue.serverTimestamp();
       const update: Record<string, any> = {
         status: 'sent',
         sentAt: now,
@@ -497,7 +498,7 @@ export function registerEstimateRoutes(
             ? 'rejected'
             : 'revised';
 
-      const now = admin.firestore.FieldValue.serverTimestamp();
+      const now = FieldValue.serverTimestamp();
       const update: Record<string, any> = {
         status: newStatus,
         clientResponseAt: now,

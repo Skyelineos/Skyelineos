@@ -58,6 +58,7 @@
 // GET budget-commitments recomputes live and is authoritative.
 
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { requireRole } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
 import { isValidCents } from './tradeBudgetRoutes';
@@ -469,7 +470,7 @@ export async function recomputePoCommitment(
       matchedInvoiceIds: commitment.matchedInvoiceIds,
       remainingCommitmentCents: commitment.remainingCommitmentCents,
       overInvoicedCents: commitment.overInvoicedCents,
-      commitmentUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      commitmentUpdatedAt: FieldValue.serverTimestamp(),
     });
     return commitment;
   });

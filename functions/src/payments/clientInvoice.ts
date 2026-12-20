@@ -32,6 +32,7 @@
 //     lands or the due date moves. Stored statuses are the other six.
 
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 
 export type ClientInvoiceStatus =
@@ -63,9 +64,9 @@ export interface ClientInvoice {
   balanceCents: number;
   /** YYYY-MM-DD. Defaults to the draw's processDate (when payment is due). */
   dueDate: string | null;
-  sentAt: admin.firestore.Timestamp | null;
-  paidAt: admin.firestore.Timestamp | null;
-  voidedAt: admin.firestore.Timestamp | null;
+  sentAt: Timestamp | null;
+  paidAt: Timestamp | null;
+  voidedAt: Timestamp | null;
   achStatus: AchStatus;
   /** Bumped when an ACH attempt fails/cancels so the next PaymentIntent gets
    *  a fresh Stripe Idempotency-Key instead of replaying the dead intent. */
@@ -73,8 +74,8 @@ export interface ClientInvoice {
   lastStripePaymentIntentId: string | null;
   lastPaymentError: string | null;
   qboInvoiceId: string | null;
-  createdAt: admin.firestore.Timestamp;
-  updatedAt: admin.firestore.Timestamp;
+  createdAt: Timestamp;
+  updatedAt: Timestamp;
 }
 
 export interface InvoicePaymentRecord {
@@ -86,7 +87,7 @@ export interface InvoicePaymentRecord {
   /** External reference: Stripe PaymentIntent id, check number, etc. */
   reference: string | null;
   recordedByUid: string | null;
-  createdAt: admin.firestore.Timestamp;
+  createdAt: Timestamp;
 }
 
 // ── Pure helpers (unit-tested without Firestore) ────────────────────────────
@@ -316,7 +317,7 @@ export async function ensureClientInvoiceForDraw(
         invoice: serializeClientInvoice(invoiceId, data),
       };
     }
-    const now = admin.firestore.FieldValue.serverTimestamp();
+    const now = FieldValue.serverTimestamp();
     const status: StoredClientInvoiceStatus =
       alreadyPaidCents > 0
         ? statusAfterPayment(amountDueCents, alreadyPaidCents)
@@ -432,7 +433,7 @@ export async function recordInvoicePayment(
         error: `Payment ${amountCents} exceeds balance ${data.balanceCents} (cents)`,
       };
     }
-    const now = admin.firestore.FieldValue.serverTimestamp();
+    const now = FieldValue.serverTimestamp();
     const amountPaidCents = data.amountPaidCents + amountCents;
     const balanceCents = data.amountDueCents - amountPaidCents;
     const status = statusAfterPayment(data.amountDueCents, amountPaidCents);
@@ -474,7 +475,7 @@ export async function markClientInvoiceSent(
     if (data.status !== 'submitted' && data.status !== 'draft') {
       return { ok: true, invoice: serializeClientInvoice(invoiceId, data) };
     }
-    const now = admin.firestore.FieldValue.serverTimestamp();
+    const now = FieldValue.serverTimestamp();
     tx.update(ref, { status: 'sent', sentAt: now, updatedAt: now });
     return {
       ok: true,
@@ -507,7 +508,7 @@ export async function voidClientInvoice(
         error: 'Invoice has payments recorded; void is not allowed',
       };
     }
-    const now = admin.firestore.FieldValue.serverTimestamp();
+    const now = FieldValue.serverTimestamp();
     tx.update(ref, { status: 'void', voidedAt: now, updatedAt: now });
     return {
       ok: true,
@@ -545,7 +546,7 @@ export async function setInvoiceAchState(
       achStatus,
       ...(paymentIntentId ? { lastStripePaymentIntentId: paymentIntentId } : {}),
       lastPaymentError: error || null,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     };
     if (achStatus === 'failed' || achStatus === 'canceled') {
       update.achAttempt = (Number(data.achAttempt) || 0) + 1;

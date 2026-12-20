@@ -12,6 +12,7 @@
 // turn a channel OFF, but can never override an individual's STOP.
 
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { effectiveRole } from '../middleware/authMiddleware';
 import {
   Audience, Channel, Flow, FlowStep, FlowCondition,
@@ -149,7 +150,7 @@ export function buildNotificationDoc(
     smsBody: renderTemplate(step.smsBody, vars) || `${title}${body ? `: ${body}` : ''}`,
     hidden: channels.inApp === false,
     read: false,
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    createdAt: FieldValue.serverTimestamp(),
   };
 }
 
@@ -205,9 +206,9 @@ export async function fireTrigger(input: FireTriggerInput): Promise<void> {
         projectId: projectId ?? null,
         fromUserName: input.fromUserName ?? null,
         step,
-        runAt: admin.firestore.Timestamp.fromMillis(now + delayMs),
+        runAt: Timestamp.fromMillis(now + delayMs),
         status: 'pending',
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
       });
     }
   }

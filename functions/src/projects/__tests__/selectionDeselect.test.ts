@@ -7,6 +7,13 @@
 import { describe, test, expect, jest, beforeEach } from '@jest/globals';
 import { registerSelectionApproveRoute } from '../selectionApproveRoute';
 
+jest.mock('firebase-admin/firestore', () => ({
+  FieldValue: {
+    serverTimestamp: () => 'SERVER_TIMESTAMP',
+    delete: () => ({ __delete: true }),
+  },
+}));
+
 jest.mock('firebase-admin', () => {
   const firestoreFn: any = () => (globalThis as any).__fakeDb;
   firestoreFn.FieldValue = {

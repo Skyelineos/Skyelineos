@@ -8,6 +8,7 @@
 // them instead of reloading the page on any 200.
 
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import multer from 'multer';
 import { requireGcOnly } from '../middleware/rbac';
 import {
@@ -92,8 +93,8 @@ export function registerContactImportRoute(app: any, db: admin.firestore.Firesto
             tags: [],
             ...(orgId ? { orgId } : {}),
             importedBy: req.user?.uid || null,
-            createdAt: admin.firestore.FieldValue.serverTimestamp(),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            createdAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           });
           created++;
         }

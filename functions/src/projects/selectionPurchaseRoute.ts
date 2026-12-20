@@ -18,6 +18,7 @@
 // authorizes purchase; this route never orders anything or moves money.
 
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { requireRole } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
 import { effectivePipelineStatus, mergeApprovalHistory } from './selectionApproveRoute';
@@ -180,7 +181,7 @@ export function registerSelectionPurchaseRoute(
             purchaseAuthorizedBy: uid,
             purchaseAuthorizedByName: name,
             purchaseAuthorizedAt: nowIso,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           };
           tx.update(selRef, stamp);
           tx.set(internalRef, {
