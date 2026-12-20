@@ -2045,6 +2045,13 @@ service cloud.firestore {
              'revisionNotes', 'items', 'updatedBy', 'updatedAt'])
         && (!('updatedBy' in request.resource.data.diff(resource.data).affectedKeys())
             || request.resource.data.updatedBy == request.auth.uid)
+        // Approval stamp may only change on the approve transition itself
+        // (pinned below) — never standalone or riding a revision request.
+        && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['approvedBy', 'approvedByName', 'approvedAt'])
+            || (request.resource.data.get('status', '') == 'Approved'
+                && resource.data.get('status', '') in ['Client Review', 'Ready For Review']
+                && request.resource.data.get('approvedBy', '') == request.auth.uid))
         // Status transition (approve / request revision) only from a
         // review state; approval stamp must name the caller.
         && (!('status' in request.resource.data.diff(resource.data).affectedKeys())
@@ -2098,6 +2105,8 @@ service cloud.firestore {
              && request.resource.data.get('approvedAt', null) is timestamp)
             || (request.resource.data.get('status', '') in ['rejected', 'needsRevision']
                 && resource.data.get('status', 'pending') == 'pending'
+                && !request.resource.data.diff(resource.data).affectedKeys()
+                     .hasAny(['approvedBy', 'approvedByName', 'approvedAt'])
                 && (!('revisionNotes' in request.resource.data.diff(resource.data).affectedKeys())
                     || request.resource.data.revisionNotes is string)));
       allow delete: if isProjectScopedStaff(projectId) || isAssignedDesigner(projectId);

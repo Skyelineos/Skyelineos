@@ -71,10 +71,13 @@ beforeAll(async () => {
     await setDoc(doc(db, 'projects/p1/moodBoards/bItemsStatus'), board('Client Review'));
     await setDoc(doc(db, 'projects/p1/moodBoards/bSsot'), board('Approved', { inSsot: true, approvedBy: 'client1' }));
     await setDoc(doc(db, 'projects/p1/moodBoards/bApproved'), board('Approved', { approvedBy: 'client1' }));
+    await setDoc(doc(db, 'projects/p1/moodBoards/bStampForge'), board('Client Review'));
+    await setDoc(doc(db, 'projects/p1/moodBoards/bRevisionForge'), board('Client Review'));
     // design decisions
     await setDoc(doc(db, 'projects/p1/designDecisions/dApprove'), decision('pending'));
     await setDoc(doc(db, 'projects/p1/designDecisions/dForge'), decision('pending'));
     await setDoc(doc(db, 'projects/p1/designDecisions/dReject'), decision('pending'));
+    await setDoc(doc(db, 'projects/p1/designDecisions/dRejectForge'), decision('pending'));
     await setDoc(doc(db, 'projects/p1/designDecisions/dRevision'), decision('pending'));
     await setDoc(doc(db, 'projects/p1/designDecisions/dRevReject'), decision('needsRevision'));
     await setDoc(doc(db, 'projects/p1/designDecisions/dReopen'), decision('approved', { approvedBy: 'client1' }));
@@ -125,6 +128,14 @@ describe('wave25 moodBoards client allowlist', () => {
     }));
     await assertFails(updateDoc(doc(db, 'projects/p1/moodBoards/bApproved'), {
       status: 'Revision Requested', revisionNotes: 'undo',
+    }));
+    // Claude wave25: stamp cannot change standalone or on revision.
+    await assertFails(updateDoc(doc(db, 'projects/p1/moodBoards/bStampForge'), {
+      approvedBy: 'gc1', approvedByName: 'GC', approvedAt: serverTimestamp(),
+    }));
+    await assertFails(updateDoc(doc(db, 'projects/p1/moodBoards/bRevisionForge'), {
+      status: 'Revision Requested', revisionNotes: 'x',
+      approvedBy: 'gc1', approvedByName: 'GC', approvedAt: serverTimestamp(),
     }));
     await assertFails(deleteDoc(doc(db, 'projects/p1/moodBoards/bForge')));
     // Positive controls: staff curation/promotion still works.
@@ -191,6 +202,9 @@ describe('wave25 designDecisions client allowlist', () => {
     await assertSucceeds(updateDoc(doc(as('client1'), 'projects/p1/designDecisions/dReapprove'), {
       status: 'approved', approvedBy: 'client1', approvedByName: 'Client',
       approvedAt: serverTimestamp(), updatedAt: serverTimestamp(),
+    }));
+    await assertFails(updateDoc(doc(as('client1'), 'projects/p1/designDecisions/dRejectForge'), {
+      status: 'rejected', approvedBy: 'gc1', approvedByName: 'GC', approvedAt: serverTimestamp(),
     }));
     await assertFails(deleteDoc(doc(as('client1'), 'projects/p1/designDecisions/dForge')));
   });
