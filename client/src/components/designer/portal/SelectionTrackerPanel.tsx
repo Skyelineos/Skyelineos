@@ -1,16 +1,19 @@
 // Designer Portal — Selection Tracker panel for one room.
 // Reads/writes the existing projects/{id}/selections collection (additive fields).
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
   ExternalLink,
   FileText,
   FileUp,
+  Image as ImageIcon,
   Link2,
   Pencil,
   Plus,
   Printer,
+  Search,
+  Send,
   ShieldCheck,
   ShoppingCart,
   X,
@@ -68,6 +71,150 @@ import {
 import { AiActionsMenu } from './AiActionsMenu';
 import { EmptyState, StatusBadge } from './shared';
 
+// ── Materio-scale helpers (pure, exported for tests) ─────────────────────────
+// A real Materio export is ~612 items / 625 options across 38 locations and
+// 25 categories. At that scale search/filter/completeness must be instant and
+// client-side, and "unknown" must never render as $0.
+
+/** Loose option/spec fields that may ride on a selection doc (legacy items[],
+ *  Materio finish/dimensions) without being in DesignSelection yet. */
+export function selectionOptions(s: DesignSelection): any[] {
+  const anyS = s as any;
+  const raw = Array.isArray(anyS.items) ? anyS.items
+    : Array.isArray(anyS.options) ? anyS.options : [];
+  return raw.filter((i: any) => i && i.status !== 'removed');
+}
+
+export function selectionImageUrl(s: DesignSelection): string | null {
+  const anyS = s as any;
+  return s.imageUrl || anyS.imageUrls?.[0] ||
+    selectionOptions(s).find((i) => i.imageUrls?.[0] || i.imageUrl)?.imageUrls?.[0] ||
+    selectionOptions(s).find((i) => i.imageUrl)?.imageUrl || null;
+}
+
+/** Known price only. 0 / null / undefined = unknown, never $0. */
+export function knownPrice(s: DesignSelection): number | null {
+  if (typeof s.selectedAmount === 'number' && s.selectedAmount > 0) return s.selectedAmount;
+  if (typeof s.unitPrice === 'number' && s.unitPrice > 0)
+    return s.unitPrice * (s.quantity && s.quantity > 0 ? s.quantity : 1);
+  const opt = selectionOptions(s).find((i) => Number(i.totalCost) > 0 || Number(i.costPerUnit) > 0);
+  if (opt) return Number(opt.totalCost) > 0 ? Number(opt.totalCost) : Number(opt.costPerUnit);
+  return null;
+}
+
+export type CompletenessField = 'vendor' | 'price' | 'SKU' | 'image' | 'lead time';
+export function pricingCompleteness(s: DesignSelection): {
+  missing: CompletenessField[]; complete: boolean; exempt: boolean;
+} {
+  if (s.isNotApplicable) return { missing: [], complete: true, exempt: true };
+  const missing: CompletenessField[] = [];
+  if (!s.vendor && !selectionOptions(s).some((i) => i.vendor)) missing.push('vendor');
+  if (knownPrice(s) === null) missing.push('price');
+  if (!s.sku && !selectionOptions(s).some((i) => i.sku || i.model)) missing.push('SKU');
+  if (!selectionImageUrl(s)) missing.push('image');
+  if (s.leadTimeDays == null) missing.push('lead time');
+  return { missing, complete: missing.length === 0, exempt: false };
+}
+
+export function hasOptionOrSpec(s: DesignSelection): boolean {
+  return Boolean(s.productUrl || s.specSheetUrl || s.isCustom ||
+    selectionOptions(s).length > 0);
+}
+
+/** Hard blockers = cannot send for approval. Warnings = sendable, but the
+ *  client is approving with gaps (missing vendor also blocks PO later). */
+export function readyToSend(s: DesignSelection): {
+  eligible: boolean; blockers: string[]; warnings: string[];
+} {
+  const blockers: string[] = [];
+  const status = derivePipelineStatus(s);
+  if (status !== 'proposed') blockers.push(`already ${PIPELINE_LABELS[status].toLowerCase()}`);
+  if (s.isNotApplicable) blockers.push('marked N/A');
+  if (s.isTBD) blockers.push('still TBD — nothing concrete to approve');
+  if (!hasOptionOrSpec(s)) blockers.push('no option or product/spec link');
+  if (s.clientApprovalStatus === 'Checking w/ Client')
+    blockers.push('already sent — awaiting client');
+  const warnings = pricingCompleteness(s).missing.map((m) => `missing ${m}`);
+  return { eligible: blockers.length === 0, blockers, warnings };
+}
+
+/** Spec fields that differ from the latest approved snapshot. A change after
+ *  approval must not silently ride on the old approval — it needs re-approval
+ *  (new approval version), and purchase authorization stays separate. */
+export function changedSinceApproval(s: DesignSelection): string[] {
+  const history = Array.isArray(s.approvalHistory) ? s.approvalHistory : [];
+  const snap: any = history[history.length - 1]?.snapshot;
+  if (!snap) return [];
+  const pairs: [string, unknown, unknown][] = [
+    ['item', snap.itemName, s.itemName], ['vendor', snap.vendor, s.vendor],
+    ['SKU', snap.sku, s.sku], ['manufacturer', snap.manufacturer, s.manufacturer],
+    ['unit price', snap.unitPrice, s.unitPrice], ['quantity', snap.quantity, s.quantity],
+    ['selected amount', snap.selectedAmount, s.selectedAmount],
+    ['lead time', snap.leadTimeDays, s.leadTimeDays],
+  ];
+  return pairs
+    .filter(([, a, b]) => (a ?? null) !== (b ?? null) && !(a == null && (b === 0 || b === '')))
+    .map(([label]) => label);
+}
+
+/** Missing vendor (or unknown price) blocks purchase authorization / PO. */
+export function purchaseBlockers(s: DesignSelection): string[] {
+  const out: string[] = [];
+  if (!s.vendor && !selectionOptions(s).some((i) => i.vendor))
+    out.push('no vendor — cannot issue a PO');
+  if (knownPrice(s) === null) out.push('price unknown — cannot issue a PO');
+  const changed = changedSinceApproval(s);
+  if (changed.length) out.push(`changed since approval (${changed.join(', ')}) — re-approve first`);
+  return out;
+}
+
+export interface SelectionFilters {
+  query: string; status: string; room: string; category: string; completeness: string;
+}
+export function filterSelections(list: DesignSelection[], f: SelectionFilters): DesignSelection[] {
+  const q = f.query.trim().toLowerCase();
+  return list.filter((s) => {
+    if (f.status !== 'all') {
+      if (f.status === 'awaiting-client') {
+        if (s.clientApprovalStatus !== 'Checking w/ Client') return false;
+      } else if (derivePipelineStatus(s) !== f.status) return false;
+    }
+    if (f.room !== 'all' && (s.room || '') !== f.room) return false;
+    if (f.category !== 'all' && (s.category || '') !== f.category) return false;
+    if (f.completeness !== 'all') {
+      const c = pricingCompleteness(s);
+      if (f.completeness === 'complete' && !c.complete) return false;
+      if (f.completeness === 'incomplete' && c.complete) return false;
+      if (f.completeness.startsWith('missing-') &&
+          !c.missing.includes(f.completeness.slice(8) as CompletenessField)) return false;
+    }
+    if (q) {
+      const hay = [s.itemName, s.category, s.room, s.vendor, s.manufacturer, s.sku,
+        (s as any).finish, (s as any).dimensions, (s as any).size, s.notes,
+        ...selectionOptions(s).flatMap((i) => [i.productName, i.vendor, i.sku])]
+        .filter(Boolean).join(' ').toLowerCase();
+      if (!q.split(/\s+/).every((word) => hay.includes(word))) return false;
+    }
+    return true;
+  });
+}
+
+export function summarizeSelections(list: DesignSelection[]) {
+  const byStatus = Object.fromEntries(SELECTION_PIPELINE.map((st) => [st, 0])) as
+    Record<SelectionPipelineStatus, number>;
+  let awaitingClient = 0, incomplete = 0, optionCount = 0, readyCount = 0, changedCount = 0;
+  for (const s of list) {
+    byStatus[derivePipelineStatus(s)]++;
+    if (s.clientApprovalStatus === 'Checking w/ Client') awaitingClient++;
+    if (!pricingCompleteness(s).complete) incomplete++;
+    optionCount += selectionOptions(s).length;
+    if (readyToSend(s).eligible) readyCount++;
+    if (changedSinceApproval(s).length) changedCount++;
+  }
+  return { total: list.length, byStatus, awaitingClient, incomplete, optionCount, readyCount, changedCount };
+}
+
+
 interface Props {
   projectId: string;
   projectName: string;
@@ -104,111 +251,398 @@ export function SelectionTrackerPanel({
   const [importing, setImporting] = useState(false);
   const { toast } = useToast();
 
+  // Materio-scale browsing: instant search + filters over this room or the
+  // whole project (612 items), windowed rendering so the DOM stays small.
+  const hasProjectScope = !!allSelections && allSelections.length > selections.length;
+  const [scope, setScope] = useState<'room' | 'project'>('room');
+  const source = scope === 'project' && allSelections ? allSelections : selections;
+  const [filters, setFilters] = useState<SelectionFilters>({
+    query: '', status: 'all', room: 'all', category: 'all', completeness: 'all',
+  });
+  const setFilter = (k: keyof SelectionFilters, v: string) =>
+    setFilters((f) => ({ ...f, [k]: v }));
+  const [visibleCount, setVisibleCount] = useState(60);
+  useEffect(() => { setVisibleCount(60); }, [filters, scope]);
+  const [checked, setChecked] = useState<Set<string>>(new Set());
+  const [confirmBulk, setConfirmBulk] = useState(false);
+  const [sending, setSending] = useState(false);
+
+  const summary = useMemo(() => summarizeSelections(source), [source]);
+  const filtered = useMemo(() => filterSelections(source, filters), [source, filters]);
+  const visible = filtered.slice(0, visibleCount);
+  const roomOptions = useMemo(
+    () => [...new Set(source.map((x) => x.room).filter(Boolean) as string[])].sort(),
+    [source]);
+  const categoryOptions = useMemo(
+    () => [...new Set(source.map((x) => x.category).filter(Boolean) as string[])].sort(),
+    [source]);
+  const checkedList = useMemo(
+    () => source.filter((x) => checked.has(x.id)), [source, checked]);
+  const bulkEligible = checkedList.filter((x) => readyToSend(x).eligible);
+  const bulkSkipped = checkedList.filter((x) => !readyToSend(x).eligible);
+  const bulkWarnings = bulkEligible.filter((x) => readyToSend(x).warnings.length);
+
   function printSnapshot() {
     const html = buildSelectionSnapshotHtml({
-      projectName,
-      roomName,
-      selections,
-      rooms,
+      projectName, roomName, selections: filtered, rooms,
     });
     const win = window.open('', '_blank');
     if (!win) {
-      toast({
-        title: 'Pop-up blocked',
-        description: 'Allow pop-ups to open the printable snapshot.',
-        variant: 'destructive',
-      });
+      toast({ title: 'Pop-up blocked', description: 'Allow pop-ups to open the printable snapshot.', variant: 'destructive' });
       return;
     }
-    win.document.write(html);
-    win.document.close();
-    win.focus();
-    win.print();
+    win.document.write(html); win.document.close(); win.focus(); win.print();
   }
 
-  const overAllowance = selections.filter((s) => computeVariance(s) > 0).length;
-  const missingLinks = selections.filter(
-    (s) => !selectionHasRequiredLink(s)
-  ).length;
+  const overAllowance = source.filter(
+    (x) => knownPrice(x) !== null && (x.allowanceAmount || 0) > 0 && computeVariance(x) > 0).length;
+  const missingLinks = source.filter((x) => !selectionHasRequiredLink(x)).length;
+
+  function toggleChecked(id: string, on: boolean) {
+    setChecked((prev) => { const n = new Set(prev); on ? n.add(id) : n.delete(id); return n; });
+  }
+  function checkAllVisibleEligible() {
+    setChecked(new Set(filtered.filter((x) => readyToSend(x).eligible).map((x) => x.id)));
+  }
+
+  // Guarded bulk send-for-approval. Only proposed items with a concrete
+  // option/spec that are not already awaiting the client. This does NOT
+  // approve anything and does NOT authorize purchase/ordering.
+  // Contract (docs/materio-vs-skyelineos.md): flip to awaiting-client, then
+  // POST e-sign packet(s) of <=50; packet failure is reported, never hidden.
+  async function bulkSendForApproval() {
+    const items = bulkEligible;
+    if (!items.length || sending) return;
+    setSending(true);
+    // 1) Flip to awaiting-client first: the proposal API only batches
+    //    selections already in that state, and the flip is the send itself.
+    let sent = 0; const failed: string[] = []; const flipped: DesignSelection[] = [];
+    for (const item of items) {
+      try {
+        await updateSelection(projectId, item.id, {
+          clientApprovalStatus: 'Checking w/ Client',
+          designStatus: 'inReview',
+        } as Partial<DesignSelection>);
+        sent++; flipped.push(item);
+      } catch (e: any) {
+        failed.push(`${item.itemName || item.category || item.id}: ${e?.message || 'failed'}`);
+      }
+    }
+    // 2) Create e-sign packet(s), max 50 items per packet (API limit).
+    //    Contract: POST {title, items:[{selectionId, optionId?}], idempotencyKey}.
+    //    A packet failure does not unsend: selections already await the
+    //    client by status; say exactly that instead of claiming success.
+    let packetNote = '';
+    if (flipped.length) {
+      const chunks: DesignSelection[][] = [];
+      for (let i = 0; i < flipped.length; i += 50) chunks.push(flipped.slice(i, i + 50));
+      let packets = 0; const packetErrors: string[] = [];
+      for (const chunk of chunks) {
+        try {
+          const res = await authFetch(`/api/projects/${projectId}/selection-proposals`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              title: `${projectName} — selections for approval (${chunk.length})`,
+              items: chunk.map((x) => {
+                const opts = selectionOptions(x);
+                const legacyOptions = Array.isArray((x as any).options) &&
+                  (x as any).options.length > 0 && !Array.isArray((x as any).items);
+                const chosen = opts.find((o: any) => o.status === 'approved') ||
+                  opts.find((o: any) => o.status === 'proposed') || opts[0];
+                return {
+                  selectionId: x.id,
+                  ...(legacyOptions && chosen?.id ? { optionId: String(chosen.id) } : {}),
+                };
+              }),
+              idempotencyKey: `bulk-${Date.now().toString(36)}-${chunk[0].id}`.slice(0, 120),
+            }),
+          });
+          if (res.ok) packets++;
+          else if (res.status === 404 || res.status === 501)
+            packetErrors.push('signature-packet API is not live yet');
+          else {
+            const data = await res.json().catch(() => ({}));
+            packetErrors.push(data.error || `packet creation failed (${res.status})`);
+          }
+        } catch (e: any) {
+          packetErrors.push(e?.message || 'packet creation failed');
+        }
+      }
+      packetNote = packets
+        ? `${packets} e-sign packet${packets === 1 ? '' : 's'} created for the client to sign.`
+        : `No e-sign packet was created (${packetErrors[0] || 'unknown error'}) — selections were still sent by status and the client can approve them individually.`;
+      if (packets && packetErrors.length)
+        packetNote += ` ${packetErrors.length} packet(s) failed: ${packetErrors[0]}`;
+    }
+    setSending(false);
+    setConfirmBulk(false);
+    setChecked((prev) => {
+      const n = new Set(prev);
+      flipped.forEach((x) => n.delete(x.id));
+      return n;
+    });
+    toast({
+      title: sent ? `Sent ${sent} selection${sent === 1 ? '' : 's'} for client approval` : 'Nothing was sent',
+      description: [
+        'Approval is not purchase authorization — nothing may be ordered from this alone.',
+        packetNote,
+        failed.length ? `Failed: ${failed.slice(0, 3).join('; ')}${failed.length > 3 ? ` (+${failed.length - 3} more)` : ''}` : '',
+      ].filter(Boolean).join(' '),
+      variant: failed.length && !sent ? 'destructive' : undefined,
+    });
+  }
+
+  const filterSelect = (
+    label: string, key: keyof SelectionFilters, options: [string, string][],
+  ) => (
+    <label className="flex min-w-0 flex-1 flex-col gap-1 sm:flex-none">
+      <span className="text-[11px] font-medium uppercase tracking-wide text-gray-400">{label}</span>
+      <Select value={filters[key]} onValueChange={(v) => setFilter(key, v)}>
+        <SelectTrigger className="h-9 w-full text-xs sm:w-40" aria-label={label}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {options.map(([v, l]) => <SelectItem key={v} value={v}>{l}</SelectItem>)}
+        </SelectContent>
+      </Select>
+    </label>
+  );
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <h4 className="text-sm font-semibold text-gray-500 uppercase tracking-widest">
-            Selections ({selections.length})
+            Selections ({source.length})
           </h4>
-          {overAllowance > 0 && (
-            <Badge tone="red">{overAllowance} over allowance</Badge>
-          )}
-          {missingLinks > 0 && (
-            <Badge tone="amber">{missingLinks} missing links</Badge>
+          {overAllowance > 0 && <Badge tone="red">{overAllowance} over allowance</Badge>}
+          {missingLinks > 0 && <Badge tone="amber">{missingLinks} missing links</Badge>}
+          {summary.changedCount > 0 && (
+            <Badge tone="red">{summary.changedCount} changed since approval</Badge>
           )}
         </div>
-        <div className="flex items-center gap-2">
-          <AiActionsMenu
-            scope="room"
-            context={{ projectId, roomId, roomName }}
-          />
-          <Button
-            size="sm"
-            variant="outline"
-            className="gap-1.5"
-            onClick={printSnapshot}
-            disabled={!selections.length}
-          >
+        <div className="flex flex-wrap items-center gap-2">
+          <AiActionsMenu scope="room" context={{ projectId, roomId, roomName }} />
+          <Button size="sm" variant="outline" className="gap-1.5" onClick={printSnapshot} disabled={!filtered.length}>
             <Printer className="w-4 h-4" /> Print / PDF snapshot
           </Button>
           {canEdit && (
-            <Button
-              size="sm"
-              variant="outline"
-              className="gap-1.5"
-              onClick={() => setImporting(true)}
-            >
+            <Button size="sm" variant="outline" className="gap-1.5" onClick={() => setImporting(true)}>
               <FileUp className="w-4 h-4" /> Materio CSV
             </Button>
           )}
           {canEdit && (
-            <Button
-              size="sm"
-              className="gap-1.5"
-              onClick={() => setAdding(true)}
-            >
+            <Button size="sm" className="gap-1.5" onClick={() => setAdding(true)}>
               <Plus className="w-4 h-4" /> Add selection
             </Button>
           )}
         </div>
       </div>
 
-      {!selections.length && (
-        <EmptyState
-          icon={Link2}
-          title="No selections for this room"
-          hint={
-            canEdit
-              ? 'Track products, allowances, and approvals here.'
-              : 'Selections will appear as the designer adds them.'
-          }
-        />
+      {/* Status / option summary — counts, never invented dollars */}
+      <div className="flex flex-wrap gap-1.5 text-xs" aria-label="Selection summary">
+        {SELECTION_PIPELINE.map((st) => (
+          <button key={st} type="button"
+            onClick={() => setFilter('status', filters.status === st ? 'all' : st)}
+            className={`rounded-full px-2.5 py-1 ${filters.status === st ? 'bg-[#C9A96E]/25 font-semibold text-[#8a6a3a]' : 'bg-gray-100 text-gray-600'}`}>
+            {PIPELINE_LABELS[st]} {summary.byStatus[st]}
+          </button>
+        ))}
+        <button type="button"
+          onClick={() => setFilter('status', filters.status === 'awaiting-client' ? 'all' : 'awaiting-client')}
+          className={`rounded-full px-2.5 py-1 ${filters.status === 'awaiting-client' ? 'bg-blue-100 font-semibold text-blue-700' : 'bg-gray-100 text-gray-600'}`}>
+          Awaiting client {summary.awaitingClient}
+        </button>
+        <span className="rounded-full bg-gray-100 px-2.5 py-1 text-gray-600">
+          {summary.optionCount} option{summary.optionCount === 1 ? '' : 's'}
+        </span>
+        <span className="rounded-full bg-gray-100 px-2.5 py-1 text-gray-600">
+          {summary.incomplete} pricing-incomplete
+        </span>
+        <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-emerald-700">
+          {summary.readyCount} ready to send
+        </span>
+      </div>
+
+      {/* Search + filters (sticky so they stay reachable in a 612-item list) */}
+      <div className="sticky top-0 z-10 -mx-1 space-y-2 bg-white/95 px-1 py-2 backdrop-blur">
+        <div className="flex flex-wrap items-end gap-2">
+          <label className="flex min-w-[180px] flex-[2] flex-col gap-1">
+            <span className="text-[11px] font-medium uppercase tracking-wide text-gray-400">Search</span>
+            <span className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
+              <Input value={filters.query} aria-label="Search selections"
+                onChange={(e) => setFilter('query', e.target.value)}
+                placeholder="Item, SKU, vendor, finish, room…"
+                className="h-9 pl-8 pr-8 text-sm" />
+              {filters.query && (
+                <button type="button" aria-label="Clear search"
+                  onClick={() => setFilter('query', '')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400">
+                  <X className="h-4 w-4" />
+                </button>
+              )}
+            </span>
+          </label>
+          {hasProjectScope && (
+            <label className="flex flex-col gap-1">
+              <span className="text-[11px] font-medium uppercase tracking-wide text-gray-400">Scope</span>
+              <Select value={scope} onValueChange={(v) => { setScope(v as 'room' | 'project'); setChecked(new Set()); }}>
+                <SelectTrigger className="h-9 w-36 text-xs" aria-label="Scope"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="room">This room ({selections.length})</SelectItem>
+                  <SelectItem value="project">Whole project ({allSelections!.length})</SelectItem>
+                </SelectContent>
+              </Select>
+            </label>
+          )}
+          {filterSelect('Status', 'status', [
+            ['all', 'All statuses'],
+            ...SELECTION_PIPELINE.map((st) => [st, PIPELINE_LABELS[st]] as [string, string]),
+            ['awaiting-client', 'Awaiting client'],
+          ])}
+          {roomOptions.length > 1 && filterSelect('Room / location', 'room', [
+            ['all', 'All rooms'], ...roomOptions.map((r) => [r, r] as [string, string]),
+          ])}
+          {categoryOptions.length > 1 && filterSelect('Category', 'category', [
+            ['all', 'All categories'], ...categoryOptions.map((c) => [c, c] as [string, string]),
+          ])}
+          {filterSelect('Pricing', 'completeness', [
+            ['all', 'Any completeness'], ['complete', 'Pricing complete'],
+            ['incomplete', 'Pricing incomplete'], ['missing-vendor', 'Missing vendor'],
+            ['missing-price', 'Missing price'], ['missing-SKU', 'Missing SKU'],
+            ['missing-image', 'Missing image'], ['missing-lead time', 'Missing lead time'],
+          ])}
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs text-gray-500">
+          <span>Showing {visible.length} of {filtered.length}{filtered.length !== source.length ? ` (filtered from ${source.length})` : ''}</span>
+          {canEdit && filtered.some((x) => readyToSend(x).eligible) && (
+            <button type="button" className="font-medium text-[#8a6a3a] underline" onClick={checkAllVisibleEligible}>
+              Select all ready-to-send in view ({filtered.filter((x) => readyToSend(x).eligible).length})
+            </button>
+          )}
+          {(filters.query || filters.status !== 'all' || filters.room !== 'all' ||
+            filters.category !== 'all' || filters.completeness !== 'all') && (
+            <button type="button" className="underline"
+              onClick={() => setFilters({ query: '', status: 'all', room: 'all', category: 'all', completeness: 'all' })}>
+              Clear filters
+            </button>
+          )}
+        </div>
+      </div>
+
+      {!source.length && (
+        <EmptyState icon={Link2} title="No selections for this room"
+          hint={canEdit ? 'Track products, allowances, and approvals here.' : 'Selections will appear as the designer adds them.'} />
+      )}
+      {source.length > 0 && !filtered.length && (
+        <EmptyState icon={Search} title="No selections match"
+          hint="Try a different search or clear the filters." />
       )}
 
       <div className="space-y-3">
-        {selections.map((s) => (
+        {visible.map((s) => (
           <SelectionRow
             key={s.id}
             projectId={projectId}
             projectName={projectName}
-            roomName={roomName}
+            roomName={s.room || roomName}
+            showRoom={scope === 'project'}
             selection={s}
             canEdit={canEdit}
             canReview={canReview}
             canAuthorizePurchase={canAuthorizePurchase}
             isDesigner={viewerRole === 'designer'}
+            checked={canEdit ? checked.has(s.id) : undefined}
+            onCheckedChange={canEdit ? (on) => toggleChecked(s.id, on) : undefined}
             onEdit={() => setEditing(s)}
           />
         ))}
       </div>
+
+      {/* Windowed rendering: variable-height cards make true virtualization
+          fragile, so render in chunks — DOM stays ~60 cards at 612 items. */}
+      {filtered.length > visible.length && (
+        <div className="flex flex-wrap items-center justify-center gap-2 py-2">
+          <Button size="sm" variant="outline" onClick={() => setVisibleCount((n) => n + 60)}>
+            Show next 60 ({filtered.length - visible.length} remaining)
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => setVisibleCount(filtered.length)}>
+            Show all {filtered.length}
+          </Button>
+        </div>
+      )}
+
+      {/* Sticky bulk action bar */}
+      {canEdit && checked.size > 0 && (
+        <div className="sticky bottom-2 z-10 flex flex-wrap items-center gap-2 rounded-xl border border-[#C9A96E]/50 bg-white/95 p-3 shadow-lg backdrop-blur">
+          <span className="text-sm font-medium text-gray-800">
+            {checked.size} selected · {bulkEligible.length} ready to send
+            {bulkSkipped.length > 0 && <span className="text-amber-700"> · {bulkSkipped.length} will be skipped</span>}
+          </span>
+          <span className="text-xs text-gray-500">Sending asks for approval. It does not approve or authorize ordering.</span>
+          <span className="ml-auto flex gap-2">
+            <Button size="sm" variant="ghost" onClick={() => setChecked(new Set())}>Clear</Button>
+            <Button size="sm" className="gap-1.5" disabled={!bulkEligible.length || sending}
+              onClick={() => setConfirmBulk(true)}>
+              <Send className="h-3.5 w-3.5" /> Send {bulkEligible.length} for approval
+            </Button>
+          </span>
+        </div>
+      )}
+
+      <Dialog open={confirmBulk} onOpenChange={(o) => { if (!o && !sending) setConfirmBulk(false); }}>
+        <DialogContent className="max-h-[90vh] max-w-lg overflow-auto">
+          <DialogHeader>
+            <DialogTitle>Send {bulkEligible.length} selection{bulkEligible.length === 1 ? '' : 's'} for client approval?</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3 text-sm text-gray-600">
+            <ul className="max-h-40 space-y-1 overflow-auto">
+              {bulkEligible.slice(0, 10).map((x) => (
+                <li key={x.id} className="truncate">• {x.itemName || x.category || x.id}{x.room ? ` — ${x.room}` : ''}</li>
+              ))}
+              {bulkEligible.length > 10 && <li>• …and {bulkEligible.length - 10} more</li>}
+            </ul>
+            {bulkEligible.some((x) => knownPrice(x) !== null && (x.allowanceAmount || 0) > 0 && computeVariance(x) > 0) && (
+              <p className="rounded-lg bg-red-50 px-3 py-2 text-red-700">
+                Some of these are over allowance. Over-allowance items cannot be
+                batch e-signed (their change order must be created through the
+                single-item approve route) — they will still be sent by status,
+                and the packet step will report the refusal.
+              </p>
+            )}
+            {bulkWarnings.length > 0 && (
+              <p className="rounded-lg bg-amber-50 px-3 py-2 text-amber-800">
+                {bulkWarnings.length} of these have pricing gaps (
+                {[...new Set(bulkWarnings.flatMap((x) => readyToSend(x).warnings))].join(', ')}).
+                The client would approve without that information. Missing vendor or
+                unknown price still blocks any purchase order later.
+              </p>
+            )}
+            {bulkSkipped.length > 0 && (
+              <div className="rounded-lg bg-gray-50 px-3 py-2">
+                <p className="font-medium text-gray-700">{bulkSkipped.length} selected will NOT be sent:</p>
+                <ul className="mt-1 space-y-0.5 text-xs">
+                  {bulkSkipped.slice(0, 6).map((x) => (
+                    <li key={x.id}>{x.itemName || x.category || x.id} — {readyToSend(x).blockers.join('; ')}</li>
+                  ))}
+                  {bulkSkipped.length > 6 && <li>…and {bulkSkipped.length - 6} more</li>}
+                </ul>
+              </div>
+            )}
+            <p>This creates an approval request (e-sign packet when that API is live).
+              It does <strong>not</strong> approve the selections and does <strong>not</strong> authorize
+              purchasing or ordering anything.</p>
+          </div>
+          <DialogFooter>
+            <Button variant="ghost" disabled={sending} onClick={() => setConfirmBulk(false)}>Cancel</Button>
+            <Button disabled={sending || !bulkEligible.length} onClick={bulkSendForApproval}>
+              {sending ? 'Sending…' : `Send ${bulkEligible.length} for approval`}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {importing && (
         <MaterioImportDialog
@@ -222,8 +656,8 @@ export function SelectionTrackerPanel({
       {(adding || editing) && (
         <SelectionDialog
           projectId={projectId}
-          roomId={roomId}
-          roomName={roomName}
+          roomId={editing?.roomId || roomId}
+          roomName={editing?.room || roomName}
           existing={editing}
           onClose={() => {
             setAdding(false);
@@ -257,21 +691,27 @@ function SelectionRow({
   projectId,
   projectName,
   roomName,
+  showRoom = false,
   selection: s,
   canEdit,
   canReview,
   canAuthorizePurchase,
   isDesigner,
+  checked,
+  onCheckedChange,
   onEdit,
 }: {
   projectId: string;
   projectName: string;
   roomName: string;
+  showRoom?: boolean;
   selection: DesignSelection;
   canEdit: boolean;
   canReview: boolean;
   canAuthorizePurchase: boolean;
   isDesigner: boolean;
+  checked?: boolean;
+  onCheckedChange?: (on: boolean) => void;
   onEdit: () => void;
 }) {
   const { toast } = useToast();
@@ -283,6 +723,14 @@ function SelectionRow({
   const purchaseAuthorized = isPurchaseAuthorized(s);
   const history = Array.isArray(s.approvalHistory) ? s.approvalHistory : [];
   const latestApproval = history[history.length - 1];
+  const completeness = pricingCompleteness(s);
+  const readiness = readyToSend(s);
+  const changedFields = changedSinceApproval(s);
+  const poBlockers = purchaseBlockers(s);
+  const options = selectionOptions(s);
+  const imageUrl = selectionImageUrl(s);
+  const price = knownPrice(s);
+  const allowanceKnown = typeof s.allowanceAmount === 'number' && s.allowanceAmount > 0;
 
   async function advance(next: SelectionPipelineStatus) {
     if (next === 'approved' && !hasLink) {
@@ -335,6 +783,14 @@ function SelectionRow({
   }
 
   async function authorize() {
+    if (poBlockers.length) {
+      toast({
+        title: 'Cannot authorize purchase yet',
+        description: poBlockers.join('; ') + '. Approval alone never authorizes ordering.',
+        variant: 'destructive',
+      });
+      return;
+    }
     try {
       await authorizeSelectionPurchase(projectId, s);
       toast({
@@ -351,8 +807,23 @@ function SelectionRow({
   }
 
   return (
-    <div className="rounded-xl border border-gray-200 bg-white p-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
+    <div className={`rounded-xl border bg-white p-3 sm:p-4 ${checked ? 'border-[#C9A96E] ring-1 ring-[#C9A96E]/40' : 'border-gray-200'}`}>
+      <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between">
+        {onCheckedChange && (
+          <span className="flex items-center gap-2 pt-0.5">
+            <Checkbox checked={!!checked} aria-label={`Select ${s.itemName || s.category || 'selection'} for bulk send`}
+              onCheckedChange={(v) => onCheckedChange(!!v)} />
+            <span className="text-xs text-gray-400 sm:hidden">Select for bulk send</span>
+          </span>
+        )}
+        {imageUrl ? (
+          <img src={imageUrl} alt="" loading="lazy"
+            className="h-16 w-16 shrink-0 rounded-lg object-cover" />
+        ) : (
+          <span className="hidden h-16 w-16 shrink-0 items-center justify-center rounded-lg bg-gray-50 sm:flex" aria-hidden>
+            <ImageIcon className="h-5 w-5 text-gray-300" />
+          </span>
+        )}
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 flex-wrap">
             <p className="font-medium text-gray-900">
@@ -379,14 +850,34 @@ function SelectionRow({
                 Materio
               </span>
             )}
+            {changedFields.length > 0 && (
+              <span className="text-xs rounded-full bg-red-50 px-2 py-0.5 font-medium text-red-600">
+                Changed since approval: {changedFields.join(', ')} — needs re-approval
+              </span>
+            )}
+            {status === 'proposed' && canEdit && (
+              readiness.eligible ? (
+                <span className="text-xs rounded-full bg-emerald-50 px-2 py-0.5 text-emerald-700">
+                  Ready to send{readiness.warnings.length ? ` (gaps: ${readiness.warnings.join(', ')})` : ''}
+                </span>
+              ) : (
+                <span className="text-xs rounded-full bg-gray-100 px-2 py-0.5 text-gray-500">
+                  Not ready: {readiness.blockers.join('; ')}
+                </span>
+              )
+            )}
           </div>
           <p className="text-xs text-gray-500 mt-0.5">
             {[
+              showRoom ? s.room : null,
               s.category,
               s.vendor,
               s.manufacturer,
               s.sku ? `SKU ${s.sku}` : null,
+              (s as any).finish ? `Finish ${(s as any).finish}` : null,
+              (s as any).dimensions || (s as any).size || null,
               s.leadTimeDays != null ? `${s.leadTimeDays}-day lead` : null,
+              options.length ? `${options.length} option${options.length === 1 ? '' : 's'}` : null,
             ]
               .filter(Boolean)
               .join(' · ')}
@@ -465,10 +956,10 @@ function SelectionRow({
             <span className="text-gray-500">
               Allowance{' '}
               <span className="font-medium text-gray-800 tabular-nums">
-                {formatCurrency(s.allowanceAmount || 0)}
+                {allowanceKnown ? formatCurrency(s.allowanceAmount!) : 'not set'}
               </span>
             </span>
-            {s.unitPrice != null && (
+            {typeof s.unitPrice === 'number' && s.unitPrice > 0 && (
               <span className="text-gray-500">
                 Unit{' '}
                 <span className="font-medium text-gray-800 tabular-nums">
@@ -480,20 +971,58 @@ function SelectionRow({
             <span className="text-gray-500">
               Selected{' '}
               <span className="font-medium text-gray-800 tabular-nums">
-                {s.selectedAmount ? formatCurrency(s.selectedAmount) : 'unknown'}
+                {price !== null ? formatCurrency(price) : 'price unknown'}
               </span>
             </span>
-            <span
-              className={
-                over
-                  ? 'text-red-600 font-semibold tabular-nums'
-                  : 'text-emerald-600 font-medium tabular-nums'
-              }
-            >
-              {over ? '+' : ''}
-              {formatCurrency(variance)}
-            </span>
+            {price !== null && allowanceKnown ? (
+              <span className={over ? 'text-red-600 font-semibold tabular-nums' : 'text-emerald-600 font-medium tabular-nums'}>
+                {over ? '+' : ''}{formatCurrency(variance)} vs allowance
+              </span>
+            ) : (
+              <span className="text-xs text-gray-400">variance unknown until price and allowance are known</span>
+            )}
           </div>
+
+          {/* Pricing completeness — what is still missing, by name */}
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {completeness.exempt ? (
+              <span className="text-xs rounded-full bg-gray-100 px-2 py-0.5 text-gray-500">N/A — completeness exempt</span>
+            ) : completeness.complete ? (
+              <span className="text-xs rounded-full bg-emerald-50 px-2 py-0.5 text-emerald-700">Pricing complete</span>
+            ) : completeness.missing.map((m) => (
+              <span key={m} className="text-xs rounded-full bg-amber-50 px-2 py-0.5 text-amber-700">
+                Missing {m}{m === 'vendor' || m === 'price' ? ' · blocks PO' : ''}
+              </span>
+            ))}
+          </div>
+
+          {/* Option compare (Materio items often carry 2+ options) */}
+          {options.length > 1 && (
+            <details className="mt-2">
+              <summary className="cursor-pointer text-xs font-medium text-[#8a6a3a]">
+                Compare {options.length} options
+              </summary>
+              <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                {options.map((o: any, i: number) => (
+                  <div key={o.id || i} className={`rounded-lg border p-2 text-xs ${o.status === 'approved' ? 'border-emerald-300 bg-emerald-50' : 'border-gray-200'}`}>
+                    <p className="font-medium text-gray-800">{o.productName || o.name || `Option ${i + 1}`}</p>
+                    <p className="mt-0.5 text-gray-500">
+                      {[o.vendor, o.sku ? `SKU ${o.sku}` : null, o.finish, o.size || o.dimensions,
+                        o.status && o.status !== 'proposed' ? o.status : null].filter(Boolean).join(' · ') || 'No spec details'}
+                    </p>
+                    <p className="mt-0.5 tabular-nums text-gray-700">
+                      {Number(o.totalCost) > 0 ? formatCurrency(Number(o.totalCost))
+                        : Number(o.costPerUnit) > 0 ? `${formatCurrency(Number(o.costPerUnit))}${o.unit ? `/${o.unit}` : ''}`
+                        : 'price unknown'}
+                    </p>
+                    {o.productUrl && (
+                      <a href={o.productUrl} target="_blank" rel="noreferrer" className="text-blue-600">Product</a>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
 
           {/* Warnings */}
           <div className="flex flex-wrap gap-2 mt-2">
@@ -565,7 +1094,7 @@ function SelectionRow({
         </div>
 
         {/* Actions */}
-        <div className="flex flex-col items-end gap-2">
+        <div className="flex flex-wrap items-center gap-2 sm:flex-col sm:items-end">
           {canEdit && (
             <div className="flex items-center gap-1.5">
               <Button
@@ -612,14 +1141,23 @@ function SelectionRow({
             </div>
           )}
           {canAuthorizePurchase && status === 'approved' && !purchaseAuthorized && (
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-8 gap-1 border-[#C9A96E] text-[#8a6a3a]"
-              onClick={authorize}
-            >
-              <ShoppingCart className="w-3.5 h-3.5" /> Authorize purchase
-            </Button>
+            <span className="flex flex-col items-end gap-1">
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-8 gap-1 border-[#C9A96E] text-[#8a6a3a]"
+                disabled={poBlockers.length > 0}
+                title={poBlockers.join('; ')}
+                onClick={authorize}
+              >
+                <ShoppingCart className="w-3.5 h-3.5" /> Authorize purchase
+              </Button>
+              {poBlockers.length > 0 && (
+                <span className="max-w-[220px] text-right text-[11px] text-amber-700">
+                  Blocked: {poBlockers.join('; ')}
+                </span>
+              )}
+            </span>
           )}
           {canReview && status === 'proposed' && (
             <div className="flex items-center gap-1.5">
@@ -989,16 +1527,28 @@ function SelectionDialog({
             </div>
           </div>
 
-          <div
-            className={`text-sm rounded-lg px-3 py-2 ${variance > 0 ? 'bg-red-50 text-red-600' : 'bg-emerald-50 text-emerald-700'}`}
-          >
-            Variance:{' '}
-            <span className="font-semibold tabular-nums">
-              {variance > 0 ? '+' : ''}
-              {formatCurrency(variance)}
-            </span>
-            {variance > 0 && ' — over allowance'}
-          </div>
+          {existing && derivePipelineStatus(existing) !== 'proposed' && (
+            <p className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">
+              This selection is already {PIPELINE_LABELS[derivePipelineStatus(existing)].toLowerCase()}.
+              Editing its spec does not change what the client approved — the approved
+              snapshot stays on record, the row will flag “changed since approval,” and
+              it must be re-approved (new version) before purchase can be authorized.
+            </p>
+          )}
+          {(parseFloat(form.selectedAmount) > 0 && parseFloat(form.allowanceAmount) > 0) ? (
+            <div className={`text-sm rounded-lg px-3 py-2 ${variance > 0 ? 'bg-red-50 text-red-600' : 'bg-emerald-50 text-emerald-700'}`}>
+              Variance:{' '}
+              <span className="font-semibold tabular-nums">
+                {variance > 0 ? '+' : ''}{formatCurrency(variance)}
+              </span>
+              {variance > 0 && ' — over allowance'}
+            </div>
+          ) : (
+            <div className="rounded-lg bg-gray-50 px-3 py-2 text-sm text-gray-500">
+              Variance unknown — enter both an allowance and a selected price.
+              Blank means unknown, not $0.
+            </div>
+          )}
 
           <Input
             value={form.productUrl}
