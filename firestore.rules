@@ -365,6 +365,41 @@ service cloud.firestore {
              get(/databases/$(database)/documents/projects/$(projectId)).data);
     }
 
+    // Wave23 template/inspiration org read: a STAMPED doc is readable only
+    // by an active member of that org (any allowlisted role, org not
+    // suspended/archived). Absent/null/empty orgId = legacy dual-read
+    // (Tyler-gated backfill/enforcement unchanged — legacy stays visible).
+    function orgMemberOf(orgId) {
+      return orgId is string && orgId.matches('^[A-Za-z0-9][A-Za-z0-9-]*$')
+        && exists(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid))
+        && get(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)).data.status == 'active'
+        && get(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)).data.orgId == orgId
+        && get(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)).data.userId == request.auth.uid
+        && get(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)).data.get('role', '')
+           in ['admin','gc','projectManager','designer','client','sub','subcontractor','vendor']
+        && (!exists(/databases/$(database)/documents/organizations/$(orgId))
+            || get(/databases/$(database)/documents/organizations/$(orgId)).data.get('status', 'active') == 'active');
+    }
+    function orgReadOk(data) {
+      return !('orgId' in data) || data.orgId == null || data.orgId == ''
+        || orgMemberOf(data.orgId);
+    }
+    // Wave23 draft templates: explicit draft (status/isDraft) is visible
+    // only to GC/admin or its creator. Absent status = legacy published.
+    function templateDraft(data) {
+      return data.get('isDraft', false) == true || data.get('status', '') == 'draft';
+    }
+    function templateVisible(data) {
+      // Creator may be a uid (Templates page) or a verified email
+      // (legacy standard-template seeders stamp createdByEmail).
+      return orgReadOk(data)
+        && (!templateDraft(data) || isGCOnly()
+            || data.get('createdBy', '') == request.auth.uid
+            || (emailVerified() && request.auth.token.email is string
+                && data.get('createdBy', '') is string
+                && data.get('createdBy', '').lower() == request.auth.token.email.lower()));
+    }
+
     // Users — field-level profile ownership (SKY-003 round 4, ChatGPT
     // third review, Finding 1).
     //
@@ -850,7 +885,9 @@ service cloud.firestore {
       // caller's linked contact (no arbitrary clientContactId spoof),
       // owner/contact/org pinned on update, deactivated writes denied
       // (isClient role is deactivation-stripped).
-      allow read: if isGCOnly() || isDesignerOnly()
+      // Wave23: staff/designer read is org-gated on stamped docs; the
+      // owning client always reads their own.
+      allow read: if ((isGCOnly() || isDesignerOnly()) && orgReadOk(resource.data))
         || (isClient() && (
               resource.data.clientUid == request.auth.uid
               || (clientLinkedContactId() != null && resource.data.clientContactId == clientLinkedContactId())
@@ -861,12 +898,12 @@ service cloud.firestore {
           && (!('clientContactId' in request.resource.data)
               || request.resource.data.clientContactId == clientLinkedContactId())))
         && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly()
+      allow update: if (isGCOnly() && orgReadOk(resource.data))
         || (isClient() && resource.data.clientUid == request.auth.uid
             && request.resource.data.clientUid == resource.data.clientUid
             && request.resource.data.get('clientContactId', '') == resource.data.get('clientContactId', '')
             && orgIdImmutable());
-      allow delete: if isGCOnly()
+      allow delete: if (isGCOnly() && orgReadOk(resource.data))
         || (isClient() && resource.data.clientUid == request.auth.uid);
     }
 
@@ -884,7 +921,7 @@ service cloud.firestore {
     // Per-contact like/pass reactions. Contact-scoped so leads can run Design
     // Discovery before a project exists. Mirrors /inspiration ownership.
     match /styleReactions/{reactionId} {
-      allow read: if isGCOnly() || isDesignerOnly()
+      allow read: if ((isGCOnly() || isDesignerOnly()) && orgReadOk(resource.data))
         || (isClient() && resource != null && (
               resource.data.clientUid == request.auth.uid
               || (clientLinkedContactId() != null && resource.data.clientContactId == clientLinkedContactId())
@@ -896,12 +933,12 @@ service cloud.firestore {
               || request.resource.data.clientContactId == clientLinkedContactId())))
         && orgIdCreateOk(request.resource.data);
       // Wave17: update checks the EXISTING owner (was new-doc only = hijack).
-      allow update: if isGCOnly() || (isClient()
+      allow update: if (isGCOnly() && orgReadOk(resource.data)) || (isClient()
         && resource.data.clientUid == request.auth.uid
         && request.resource.data.clientUid == resource.data.clientUid
         && request.resource.data.get('clientContactId', '') == resource.data.get('clientContactId', '')
         && orgIdImmutable());
-      allow delete: if isGCOnly() || (isClient() && resource.data.clientUid == request.auth.uid);
+      allow delete: if (isGCOnly() && orgReadOk(resource.data)) || (isClient() && resource.data.clientUid == request.auth.uid);
     }
 
     // Computed style profile per contact (top styles + per-room lean). The
@@ -909,7 +946,7 @@ service cloud.firestore {
     // Path-based ownership clause first so reading a not-yet-created profile
     // doesn't touch a null `resource`.
     match /styleProfiles/{contactId} {
-      allow read: if isGCOnly() || isDesignerOnly()
+      allow read: if ((isGCOnly() || isDesignerOnly()) && (resource == null || orgReadOk(resource.data)))
         || (isClient() && clientLinkedContactId() != null && contactId == clientLinkedContactId())
         || (isClient() && resource != null && resource.data.clientUid == request.auth.uid);
       // Wave17: doc id bound to the caller's linked contact.
@@ -1379,10 +1416,10 @@ service cloud.firestore {
     // archive/reorder) actually run through the api Cloud Function, whose Admin
     // SDK bypasses these rules; this gate covers any direct client access.
     match /masterTasks/{taskId} {
-      allow read: if isGC();
+      allow read: if isGC() && templateVisible(resource.data);
       allow create: if isAdmin() && orgIdCreateOk(request.resource.data);
-      allow update: if isAdmin() && orgIdImmutable();
-      allow delete: if isAdmin();
+      allow update: if isAdmin() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isAdmin() && orgReadOk(resource.data);
     }
 
     // projectTasks — INDEPENDENT per-project copies. Editing one never touches
@@ -2243,10 +2280,10 @@ service cloud.firestore {
     // Saved description templates — reusable scope-of-work text shared across
     // the company. Used by the Estimate Details line-item picker.
     match /companySettings/{settingsDoc}/descriptionTemplates/{templateId} {
-      allow read: if isGC();
+      allow read: if isGC() && templateVisible(resource.data);
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgIdImmutable();
-      allow delete: if isGCOnly();
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isGCOnly() && orgReadOk(resource.data);
     }
 
     // Saved bid-package templates — reusable trade + scope groupings the GC
@@ -2254,10 +2291,11 @@ service cloud.firestore {
     // captured (they're per-project). Read-broad so subs can preview what
     // standard scopes look like; only GC can mutate.
     match /bidPackageTemplates/{templateId} {
-      allow read: if isActiveSignedIn();
+      // Wave23: was any signed-in user, any org, drafts included.
+      allow read: if isActiveSignedIn() && templateVisible(resource.data);
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgIdImmutable();
-      allow delete: if isGCOnly();
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isGCOnly() && orgReadOk(resource.data);
     }
 
     // Sub-scoped takeoffs — each subcontractor builds their own takeoff against
@@ -2478,10 +2516,10 @@ service cloud.firestore {
 
     // Reusable schedule templates that the GC saves from the Gantt editor.
     match /scheduleTemplates/{templateId} {
-      allow read: if isGC();
+      allow read: if isGC() && templateVisible(resource.data);
       allow create: if isGC() && orgIdCreateOk(request.resource.data);
-      allow update: if isGC() && orgIdImmutable();
-      allow delete: if isGC();
+      allow update: if isGC() && templateVisible(resource.data) && orgIdImmutable();
+      allow delete: if isGC() && templateVisible(resource.data);
     }
 
     // Portal invites — one-time tokens a GC issues so an invitee can register
@@ -2511,16 +2549,16 @@ service cloud.firestore {
     // templates (built-in seeds + GC uploads). Read/write is GC-only; the
     // backend send route reads them with admin privileges.
     match /emailTemplates/{templateId} {
-      allow read: if isGCOnly();
+      allow read: if isGCOnly() && templateVisible(resource.data);
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgIdImmutable();
-      allow delete: if isGCOnly();
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isGCOnly() && orgReadOk(resource.data);
     }
     match /emailTemplates_meta/{docId} {
-      allow read: if isGCOnly();
+      allow read: if isGCOnly() && orgReadOk(resource.data);
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgIdImmutable();
-      allow delete: if isGCOnly();
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isGCOnly() && orgReadOk(resource.data);
     }
 
     // Client portal engagement log — append-only. Any signed-in portal user
@@ -2729,22 +2767,43 @@ service cloud.firestore {
 
     // Document & email templates
     match /templates/{templateId} {
-      // Staff/designer all templates; clients only style-quiz templates
-      // (their portal query filters category == 'styleQuiz').
-      allow read: if isGC() || isDesignerOnly()
-        || (isClient() && resource.data.get('category', '') == 'styleQuiz');
-      allow create: if isGC() && orgIdCreateOk(request.resource.data);
-      allow update: if isGC() && orgIdImmutable();
-      allow delete: if isAdmin() || isGC();
+      // Wave23 org + draft: stamped templates only for that org's members;
+      // explicit drafts only GC/admin or creator (designer/client see
+      // published + legacy-unstamped-status). Clients: style-quiz only,
+      // and their query now filters isDefault == true (published default).
+      allow read: if ((isGC() || isDesignerOnly()) && templateVisible(resource.data))
+        || (isClient() && resource.data.get('category', '') == 'styleQuiz'
+            && templateVisible(resource.data));
+      allow create: if isGC() && orgIdCreateOk(request.resource.data)
+        && (!('createdBy' in request.resource.data)
+            || request.resource.data.createdBy == null
+            || request.resource.data.createdBy == request.auth.uid
+            || (emailVerified() && request.auth.token.email is string
+                && request.resource.data.createdBy is string
+                && request.resource.data.createdBy.lower() == request.auth.token.email.lower()));
+      allow update: if isGC() && templateVisible(resource.data) && orgIdImmutable()
+        && (!('createdBy' in request.resource.data.diff(resource.data).affectedKeys()));
+      allow delete: if (isAdmin() || isGC()) && templateVisible(resource.data);
 
-      // Template subcollections (e.g. job templates' `jobTasks`). The catch-all
-      // denies these otherwise, which would break applyJobTemplate + the
-      // standard-task-list seeder.
+      // Template subcollections (e.g. job templates' `jobTasks`). Parent
+      // visibility gates children; a child stamp must not contradict the
+      // parent stamp (absent either side = legacy dual-read).
       match /{sub=**} {
-        allow read: if isGC() || isDesignerOnly();
-        allow create: if isGC() && orgIdCreateOk(request.resource.data);
-        allow update: if isGC() && orgIdImmutable();
-        allow delete: if isGC();
+        allow read: if (isGC() || isDesignerOnly())
+          && exists(/databases/$(database)/documents/templates/$(templateId))
+          && templateVisible(get(/databases/$(database)/documents/templates/$(templateId)).data)
+          && orgReadOk(resource.data);
+        allow create: if isGC() && orgIdCreateOk(request.resource.data)
+          && exists(/databases/$(database)/documents/templates/$(templateId))
+          && templateVisible(get(/databases/$(database)/documents/templates/$(templateId)).data)
+          && orgIdParentOk(request.resource.data,
+               get(/databases/$(database)/documents/templates/$(templateId)).data);
+        allow update: if isGC() && orgReadOk(resource.data) && orgIdImmutable()
+          && exists(/databases/$(database)/documents/templates/$(templateId))
+          && templateVisible(get(/databases/$(database)/documents/templates/$(templateId)).data);
+        allow delete: if isGC() && orgReadOk(resource.data)
+          && exists(/databases/$(database)/documents/templates/$(templateId))
+          && templateVisible(get(/databases/$(database)/documents/templates/$(templateId)).data);
       }
     }
 

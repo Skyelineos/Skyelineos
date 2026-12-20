@@ -59,8 +59,8 @@ export function RecommendationsManager({ projectId }: Props) {
       try {
         const ans = await getDoc(doc(db, 'projects', projectId, 'stylePreferences', 'quiz'));
         if (ans.exists()) setAnswers((ans.data() as any).answers || {});
-        const tpl = await getDocs(query(collection(db, 'templates'), where('category', '==', 'styleQuiz')));
-        const def = tpl.docs.find(d => (d.data() as any).isDefault === true) || tpl.docs[0];
+        const tpl = await getDocs(query(collection(db, 'templates'), where('category', '==', 'styleQuiz'), where('isDefault', '==', true)));
+        const def = tpl.docs.find(d => (d.data() as any).status !== 'draft');
         if (def) setQuestions(Array.isArray((def.data() as any).questions) ? (def.data() as any).questions : []);
       } catch { /* best-effort */ }
     })();

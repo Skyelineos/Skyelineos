@@ -67,7 +67,7 @@ export default function RecommendedSelections({ projectId, clientContactId, clie
     );
     (async () => {
       try {
-        const tpl = await getDocs(query(collection(db, 'templates'), where('category', '==', 'styleQuiz')));
+        const tpl = await getDocs(query(collection(db, 'templates'), where('category', '==', 'styleQuiz'), where('isDefault', '==', true)));
         const def = tpl.docs.find(d => (d.data() as any).isDefault === true);
         if (def) setQuestions(Array.isArray((def.data() as any).questions) ? (def.data() as any).questions : []);
       } catch { /* best-effort */ }

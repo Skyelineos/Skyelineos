@@ -12,7 +12,7 @@ jest.mock('firebase-admin', () => ({
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { registerTaskSignoffRoute } = require('../tasks/signoffRoute');
 
-function harness(task: any, project: any = { assignedUserIds: ['pm1'] }) {
+function harness(task: any, project: any = { assignedUserIds: ['pm1'], orgId: 'orgA' }, memberships: any[] = []) {
   const writes: any[] = [];
   const taskRef: any = {
     id: 't1',
@@ -20,7 +20,13 @@ function harness(task: any, project: any = { assignedUserIds: ['pm1'] }) {
   };
   const db: any = {
     collection: (name: string) => ({
-      doc: (id: string) => (name === 'tasks' ? taskRef : { id: id || 'n1', get: async () => ({ exists: true, data: () => project }) }),
+      doc: (id: string) => (name === 'tasks' ? taskRef
+        : name === 'organizations' ? { id, get: async () => ({ exists: true, data: () => ({ status: 'active' }) }) }
+        : { id: id || 'n1', get: async () => ({ exists: true, data: () => project }) }),
+      where: (_f: string, _op: string, uid: string) => ({
+        get: async () => ({ docs: memberships.filter((m) => m.userId === uid)
+          .map((m) => ({ id: `${m.orgId}_${m.userId}`, data: () => m })) }),
+      }),
     }),
     batch: () => ({ set: (_r: any, d: any) => writes.push({ kind: 'notify', data: d }), commit: async () => {} }),
     getAll: async (...refs: any[]) => refs.map((r) => ({ exists: true, id: r.id, data: () => ({ role: 'gc' }) })),
@@ -39,7 +45,7 @@ function harness(task: any, project: any = { assignedUserIds: ['pm1'] }) {
     const res: any = { statusCode: 200, body: null };
     res.status = (c: number) => { res.statusCode = c; return res; };
     res.json = (b: any) => { res.body = b; return res; };
-    await (req.__submit ? handlers['/api/tasks/:taskId/submit-signoff'] : handler)({ params: { taskId: 't1' }, ...req }, res);
+    await (req.__submit ? handlers['/api/tasks/:taskId/submit-signoff'] : handler)({ params: { taskId: 't1' }, headers: {}, ...req }, res);
     return res;
   };
   return { call, writes };
@@ -96,5 +102,39 @@ describe('wave22 task signoff', () => {
     expect((await self.call({ body: { action: 'approve' }, user: { uid: 'sub1' }, userProfile: { role: 'gc' } })).statusCode).toBe(403);
     const c = harness({ ...awaiting, status: 'in_progress' });
     expect((await c.call({ body: { action: 'approve' }, user: { uid: 'gc1' }, userProfile: { role: 'gc' } })).statusCode).toBe(409);
+  });
+});
+
+describe('wave23 signoff org enforcement', () => {
+  test('task/project org mismatch blocks approve and submit (409)', async () => {
+    const a = harness({ ...awaiting, orgId: 'orgB' });
+    expect((await a.call({ body: { action: 'approve' }, user: { uid: 'gc1' }, userProfile: { role: 'gc' } })).statusCode).toBe(409);
+    const b = harness({ ...awaiting, orgId: 'orgB', status: 'in_progress' });
+    expect((await b.call({ __submit: true, user: { uid: 'sub1' }, userProfile: { role: 'sub' } })).statusCode).toBe(409);
+  });
+
+  test('caller with only other-org membership denied; own-org member ok; legacy ok', async () => {
+    const other = harness({ ...awaiting }, { assignedUserIds: ['pm1'], orgId: 'orgA' },
+      [{ orgId: 'orgB', userId: 'gc1', role: 'gc', status: 'active' }]);
+    expect((await other.call({ body: { action: 'approve' }, user: { uid: 'gc1' }, userProfile: { role: 'gc' } })).statusCode).toBe(403);
+    const own = harness({ ...awaiting }, { assignedUserIds: ['pm1'], orgId: 'orgA' },
+      [{ orgId: 'orgA', userId: 'gc1', role: 'gc', status: 'active' }]);
+    expect((await own.call({ body: { action: 'approve' }, user: { uid: 'gc1' }, userProfile: { role: 'gc' } })).statusCode).toBe(200);
+  });
+
+  test('X-Org-Id mismatch denied', async () => {
+    const a = harness({ ...awaiting });
+    expect((await a.call({
+      headers: { 'x-org-id': 'orgB' },
+      body: { action: 'approve' }, user: { uid: 'gc1' }, userProfile: { role: 'gc' },
+    })).statusCode).toBe(403);
+  });
+
+  test('submit stamps project org onto legacy task', async () => {
+    const a = harness({ ...awaiting, orgId: undefined, status: 'in_progress', submittedForSignoffBy: null });
+    const res = await a.call({ __submit: true, user: { uid: 'sub1' }, userProfile: { role: 'sub' } });
+    expect(res.statusCode).toBe(200);
+    expect(a.writes.find((w) => w.kind === 'update').data.orgId).toBe('orgA');
+    expect(a.writes.find((w) => w.kind === 'event').data.orgId).toBe('orgA');
   });
 });

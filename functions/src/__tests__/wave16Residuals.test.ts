@@ -9,7 +9,7 @@ describe('wave16 residuals',()=>{
  it('bare signed-in reads exclude deactivated; templates staff-only',()=>{
   const r=read('firestore.rules');
   expect(r).toContain('function isActiveSignedIn()');
-  expect(r).toContain("match /scheduleTemplates/{templateId} {\n      allow read: if isGC();");
+  expect(r).toContain("match /scheduleTemplates/{templateId} {\n      allow read: if isGC() && templateVisible(resource.data);"); // wave23 org/draft
   expect(r).toContain("'notificationRules'");
  });
 });

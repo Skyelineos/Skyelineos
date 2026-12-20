@@ -354,3 +354,63 @@ Residuals: template org-scoping/draft visibility (Builder-2 gate),
 inspiration/comparisons designer read surface, fireTrigger route role
 gating, signoff org enforcement, queue ordering index. Tyler-gated/held
 unchanged.
+
+# Wave23 continuation — Dec 20, 2026 (base `b8aeee5`, PR #163 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2, public signup, money/Stripe, Nicole pilot, legal, backup,
+password rotation. Legacy unstamped docs stay dual-read everywhere below;
+only stamped-org and explicit-draft data gained gates.
+
+## Residuals closed (wave22 list)
+
+1. **Template org-scoping / draft visibility** — rules `orgMemberOf` /
+   `orgReadOk` / `templateVisible`: a stamped template (templates,
+   scheduleTemplates, bidPackageTemplates, emailTemplates(+meta),
+   descriptionTemplates, masterTasks, template subcollections via parent)
+   is readable/writable only by that org's active members; explicit
+   drafts (`status:'draft'`/`isDraft`) only GC/admin or creator
+   (uid or verified email — legacy seeders stamp email). Bid-package
+   templates were any-signed-in. Client: Templates page stamps active
+   non-legacy org, new templates start draft, Publish/Draft toggle +
+   badge, set-as-default publishes and a draft can never stay default;
+   standard seeders publish explicitly; client/designer style-quiz reads
+   filter `isDefault == true` (published default only, no first-doc
+   fallback). Known Builder-2 gate: legacy unfiltered lists fail closed
+   once another org's stamped template shares a category — backfill +
+   org-filtered queries are part of the Tyler-gated enforcement wave;
+   non-legacy org lists already query by orgId.
+2. **Inspiration/comparisons designer read surface** — StyleProfileCard
+   now shows the client's pre-project inspiration board (notes/category),
+   project style uploads, and head-to-head comparison picks (all were
+   client-write-only, designer never saw them). Rules: designer/GC read
+   of inspiration/styleReactions/styleProfiles is org-gated on stamped
+   docs; owning client always reads their own.
+3. **fireTrigger route role gating** — was any signed-in user, any kind,
+   arbitrary targetUserIds, spoofed payload/link, SMS/email fan-out. Now
+   kind×role allowlist, deactivated/pending denied, project-audience
+   kinds require projectId + caller project access, single-uid targets
+   validated (exist/active/role/cap 20, template_applied self-only),
+   payload scalar-sanitized (same-app link only, URL-like values and
+   channel/from overrides dropped), stamped project org must match a
+   caller membership, forged/mismatched X-Org-Id denied.
+4. **Signoff org enforcement** — task/project org mismatch blocks
+   submit/approve/reject (409); X-Org-Id mismatch and other-org-only
+   membership denied (403); legacy zero-membership dual-read unchanged;
+   submit stamps project org onto legacy tasks; audit + notifications
+   carry effective orgId.
+5. **Queue ordering index** — SignoffQueueCard orders by
+   `submittedForSignoffAt` asc in-query so limit(100) keeps the 100
+   oldest; composite indexes tasks(status, submittedForSignoffAt) and
+   tasks(projectId, status, submittedForSignoffAt), plus templates
+   (category,isDefault), templates(category,orgId,createdAt),
+   scheduleTemplates(orgId,createdAt), inspiration(clientContactId,
+   createdAt). Legacy awaiting tasks without submittedForSignoffAt are
+   excluded by orderBy until resubmitted (wave22 submit stamps it).
+
+## Suites run this round (direct binaries, no `npx`)
+
+Functions 63 suites / 957 tests passed (incl. new wave23FireTrigger 7 +
+signoff org 4); client non-emulator 28 suites / 275 tests passed; root +
+functions `tsc --noEmit` clean. Emulator rules suites (incl. new two-org
+wave23 template/inspiration cases): CI is the proof (no Java locally).
