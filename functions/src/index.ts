@@ -856,6 +856,10 @@ app.delete('/api/trades/:id', requireGcOnly, async (req: any, res: any) => {
 // P0 round 4 (Blocker E): moved to contacts/contactRoutes.ts. The inline
 // handler logged req.headers (the caller's bearer token) and the full body.
 registerContactCreateRoute(app, db);
+// Wave 25-B: POST /api/contacts/import (CSV, GC/admin) — the Import
+// Contacts modal called this route before it existed.
+import { registerContactImportRoute } from './contacts/contactImportRoute';
+registerContactImportRoute(app, db);
 
 // P0-4 (isolation round 2b): the body used to be spread wholesale, so any
 // PM could rewrite a contact's linkedUserId / linkedVia (the bid-ownership
@@ -1046,17 +1050,13 @@ app.get('/api/search', requireStaff, async (req: any, res: any) => {
   }
 });
 
-// Branding endpoint
-app.get('/api/branding', (req: any, res: any) => {
-  res.json({
-    companyName: "Skyeline Homes",
-    logo: "/assets/skyeline-logo.png",
-    primaryColor: "#2563eb",
-    secondaryColor: "#10b981",
-    accentColor: "#f59e0b",
-    theme: "light"
-  });
-});
+// Branding + default subcontractor agreement (wave 25-B): real
+// Firestore/Storage-backed endpoints in settings/companySettingsRoutes.ts.
+// This replaces a hardcoded GET /api/branding whose logo path did not
+// exist, and gives the Settings logo upload/remove and the default-
+// agreement upload/view/remove the routes they always called.
+import { registerCompanySettingsRoutes } from './settings/companySettingsRoutes';
+registerCompanySettingsRoutes(app, db);
 
 // (Comprehensive health check endpoint moved above the /api auth gate so it
 // remains a public liveness probe.)

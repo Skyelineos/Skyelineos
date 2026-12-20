@@ -5,13 +5,14 @@ import { Progress } from '@/components/ui/progress';
 import { Calendar, MapPin, DollarSign, Users, ChevronRight } from 'lucide-react';
 import { useMobile } from '@/hooks/use-mobile';
 import { cn } from '@/lib/utils';
+import { formatProgress, progressBarValue } from '@/lib/projectProgress';
 
 interface MobileProjectCardProps {
   project: {
     id: number;
     name: string;
     status: string;
-    progress: number;
+    progress?: number | null;
     budget: number;
     spent: number;
     location: string;
@@ -122,11 +123,11 @@ export function MobileProjectCard({ project, onSelect, className }: MobileProjec
               'text-muted-foreground font-medium',
               isMobile ? 'text-sm' : 'text-base'
             )}>
-              {project.progress}%
+              {formatProgress(project.progress)}
             </span>
           </div>
-          <Progress 
-            value={project.progress} 
+          <Progress
+            value={progressBarValue(project.progress)}
             className={isMobile ? 'h-2' : 'h-3'} 
           />
         </div>
