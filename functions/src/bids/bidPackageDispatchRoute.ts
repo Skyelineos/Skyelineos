@@ -402,23 +402,44 @@ export function registerBidPackageDispatchRoute(
           let token = String(v.inviteToken || '').trim();
           if (!token) token = generateInviteToken();
           {
-            // Wave34 hash-at-rest + legacy migration: always (re)write
-            // the lookup doc keyed by sha256(token) with no plaintext,
-            // including for a reused legacy row token — a resend then
-            // migrates that link off its plaintext doc. Expiry refresh
-            // on resend is intentional (new email, new 90 days).
+            // Wave34 hash-at-rest + legacy migration; Wave35: a reused
+            // token whose lookup doc is revoked is never resurrected —
+            // mint a fresh token instead. The write is transactional:
+            // hashed doc set + legacy plaintext doc deleted (only if
+            // it is truly the plaintext doc for this token), so a
+            // resend actually removes plaintext from storage.
+            const reusedHash = hashBearerToken(token);
+            const [hashedSnap, legacySnap] = await Promise.all([
+              db.collection('bidInviteTokens').doc(reusedHash).get(),
+              db.collection('bidInviteTokens').doc(token).get(),
+            ]);
+            const revoked = (hashedSnap.exists && (hashedSnap.data() as any)?.status === 'revoked')
+              || (legacySnap.exists && (legacySnap.data() as any)?.token === token
+                && (legacySnap.data() as any)?.status === 'revoked');
+            if (revoked) token = generateInviteToken();
+            const finalToken = token;
+            const finalHash = hashBearerToken(finalToken);
             tokenWrites.push(
-              db.collection('bidInviteTokens').doc(hashBearerToken(token)).set({
-                ...(tokenOrgId ? { orgId: tokenOrgId } : {}),
-                tokenHash: hashBearerToken(token),
-                projectId: data.projectId,
-                bidRequestId: doc.id,
-                vendorIndex: i,
-                vendorName: v.vendorName,
-                contactId: v.contactId || null,
-                vendorEmail: v.email || null,
-                expiresAt: tokenExpiresAt,
-                createdAt: FieldValue.serverTimestamp(),
+              db.runTransaction(async (tx: any) => {
+                const hashedRef = db.collection('bidInviteTokens').doc(finalHash);
+                const legacyRef = db.collection('bidInviteTokens').doc(finalToken);
+                const [h, l] = await Promise.all([tx.get(hashedRef), tx.get(legacyRef)]);
+                if (h.exists && (h.data() as any)?.status === 'revoked') return;
+                tx.set(hashedRef, {
+                  ...(tokenOrgId ? { orgId: tokenOrgId } : {}),
+                  tokenHash: finalHash,
+                  projectId: data.projectId,
+                  bidRequestId: doc.id,
+                  vendorIndex: i,
+                  vendorName: v.vendorName,
+                  contactId: v.contactId || null,
+                  vendorEmail: v.email || null,
+                  expiresAt: tokenExpiresAt,
+                  createdAt: FieldValue.serverTimestamp(),
+                });
+                if (l.exists && (l.data() as any)?.token === finalToken && !(l.data() as any)?.tokenHash) {
+                  tx.delete(legacyRef);
+                }
               }),
             );
           }

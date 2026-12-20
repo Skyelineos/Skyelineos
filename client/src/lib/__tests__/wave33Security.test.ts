@@ -39,6 +39,19 @@ describe('wave33 sanitizeTemplateHtml', () => {
     expect(out).not.toMatch(/url\(|position/);
   });
 
+  it('Wave35: control-char / backslash scheme smuggling stripped', () => {
+    const out = sanitizeTemplateHtml(
+      '<a href="jav&#x09;ascript:alert(1)">a</a>' +
+      '<a href="jav&#x0a;ascript:alert(1)">b</a>' +
+      '<a href="&#x01;javascript:alert(1)">c</a>' +
+      '<a href="/\\evil.example">d</a>' +
+      '<a href="\\\\evil.example">e</a>' +
+      '<a href="https://example.com/ok">f</a>',
+    );
+    expect(out).not.toMatch(/javascript:|evil\.example/);
+    expect(out).toContain('https://example.com/ok');
+  });
+
   it('keeps editor markup: headings, lists, tables', () => {
     const out = sanitizeTemplateHtml(
       '<h2>Scope</h2><ul><li>One</li></ul>' +
@@ -88,6 +101,14 @@ describe('wave33 exportCsv', () => {
     expect(csv).toContain('"A, ""B"""');
     expect(csv).toContain("'=SUM(A1:A9)");
     expect(csv).toContain('"x\ny"');
+  });
+  it('Wave35: leading-space formulas guarded, headers quoted, negatives numeric', () => {
+    const csv = rowsToCsv([{ '=HYPERLINK(x)': ' =SUM(A1)', amount: -12.5, note: ' @SUM(A1)' }]);
+    expect(csv).toContain("'=HYPERLINK(x)");
+    expect(csv).toContain("' =SUM(A1)");
+    expect(csv).toContain("' @SUM(A1)");
+    expect(csv).toContain('-12.5');
+    expect(csv).not.toContain("'-12.5");
   });
   it('empty rows -> empty string (no fake file)', () => {
     expect(rowsToCsv([])).toBe('');

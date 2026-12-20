@@ -871,3 +871,25 @@ Org isolation handler-optional (Builder-2 gate). Tyler-gated/held
 unchanged: no prod backfill/enforcement, Builder 2, public signup,
 money/Stripe, Nicole pilot, legal, backup, password rotation,
 Gardanier approval/purchase changes.
+
+# Wave35 continuation — Dec 20, 2026 (on wave33 branch, pre-merge)
+Honest ~93% unchanged. Holds unchanged. Two independent read-only
+audits of wave33/34 returned NO-GO (14 blockers); all fixed:
+functions — leaked bid-token hash no longer redeemable (legacy doc
+must carry plaintext token field, hashed doc must carry tokenHash),
+rate-limit path normalization (case/trailing-slash), client IP =
+second-last XFF (last is Google edge), paid bucket sub+IP (forged-sub
+poisoning), limiter before 30MB body parser, dispatch deletes legacy
+plaintext + never resurrects revoked (fresh mint), migration tx
+rechecks revoke/expiry and gates serving, estimate send exact PDF
+path + storage-URL-only download link, OAuth state atomic consume
+(QBO+Google), Twilio fail-closed without token.
+rules/client — sanitizer strips C0/tab/newline + rejects backslash
+(javascript: smuggling), storage ct() lowercases MIME (SVG case
+bypass), overwrite-split (projects/communications staff-or-uploader,
+site-logs staff-only update), timesheet PM self-approve closed +
+owner branch staff-only, settings pipeline staff-only, CSV
+leading-space formula guard + header quoting, catalog write UI
+GC/admin-gated, project-file types widened (ppt/rtf/odt/7z/rar/eml).
+Suites: functions 70/1029, client unit 37/363, root+functions tsc
+clean. Emulator rules (wave33+wave34, new cases added): CI is proof.

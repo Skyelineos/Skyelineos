@@ -49,8 +49,12 @@ const ALLOWED_STYLE_PROPS = new Set([
 ]);
 
 function safeUrl(raw: string, allowDataImage: boolean): string | null {
-  const v = raw.trim();
-  if (!v) return null;
+  // Wave35: browsers strip tab/LF/CR anywhere in a URL and leading C0
+  // controls, so 'jav<TAB>ascript:' resolves to javascript:. Remove
+  // all C0/space/DEL before validating and return only the cleaned
+  // value; backslashes (protocol-relative /\host) are rejected.
+  const v = raw.replace(/[\u0000-\u0020\u007f]/g, '');
+  if (!v || v.includes('\\')) return null;
   // Relative URLs (incl. root-relative and fragments) are fine; a
   // protocol-relative //host is not (open-redirect / mixed content).
   if (v.startsWith('//')) return null;
@@ -61,7 +65,7 @@ function safeUrl(raw: string, allowDataImage: boolean): string | null {
   if (scheme === 'http' || scheme === 'https' || scheme === 'mailto' || scheme === 'tel') {
     return v;
   }
-  if (allowDataImage && scheme === 'data' && /^data:image\/(png|jpe?g|gif|webp);/i.test(v)) {
+  if (allowDataImage && scheme === 'data' && /^data:image\/(png|jpe?g|gif|webp)(;|,)/i.test(v)) {
     return v;
   }
   return null;

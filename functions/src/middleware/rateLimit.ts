@@ -119,16 +119,30 @@ interface WindowEntry {
 }
 
 export function clientIp(req: any): string {
-  // Google's front end APPENDS the real client IP to X-Forwarded-For;
-  // entries before it are client-supplied and spoofable. Keying on the
-  // first entry (the old code) let an attacker rotate a fake prefix to
-  // get a fresh bucket per request. The LAST entry is the one Google
-  // appended and cannot be forged through the Hosting/Functions edge.
+  // Behind Firebase Hosting / Cloud Run the chain is
+  //   [client-supplied spoof...], <real client>, <Google edge>
+  // so the trustworthy client is the SECOND-LAST entry (the last is
+  // Google's shared edge — keying on it collapses every visitor into
+  // one bucket an attacker can exhaust for everyone; keying on the
+  // first lets an attacker rotate a fake prefix for a fresh bucket).
+  // A single entry (emulator/direct) is the client itself.
   const xff = req?.headers?.['x-forwarded-for'];
   const raw = Array.isArray(xff) ? xff.join(',') : typeof xff === 'string' ? xff : '';
   const parts = raw.split(',').map((x) => x.trim()).filter(Boolean);
-  const ip = String(parts[parts.length - 1] || req?.ip || req?.socket?.remoteAddress || 'unknown').trim();
+  const picked = parts.length >= 2 ? parts[parts.length - 2] : parts[0];
+  const ip = String(picked || req?.ip || req?.socket?.remoteAddress || 'unknown').trim();
   return ip || 'unknown';
+}
+
+/** Express routing is case-insensitive + trailing-slash tolerant, so
+ *  bucket matching must normalize the same way or /api/leads/intake/
+ *  and /API/AI/RENDER reach handlers with no limit. */
+export function normalizeRatePath(raw: string): string {
+  let p = String(raw || '').split('?')[0];
+  try { p = decodeURIComponent(p); } catch { /* keep raw */ }
+  p = p.toLowerCase().replace(/\/{2,}/g, '/');
+  if (p.length > 1) p = p.replace(/\/+$/, '');
+  return p;
 }
 
 /**
@@ -136,8 +150,9 @@ export function clientIp(req: any): string {
  * the raw Authorization header let a caller reset their bucket by
  * refreshing their ID token (new header, same user). The sub is read
  * unverified ONLY for bucketing — paid routes still verify the token
- * downstream, and a forged sub cannot carry a valid signature, so it
- * can never reach a paid handler; it only buckets its own rejections.
+ * downstream. The bucket key also includes the client IP (below), so
+ * a forged sub from another network cannot exhaust the victim's
+ * bucket; same-NAT forgery remains a bounded residual.
  */
 export function authSubject(req: any): string | null {
   const auth = String(req?.headers?.authorization || '');
@@ -151,10 +166,8 @@ export function authSubject(req: any): string | null {
 }
 
 function bucketKey(bucket: RateLimitBucket, req: any): string {
-  const identity =
-    bucket.keyBy === 'auth'
-      ? (authSubject(req) || `ip:${clientIp(req)}`)
-      : clientIp(req);
+  const sub = bucket.keyBy === 'auth' ? authSubject(req) : null;
+  const identity = sub ? `${sub}@${clientIp(req)}` : clientIp(req);
   return createHash('sha256').update(`${bucket.name}:${identity}`).digest('hex');
 }
 
@@ -172,7 +185,7 @@ export function createRateLimiter(now: () => number = Date.now) {
   return {
     check(req: any): RateLimitDecision {
       const method = String(req?.method || 'GET').toUpperCase();
-      const path = String(req?.path || req?.url || '').split('?')[0];
+      const path = normalizeRatePath(String(req?.path || req?.url || ''));
       const bucket = RATE_LIMIT_BUCKETS.find((b) => b.test(method, path));
       if (!bucket) return { allowed: true };
       const t = now();

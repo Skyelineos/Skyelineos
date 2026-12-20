@@ -28,7 +28,10 @@ beforeAll(async () => {
     await setDoc(doc(db, 'users/designer1'), { role: 'designer' });
     await setDoc(doc(db, 'users/client1'), { role: 'client' });
     await setDoc(doc(db, 'users/sub1'), { role: 'sub' });
-    await setDoc(doc(db, 'users/worker1'), { role: 'sub' });
+    await setDoc(doc(db, 'users/worker1'), { role: 'projectManager' });
+    await setDoc(doc(db, 'projects/p1'), { name: 'P1', assignedUserIds: ['pm1'] });
+    await setDoc(doc(db, 'settings/pipeline'), { stages: ['lead'] });
+    await setDoc(doc(db, 'timesheets/tsPm'), { userId: 'pm1', projectId: 'p1', hours: 8, status: 'submitted', date: '2026-12-20' });
     await setDoc(doc(db, 'settings/companyInfo'), { gcName: 'Tyler' });
     await setDoc(doc(db, 'settings/financialPosition'), { cash: 1 });
     await setDoc(doc(db, 'settings/futureSecret'), { key: 'x' });
@@ -50,6 +53,8 @@ describe('wave33 settings allowlist', () => {
     await assertFails(getDoc(doc(as('pm1'), 'settings/futureSecret')));
     await assertFails(getDoc(doc(as('pm1'), 'settings/financialPosition')));
     await assertSucceeds(getDoc(doc(as('gc1'), 'settings/financialPosition')));
+    await assertFails(getDoc(doc(as('sub1'), 'settings/pipeline')));
+    await assertSucceeds(getDoc(doc(as('pm1'), 'settings/pipeline')));
   });
 });
 
@@ -76,5 +81,14 @@ describe('wave33 timesheets owner', () => {
     await assertFails(updateDoc(doc(as('worker1'), 'timesheets/tsApproved'), { hours: 40 }));
     await assertFails(updateDoc(doc(as('worker1'), 'timesheets/ts1'), { userId: 'someoneElse' }));
     expect(true).toBe(true);
+  });
+
+  test('Wave35: assigned PM cannot self-approve; can approve others; sub cannot create', async () => {
+    await assertFails(setDoc(doc(as('pm1'), 'timesheets/tsPmApproved'),
+      { userId: 'pm1', projectId: 'p1', hours: 4, status: 'approved', date: '2026-12-20' }));
+    await assertFails(updateDoc(doc(as('pm1'), 'timesheets/tsPm'), { status: 'approved' }));
+    await assertSucceeds(updateDoc(doc(as('pm1'), 'timesheets/ts1'), { status: 'approved' }));
+    await assertFails(setDoc(doc(as('sub1'), 'timesheets/tsSub'),
+      { userId: 'sub1', projectId: 'p1', hours: 4, status: 'draft', date: '2026-12-20' }));
   });
 });

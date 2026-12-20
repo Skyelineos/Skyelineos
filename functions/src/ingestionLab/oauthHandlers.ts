@@ -134,17 +134,21 @@ function registerProviderRoutes(
     }
     try {
       const stateDocRef = statesRef(db).doc(String(state));
-      const stateDoc = await stateDocRef.get();
-      if (!stateDoc.exists) {
+      // Wave35: atomic consume (see QBO callback).
+      const stateData: any = await db.runTransaction(async (tx: any) => {
+        const snap = await tx.get(stateDocRef);
+        if (!snap.exists) return null;
+        tx.delete(stateDocRef);
+        return snap.data() || {};
+      });
+      if (!stateData) {
         res.status(400).send(errorPage('Invalid or expired state. Restart the connection.'));
         return;
       }
-      const stateData = stateDoc.data() || {};
       if (stateData.provider !== provider) {
         res.status(400).send(errorPage('State / provider mismatch.'));
         return;
       }
-      await stateDocRef.delete();
       if (!stateData.adminUid || typeof stateData.expiresAtMs !== 'number' || stateData.expiresAtMs < Date.now()) {
         res.status(400).send(errorPage('Expired state. Restart the connection.'));
         return;

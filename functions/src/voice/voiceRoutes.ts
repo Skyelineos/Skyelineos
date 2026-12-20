@@ -45,7 +45,8 @@ const TTS_VOICE = 'Polly.Joanna-Neural';
 // a local-dev bypass so tests can hit the routes without secrets.
 function verifyTwilioVoiceSignature(req: Request): boolean {
   const authToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
-  if (!authToken) return true;
+  // Wave35 fail-closed (see SMS verifier).
+  if (!authToken) return process.env.FUNCTIONS_EMULATOR === 'true' || process.env.NODE_ENV === 'test';
   const signature = String(req.headers['x-twilio-signature'] || '');
   if (!signature) return false;
 

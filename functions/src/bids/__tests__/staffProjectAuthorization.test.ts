@@ -210,6 +210,11 @@ function makeDb(seedDocs: Record<string, any> = {}) {
   return {
     store,
     collection: (name: string) => collectionRef(name),
+    runTransaction: async (fn: any) => fn({
+      get: (ref: any) => ref.get(),
+      set: (ref: any, data: any) => { store.set(ref.path, data); },
+      delete: (ref: any) => { store.delete(ref.path); },
+    }),
     batch: () => {
       const deletes: string[] = [];
       return {
