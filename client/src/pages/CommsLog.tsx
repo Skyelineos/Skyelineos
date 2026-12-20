@@ -129,6 +129,7 @@ export default function CommsLog() {
   });
 
   useEffect(() => {
+    if (!user) return; // auth loading: no listener, no GC-branch contacts read
     // Scoped: PM per assigned project (unfiltered list denied by rules).
     const unsub = listenScoped({
       db, collectionName: 'commsLog', scope,
