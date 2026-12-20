@@ -18,18 +18,19 @@ import { computeSelectionsProgress, type SelectionLike } from '@/lib/selectionsP
  * Live — subscribes to projects/{id}/selections, so picks made in the
  * client portal update this card without a refresh.
  *
- * Click-through routes to /design-board, which is the GC-side
+ * Click-through routes to /projects/:id/designer, which is the GC-side
  * selections surface today.
  */
 
 interface Props {
   projectId: string;
-  /** Optional href override — defaults to /design-board which is the
+  /** Optional href override — defaults to /projects/:id/designer which is the
    *  current GC selections surface. */
   href?: string;
 }
 
-export function SelectionsProgressCard({ projectId, href = '/design-board' }: Props) {
+export function SelectionsProgressCard({ projectId, href }: Props) {
+  const targetHref = href ?? `/projects/${projectId}/designer`;
   const [progress, setProgress] = useState<{ completed: number; total: number; percent: number; toneHex: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -104,7 +105,7 @@ export function SelectionsProgressCard({ projectId, href = '/design-board' }: Pr
             )}
           </CardTitle>
           <Link
-            href={href}
+            href={targetHref}
             className="text-xs text-gray-500 hover:text-[#C9A96E] flex items-center gap-0.5"
             aria-label="Open selections board"
           >

@@ -27,8 +27,8 @@ const KIND_COPY: Record<string, { title: (r: Reminder) => string; cta: string; p
   },
   playbook_surfacing_buildout: {
     title: () => 'Build out Playbook surfacing — designer + client views + iPhone Shortcuts',
-    cta: 'Open Playbook',
-    pathFor: () => '/playbook',
+    cta: 'Open Templates',
+    pathFor: () => '/templates',
   },
   schedule_phase_4_draws: {
     title: () => 'Build Schedule Phase 4 — draws + income forecast tied to Gantt tasks',

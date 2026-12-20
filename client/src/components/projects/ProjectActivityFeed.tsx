@@ -70,7 +70,7 @@ function hrefFor(n: NotifRow, projectId: string): string | undefined {
     if (t.includes('estimate')) return `/projects/${projectId}/estimates`;
     if (t.includes('bid')) return `/projects/${projectId}/bids`;
     if (t.includes('walkthrough')) return `/projects/${projectId}/overview#walkthroughs`;
-    if (t.includes('selection') || t.includes('design')) return `/design-board?projectId=${projectId}`;
+    if (t.includes('selection') || t.includes('design')) return `/projects/${projectId}/designer`;
     if (t.includes('photo')) return `/projects/${projectId}/photos`;
     if (t.includes('change_order') || t.includes('co')) return `/change-orders?projectId=${projectId}`;
     if (t.includes('message')) return `/messages?projectId=${projectId}`;
@@ -80,7 +80,7 @@ function hrefFor(n: NotifRow, projectId: string): string | undefined {
   if (t.includes('estimate')) return `/projects/${projectId}/estimates?estimateId=${n.refId}`;
   if (t.includes('bid')) return `/projects/${projectId}/bids?bidId=${n.refId}`;
   if (t.includes('walkthrough')) return `/projects/${projectId}/overview#walkthroughs`;
-  if (t.includes('selection') || t.includes('design')) return `/design-board?projectId=${projectId}&selectionId=${n.refId}`;
+  if (t.includes('selection') || t.includes('design')) return `/projects/${projectId}/designer&selectionId=${n.refId}`;
   if (t.includes('change_order')) return `/change-orders?projectId=${projectId}&coId=${n.refId}`;
   return `/projects/${projectId}/overview`;
 }

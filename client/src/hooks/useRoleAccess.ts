@@ -130,7 +130,7 @@ export function useRoleAccess() {
   }, [isAdminView, currentRole, user]);
 
   const getHomeRoute = useCallback((): string => {
-    if (!currentRole) return '/login';
+    if (!currentRole) return '/sign-in';
 
     switch (currentRole) {
       case 'admin':
@@ -146,7 +146,7 @@ export function useRoleAccess() {
       case 'designer':
         return '/designer-portal';
       default:
-        return '/login';
+        return '/sign-in';
     }
   }, [currentRole]);
 
