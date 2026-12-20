@@ -71,16 +71,24 @@ function makeFakeDb(seed: Record<string, any>) {
   const runTransaction = (fn: (tx: any) => Promise<any>) => {
     const run = lock.then(async () => {
       const writes: Array<() => void> = [];
+      // Enforce real Firestore ordering: all reads before all writes.
+      let wrote = false;
       const tx = {
-        get: async (ref: any) => ref.get(),
+        get: async (ref: any) => {
+          if (wrote) throw new Error('Firestore transactions require all reads to be executed before all writes');
+          return ref.get();
+        },
         set: (ref: any, data: any, opts?: any) => {
+          wrote = true;
           writes.push(() => store.set(ref.path, opts?.merge ? { ...(store.get(ref.path) || {}), ...data } : { ...data }));
         },
         update: (ref: any, data: any) => {
+          wrote = true;
           if (!store.has(ref.path)) throw new Error(`fake db: tx.update on missing doc ${ref.path}`);
           writes.push(() => store.set(ref.path, { ...store.get(ref.path), ...data }));
         },
         create: (ref: any, data: any) => {
+          wrote = true;
           if (store.has(ref.path)) throw new Error('ALREADY_EXISTS');
           writes.push(() => store.set(ref.path, { ...data }));
         },
