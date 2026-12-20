@@ -210,3 +210,34 @@ describe('two-org wave23: template org/draft + inspiration designer read', () =>
     await assertFails(getDoc(doc(as('uClient'), 'inspiration/inspB')));
   });
 });
+
+describe('two-org wave23: list queries + write authority (Claude P0)', () => {
+  test('org-filtered template list succeeds; unfiltered mixed-org list fails whole', async () => {
+    const own = await assertSucceeds(getDocs(query(
+      collection(as('uGc'), 'templates'),
+      where('category', '==', 'styleQuiz'), where('orgId', '==', 'orgA'))));
+    expect(own.size).toBe(2); // published + own draft (GC)
+    await assertFails(getDocs(query(
+      collection(as('uGc'), 'templates'), where('category', '==', 'styleQuiz'))));
+    const legacy = await assertSucceeds(getDocs(query(
+      collection(as('uGcB'), 'templates'), where('category', '==', 'estimate'))));
+    expect(legacy.size).toBe(1);
+  });
+  test('client default-quiz list: org-filtered ok, unfiltered mixed fails whole', async () => {
+    const own = await assertSucceeds(getDocs(query(
+      collection(as('uClient'), 'templates'),
+      where('category', '==', 'styleQuiz'), where('isDefault', '==', true),
+      where('orgId', '==', 'orgA'))));
+    expect(own.size).toBe(1);
+    await assertFails(getDocs(query(
+      collection(as('uClient'), 'templates'),
+      where('category', '==', 'styleQuiz'), where('isDefault', '==', true))));
+  });
+  test('readers cannot write: designer/client update+delete denied, org move denied', async () => {
+    await assertFails(updateDoc(doc(as('uDes'), 'templates/tplA'), { name: 'hacked' }));
+    await assertFails(deleteDoc(doc(as('uDes'), 'templates/tplA')));
+    await assertFails(updateDoc(doc(as('uClient'), 'templates/tplA'), { name: 'hacked' }));
+    await assertFails(updateDoc(doc(as('uGc'), 'templates/tplA'), { orgId: 'orgB' }));
+    await assertFails(updateDoc(doc(as('uGc'), 'templates/tplA/jobTasks/j1'), { orgId: 'orgB' }));
+  });
+});

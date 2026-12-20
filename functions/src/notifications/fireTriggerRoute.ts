@@ -116,7 +116,13 @@ export function sanitizeTriggerPayload(raw: any): Record<string, string | number
     if (['channels', 'forceSms', 'email', 'phone', 'sms', 'fromUserId', 'fromUserName', 'orgId'].includes(k)) continue;
     if (typeof v === 'string') {
       if (k === 'link') {
-        if (v === '/' || (/^\/[^/@\\]/.test(v) && !v.includes('://'))) out[k] = v.slice(0, 300);
+        // Same-app path only: no scheme, protocol-relative, backslash,
+        // whitespace/control, or encoded slash/backslash tricks.
+        const clean = v === '/' || (/^\/[^/@\\\s]/.test(v)
+          && !v.includes('://') && !v.includes('\\')
+          && !/%(2f|5c|09|0a|0d)/i.test(v)
+          && ![...v].some((ch) => ch.charCodeAt(0) < 32));
+        if (clean) out[k] = v.slice(0, 300);
         continue;
       }
       // URL-like values in any field are dropped (phishing via template vars).
@@ -212,6 +218,18 @@ export function registerFireTriggerRoute(
           if (targetRole === 'pending_gc' || targetRole === 'deactivated'
             || (allowed && !allowed.includes(targetRole))) {
             return res.status(403).json({ error: `Recipient role ${targetRole} cannot receive ${kind}` });
+          }
+        }
+        // Wave23 Claude P1: when both caller and target hold memberships,
+        // they must share an org (legacy zero-membership either side ok).
+        const callerMemberships = await activeMemberships(db as any, caller);
+        if (callerMemberships.length > 0) {
+          const callerOrgs = new Set(callerMemberships.map((m) => m.orgId));
+          for (const t of targets) {
+            const tm = await activeMemberships(db as any, t);
+            if (tm.length > 0 && !tm.some((m) => callerOrgs.has(m.orgId))) {
+              return res.status(403).json({ error: 'Recipient is in another organization' });
+            }
           }
         }
         recipients = targets;

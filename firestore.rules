@@ -2800,7 +2800,9 @@ service cloud.firestore {
                get(/databases/$(database)/documents/templates/$(templateId)).data);
         allow update: if isGC() && orgReadOk(resource.data) && orgIdImmutable()
           && exists(/databases/$(database)/documents/templates/$(templateId))
-          && templateVisible(get(/databases/$(database)/documents/templates/$(templateId)).data);
+          && templateVisible(get(/databases/$(database)/documents/templates/$(templateId)).data)
+          && orgIdParentOk(request.resource.data,
+               get(/databases/$(database)/documents/templates/$(templateId)).data);
         allow delete: if isGC() && orgReadOk(resource.data)
           && exists(/databases/$(database)/documents/templates/$(templateId))
           && templateVisible(get(/databases/$(database)/documents/templates/$(templateId)).data);

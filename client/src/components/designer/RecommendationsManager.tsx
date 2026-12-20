@@ -11,6 +11,7 @@ import {
   getDoc, getDocs, doc, query, where,
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { orgHeaderValue } from '@/lib/orgHeader';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -59,7 +60,8 @@ export function RecommendationsManager({ projectId }: Props) {
       try {
         const ans = await getDoc(doc(db, 'projects', projectId, 'stylePreferences', 'quiz'));
         if (ans.exists()) setAnswers((ans.data() as any).answers || {});
-        const tpl = await getDocs(query(collection(db, 'templates'), where('category', '==', 'styleQuiz'), where('isDefault', '==', true)));
+        const tpl = await getDocs(query(collection(db, 'templates'), where('category', '==', 'styleQuiz'), where('isDefault', '==', true),
+          ...(orgHeaderValue() && orgHeaderValue() !== 'skyeline' ? [where('orgId', '==', orgHeaderValue())] : [])));
         const def = tpl.docs.find(d => (d.data() as any).status !== 'draft');
         if (def) setQuestions(Array.isArray((def.data() as any).questions) ? (def.data() as any).questions : []);
       } catch { /* best-effort */ }

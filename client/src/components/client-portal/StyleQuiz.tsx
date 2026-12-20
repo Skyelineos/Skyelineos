@@ -12,6 +12,7 @@ import {
   collection, doc, getDoc, getDocs, query, where, setDoc, serverTimestamp,
 } from 'firebase/firestore';
 import { auth, db } from '@/lib/firebase';
+import { orgHeaderValue } from '@/lib/orgHeader';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent } from '@/components/ui/dialog';
 import { useToast } from '@/hooks/use-toast';
@@ -63,7 +64,8 @@ export default function StyleQuiz({ projectId, fromUserId, fromUserName }: Style
       try {
         // Wave23: clients read only the published default quiz — drafts and
         // non-default templates never reach the portal (rules enforce too).
-        const snap = await getDocs(query(collection(db, 'templates'), where('category', '==', 'styleQuiz'), where('isDefault', '==', true)));
+        const snap = await getDocs(query(collection(db, 'templates'), where('category', '==', 'styleQuiz'), where('isDefault', '==', true),
+          ...(orgHeaderValue() && orgHeaderValue() !== 'skyeline' ? [where('orgId', '==', orgHeaderValue())] : [])));
         const def = snap.docs.find(d => (d.data() as any).status !== 'draft');
         if (cancelled) return;
         if (def) {
