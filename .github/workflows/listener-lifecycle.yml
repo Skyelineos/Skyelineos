@@ -139,3 +139,6 @@ jobs:
 
       - name: Wave25 client allowlist rules (moodBoards/designDecisions/addenda)
         run: npm run test:wave25-rules
+
+      - name: Wave29 import collections rules (materialTakeoffs/equipmentLog/warrantyClaims)
+        run: npm run test:wave29-rules

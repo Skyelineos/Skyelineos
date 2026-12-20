@@ -2957,6 +2957,32 @@ service cloud.firestore {
       allow delete: if isGCOnly();
     }
 
+    // Wave29 Import Center collections: material take-offs, equipment
+    // log, warranty claims. GC/admin only (isGCOnly excludes PM per
+    // D-001; client/sub/designer have no surface for these yet).
+    // Imports carry no orgId (legacy dual-read; orgIdCreateOk allows
+    // absent, forged stamps denied, orgId immutable on update).
+    match /materialTakeoffs/{takeoffId} {
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
+    }
+
+    match /equipmentLog/{equipmentId} {
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
+    }
+
+    match /warrantyClaims/{claimId} {
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
+    }
+
     // Purchase orders
     // ISOLATION ROUND: staff read scoped to the PO's project (was isGC()).
     match /purchaseOrders/{poId} {

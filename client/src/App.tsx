@@ -120,6 +120,7 @@ const ProjectMoveInBinder = lazy(() => import('@/pages/ProjectMoveInBinder'));
 const Tools = lazy(() => import('@/pages/Tools'));
 const LumberTakeoff = lazy(() => import('@/pages/LumberTakeoff'));
 const BidCompareTool = lazy(() => import('@/pages/BidCompareTool'));
+const ToolCalculator = lazy(() => import('@/pages/ToolCalculator'));
 // MVP AUDIT: moved to future-features/pages/
 // const IngestionLab = lazy(() => import('@/pages/IngestionLab'));
 // const AiInbox = lazy(() => import('@/pages/AiInbox'));
@@ -386,6 +387,51 @@ function Router() {
           </RoleGuard>
         </ProtectedRoute>
       </Route>
+      <Route path="/tools/concrete">
+        <ProtectedRoute>
+          <RoleGuard
+            allowedRoles={['admin', 'gc', 'projectManager']}
+            showNotAuthorized
+          >
+            <Suspense
+              fallback={<MinimalSpinner title="Loading Concrete Calculator" />}
+            >
+              <ToolCalculator mode="concrete" />
+            </Suspense>
+          </RoleGuard>
+        </ProtectedRoute>
+      </Route>
+
+      <Route path="/tools/tile">
+        <ProtectedRoute>
+          <RoleGuard
+            allowedRoles={['admin', 'gc', 'projectManager']}
+            showNotAuthorized
+          >
+            <Suspense
+              fallback={<MinimalSpinner title="Loading Tile Calculator" />}
+            >
+              <ToolCalculator mode="tile" />
+            </Suspense>
+          </RoleGuard>
+        </ProtectedRoute>
+      </Route>
+
+      <Route path="/tools/millwork">
+        <ProtectedRoute>
+          <RoleGuard
+            allowedRoles={['admin', 'gc', 'projectManager']}
+            showNotAuthorized
+          >
+            <Suspense
+              fallback={<MinimalSpinner title="Loading Millwork Takeoff" />}
+            >
+              <ToolCalculator mode="millwork" />
+            </Suspense>
+          </RoleGuard>
+        </ProtectedRoute>
+      </Route>
+
       <Route path="/tools/lumber">
         <ProtectedRoute>
           <RoleGuard

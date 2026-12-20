@@ -70,6 +70,10 @@ export const COLLECTION_TENANT_SCOPE: Record<string, TenantScope> = {
   qbExports: 'organization', qboConnections: 'organization',
   qboOAuthStates: 'system', siteLogs: 'project', sms_opt_outs: 'system',
   socialPosts: 'organization', styleProfiles: 'project',
+  // Wave29 Import Center: take-offs and warranty claims belong to a
+  // project; the equipment log is org-owned (gear moves between jobs).
+  materialTakeoffs: 'project', equipmentLog: 'organization',
+  warrantyClaims: 'project',
   styleReactions: 'project', subTakeoffs: 'project', system: 'system',
   taskImprovements: 'organization', templates: 'organization',
   _admin: 'system', _health: 'system', accessRequests: 'organization',
