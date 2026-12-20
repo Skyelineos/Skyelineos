@@ -149,7 +149,7 @@ export default function DesignerPortal() {
       if (++settled >= 2) setProjectsLoading(false);
     };
     const listen = (idx: number, q: ReturnType<typeof query>) => onSnapshot(q,
-      snap => { sources[idx] = new Map(snap.docs.map(d => [d.id, { id: d.id, ...d.data() } as FirestoreProject])); apply(); },
+      snap => { sources[idx] = new Map(snap.docs.map(d => [d.id, { id: d.id, ...(d.data() as Record<string, unknown>) } as unknown as FirestoreProject])); apply(); },
       err => { console.error('projects onSnapshot error', err); apply(); });
     const unsubs = [
       listen(0, query(collection(db, 'projects'), where('assignedUserIds', 'array-contains', effectiveDesignerId))),
