@@ -553,8 +553,12 @@ service cloud.firestore {
       // An unverified email proves nothing (anyone can register with
       // someone else's unregistered email), so unverified users get no
       // carve-out at all.
+      // Wave17 note: no contactUsableData here — list queries by email
+      // cannot prove archive fields (rules are not filters) and would
+      // deny every first-sign-in lookup. Archived own-card read by
+      // verified owner email is the residual; link/role gates below
+      // (verifiedContactLink, self-link update) still deny archived.
       allow read: if isSignedIn()
-        && contactUsableData(resource.data)
         && request.auth.token.email_verified == true
         && request.auth.token.email is string
         && resource.data.get('email', '') is string
