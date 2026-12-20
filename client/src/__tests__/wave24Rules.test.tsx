@@ -1,5 +1,6 @@
 /**
  * @jest-environment node
+ *
  * Wave24 emulator proof: wave22 rules (notifications allowlist, tasks
  * creator/signoff immutability, stylePreferences client no-delete),
  * selectionProposals+audit server-only (no client rule = deny), and
