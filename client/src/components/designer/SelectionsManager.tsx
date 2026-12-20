@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { collection, getDocs, addDoc, updateDoc, doc, orderBy, query as fsQuery, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { collection, getDocs, addDoc, updateDoc, doc, increment, orderBy, query as fsQuery, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { db, storage } from '@/lib/firebase';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -78,7 +78,14 @@ function SelectionFormModal({
         updatedAt: serverTimestamp(),
       };
       if (existing) {
-        await updateDoc(doc(db, 'projects', projectId, 'selections', existing.id), data);
+        // Material edit: bump version (stales outstanding e-sign packet);
+        // flag re-notify when the client is currently reviewing it.
+        await updateDoc(doc(db, 'projects', projectId, 'selections', existing.id), {
+          ...data,
+          selectionVersion: increment(1),
+          ...(existing.clientApprovalStatus === 'Checking w/ Client'
+            ? { needsReNotify: true } : {}),
+        });
       } else {
         await addDoc(collection(db, 'projects', projectId, 'selections'), { ...data, createdAt: serverTimestamp() });
       }
@@ -267,6 +274,8 @@ function AddItemModal({
       await updateDoc(doc(db, 'projects', selection.projectId, 'selections', selection.id), {
         items: updatedItems,
         clientApprovalStatus: 'Checking w/ Client',
+        selectionVersion: increment(1),
+        needsReNotify: true,
         updatedAt: serverTimestamp(),
       });
       toast({ title: 'Product added', description: 'Client will be notified to review.' });

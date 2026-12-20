@@ -71,6 +71,7 @@ import {
 import { AiActionsMenu } from './AiActionsMenu';
 import {
   normalizeProposals, proposalExpiryLabel, proposalIsExpired, proposalIsOpen,
+  proposalSignatureLabel,
   type SelectionProposal,
 } from '@/components/client-portal/SelectionsBoard';
 import { EmptyState, StatusBadge } from './shared';
@@ -276,6 +277,8 @@ export function SelectionTrackerPanel({
   const [revoking, setRevoking] = useState<SelectionProposal | null>(null);
   const [revokeReason, setRevokeReason] = useState('');
   const [revokeBusy, setRevokeBusy] = useState(false);
+  const [requireBothSigners, setRequireBothSigners] = useState(false);
+  const [reissuingId, setReissuingId] = useState<string | null>(null);
   async function loadProposals() {
     try {
       const res = await authFetch(`/api/projects/${projectId}/selection-proposals`);
@@ -306,6 +309,26 @@ export function SelectionTrackerPanel({
     } catch (e: any) {
       toast({ title: 'Revoke failed', description: e?.message, variant: 'destructive' });
     } finally { setRevokeBusy(false); }
+  }
+  // Designer edited selections while a packet awaits the client: supersede
+  // it with a new version snapshotting current selections and re-notify
+  // the client(s). Earlier signatures on the old version no longer apply.
+  async function reissueProposal(pr: SelectionProposal) {
+    if (reissuingId) return;
+    setReissuingId(pr.id);
+    try {
+      const res = await authFetch(
+        `/api/projects/${projectId}/selection-proposals/${pr.id}/reissue`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason: 'Selections updated by designer' }) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Could not reissue packet (${res.status})`);
+      toast({ title: `Packet reissued as version ${data.version ?? pr.version + 1}`,
+        description: `Client${data.notifiedCount === 1 ? '' : 's'} re-notified (${data.notifiedCount ?? 0}). Any earlier signature on the old version no longer applies — fresh signature${pr.requiredSigners === 2 ? 's from both clients are' : ' is'} required.` });
+      await loadProposals();
+    } catch (e: any) {
+      toast({ title: 'Reissue failed', description: e?.message, variant: 'destructive' });
+    } finally { setReissuingId(null); }
   }
 
   const summary = useMemo(() => summarizeSelections(source), [source]);
@@ -396,6 +419,7 @@ export function SelectionTrackerPanel({
                   ...(legacyOptions && chosen?.id ? { optionId: String(chosen.id) } : {}),
                 };
               }),
+              requiredSigners: requireBothSigners ? 2 : 1,
               idempotencyKey: `bulk-${Date.now().toString(36)}-${chunk[0].id}`.slice(0, 120),
             }),
           });
@@ -503,11 +527,20 @@ export function SelectionTrackerPanel({
                   {pr.totalAmount !== null ? ` · $${pr.totalAmount.toLocaleString()}` : ' · total price unknown'}
                   {proposalExpiryLabel(pr) ? ` · ${proposalExpiryLabel(pr)}` : ''}
                   {pr.commentCount > 0 ? ` · ${pr.commentCount} client comment${pr.commentCount === 1 ? '' : 's'}` : ''}
+                  {proposalSignatureLabel(pr) ? ` · ${proposalSignatureLabel(pr)}` : ''}
                 </span>
               </span>
               <span className={`rounded-full px-2 py-0.5 text-xs ${proposalIsOpen(pr) ? 'bg-amber-100 text-amber-800' : proposalIsExpired(pr) ? 'bg-red-50 text-red-600' : 'bg-gray-100 text-gray-600'}`}>
-                {proposalIsOpen(pr) ? 'Awaiting signature' : proposalIsExpired(pr) ? 'Expired' : (pr.decision || pr.status)}
+                {pr.awaitingSecondSignature && proposalIsOpen(pr) ? '1 of 2 signed'
+                  : proposalIsOpen(pr) ? 'Awaiting signature' : proposalIsExpired(pr) ? 'Expired' : (pr.decision || pr.status)}
               </span>
+              {(proposalIsOpen(pr) || proposalIsExpired(pr) || pr.status === 'revoked') && (
+                <Button size="sm" variant="outline" className="h-8"
+                  disabled={reissuingId === pr.id}
+                  onClick={() => void reissueProposal(pr)}>
+                  {reissuingId === pr.id ? 'Reissuing…' : 'Reissue & re-notify'}
+                </Button>
+              )}
               {proposalIsOpen(pr) && (
                 <Button size="sm" variant="outline" className="h-8 border-red-200 text-red-600"
                   onClick={() => { setRevoking(pr); setRevokeReason(''); }}>
@@ -711,6 +744,13 @@ export function SelectionTrackerPanel({
                 </ul>
               </div>
             )}
+            <label className="flex cursor-pointer items-start gap-2 rounded-lg bg-gray-50 p-3">
+              <Checkbox checked={requireBothSigners} className="mt-0.5"
+                onCheckedChange={(v) => setRequireBothSigners(!!v)} />
+              <span>Require <strong>both clients</strong> (spouses) to sign.
+                Nothing is approved until two different clients have signed;
+                either one can send it back.</span>
+            </label>
             <p>This creates an approval request (e-sign packet when that API is live).
               It does <strong>not</strong> approve the selections and does <strong>not</strong> authorize
               purchasing or ordering anything.</p>

@@ -59,6 +59,9 @@ export interface SelectionProposal {
   signedAt: string | null; decision: string | null; comment: string | null;
   consentVersion: string | null; consentText: string | null; expiresAt: string | null;
   commentCount: number; lastCommentAt: string | null;
+  requiredSigners: number; signaturesReceived: number;
+  signerNames: string[]; awaitingSecondSignature: boolean;
+  version: number; pendingExceptionIds: string[];
 }
 
 function asArray(v: any): any[] { return Array.isArray(v) ? v : []; }
@@ -111,6 +114,12 @@ export function normalizeProposals(payload: any): SelectionProposal[] {
       expiresAt: isoOrNull(raw.expiresAtIso ?? raw.expiresAt),
       commentCount: Number(raw.commentCount) || 0,
       lastCommentAt: isoOrNull(raw.lastCommentAtIso ?? raw.lastCommentAt),
+      requiredSigners: raw.requiredSigners === 2 ? 2 : 1,
+      signaturesReceived: Number(raw.signaturesReceived) || asArray(raw.signatures).length,
+      signerNames: asArray(raw.signatures).map((s: any) => String(s?.signerName ?? '')).filter(Boolean),
+      awaitingSecondSignature: raw.awaitingSecondSignature === true || status === 'awaiting_second_signature',
+      version: Number(raw.version) || 1,
+      pendingExceptionIds: asArray(raw.pendingExceptions).map((e: any) => String(e?.selectionId ?? '')).filter(Boolean),
     }];
   });
 }
@@ -123,8 +132,21 @@ export function proposalIsExpired(pr: SelectionProposal, nowMs: number = Date.no
 }
 
 export function proposalIsOpen(pr: SelectionProposal, nowMs: number = Date.now()): boolean {
-  return pr.status.toLowerCase() === 'pending' && !pr.signedAt && !pr.decision
+  const s = pr.status.toLowerCase();
+  return (s === 'pending' || s === 'awaiting_second_signature') && !pr.decision
     && !proposalIsExpired(pr, nowMs);
+}
+
+/** Two-signer / version wording for list + packet. Null when plain. */
+export function proposalSignatureLabel(pr: SelectionProposal): string | null {
+  const parts: string[] = [];
+  if (pr.version > 1) parts.push(`updated version ${pr.version} — earlier signatures no longer apply`);
+  if (pr.requiredSigners === 2) {
+    parts.push(pr.awaitingSecondSignature
+      ? `1 of 2 signed${pr.signerNames[0] ? ` (${pr.signerNames[0]})` : ''} — waiting for the second signature`
+      : pr.signaturesReceived >= 2 ? 'signed by both clients' : 'both clients must sign');
+  }
+  return parts.length ? parts.join(' · ') : null;
 }
 
 /** Plain expiry wording for list + packet. Null when no expiry is known. */
@@ -368,10 +390,12 @@ export default function SelectionsBoard({ projectId, clientId }: SelectionsBoard
                   {pr.signedAt ? ` · signed ${pr.signedAt.slice(0, 10)}${pr.decision ? ` (${pr.decision})` : ''}` : ''}
                   {proposalExpiryLabel(pr) ? ` · ${proposalExpiryLabel(pr)}` : ''}
                   {pr.commentCount > 0 ? ` · ${pr.commentCount} comment${pr.commentCount === 1 ? '' : 's'}` : ''}
+                  {proposalSignatureLabel(pr) ? ` · ${proposalSignatureLabel(pr)}` : ''}
                 </p>
               </div>
               <Badge className={`text-xs ${proposalIsOpen(pr) ? 'bg-amber-100 text-amber-800' : 'bg-gray-100 text-gray-600'}`}>
-                {proposalIsOpen(pr) ? 'Awaiting your signature'
+                {pr.awaitingSecondSignature && proposalIsOpen(pr) ? '1 of 2 signed'
+                  : proposalIsOpen(pr) ? 'Awaiting your signature'
                   : proposalIsExpired(pr) ? 'Expired' : (pr.decision || pr.status)}
               </Badge>
               <Button size="sm" variant="outline" onClick={() => setOpenProposal(pr)}>
@@ -685,6 +709,7 @@ function ProposalFullScreen({
             {proposal.signedAt ? ` · signed ${proposal.signedAt.slice(0, 10)}${proposal.decision ? ` (${proposal.decision})` : ''}` : ''}
             {proposalExpiryLabel(proposal) ? ` · ${proposalExpiryLabel(proposal)}` : ''}
             {proposal.commentCount > 0 ? ` · ${proposal.commentCount} comment${proposal.commentCount === 1 ? '' : 's'}` : ''}
+            {proposalSignatureLabel(proposal) ? ` · ${proposalSignatureLabel(proposal)}` : ''}
           </p>
         </DialogHeader>
         <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-3 sm:px-6">
@@ -845,7 +870,11 @@ function SignProposalDialog({
   const [typedName, setTypedName] = useState(() => auth.currentUser?.displayName || '');
   const [comment, setComment] = useState('');
   const [consent, setConsent] = useState(false);
-  const [exceptionIds, setExceptionIds] = useState<Set<string>>(new Set());
+  // Second signer: first signer's exceptions are locked and pre-checked;
+  // the server rejects any different set.
+  const exceptionsLocked = proposal.awaitingSecondSignature;
+  const [exceptionIds, setExceptionIds] = useState<Set<string>>(
+    () => new Set(proposal.pendingExceptionIds));
   const [drawn, setDrawn] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -927,11 +956,16 @@ function SignProposalDialog({
             ? 'Electronic signing is not switched on yet — nothing was signed. Please tell your builder.'
             : data.error || `Signing failed (${res.status}). Nothing was signed — please try again.`);
       }
+      const partial = data.status === 'awaiting_second_signature';
       toast({
-        title: decision === 'approved' ? 'Signed — selections approved' : 'Sent back with your changes',
-        description: exceptions.length
-          ? `${exceptions.length} item${exceptions.length === 1 ? '' : 's'} marked as exceptions for your builder to revisit.`
-          : undefined,
+        title: partial
+          ? 'Signed — waiting for the second signature'
+          : decision === 'approved' ? 'Signed — selections approved' : 'Sent back with your changes',
+        description: partial
+          ? 'Nothing is approved yet. The other client must also sign before these selections are approved.'
+          : exceptions.length
+            ? `${exceptions.length} item${exceptions.length === 1 ? '' : 's'} marked as exceptions for your builder to revisit.`
+            : undefined,
       });
       onSigned();
     } catch (e: any) {
@@ -959,13 +993,16 @@ function SignProposalDialog({
           {decision === 'approved' && proposal.items.length > 1 && (
             <fieldset className="space-y-1.5">
               <legend className="text-xs font-medium text-gray-500">
-                Exceptions — check any item you do NOT approve; the rest are approved as shown
+                {exceptionsLocked
+                  ? 'Exceptions chosen by the first signer — your signature approves the same items'
+                  : 'Exceptions — check any item you do NOT approve; the rest are approved as shown'}
               </legend>
               <div className="max-h-36 space-y-1 overflow-y-auto rounded-lg border border-gray-200 p-2">
                 {proposal.items.map((item) => (
                   <label key={item.id} className="flex cursor-pointer items-center gap-2 text-sm">
                     <Checkbox
                       checked={exceptionIds.has(item.id)}
+                      disabled={exceptionsLocked}
                       onCheckedChange={(v) => setExceptionIds((prev) => {
                         const n = new Set(prev);
                         v ? n.add(item.id) : n.delete(item.id);

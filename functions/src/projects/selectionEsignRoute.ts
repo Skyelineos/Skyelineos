@@ -12,6 +12,18 @@
 //        reject/comment exceptions) / reject / comment, e-signed.
 //   POST /api/projects/:projectId/selection-proposals/:proposalId/revoke
 //        staff/designer withdraw a still-pending proposal.
+//   POST /api/projects/:projectId/selection-proposals/:proposalId/reissue
+//        staff/designer supersede a pending/expired/revoked proposal
+//        with a new version snapshotting current selections (designer
+//        edited while awaiting client) and re-notify the client(s).
+//
+// TWO-SIGNER (spouses): create accepts requiredSigners 1|2 (default 1).
+// With 2, the first distinct owning-client approval is recorded as a
+// partial signature (status awaiting_second_signature, selections do
+// NOT transition, exceptions locked); a second DISTINCT owning client
+// must approve the identical exceptions before anything approves.
+// Either signer may reject the whole proposal; the same uid can never
+// supply both signatures.
 //
 // Storage: projects/{pid}/selectionProposals/{id} plus an append-only
 // audit subcollection .../selectionProposals/{id}/audit/{recordId}.
@@ -306,26 +318,49 @@ function snapshotSelection(
     unitPrice: typeof sel.unitPrice === 'number' ? round2(sel.unitPrice) : null,
     quantity: typeof sel.quantity === 'number' ? sel.quantity : null,
     optionTotalCost: option ? round2(Number(option.totalCost) || 0) : null,
+    // Designer-edit versioning: any material edit bumps selectionVersion
+    // (client edit paths), which stales an outstanding proposal even if
+    // the priced fields happen to round-trip to the same values.
+    // Omitted at 0 so pre-versioning proposal hashes still verify.
+    selectionVersion: typeof sel.selectionVersion === 'number' && sel.selectionVersion > 0
+      ? sel.selectionVersion : undefined,
   };
   return { client, canonical, overage };
 }
 
-function snapshotHashFor(projectId: string, title: string | null, items: SnapshotItem[]): string {
+function snapshotHashFor(
+  projectId: string,
+  title: string | null,
+  items: SnapshotItem[],
+  requiredSigners?: number,
+): string {
   return sha256Hex(canonicalJson({
     projectId,
     title,
     consentVersion: ESIGN_CONSENT_VERSION,
+    // Omitted for legacy proposals (created before two-signer) so their
+    // stored hashes still verify; new proposals always bind the count.
+    requiredSigners: requiredSigners === undefined ? undefined : requiredSigners,
     items: items.map((i) => i.canonical),
   }));
 }
+
+export const OPEN_PROPOSAL_STATUSES = new Set(['pending', 'awaiting_second_signature']);
 
 /** Allowlist sanitizer for every proposal read — client and staff alike. */
 export function sanitizeProposalForClient(id: string, p: any, nowMs: number = Date.now()): Record<string, any> {
   const rawStatus = String(p?.status || 'pending');
   const expiresMs = parseExpiryMs(p?.expiresAtIso);
-  const status = rawStatus === 'pending' && (expiresMs === null || expiresMs < nowMs)
+  const status = OPEN_PROPOSAL_STATUSES.has(rawStatus) && (expiresMs === null || expiresMs < nowMs)
     ? 'expired'
     : rawStatus;
+  const requiredSigners = p?.requiredSigners === 2 ? 2 : 1;
+  // Signer uids/emails stay internal; names + dates are client-facing so
+  // a spouse can see who already signed.
+  const signatures = (Array.isArray(p?.signatures) ? p.signatures : []).map((s: any) => ({
+    signerName: s?.signerName ?? null,
+    signedAtIso: s?.signedAtIso ?? null,
+  }));
   const items = (Array.isArray(p?.items) ? p.items : []).map((i: any) => ({
     selectionId: i?.selectionId ?? null,
     optionId: i?.optionId ?? null,
@@ -375,6 +410,17 @@ export function sanitizeProposalForClient(id: string, p: any, nowMs: number = Da
     approvedSelectionIds: Array.isArray(p?.approvedSelectionIds) ? p.approvedSelectionIds : [],
     commentCount: Number(p?.commentCount) || 0,
     lastCommentAtIso: p?.lastCommentAtIso ?? null,
+    requiredSigners,
+    signatures,
+    signaturesReceived: signatures.length,
+    // First signer's locked exceptions, so the second signer sees and
+    // confirms exactly the same carve-outs.
+    pendingExceptions: status === 'awaiting_second_signature' && Array.isArray(p?.pendingExceptions)
+      ? p.pendingExceptions : [],
+    awaitingSecondSignature: status === 'awaiting_second_signature',
+    version: typeof p?.version === 'number' ? p.version : 1,
+    supersedesProposalId: p?.supersedesProposalId ?? null,
+    supersededByProposalId: p?.supersededByProposalId ?? null,
   };
 }
 
@@ -458,6 +504,11 @@ export function registerSelectionEsignRoutes(
         if (idempotencyKey !== undefined && !isValidIdempotencyKey(idempotencyKey)) {
           throw esignError(400, 'idempotencyKey must be 8–128 chars of [A-Za-z0-9_-]');
         }
+        const requiredSignersRaw = req.body?.requiredSigners;
+        const requiredSigners = requiredSignersRaw === undefined ? 1 : Number(requiredSignersRaw);
+        if (requiredSigners !== 1 && requiredSigners !== 2) {
+          throw esignError(400, 'requiredSigners must be 1 or 2 (2 = both spouses must sign)');
+        }
         const proposalId = idempotencyKey
           ? `prop-${sha256Hex(`${projectId}:${actor.uid}:${idempotencyKey}`).slice(0, 40)}`
           : `prop-${randomUUID()}`;
@@ -474,6 +525,7 @@ export function registerSelectionEsignRoutes(
               .map((i: any) => ({ selectionId: i?.selectionId, optionId: i?.optionId ?? null }));
             const samePayload = existing.createdByUid === actor.uid
               && (existing.title ?? null) === title
+              && (existing.requiredSigners === 2 ? 2 : 1) === requiredSigners
               && canonicalJson(storedChoices) === canonicalJson(choices);
             if (samePayload) return { proposal: existing, replay: true };
             throw esignError(409, 'idempotencyKey was already used for a different proposal', {
@@ -521,7 +573,7 @@ export function registerSelectionEsignRoutes(
               },
             );
           }
-          const snapshotHash = snapshotHashFor(projectId, title, items);
+          const snapshotHash = snapshotHashFor(projectId, title, items, requiredSigners);
           const now = new Date();
           const projectOrgId = typeof req.project?.data?.orgId === 'string' && req.project.data.orgId
             ? req.project.data.orgId : null;
@@ -552,6 +604,11 @@ export function registerSelectionEsignRoutes(
             approvedSelectionIds: [],
             commentCount: 0,
             lastCommentAtIso: null,
+            requiredSigners,
+            signatures: [],
+            version: 1,
+            supersedesProposalId: null,
+            supersededByProposalId: null,
             updatedAt: admin.firestore.FieldValue.serverTimestamp(),
           };
           tx.create(proposalRef, proposal);
@@ -728,11 +785,28 @@ export function registerSelectionEsignRoutes(
             return { proposal, replay: true, priorDecision: prior.decision as string };
           }
 
-          if (proposal.status !== 'pending') {
+          if (!OPEN_PROPOSAL_STATUSES.has(proposal.status)) {
             throw esignError(409, `Proposal is ${proposal.status || 'not pending'} and can no longer be decided`, {
               code: 'PROPOSAL_NOT_PENDING',
               status: proposal.status ?? null,
             });
+          }
+          const requiredSigners = proposal.requiredSigners === 2 ? 2 : 1;
+          const priorSignatures: any[] = Array.isArray(proposal.signatures) ? proposal.signatures : [];
+          const alreadySigned = priorSignatures.some((s) => s?.signerUid === signer.uid);
+          if (decision !== 'comment' && alreadySigned) {
+            throw esignError(409, 'You have already signed this proposal — the second signature must come from the other client', {
+              code: 'ALREADY_SIGNED_AWAITING_SECOND',
+            });
+          }
+          if (decision === 'approve' && priorSignatures.length > 0) {
+            const locked = Array.isArray(proposal.pendingExceptions) ? proposal.pendingExceptions : [];
+            if (canonicalJson(locked) !== canonicalJson(exceptions)) {
+              throw esignError(409, 'The first signer approved with specific item exceptions — the second signature must approve the same exceptions, or reject the proposal', {
+                code: 'EXCEPTIONS_LOCKED_BY_FIRST_SIGNER',
+                pendingExceptions: locked,
+              });
+            }
           }
           const expiresMs = parseExpiryMs(proposal.expiresAtIso);
           const now = new Date();
@@ -804,7 +878,9 @@ export function registerSelectionEsignRoutes(
               code: 'OVERAGE_REQUIRES_SINGLE_APPROVE',
             });
           }
-          const currentHash = snapshotHashFor(projectId, proposal.title ?? null, currentItems);
+          const currentHash = snapshotHashFor(
+            projectId, proposal.title ?? null, currentItems, proposal.requiredSigners,
+          );
           if (currentHash !== proposal.snapshotHash) {
             throw esignError(409, 'Proposal is stale — a selection changed after it was created. Ask the builder to reissue it.', {
               code: 'PROPOSAL_STALE',
@@ -814,6 +890,16 @@ export function registerSelectionEsignRoutes(
           const decidedAtIso = now.toISOString();
           const exceptionById = new Map(exceptions.map((e) => [e.selectionId, e]));
           const approvedIds: string[] = [];
+          // First of two required signatures: record only, transition
+          // nothing. The proposal stays open for the other spouse.
+          const isPartialSignature = decision === 'approve'
+            && requiredSigners === 2 && priorSignatures.length === 0;
+          const signatureRecord = {
+            signerUid: signer.uid,
+            signerName: signer.name,
+            signedAtIso: decidedAtIso,
+            signatureHash: signature?.signatureHash ?? null,
+          };
           const decisionHash = sha256Hex(canonicalJson({
             snapshotHash: proposal.snapshotHash,
             decision,
@@ -823,11 +909,17 @@ export function registerSelectionEsignRoutes(
             consentVersion: decision === 'comment' ? null : ESIGN_CONSENT_VERSION,
             consentTextHash: decision === 'comment' ? null : sha256Hex(ESIGN_CONSENT_TEXT),
             signatureHash: signature?.signatureHash ?? null,
+            // Final two-signer hash binds BOTH signatures; omitted for
+            // single-signer so the original hash formula is unchanged.
+            coSigners: priorSignatures.length > 0
+              ? priorSignatures.map((s) => ({ signerUid: s.signerUid, signatureHash: s.signatureHash ?? null }))
+              : undefined,
             decidedAtIso,
           }));
 
-          // Selection transitions. Comment transitions NOTHING.
-          if (decision !== 'comment') {
+          // Selection transitions. Comment and a partial (first of two)
+          // signature transition NOTHING.
+          if (decision !== 'comment' && !isPartialSignature) {
             const internalSnaps = await Promise.all(
               storedItems.map((i) => tx.get(selectionInternalRef(db, projectId, String(i.selectionId)))),
             );
@@ -855,6 +947,7 @@ export function registerSelectionEsignRoutes(
                       decisionHash,
                       signatureHash: signature?.signatureHash ?? null,
                       signedAtIso: decidedAtIso,
+                      signatures: [...priorSignatures, signatureRecord],
                     },
                   },
                   { merge: true },
@@ -876,6 +969,7 @@ export function registerSelectionEsignRoutes(
                   purchaseAuthorizedBy: null,
                   purchaseAuthorizedAt: null,
                   esignProposalId: proposalId,
+                  esignSignerNames: [...priorSignatures.map((s) => s.signerName), signer.name],
                   esignDecision: 'approved',
                   esignDecisionHash: decisionHash,
                   esignDecidedAtIso: decidedAtIso,
@@ -919,29 +1013,46 @@ export function registerSelectionEsignRoutes(
           }
 
           const nextStatus = decision === 'comment'
-            ? 'pending'
-            : decision === 'reject'
-              ? 'rejected'
-              : exceptions.length > 0 ? 'approved_with_exceptions' : 'approved';
+            ? proposal.status
+            : isPartialSignature
+              ? 'awaiting_second_signature'
+              : decision === 'reject'
+                ? 'rejected'
+                : exceptions.length > 0 ? 'approved_with_exceptions' : 'approved';
           const proposalUpdate: Record<string, any> = decision === 'comment'
             ? {
                 commentCount: (Number(proposal.commentCount) || 0) + 1,
                 lastCommentAtIso: decidedAtIso,
                 updatedAt: admin.firestore.FieldValue.serverTimestamp(),
               }
-            : {
-                status: nextStatus,
-                decision,
-                decidedAtIso,
-                signerName: signer.name,
-                decisionHash,
-                exceptions,
-                approvedSelectionIds: approvedIds,
-                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-              };
+            : isPartialSignature
+              ? {
+                  status: nextStatus,
+                  signatures: [signatureRecord],
+                  pendingExceptions: exceptions,
+                  pendingComment: comment,
+                  signerName: signer.name,
+                  firstDecisionHash: decisionHash,
+                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                }
+              : {
+                  status: nextStatus,
+                  decision,
+                  decidedAtIso,
+                  signerName: signer.name,
+                  decisionHash,
+                  exceptions,
+                  approvedSelectionIds: approvedIds,
+                  signatures: decision === 'approve'
+                    ? [...priorSignatures, signatureRecord]
+                    : priorSignatures,
+                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                };
           tx.update(proposalRef, proposalUpdate);
           tx.create(auditRef, auditRecord(req, {
-            action: decision === 'comment' ? 'commented' : decision === 'reject' ? 'rejected' : 'approved',
+            action: decision === 'comment' ? 'commented'
+              : isPartialSignature ? 'signed_partial'
+                : decision === 'reject' ? 'rejected' : 'approved',
             proposalId,
             projectId,
             actorUid: signer.uid,
@@ -959,6 +1070,9 @@ export function registerSelectionEsignRoutes(
             consentTextHash: decision === 'comment' ? null : sha256Hex(ESIGN_CONSENT_TEXT),
             consent: decision === 'comment' ? null : true,
             intentAcknowledged: decision === 'comment' ? null : true,
+            requiredSigners,
+            signaturesReceived: decision === 'approve'
+              ? priorSignatures.length + 1 : priorSignatures.length,
             signatureType: signature?.type ?? null,
             // Internal-only (audit subcollection is rules-denied):
             signaturePayload: signature?.payload ?? null,
@@ -1007,7 +1121,7 @@ export function registerSelectionEsignRoutes(
           if (!snap.exists) throw esignError(404, 'Proposal not found');
           const proposal = snap.data() || {};
           if (proposal.status === 'revoked') return { proposal, replay: true };
-          if (proposal.status !== 'pending') {
+          if (!OPEN_PROPOSAL_STATUSES.has(proposal.status)) {
             throw esignError(409, `Proposal is ${proposal.status} and cannot be revoked`, {
               code: 'PROPOSAL_NOT_PENDING',
             });
@@ -1040,6 +1154,232 @@ export function registerSelectionEsignRoutes(
         });
       } catch (e: any) {
         return sendError(res, e, 'Failed to revoke selection proposal');
+      }
+    },
+  );
+
+  // ── Reissue (staff/designer): designer edited while awaiting client ────
+  // Supersedes the old proposal with version+1 snapshotting CURRENT
+  // selections and re-notifies every owning client (in-app/email/push,
+  // never SMS). Any partial signature on the old version is discarded —
+  // changed content needs fresh signatures from all required signers.
+  app.post(
+    '/api/projects/:projectId/selection-proposals/:proposalId/reissue',
+    requireProposalCreator,
+    requireProjectAccess,
+    async (req: any, res: any) => {
+      try {
+        const projectId = String(req.params.projectId);
+        const proposalId = String(req.params.proposalId);
+        if (!isValidId(proposalId)) throw esignError(404, 'Proposal not found');
+        const actor = actorOf(req);
+        const reason = cleanStr(req.body?.reason, 500);
+        const notify = req.body?.notify !== false;
+        const expiresInDaysRaw = req.body?.expiresInDays;
+        const expiresInDays = expiresInDaysRaw === undefined ? DEFAULT_EXPIRY_DAYS : Number(expiresInDaysRaw);
+        if (!Number.isInteger(expiresInDays) || expiresInDays < 1 || expiresInDays > MAX_EXPIRY_DAYS) {
+          throw esignError(400, `expiresInDays must be an integer 1–${MAX_EXPIRY_DAYS}`);
+        }
+        const oldRef = proposalsRef(projectId).doc(proposalId);
+        const outcome = await db.runTransaction(async (tx: any) => {
+          const oldSnap = await tx.get(oldRef);
+          if (!oldSnap.exists) throw esignError(404, 'Proposal not found');
+          const old = oldSnap.data() || {};
+          if (old.status === 'superseded' && old.supersededByProposalId) {
+            const nextSnap = await tx.get(proposalsRef(projectId).doc(String(old.supersededByProposalId)));
+            if (nextSnap.exists) {
+              return {
+                proposal: nextSnap.data() || {},
+                proposalId: String(old.supersededByProposalId),
+                replay: true,
+                notifiedCount: 0,
+              };
+            }
+          }
+          const expiresMs = parseExpiryMs(old.expiresAtIso);
+          const reissuable = OPEN_PROPOSAL_STATUSES.has(old.status)
+            || old.status === 'expired' || old.status === 'revoked'
+            || (expiresMs !== null && expiresMs < Date.now());
+          if (!reissuable) {
+            throw esignError(409, `Proposal is ${old.status} and cannot be reissued`, {
+              code: 'PROPOSAL_NOT_REISSUABLE',
+              status: old.status ?? null,
+            });
+          }
+          const choices = (Array.isArray(old.items) ? old.items : []).map((i: any) => ({
+            selectionId: String(i.selectionId),
+            optionId: i.optionId ?? null,
+          }));
+          if (choices.length === 0) throw esignError(409, 'Proposal has no items to reissue');
+          const selSnaps = await Promise.all(
+            choices.map((c) => tx.get(selectionRef(projectId, c.selectionId))),
+          );
+          const blocked: any[] = [];
+          const items: SnapshotItem[] = [];
+          choices.forEach((choice, idx) => {
+            try {
+              items.push(snapshotSelection(
+                choice.selectionId, choice.optionId,
+                selSnaps[idx].exists ? selSnaps[idx].data() : null,
+              ));
+            } catch (e: any) {
+              if (Array.isArray(e?.extra?.blocked)) blocked.push(...e.extra.blocked);
+              else throw e;
+            }
+          });
+          if (blocked.length > 0) {
+            throw esignError(409, 'One or more selections cannot be reissued', {
+              code: blocked[0].code, blocked,
+            });
+          }
+          if (items.some((i) => i.overage > 0)) {
+            throw esignError(409, 'A selection is now over its allowance — approve it through the single selection approve route', {
+              code: 'OVERAGE_REQUIRES_SINGLE_APPROVE',
+            });
+          }
+          const requiredSigners = old.requiredSigners === 2 ? 2 : 1;
+          const version = (typeof old.version === 'number' ? old.version : 1) + 1;
+          const title = old.title ?? null;
+          const snapshotHash = snapshotHashFor(projectId, title, items, requiredSigners);
+          const now = new Date();
+          const newId = `prop-${randomUUID()}`;
+          const newRef = proposalsRef(projectId).doc(newId);
+          const proposal: Record<string, any> = {
+            projectId,
+            ...(typeof old.orgId === 'string' && old.orgId ? { orgId: old.orgId } : {}),
+            title,
+            status: 'pending',
+            items: items.map((i) => i.client),
+            itemCount: items.length,
+            totalAllowanceAmount: round2(items.reduce((s, i) => s + i.client.allowanceAmount, 0)),
+            totalSelectedAmount: round2(items.reduce((s, i) => s + i.client.selectedAmount, 0)),
+            totalOverageAmount: 0,
+            snapshotHash,
+            consentVersion: ESIGN_CONSENT_VERSION,
+            createdByUid: actor.uid,
+            createdByName: actor.name,
+            createdByRole: actor.role,
+            createdAtIso: now.toISOString(),
+            createdAt: admin.firestore.FieldValue.serverTimestamp(),
+            expiresAtIso: new Date(now.getTime() + expiresInDays * 24 * 3600 * 1000).toISOString(),
+            decision: null,
+            decidedAtIso: null,
+            signerName: null,
+            decisionHash: null,
+            exceptions: [],
+            approvedSelectionIds: [],
+            commentCount: 0,
+            lastCommentAtIso: null,
+            requiredSigners,
+            signatures: [],
+            version,
+            supersedesProposalId: proposalId,
+            supersededByProposalId: null,
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          };
+          tx.create(newRef, proposal);
+          tx.create(newRef.collection('audit').doc('created'), auditRecord(req, {
+            action: 'created',
+            proposalId: newId,
+            projectId,
+            actorUid: actor.uid,
+            actorName: actor.name,
+            actorEmail: actor.email,
+            actorRole: actor.role,
+            snapshotHash,
+            selectionIds: choices.map((c) => c.selectionId),
+            expiresAtIso: proposal.expiresAtIso,
+            version,
+            supersedesProposalId: proposalId,
+            reason,
+          }));
+          tx.update(oldRef, {
+            status: 'superseded',
+            supersededByProposalId: newId,
+            supersededAtIso: now.toISOString(),
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          });
+          tx.create(oldRef.collection('audit').doc('superseded'), auditRecord(req, {
+            action: 'superseded',
+            proposalId,
+            projectId,
+            actorUid: actor.uid,
+            actorName: actor.name,
+            actorEmail: actor.email,
+            actorRole: actor.role,
+            supersededByProposalId: newId,
+            version,
+            reason,
+            discardedSignatures: Array.isArray(old.signatures) ? old.signatures.length : 0,
+          }));
+          // Clear the designer-edit re-notify flag the edit paths stamp.
+          choices.forEach((c) => {
+            tx.update(selectionRef(projectId, c.selectionId), {
+              needsReNotify: false,
+              lastProposalVersion: version,
+              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            });
+          });
+          // Re-notify owning clients. Uids resolved server-side from the
+          // project + linked contacts; body recipients are never trusted.
+          let notifiedCount = 0;
+          if (notify) {
+            const projectSnap = await tx.get(db.collection('projects').doc(projectId));
+            const project = projectSnap.exists ? projectSnap.data() || {} : {};
+            const clientUids = new Set<string>();
+            for (const key of ['clientUid', 'clientUserId']) {
+              if (typeof project[key] === 'string' && project[key]) clientUids.add(project[key]);
+            }
+            const contactIds = new Set<string>();
+            const rawIds = project.clientIds;
+            const idList = Array.isArray(rawIds) ? rawIds.map(String)
+              : typeof rawIds === 'string'
+                ? (() => { try { const p = JSON.parse(rawIds); return Array.isArray(p) ? p.map(String) : rawIds.split(',').map((s: string) => s.trim()); } catch { return rawIds.split(',').map((s: string) => s.trim()); } })()
+                : [];
+            idList.filter(Boolean).forEach((id) => contactIds.add(id));
+            for (const key of ['clientId', 'clientContactId']) {
+              if (typeof project[key] === 'string' && project[key]) contactIds.add(project[key]);
+            }
+            const contactSnaps = await Promise.all(
+              [...contactIds].map((id) => tx.get(db.collection('contacts').doc(id))),
+            );
+            contactSnaps.forEach((snap: any) => {
+              const linked = snap.exists ? snap.data()?.linkedUserId : null;
+              if (typeof linked === 'string' && linked) clientUids.add(linked);
+            });
+            for (const uid of clientUids) {
+              const notifRef = db.collection('notifications')
+                .doc(`selprop-${sha256Hex(`${newId}:${uid}`).slice(0, 40)}`);
+              const existing = await tx.get(notifRef);
+              if (existing.exists) continue;
+              tx.create(notifRef, {
+                userId: uid,
+                kind: 'selection_proposal_reissued',
+                title: 'Updated selections need your signature',
+                body: `${title || 'Selection proposal'} was updated (version ${version}) and needs a fresh signature.`,
+                link: '/client-portal/selections',
+                projectId,
+                fromUserName: actor.name,
+                channels: { inApp: true, email: true, sms: false, push: true },
+                emailSubject: 'Updated selections need your signature',
+                emailBody: `${title || 'A selection proposal'} was updated (version ${version}). Please review and sign the updated version in your client portal. Any earlier signature on the old version no longer applies.`,
+                hidden: false,
+                read: false,
+                createdAt: admin.firestore.FieldValue.serverTimestamp(),
+              });
+              notifiedCount += 1;
+            }
+          }
+          return { proposal, proposalId: newId, replay: false, notifiedCount };
+        });
+        return res.status(outcome.replay ? 200 : 201).json({
+          ...sanitizeProposalForClient(outcome.proposalId, outcome.proposal),
+          replay: outcome.replay,
+          supersededProposalId: proposalId,
+          notifiedCount: outcome.notifiedCount,
+        });
+      } catch (e: any) {
+        return sendError(res, e, 'Failed to reissue selection proposal');
       }
     },
   );
