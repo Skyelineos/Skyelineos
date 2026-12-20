@@ -8,11 +8,15 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import {
-  collection, query, orderBy, onSnapshot, addDoc, serverTimestamp, getDocs,
+  collection, orderBy, addDoc, serverTimestamp, getDocs,
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { useAuth } from '@/hooks/use-auth';
 import { useToast } from '@/hooks/use-toast';
+import { listenScoped, tsMillis } from '@/lib/projectScope';
+import { useProjectScope, useScopedProjectList } from '@/hooks/useProjectScope';
+import { authFetch } from '@/lib/authFetch';
+import { canonicalRole } from '@shared/roleNormalize';
 import { Phone, Mail, Users, MessageSquare, FileText, Plus } from 'lucide-react';
 
 type CommType = 'call' | 'email' | 'meeting' | 'text' | 'note';
@@ -101,7 +105,8 @@ export default function CommsLog() {
 
   const [entries, setEntries] = useState<CommsEntry[]>([]);
   const [contacts, setContacts] = useState<ContactDoc[]>([]);
-  const [projects, setProjects] = useState<ProjectDoc[]>([]);
+  const projects = useScopedProjectList() as ProjectDoc[];
+  const scope = useProjectScope();
 
   const [filterProject, setFilterProject] = useState('all');
   const [filterType, setFilterType] = useState<CommType | 'all'>('all');
@@ -124,18 +129,30 @@ export default function CommsLog() {
   });
 
   useEffect(() => {
-    const unsub = onSnapshot(
-      query(collection(db, 'commsLog'), orderBy('loggedAt', 'desc')),
-      snap => setEntries(snap.docs.map(d => ({ id: d.id, ...d.data() } as CommsEntry)))
-    );
-    getDocs(collection(db, 'contacts')).then(snap =>
-      setContacts(snap.docs.map(d => ({ id: d.id, name: (d.data() as { name?: string }).name || 'Unnamed' })))
-    );
-    getDocs(collection(db, 'projects')).then(snap =>
-      setProjects(snap.docs.map(d => ({ id: d.id, name: (d.data() as { name?: string }).name || 'Unnamed' })))
-    );
+    // Scoped: PM per assigned project (unfiltered list denied by rules).
+    const unsub = listenScoped({
+      db, collectionName: 'commsLog', scope,
+      allModeConstraints: [orderBy('loggedAt', 'desc')],
+      onData: (docs) => {
+        const rows = docs.map(d => ({ id: d.id, ...d.data } as CommsEntry));
+        rows.sort((a: any, b: any) => tsMillis(b.loggedAt) - tsMillis(a.loggedAt));
+        setEntries(rows);
+      },
+    });
+    // Contacts: PM via assigned-project API DTO, GC direct.
+    if (canonicalRole(user?.role) === 'projectManager') {
+      authFetch('/api/contacts').then(async (res) => {
+        if (!res.ok) return;
+        const rows = await res.json();
+        if (Array.isArray(rows)) setContacts(rows.map((c: any) => ({ id: String(c.id), name: c.name || 'Unnamed' })));
+      }).catch(() => {});
+    } else {
+      getDocs(collection(db, 'contacts')).then(snap =>
+        setContacts(snap.docs.map(d => ({ id: d.id, name: (d.data() as { name?: string }).name || 'Unnamed' })))
+      ).catch(() => {});
+    }
     return () => unsub();
-  }, []);
+  }, [scope, user?.role]);
 
   const filtered = entries.filter(e => {
     if (filterProject !== 'all' && e.projectId !== filterProject) return false;
