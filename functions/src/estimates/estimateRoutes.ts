@@ -147,8 +147,37 @@ export function registerEstimateRoutes(
       if (!access.allowed) {
         return res.status(403).json({ error: 'Not assigned to this project' });
       }
-      if (pdfStoragePath && !pdfStoragePath.startsWith(`projects/${projectId}/`)) {
-        return res.status(403).json({ error: 'pdfStoragePath must live under this project' });
+      // Wave35: exact estimate PDF path only — any object under the
+      // project (sensitive folders included) could be attached and
+      // emailed to the client by an assigned PM.
+      const expectedPdfPath = `projects/${projectId}/estimates/${id}.pdf`;
+      if (pdfStoragePath && pdfStoragePath !== expectedPdfPath) {
+        return res.status(403).json({ error: "pdfStoragePath must be this estimate's PDF" });
+      }
+      // Download link must be the Firebase Storage URL of that same
+      // object — an arbitrary URL in Skyeline-sent mail is a phishing
+      // channel.
+      if (pdfDownloadUrl) {
+        // Exact bucket + exact object: a substring match let an
+        // assigned PM point Skyeline mail at an attacker bucket that
+        // merely contained the same path (phishing). Accept only the
+        // Firebase download-URL shapes for THIS project's bucket.
+        let okUrl = false;
+        try {
+          const u = new URL(pdfDownloadUrl);
+          const buckets = ['skyelineos.firebasestorage.app', 'skyelineos.appspot.com'];
+          const parts = u.pathname.split('/').filter(Boolean).map((x) => decodeURIComponent(x));
+          if (u.protocol === 'https:' && u.hostname === 'firebasestorage.googleapis.com') {
+            // /v0/b/<bucket>/o/<url-encoded object path>
+            okUrl = parts.length === 5 && parts[0] === 'v0' && parts[1] === 'b'
+              && buckets.includes(parts[2]) && parts[3] === 'o' && parts[4] === expectedPdfPath;
+          } else if (u.protocol === 'https:' && u.hostname === 'storage.googleapis.com') {
+            // /<bucket>/<object path...> (signed-URL shape)
+            okUrl = parts.length >= 2 && buckets.includes(parts[0])
+              && parts.slice(1).join('/') === expectedPdfPath;
+          }
+        } catch { okUrl = false; }
+        if (!okUrl) return res.status(400).json({ error: 'pdfDownloadUrl must be the storage URL of this estimate PDF' });
       }
       const title: string = String(estimate.title || 'Estimate');
       const totalAmount: number = Number(estimate.totalAmount || 0);

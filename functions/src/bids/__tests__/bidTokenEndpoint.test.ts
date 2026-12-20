@@ -117,7 +117,8 @@ function makeDb(seedDocs: Record<string, any> = {}) {
   };
 }
 
-const tokenDoc = (expiresAt: any) => ({
+const tokenDoc = (expiresAt: any, token?: string) => ({
+  ...(token ? { token } : {}),
   projectId: 'proj-1',
   bidRequestId: 'br-1',
   vendorIndex: 0,
@@ -143,11 +144,11 @@ const bidRequestDoc = {
 };
 
 const defaultSeedDocs: Record<string, any> = {
-  'bidInviteTokens/token-future-1234567890': tokenDoc({ toMillis: () => Date.parse('2027-06-01T00:00:00Z') }),
-  'bidInviteTokens/token-expired-123456789': tokenDoc({ toMillis: () => Date.parse('2026-01-01T00:00:00Z') }),
-  'bidInviteTokens/token-no-expiry-12345678': tokenDoc(undefined),
-  'bidInviteTokens/token-malformed-1234567': tokenDoc('not-a-date'),
-  'bidInviteTokens/token-number-1234567890': tokenDoc(Date.parse('2027-06-01T00:00:00Z')),
+  'bidInviteTokens/token-future-1234567890': tokenDoc({ toMillis: () => Date.parse('2027-06-01T00:00:00Z') }, 'token-future-1234567890'),
+  'bidInviteTokens/token-expired-123456789': tokenDoc({ toMillis: () => Date.parse('2026-01-01T00:00:00Z') }, 'token-expired-123456789'),
+  'bidInviteTokens/token-no-expiry-12345678': tokenDoc(undefined, 'token-no-expiry-12345678'),
+  'bidInviteTokens/token-malformed-1234567': tokenDoc('not-a-date', 'token-malformed-1234567'),
+  'bidInviteTokens/token-number-1234567890': tokenDoc(Date.parse('2027-06-01T00:00:00Z'), 'token-number-1234567890'),
   'projects/proj-1/bidRequests/br-1': bidRequestDoc,
   'projects/proj-1': { name: 'Test Project' },
 };
@@ -257,7 +258,7 @@ describe('GET /api/bid-requests/by-token/:token', () => {
   test('expired/no-expiry/revoked legacy tokens are NOT migrated', async () => {
     const { createHash } = require('crypto');
     const seed = { ...defaultSeedDocs,
-      'bidInviteTokens/revoked-token-12345678': { ...tokenDoc({ toMillis: () => Date.parse('2027-06-01T00:00:00Z') }), status: 'revoked' } };
+      'bidInviteTokens/revoked-token-12345678': { ...tokenDoc({ toMillis: () => Date.parse('2027-06-01T00:00:00Z') }, 'revoked-token-12345678'), status: 'revoked' } };
     const { db, handler } = setup(seed);
     for (const t of ['token-expired-123456789','token-no-expiry-12345678','revoked-token-12345678']) {
       const r = makeReqRes({ token: t }); await handler(r.req, r.res);
@@ -266,6 +267,38 @@ describe('GET /api/bid-requests/by-token/:token', () => {
       expect(db.store.has(`bidInviteTokens/${t}`)).toBe(true);
     }
     const r = makeReqRes({ token: 'revoked-token-12345678' }); await handler(r.req, r.res);
+    expect(r.res._get().statusCode).toBe(404);
+  });
+
+  test('Wave35: leaked hash (doc id) is NOT redeemable as a token', async () => {
+    const { createHash } = require('crypto');
+    const real = 'real-token-1234567890abc';
+    const h = createHash('sha256').update(real).digest('hex');
+    const seed = { ...defaultSeedDocs,
+      [`bidInviteTokens/${h}`]: { ...tokenDoc({ toMillis: () => Date.parse('2027-06-01T00:00:00Z') }), tokenHash: h } };
+    const { handler } = setup(seed);
+    const r = makeReqRes({ token: h });
+    await handler(r.req, r.res);
+    expect(r.res._get().statusCode).toBe(404);
+    const ok = makeReqRes({ token: real });
+    await handler(ok.req, ok.res);
+    expect(ok.res._get().statusCode).toBe(200);
+    const dbl = makeReqRes({ token: createHash('sha256').update(h).digest('hex') });
+    await handler(dbl.req, dbl.res);
+    expect(dbl.res._get().statusCode).toBe(404);
+  });
+
+  test('Wave36: revoked hashed doc cannot be bypassed via legacy plaintext doc', async () => {
+    const { createHash } = require('crypto');
+    const real = 'legacy-token-1234567890ab';
+    const h = createHash('sha256').update(real).digest('hex');
+    const future = { toMillis: () => Date.parse('2027-06-01T00:00:00Z') };
+    const seed = { ...defaultSeedDocs,
+      [`bidInviteTokens/${real}`]: tokenDoc(future, real),
+      [`bidInviteTokens/${h}`]: { ...tokenDoc(future), tokenHash: h, status: 'revoked' } };
+    const { handler } = setup(seed);
+    const r = makeReqRes({ token: real });
+    await handler(r.req, r.res);
     expect(r.res._get().statusCode).toBe(404);
   });
 

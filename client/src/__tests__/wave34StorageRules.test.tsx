@@ -52,12 +52,22 @@ describe('wave34 storage caps', () => {
     await assertFails(uploadBytes(ref(st('client1'), 'users/client1/x.html'), PDF, { contentType: 'text/html' }));
     await assertFails(uploadBytes(ref(st('gc1'), 'public/evil2.html'), PDF, { contentType: 'text/html; charset=utf-8' }));
     await assertFails(uploadBytes(ref(st('gc1'), 'public/evil2.svg'), PDF, { contentType: 'image/svg+xml; charset=utf-8' }));
+    await assertFails(uploadBytes(ref(st('gc1'), 'public/evil3.svg'), PDF, { contentType: 'image/SVG+XML' }));
+    await assertFails(uploadBytes(ref(st('sub1'), 'projects/p1/rfis/evil.svg'), PDF, { contentType: 'Image/Svg+Xml;charset=utf-8' }));
     expect(true).toBe(true);
   });
 
   test('oversize denied (bids 25MB cap)', async () => {
     const big = new Uint8Array(26 * 1024 * 1024);
     await assertFails(uploadBytes(ref(st('sub1'), 'bids/p1/sub1/big.pdf'), big, { contentType: 'application/pdf' }));
+  });
+});
+
+describe('wave35 overwrite-split', () => {
+  test('folder member cannot overwrite others files; uploader can', async () => {
+    await assertFails(uploadBytes(ref(st('sub2'), 'projects/p1/rfis/sub1-photo.jpg'), PDF, { contentType: 'image/jpeg', customMetadata: { uploaderUid: 'sub2' } }));
+    await assertFails(uploadBytes(ref(st('client1'), 'site-logs/p1/log1.jpg'), PDF, { contentType: 'image/jpeg' }));
+    await assertSucceeds(uploadBytes(ref(st('sub1'), 'projects/p1/rfis/sub1-photo.jpg'), PDF, { contentType: 'image/jpeg', customMetadata: { uploaderUid: 'sub1' } }));
   });
 });
 

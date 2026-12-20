@@ -129,13 +129,28 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
       // a migration failure never blocks the sub's view.
       const tokenHash = hashBearerToken(token);
       let tokenSnap = await db.collection('bidInviteTokens').doc(tokenHash).get();
-      let legacyRef: any = null;
-      if (!tokenSnap.exists && tokenHash !== token) {
-        legacyRef = db.collection('bidInviteTokens').doc(token);
-        const legacySnap = await legacyRef.get();
-        if (legacySnap.exists) tokenSnap = legacySnap;
+      // Wave35: a hashed doc must prove it is the hash doc (tokenHash
+      // field matches). Otherwise a leaked doc-id (the hash itself)
+      // supplied as the token would fall through to the legacy branch
+      // and redeem — hash-at-rest must neutralize a Firestore leak.
+      if (tokenSnap.exists && (tokenSnap.data() as any)?.tokenHash !== tokenHash) {
+        tokenSnap = null as any;
       }
-      if (!tokenSnap.exists) {
+      let legacyRef: any = null;
+      if ((!tokenSnap || !tokenSnap.exists) && tokenHash !== token) {
+        const candidateRef = db.collection('bidInviteTokens').doc(token);
+        const legacySnap = await candidateRef.get();
+        // Legacy means plaintext doc: token field equals the supplied
+        // token and no tokenHash stamp. A hashed doc (tokenHash set,
+        // no plaintext) is never redeemable via this branch.
+        if (legacySnap.exists
+          && (legacySnap.data() as any)?.token === token
+          && !(legacySnap.data() as any)?.tokenHash) {
+          legacyRef = candidateRef;
+          tokenSnap = legacySnap;
+        }
+      }
+      if (!tokenSnap || !tokenSnap.exists) {
         console.warn('[bidToken] No bidInviteTokens entry for token=' + redactToken(token));
         return res.status(404).json({
           error: 'This bid invitation is no longer valid. It may have been withdrawn by Skyeline Homes, sent before our portal was live, or the link is from a different project. Contact Skyeline if you believe this is wrong.',
@@ -182,17 +197,51 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
       // (new + already-migrated); unmigrated legacy links keep
       // working. A rollback must keep this dual-read or reissue.
       if (legacyRef && !tokenExpired) {
+        // Wave35: transaction outcome gates serving — if the token was
+        // revoked/deleted/expired between first read and now, do not
+        // serve the stale snapshot. A concurrent dispatch refresh of
+        // the hashed doc is never clobbered; legacy plaintext is
+        // still deleted.
+        let migrationVerdict = 'ok' as 'ok' | 'gone';
         try {
           await db.runTransaction(async (tx: any) => {
+            const hashedRef = db.collection('bidInviteTokens').doc(tokenHash);
             const fresh = await tx.get(legacyRef);
-            if (!fresh.exists) return;
+            const hashed = await tx.get(hashedRef);
+            if (!fresh.exists) { migrationVerdict = hashed.exists ? 'ok' : 'gone'; return; }
             const { token: _plaintext, ...rest } = (fresh.data() || {}) as any;
-            if (rest.status === 'revoked') return;
-            tx.set(db.collection('bidInviteTokens').doc(tokenHash), { ...rest, tokenHash });
+            const freshExpiry = parseExpiryMs(rest.expiresAt);
+            if (rest.status === 'revoked' || freshExpiry === null || freshExpiry < Date.now()) {
+              migrationVerdict = 'gone';
+              return;
+            }
+            if (hashed.exists) {
+              // A hashed doc already exists for this token: it is the
+              // authority. Revoked/expired/mismatched hashed doc must
+              // not be bypassed by serving (or deleting into) legacy.
+              const hd = (hashed.data() || {}) as any;
+              const hashedExpiry = parseExpiryMs(hd.expiresAt);
+              if (hd.tokenHash !== tokenHash || hd.status === 'revoked'
+                || hashedExpiry === null || hashedExpiry < Date.now()
+                || hd.projectId !== rest.projectId
+                || hd.bidRequestId !== rest.bidRequestId
+                || hd.vendorIndex !== rest.vendorIndex) {
+                migrationVerdict = 'gone';
+                return;
+              }
+            } else {
+              tx.set(hashedRef, { ...rest, tokenHash });
+            }
             tx.delete(legacyRef);
           });
         } catch (e: any) {
+          // Fail closed: a failed migration tx means we cannot prove
+          // the token was not revoked/expired after the first read.
           console.warn('[bidToken] legacy token migration failed:', e?.message || e);
+          migrationVerdict = 'gone';
+        }
+        if ((migrationVerdict as string) === 'gone') {
+          return res.status(404).json({ error: 'This bid invitation is no longer valid.' });
         }
       }
 

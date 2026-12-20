@@ -19,6 +19,7 @@
 // plausibly hit them (public form posts, token guessing).
 
 import { createHash } from 'crypto';
+import { isIP } from 'net';
 
 export interface RateLimitBucket {
   name: string;
@@ -119,16 +120,73 @@ interface WindowEntry {
 }
 
 export function clientIp(req: any): string {
-  // Google's front end APPENDS the real client IP to X-Forwarded-For;
-  // entries before it are client-supplied and spoofable. Keying on the
-  // first entry (the old code) let an attacker rotate a fake prefix to
-  // get a fresh bucket per request. The LAST entry is the one Google
-  // appended and cannot be forged through the Hosting/Functions edge.
+  // Hop count depends on the entrypoint, and both are live:
+  //  - Firebase Hosting rewrite: [spoof...], <real client>, <Google edge>
+  //    -> real client is SECOND-LAST.
+  //  - Direct run.app / cloudfunctions.net (client API base uses it):
+  //    [spoof...], <real client> (GFE appends the peer) -> real client
+  //    is LAST; second-last would be attacker-supplied and rotatable.
+  // Host distinguishes them (Cloud Run rejects unknown Host values,
+  // so a direct caller cannot claim the Hosting hostname).
   const xff = req?.headers?.['x-forwarded-for'];
   const raw = Array.isArray(xff) ? xff.join(',') : typeof xff === 'string' ? xff : '';
-  const parts = raw.split(',').map((x) => x.trim()).filter(Boolean);
-  const ip = String(parts[parts.length - 1] || req?.ip || req?.socket?.remoteAddress || 'unknown').trim();
-  return ip || 'unknown';
+  const parts = raw.split(',').map((x) => x.trim()).filter(Boolean)
+    .map((x) => x.replace(/^\[(.*)\](?::\d+)?$/, '$1').replace(/^(\d+\.\d+\.\d+\.\d+):\d+$/, '$1'))
+    .filter((x) => isIP(x));
+  const host = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '')
+    .split(',')[0].trim().toLowerCase().replace(/:\d+$/, '');
+  const direct = host.endsWith('.run.app') || host.endsWith('.cloudfunctions.net');
+  const picked = parts.length >= 2
+    ? (direct ? parts[parts.length - 1] : parts[parts.length - 2])
+    : parts[0];
+  const fallback = String(req?.ip || req?.socket?.remoteAddress || '').trim()
+    .replace(/^::ffff:/, '');
+  const ip = picked || (isIP(fallback) ? fallback : 'unknown');
+  return canonicalIp(ip);
+}
+
+/** Canonical identity key: IPv4-mapped and expanded/compressed IPv6
+ *  spellings of one address must share a bucket. */
+export function canonicalIp(ip: string): string {
+  const v = String(ip || '').trim().toLowerCase().split('%')[0];
+  const mapped = v.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (mapped) return mapped[1];
+  if (!v.includes(':')) return v || 'unknown';
+  const [head, tail] = v.split('::');
+  const headParts = head ? head.split(':') : [];
+  const tailParts = tail ? tail.split(':') : [];
+  if (tail === undefined && headParts.length !== 8) return v;
+  const missing = 8 - headParts.length - tailParts.length;
+  if (missing < 0) return v;
+  const groups = [...headParts, ...Array(missing).fill('0'), ...tailParts]
+    .map((g) => parseInt(g || '0', 16).toString(16));
+  // Compress longest zero run (>=2).
+  let best = -1, bestLen = 0, cur = -1, curLen = 0;
+  groups.forEach((g, i) => {
+    if (g === '0') { if (cur < 0) { cur = i; curLen = 1; } else curLen++; if (curLen > bestLen) { best = cur; bestLen = curLen; } }
+    else { cur = -1; curLen = 0; }
+  });
+  if (bestLen < 2) return groups.join(':');
+  return `${groups.slice(0, best).join(':')}::${groups.slice(best + bestLen).join(':')}`;
+}
+
+/** Express routing is case-insensitive + trailing-slash tolerant, so
+ *  bucket matching must normalize the same way or /api/leads/intake/
+ *  and /API/AI/RENDER reach handlers with no limit. */
+export function normalizeRatePath(raw: string): string {
+  let p = String(raw || '').split('?')[0];
+  try { p = decodeURIComponent(p); } catch { /* keep raw */ }
+  p = p.toLowerCase().replace(/\\/g, '/').replace(/\/{2,}/g, '/');
+  // Strip ;path-params and resolve dot segments so alternate
+  // spellings of a bucketed route cannot slip past matching.
+  const segs: string[] = [];
+  for (const seg of p.split('/')) {
+    const clean = seg.split(';')[0];
+    if (!clean || clean === '.') continue;
+    if (clean === '..') { segs.pop(); continue; }
+    segs.push(clean);
+  }
+  return '/' + segs.join('/');
 }
 
 /**
@@ -136,8 +194,9 @@ export function clientIp(req: any): string {
  * the raw Authorization header let a caller reset their bucket by
  * refreshing their ID token (new header, same user). The sub is read
  * unverified ONLY for bucketing — paid routes still verify the token
- * downstream, and a forged sub cannot carry a valid signature, so it
- * can never reach a paid handler; it only buckets its own rejections.
+ * downstream. The bucket key also includes the client IP (below), so
+ * a forged sub from another network cannot exhaust the victim's
+ * bucket; same-NAT forgery remains a bounded residual.
  */
 export function authSubject(req: any): string | null {
   const auth = String(req?.headers?.authorization || '');
@@ -151,10 +210,20 @@ export function authSubject(req: any): string | null {
 }
 
 function bucketKey(bucket: RateLimitBucket, req: any): string {
-  const identity =
-    bucket.keyBy === 'auth'
-      ? (authSubject(req) || `ip:${clientIp(req)}`)
-      : clientIp(req);
+  let identity = clientIp(req);
+  if (bucket.keyBy === 'auth') {
+    // Verified uid (set by authMiddleware) is the only unforgeable,
+    // IP-rotation-proof key. The unverified-sub+IP fallback exists
+    // only for direct unit checks; in production the auth buckets
+    // run in authenticatedRateLimitMiddleware AFTER the auth gate,
+    // so a forged sub is rejected before it can poison a bucket.
+    const uid = req?.user?.uid;
+    if (typeof uid === 'string' && uid) identity = `uid:${uid}`;
+    else {
+      const sub = authSubject(req);
+      if (sub) identity = `${sub}@${clientIp(req)}`;
+    }
+  }
   return createHash('sha256').update(`${bucket.name}:${identity}`).digest('hex');
 }
 
@@ -170,10 +239,12 @@ export interface RateLimitDecision {
 export function createRateLimiter(now: () => number = Date.now) {
   const windows = new Map<string, WindowEntry>();
   return {
-    check(req: any): RateLimitDecision {
+    check(req: any, keyBy?: 'ip' | 'auth'): RateLimitDecision {
       const method = String(req?.method || 'GET').toUpperCase();
-      const path = String(req?.path || req?.url || '').split('?')[0];
-      const bucket = RATE_LIMIT_BUCKETS.find((b) => b.test(method, path));
+      if (method === 'OPTIONS') return { allowed: true }; // CORS preflight
+      const path = normalizeRatePath(String(req?.path || req?.url || ''));
+      const bucket = RATE_LIMIT_BUCKETS.find(
+        (b) => (!keyBy || b.keyBy === keyBy) && b.test(method, path));
       if (!bucket) return { allowed: true };
       const t = now();
       // Opportunistic sweep so the map cannot grow unbounded.
@@ -209,9 +280,18 @@ export function createRateLimiter(now: () => number = Date.now) {
 
 const shared = createRateLimiter();
 
-/** Express middleware. Mount before public routes in index.ts. */
+/** Public/IP buckets. Mount before the body parser in index.ts. */
 export function rateLimitMiddleware(req: any, res: any, next: any) {
-  const decision = shared.check(req);
+  return applyDecision(shared.check(req, 'ip'), res, next);
+}
+
+/** Paid/auth buckets. Mount AFTER the /api auth gate so req.user.uid
+ *  is verified — forged JWT subs never reach the counter. */
+export function authenticatedRateLimitMiddleware(req: any, res: any, next: any) {
+  return applyDecision(shared.check(req, 'auth'), res, next);
+}
+
+function applyDecision(decision: RateLimitDecision, res: any, next: any) {
   if (decision.allowed) return next();
   res.setHeader?.('Retry-After', String(decision.retryAfterSec));
   return res.status(429).json({

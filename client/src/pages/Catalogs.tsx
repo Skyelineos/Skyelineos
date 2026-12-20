@@ -29,6 +29,7 @@ import {
   TrendingUp, Tags,
 } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
+import { useAuth } from '@/auth/AuthContext';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -252,11 +253,12 @@ function ItemDialog({ open, onClose, editItem }: ItemDialogProps) {
 
 interface CatalogCardProps {
   item: CatalogItem;
+  canWrite: boolean;
   onEdit: (item: CatalogItem) => void;
   onDelete: (item: CatalogItem) => void;
 }
 
-function CatalogCard({ item, onEdit, onDelete }: CatalogCardProps) {
+function CatalogCard({ item, canWrite, onEdit, onDelete }: CatalogCardProps) {
   const colors = CATEGORY_COLORS[item.category];
 
   return (
@@ -280,7 +282,7 @@ function CatalogCard({ item, onEdit, onDelete }: CatalogCardProps) {
               <p className="text-xs text-gray-400 truncate">{item.supplier}</p>
             )}
           </div>
-          <DropdownMenu>
+          {canWrite && <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button variant="ghost" size="icon" className="h-6 w-6 shrink-0">
                 <MoreVertical className="w-3.5 h-3.5" />
@@ -297,7 +299,7 @@ function CatalogCard({ item, onEdit, onDelete }: CatalogCardProps) {
                 <Trash2 className="w-3.5 h-3.5" /> Delete
               </DropdownMenuItem>
             </DropdownMenuContent>
-          </DropdownMenu>
+          </DropdownMenu>}
         </div>
 
         {item.description && (
@@ -330,6 +332,10 @@ type SortKey = 'name' | 'cost_asc' | 'cost_desc';
 
 export default function Catalogs() {
   const { toast } = useToast();
+  const { user } = useAuth();
+  // Wave35: catalog writes are GC/admin-only in rules — don't invite
+  // PM/designer into Add/Edit/Delete that only error-toast.
+  const canWriteCatalog = user?.role === 'admin' || user?.role === 'gc';
   const [items, setItems] = useState<CatalogItem[]>([]);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editItem, setEditItem] = useState<CatalogItem | null>(null);
@@ -391,13 +397,13 @@ export default function Catalogs() {
               {activeItems.length} items
             </Badge>
           </div>
-          <Button
+          {canWriteCatalog && <Button
             onClick={openAdd}
             className="bg-[#C9A96E] hover:bg-[#b8934d] text-white"
           >
             <Plus className="w-4 h-4 mr-1.5" />
             Add Item
-          </Button>
+          </Button>}
         </div>
 
         {/* Stats Row */}
@@ -498,7 +504,7 @@ export default function Catalogs() {
             <CardContent className="py-14 text-center">
               <Package className="w-10 h-10 text-gray-300 mx-auto mb-2" />
               <p className="text-sm text-gray-400">
-                {items.length === 0 ? 'No catalog items yet. Add your first material.' : 'No items match your filters.'}
+                {items.length === 0 ? (canWriteCatalog ? 'No catalog items yet. Add your first material.' : 'No catalog items yet.') : 'No items match your filters.'}
               </p>
             </CardContent>
           </Card>
@@ -508,6 +514,7 @@ export default function Catalogs() {
               <CatalogCard
                 key={item.id}
                 item={item}
+                canWrite={canWriteCatalog}
                 onEdit={openEdit}
                 onDelete={setDeleteTarget}
               />
@@ -517,12 +524,12 @@ export default function Catalogs() {
       </div>
 
       <ItemDialog
-        open={dialogOpen}
+        open={dialogOpen && canWriteCatalog}
         onClose={() => { setDialogOpen(false); setEditItem(null); }}
         editItem={editItem}
       />
 
-      <AlertDialog open={!!deleteTarget} onOpenChange={v => { if (!v) setDeleteTarget(null); }}>
+      <AlertDialog open={!!deleteTarget && canWriteCatalog} onOpenChange={v => { if (!v) setDeleteTarget(null); }}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete item?</AlertDialogTitle>

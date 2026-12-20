@@ -402,23 +402,67 @@ export function registerBidPackageDispatchRoute(
           let token = String(v.inviteToken || '').trim();
           if (!token) token = generateInviteToken();
           {
-            // Wave34 hash-at-rest + legacy migration: always (re)write
-            // the lookup doc keyed by sha256(token) with no plaintext,
-            // including for a reused legacy row token — a resend then
-            // migrates that link off its plaintext doc. Expiry refresh
-            // on resend is intentional (new email, new 90 days).
+            // Wave34 hash-at-rest + legacy migration; Wave35: a reused
+            // token whose lookup doc is revoked is never resurrected —
+            // mint a fresh token instead. The write is transactional:
+            // hashed doc set + legacy plaintext doc deleted (only if
+            // it is truly the plaintext doc for this token), so a
+            // resend actually removes plaintext from storage.
+            const reusedHash = hashBearerToken(token);
+            const [hashedSnap, legacySnap] = await Promise.all([
+              db.collection('bidInviteTokens').doc(reusedHash).get(),
+              db.collection('bidInviteTokens').doc(token).get(),
+            ]);
+            const hd0 = hashedSnap.exists ? (hashedSnap.data() as any) : null;
+            const ld0 = legacySnap.exists ? (legacySnap.data() as any) : null;
+            const revoked = (hd0?.status === 'revoked')
+              || (ld0?.token === token && ld0?.status === 'revoked');
+            // A reused token already bound to a different request/
+            // vendor must never be overwritten to point here (the old
+            // emailed link would silently retarget) — mint fresh.
+            const boundElsewhere =
+              (hd0 && (hd0.projectId !== data.projectId || hd0.bidRequestId !== doc.id || hd0.vendorIndex !== i))
+              || (ld0?.token === token && !ld0?.tokenHash
+                && (ld0.projectId !== data.projectId || ld0.bidRequestId !== doc.id || ld0.vendorIndex !== i));
+            const replacedToken = token;
+            if (revoked || boundElsewhere) token = generateInviteToken();
+            if (token !== replacedToken && ld0?.token === replacedToken && !ld0?.tokenHash) {
+              // Remove the replaced token's legacy plaintext doc.
+              tokenWrites.push(db.collection('bidInviteTokens').doc(replacedToken).delete().then(() => true));
+            }
+            const finalToken = token;
+            const finalHash = hashBearerToken(finalToken);
             tokenWrites.push(
-              db.collection('bidInviteTokens').doc(hashBearerToken(token)).set({
-                ...(tokenOrgId ? { orgId: tokenOrgId } : {}),
-                tokenHash: hashBearerToken(token),
-                projectId: data.projectId,
-                bidRequestId: doc.id,
-                vendorIndex: i,
-                vendorName: v.vendorName,
-                contactId: v.contactId || null,
-                vendorEmail: v.email || null,
-                expiresAt: tokenExpiresAt,
-                createdAt: FieldValue.serverTimestamp(),
+              db.runTransaction(async (tx: any) => {
+                const hashedRef = db.collection('bidInviteTokens').doc(finalHash);
+                const legacyRef = db.collection('bidInviteTokens').doc(finalToken);
+                const [h, l] = await Promise.all([tx.get(hashedRef), tx.get(legacyRef)]);
+                const hd = h.exists ? (h.data() as any) : null;
+                const ld = l.exists ? (l.data() as any) : null;
+                if (hd?.status === 'revoked'
+                  || (hd && (hd.projectId !== data.projectId || hd.bidRequestId !== doc.id || hd.vendorIndex !== i))
+                  || (ld?.token === finalToken && ld?.status === 'revoked')) {
+                  // Revoked/retargeted between pre-read and tx: signal
+                  // failure so dispatch aborts BEFORE emailing a dead
+                  // or wrong link (was: silent return, email sent).
+                  return false;
+                }
+                tx.set(hashedRef, {
+                  ...(tokenOrgId ? { orgId: tokenOrgId } : {}),
+                  tokenHash: finalHash,
+                  projectId: data.projectId,
+                  bidRequestId: doc.id,
+                  vendorIndex: i,
+                  vendorName: v.vendorName,
+                  contactId: v.contactId || null,
+                  vendorEmail: v.email || null,
+                  expiresAt: tokenExpiresAt,
+                  createdAt: FieldValue.serverTimestamp(),
+                });
+                if (l.exists && (l.data() as any)?.token === finalToken && !(l.data() as any)?.tokenHash) {
+                  tx.delete(legacyRef);
+                }
+                return true;
               }),
             );
           }
@@ -477,9 +521,15 @@ export function registerBidPackageDispatchRoute(
       // Tokens must be resolvable before we email their links.
       if (tokenWrites.length) {
         try {
-          await Promise.all(tokenWrites);
+          const outcomes = await Promise.all(tokenWrites);
+          if (outcomes.some((o) => o === false)) {
+            console.error('[bidPackageDispatch] token revoked/retargeted during dispatch; aborting before send');
+            return res.status(409).json({ error: 'An invitation link changed during dispatch. Please retry.' });
+          }
         } catch (e: any) {
+          // Never email links whose lookup docs did not persist.
           console.error('[bidPackageDispatch] token persistence failed:', e?.message || e);
+          return res.status(500).json({ error: 'Invitation links could not be saved. Please retry.' });
         }
       }
 

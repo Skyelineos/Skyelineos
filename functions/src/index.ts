@@ -86,6 +86,12 @@ const db = admin.firestore();
 const app = express();
 
 app.use(cors({ origin: true }));
+// Wave35: rate limiting mounts BEFORE the 30mb body parser — an
+// unauthenticated flood must be rejected before we parse/retain up
+// to 30MB of JSON per request.
+import { rateLimitMiddleware } from './middleware/rateLimit';
+import { hashBearerToken } from './lib/tokenHash';
+app.use(rateLimitMiddleware);
 // Raised from the 100kb default so the AI Inbox ingest route can accept
 // base64-encoded invoice PDFs / receipt images inline (a ~20MB PDF is ~27MB
 // base64). Other routes are unaffected — this is just an upper bound.
@@ -103,11 +109,6 @@ app.use(express.json({
 // Twilio inbound webhooks (STOP/HELP) post application/x-www-form-urlencoded.
 app.use(express.urlencoded({ extended: false }));
 
-// Wave34 rate limiting on public + paid routes — mounted before every
-// route registration (public allowlist included). See
-// middleware/rateLimit.ts for buckets + the per-instance limitation.
-import { rateLimitMiddleware } from './middleware/rateLimit';
-app.use(rateLimitMiddleware);
 
 // ── Auth middleware helper ────────────────────────────────────────────────────
 // Verifies the caller's Firebase ID token and populates req.user + req.userProfile.
@@ -220,6 +221,10 @@ app.use('/api', (req: any, res: any, next: any) => {
   if (API_AUTH_ALLOWLIST.some((re) => re.test(req.path))) return next();
   return authMiddleware(req, res, next);
 });
+// Paid-AI/Places buckets key on the VERIFIED uid — mount after the
+// auth gate (public/IP buckets run pre-parser above).
+import { authenticatedRateLimitMiddleware } from './middleware/rateLimit';
+app.use(authenticatedRateLimitMiddleware);
 
 // Ingestion Lab — registered early so the routes sit alongside other /api/**
 // routes and resolve before the catch-all 404 below.
@@ -2117,7 +2122,7 @@ app.get('/qbo/oauth/start', (_req: any, res: any) => {
 app.post('/api/qbo/oauth/start', requireAdmin, async (req: any, res: any) => {
   try {
     const state = require('crypto').randomBytes(32).toString('hex');
-    await db.collection('qboOAuthStates').doc(state).set({
+    await db.collection('qboOAuthStates').doc(hashBearerToken(state)).set({ stateHash: hashBearerToken(state),
       adminUid: req.user.uid,
       createdAt: FieldValue.serverTimestamp(),
       expiresAtMs: Date.now() + 10 * 60 * 1000,
@@ -2146,12 +2151,18 @@ app.get('/qbo/oauth/callback', async (req: any, res: any) => {
     return res.status(400).send('Missing code / state / realmId');
   }
   try {
-    const stateDoc = await db.collection('qboOAuthStates').doc(String(state)).get();
-    if (!stateDoc.exists) {
+    // Wave35: consume state atomically — get-then-delete let two
+    // concurrent callbacks with the same state both pass.
+    const stateRef = db.collection('qboOAuthStates').doc(hashBearerToken(String(state)));
+    const stateData: any = await db.runTransaction(async (tx: any) => {
+      const snap = await tx.get(stateRef);
+      if (!snap.exists) return null;
+      tx.delete(stateRef);
+      return snap.data() || {};
+    });
+    if (!stateData) {
       return res.status(400).send('Invalid state token. Restart the connection from Skyeline OS.');
     }
-    const stateData = stateDoc.data() || {};
-    await stateDoc.ref.delete();
     if (!stateData.adminUid || typeof stateData.expiresAtMs !== 'number' || stateData.expiresAtMs < Date.now()) {
       return res.status(400).send('Expired state token. Restart the connection from Skyeline OS.');
     }

@@ -2,7 +2,7 @@
  * Wave34 rate-limit + token-hash regression tests.
  */
 import { describe, test, expect } from '@jest/globals';
-import { createRateLimiter, clientIp } from '../rateLimit';
+import { createRateLimiter, clientIp, canonicalIp } from '../rateLimit';
 import { hashBearerToken, timingSafeStringEqual } from '../../lib/tokenHash';
 
 function req(method: string, path: string, ip = '1.2.3.4', auth?: string) {
@@ -10,7 +10,7 @@ function req(method: string, path: string, ip = '1.2.3.4', auth?: string) {
     method,
     path,
     headers: {
-      'x-forwarded-for': `10.0.0.1, ${ip}`,
+      'x-forwarded-for': `10.0.0.1, ${ip}, 172.16.0.1`,
       ...(auth ? { authorization: auth } : {}),
     },
   };
@@ -49,8 +49,10 @@ describe('rate limiter buckets', () => {
     for (let i = 0; i < 120; i++) {
       expect(rl.check(req('POST', '/api/ai/render', '1.1.1.1', jwt('user-a','sig1'))).allowed).toBe(true);
     }
-    // Token refresh (new signature, same sub) does NOT reset bucket.
-    expect(rl.check(req('POST', '/api/analyze-bill', '2.2.2.2', jwt('user-a','sig2'))).allowed).toBe(false);
+    // Token refresh (new signature, same sub+IP) does NOT reset bucket.
+    expect(rl.check(req('POST', '/api/analyze-bill', '1.1.1.1', jwt('user-a','sig2'))).allowed).toBe(false);
+    // Wave35: forged sub from another IP cannot poison victim bucket.
+    expect(rl.check(req('POST', '/api/ai/render', '2.2.2.2', jwt('user-a','forged'))).allowed).toBe(true);
     expect(rl.check(req('POST', '/api/ai/render', '1.1.1.1', jwt('user-b','sig1'))).allowed).toBe(true);
     expect(rl.check(req('GET', '/api/places/autocomplete', '1.1.1.1', jwt('user-a','sig1'))).allowed).toBe(true);
   });
@@ -62,11 +64,42 @@ describe('rate limiter buckets', () => {
     }
   });
 
-  test('clientIp takes LAST x-forwarded-for entry (Google-appended, unspoofable)', () => {
+  test('clientIp takes SECOND-LAST x-forwarded-for entry (real client; last is Google edge)', () => {
     expect(clientIp(req('GET', '/x', '9.9.9.9'))).toBe('9.9.9.9');
-    // Spoofed prefix entries cannot change the bucket key.
-    expect(clientIp({ headers: { 'x-forwarded-for': '1.1.1.1, 2.2.2.2, 9.9.9.9' } })).toBe('9.9.9.9');
+    // Spoofed prefix + shared edge cannot change/collapse the key.
+    expect(clientIp({ headers: { 'x-forwarded-for': '1.1.1.1, 2.2.2.2, 9.9.9.9, 172.16.0.1' } })).toBe('9.9.9.9');
+    expect(clientIp({ headers: { 'x-forwarded-for': '9.9.9.9' } })).toBe('9.9.9.9');
     expect(clientIp({ headers: {}, ip: '8.8.8.8' })).toBe('8.8.8.8');
+  });
+
+  test('Wave36: direct run.app entrypoint keys on LAST entry (spoof prefix rotatable otherwise)', () => {
+    expect(clientIp({ headers: { host: 'api-mtph34upva-uc.a.run.app', 'x-forwarded-for': '1.1.1.1, 9.9.9.9' } })).toBe('9.9.9.9');
+    expect(clientIp({ headers: { host: 'skyelineos.web.app', 'x-forwarded-for': '1.1.1.1, 9.9.9.9, 172.16.0.1' } })).toBe('9.9.9.9');
+    expect(clientIp({ headers: { 'x-forwarded-for': 'not-an-ip, 9.9.9.9, 172.16.0.1' } })).toBe('9.9.9.9');
+  });
+
+  test('Wave36: verified uid keys paid bucket across IPs; public check skips auth buckets', () => {
+    const rl = createRateLimiter(() => 6_000_000);
+    const asUser = (ip: string) => ({ ...req('POST', '/api/ai/render', ip), user: { uid: 'user-a' } });
+    for (let i = 0; i < 120; i++) expect(rl.check(asUser('1.1.1.1'), 'auth').allowed).toBe(true);
+    expect(rl.check(asUser('2.2.2.2'), 'auth').allowed).toBe(false);
+    // Pre-auth (public) pass must not count paid routes at all.
+    expect(rl.check(asUser('3.3.3.3'), 'ip').allowed).toBe(true);
+    expect(rl.check(req('OPTIONS', '/api/places/autocomplete')).allowed).toBe(true);
+  });
+
+  test('Wave36: IPv6 spellings canonicalize to one bucket identity', () => {
+    expect(canonicalIp('2001:0DB8:0000:0000:0000:0000:0000:0001')).toBe('2001:db8::1');
+    expect(canonicalIp('2001:db8::1')).toBe('2001:db8::1');
+    expect(canonicalIp('::ffff:9.9.9.9')).toBe('9.9.9.9');
+    expect(clientIp({ headers: { 'x-forwarded-for': '2001:db8:0:0:0:0:0:1, 172.16.0.1' } })).toBe('2001:db8::1');
+  });
+
+  test('path spelling cannot bypass buckets (case / trailing slash)', () => {
+    const rl = createRateLimiter(() => 5_000_000);
+    for (let i = 0; i < 20; i++) rl.check(req('POST', '/api/leads/public-intake/'));
+    expect(rl.check(req('POST', '/API/LEADS/PUBLIC-INTAKE')).allowed).toBe(false);
+    expect(rl.check(req('POST', '/api/contact//')).allowed).toBe(false);
   });
 });
 

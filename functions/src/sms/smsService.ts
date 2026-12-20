@@ -58,9 +58,9 @@ function withBrand(body: string): string {
 // Twilio did when signing.
 export function verifyTwilioSignature(req: Request): boolean {
   const authToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
-  // Local emulator / unit-test bypass: when there's no token bound, skip the
-  // check. The route layer still refuses to log anything in that path.
-  if (!authToken) return true;
+  // Wave35 fail-closed: missing token rejects, except explicit
+  // emulator/test. A secret-binding lapse must not open the webhook.
+  if (!authToken) return process.env.FUNCTIONS_EMULATOR === 'true' || process.env.NODE_ENV === 'test';
   const signature = String(req.headers['x-twilio-signature'] || '');
   if (!signature) return false;
 

@@ -26,6 +26,7 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import type { Express } from 'express';
 import { adminOnly } from './adminAuth';
 import { providerConnectionStatus } from '../lib/connectionStatus';
+import { hashBearerToken } from '../lib/tokenHash';
 
 const APP_BASE = 'https://skyelineos.web.app';
 
@@ -95,8 +96,10 @@ function registerProviderRoutes(
   app.post(`/api/ingestionLab/oauth/${provider}/start`, adminOnly, async (req: any, res: any) => {
     try {
       const state = randomState();
-      await statesRef(db).doc(state).set({
-        state,
+      // Hash-at-rest: doc id is sha256(state), plaintext never stored
+      // (a Firestore leak must not yield a redeemable state).
+      await statesRef(db).doc(hashBearerToken(state)).set({
+        stateHash: hashBearerToken(state),
         provider,
         adminUid: req.user.uid,
         createdAt: FieldValue.serverTimestamp(),
@@ -133,18 +136,22 @@ function registerProviderRoutes(
       return;
     }
     try {
-      const stateDocRef = statesRef(db).doc(String(state));
-      const stateDoc = await stateDocRef.get();
-      if (!stateDoc.exists) {
+      const stateDocRef = statesRef(db).doc(hashBearerToken(String(state)));
+      // Wave35: atomic consume (see QBO callback).
+      const stateData: any = await db.runTransaction(async (tx: any) => {
+        const snap = await tx.get(stateDocRef);
+        if (!snap.exists) return null;
+        tx.delete(stateDocRef);
+        return snap.data() || {};
+      });
+      if (!stateData) {
         res.status(400).send(errorPage('Invalid or expired state. Restart the connection.'));
         return;
       }
-      const stateData = stateDoc.data() || {};
       if (stateData.provider !== provider) {
         res.status(400).send(errorPage('State / provider mismatch.'));
         return;
       }
-      await stateDocRef.delete();
       if (!stateData.adminUid || typeof stateData.expiresAtMs !== 'number' || stateData.expiresAtMs < Date.now()) {
         res.status(400).send(errorPage('Expired state. Restart the connection.'));
         return;
