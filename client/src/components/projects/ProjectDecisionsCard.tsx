@@ -163,7 +163,7 @@ export function ProjectDecisionsCard({ projectId, audience, limitN = 20 }: Props
               if (c === 'changeOrders') return `/change-orders?coId=${id}`;
               if (c.includes('selections')) return audience === 'client'
                 ? `/client-portal/selections?selectionId=${id}`
-                : `/projects/${projectId}/designer&selectionId=${id}`;
+                : `/projects/${projectId}/designer?selectionId=${id}`;
               return '';
             })();
             const clickable = !!href;

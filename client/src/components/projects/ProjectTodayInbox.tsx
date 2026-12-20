@@ -176,7 +176,7 @@ export function ProjectTodayInbox({ projectId }: Props) {
         id: s.id,
         label: s.name || s.title || s.category || 'Selection',
         sub: s.room || s.category,
-        href: `/projects/${projectId}/designer&selectionId=${s.id}`,
+        href: `/projects/${projectId}/designer?selectionId=${s.id}`,
       })),
     },
   ]), [signoffs, bidsSubmitted, walkthroughItems, pendingSelections, projectId]);

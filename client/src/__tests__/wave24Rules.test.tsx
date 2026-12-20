@@ -87,6 +87,7 @@ describe('wave24 stylePreferences + selectionProposals', () => {
 describe('wave24 batch atomicity', () => {
   test('batch mixing own-org + other-org template write fails whole', async () => {
     const db = as('gc1');
+    await assertSucceeds(updateDoc(doc(db, 'templates/tplA'), { name: 'A' })); // positive control
     const batch = writeBatch(db);
     batch.update(doc(db, 'templates/tplA'), { name: 'A2' });
     batch.update(doc(db, 'templates/tplB'), { name: 'B2' });

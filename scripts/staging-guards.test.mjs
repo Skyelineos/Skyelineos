@@ -19,7 +19,7 @@ test('seed-staging-org dry-run writes nothing and validates roles', () => {
 });
 test('tenant-backup-rehearsal refuses non-staging and execute', () => {
   const bad = run('scripts/tenant-backup-rehearsal.mjs', [], { TENANT_STAGING_PROJECT:'skyelineos' });
-  assert.notEqual(bad.status, 0);
-  const exec = run('scripts/tenant-backup-rehearsal.mjs', ['--execute'], {});
-  assert.notEqual(exec.status, 0);
+  assert.equal(bad.status, 2); assert.match(bad.stderr, /restore target must be exactly skyelineos-staging/);
+  const exec = run('scripts/tenant-backup-rehearsal.mjs', ['--execute'], { TENANT_STAGING_PROJECT:'skyelineos-staging' });
+  assert.equal(exec.status, 0); assert.match(exec.stdout, /dry-run-only/);
 });

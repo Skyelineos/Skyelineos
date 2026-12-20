@@ -80,7 +80,7 @@ function hrefFor(n: NotifRow, projectId: string): string | undefined {
   if (t.includes('estimate')) return `/projects/${projectId}/estimates?estimateId=${n.refId}`;
   if (t.includes('bid')) return `/projects/${projectId}/bids?bidId=${n.refId}`;
   if (t.includes('walkthrough')) return `/projects/${projectId}/overview#walkthroughs`;
-  if (t.includes('selection') || t.includes('design')) return `/projects/${projectId}/designer&selectionId=${n.refId}`;
+  if (t.includes('selection') || t.includes('design')) return `/projects/${projectId}/designer?selectionId=${n.refId}`;
   if (t.includes('change_order')) return `/change-orders?projectId=${projectId}&coId=${n.refId}`;
   return `/projects/${projectId}/overview`;
 }
