@@ -279,7 +279,7 @@ export const PM_PROJECT_UPDATE_FIELDS: readonly string[] = [
 ];
 
 /** Server-managed keys nobody may set through the generic PATCH. */
-const NEVER_PATCHABLE = new Set(['id', 'createdAt', 'createdBy']);
+const NEVER_PATCHABLE = new Set(['id', 'createdAt', 'createdBy', 'orgId']);
 
 export interface ProjectUpdateSplit {
   allowed: Record<string, unknown>;

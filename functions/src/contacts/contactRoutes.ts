@@ -10,6 +10,7 @@
 
 import * as admin from 'firebase-admin';
 import { requireStaff } from '../middleware/rbac';
+import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 import { contactsForCaller, listUnclaimedSubsForCaller, listMineForCaller } from './contactScope';
 
 // Placeholder directory shown to GC/admin on an empty install (legacy
@@ -151,8 +152,11 @@ export function registerContactCreateRoute(
         contactData.type = 'client';
       }
 
+      const { orgId: _org, ...safeContact } = contactData;
+      const contactOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user?.uid });
       const docRef = await db.collection('contacts').add({
-        ...contactData,
+        ...safeContact,
+        ...(contactOrgId ? { orgId: contactOrgId } : {}),
         createdAt: admin.firestore.FieldValue.serverTimestamp(),
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
