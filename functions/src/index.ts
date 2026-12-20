@@ -860,6 +860,12 @@ registerContactCreateRoute(app, db);
 // Contacts modal called this route before it existed.
 import { registerContactImportRoute } from './contacts/contactImportRoute';
 registerContactImportRoute(app, db);
+// Wave 26-A: subcontractor W-9/insurance/agreement documents
+// (SubcontractorDocuments.tsx) — admin/gc only, private Storage paths,
+// short signed URLs on read. Registered before PATCH /api/contacts/:id
+// (distinct paths, no shadowing either way).
+import { registerSubcontractorDocumentsRoutes } from './contacts/subcontractorDocumentsRoute';
+registerSubcontractorDocumentsRoutes(app, db);
 
 // P0-4 (isolation round 2b): the body used to be spread wholesale, so any
 // PM could rewrite a contact's linkedUserId / linkedVia (the bid-ownership
