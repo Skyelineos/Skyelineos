@@ -11,7 +11,7 @@ import { storage } from '@/lib/firebase';
 import { getAuth } from 'firebase/auth';
 import { Link } from 'wouter';
 import { AppLayout } from '@/components/layout/AppLayout';
-import { LienWaiverPDFService } from '@/components/pdf/LienWaiverPDFService';
+import { LienWaiverPDFService, classifyLienWaiver } from '@/components/pdf/LienWaiverPDFService';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -1012,11 +1012,26 @@ export default function AccountsPayable() {
                                 )}
                                 <button
                                   className="text-xs text-gray-500 hover:text-gray-800 transition-colors"
-                                  onClick={() => {
+                                  onClick={async () => {
                                     try {
                                       if (!inv.amount || inv.amount <= 0) throw new Error('Invoice amount missing');
                                       if (!inv.jobName) throw new Error('Job/property name missing — set it before generating a waiver');
-                                      if (!window.confirm(`This is the FINAL payment for ${inv.vendor} on ${inv.jobName}? The waiver releases lien rights upon final payment.`)) return;
+                                      let poTotal = 0;
+                                      if (inv.projectId && inv.matchedPoId) {
+                                        const pos = await apiFetch(`/api/projects/${inv.projectId}/purchase-orders`).catch(() => []);
+                                        poTotal = Number((Array.isArray(pos) ? pos.find((x:any)=>x.id===inv.matchedPoId) : null)?.amount) || 0;
+                                      }
+                                      if (!poTotal) {
+                                        const entered = window.prompt('PO total amount (to decide final vs partial release)', '');
+                                        if (entered === null) return;
+                                        poTotal = Number(String(entered).replace(/[$,\s]/g,''));
+                                        if (!Number.isFinite(poTotal) || poTotal <= 0) throw new Error('PO total must be a number');
+                                      }
+                                      const cumulative = inv.matchedPoId ? invoices.filter((x:any)=>x.matchedPoId===inv.matchedPoId && x.status!=='rejected').reduce((s:number,x:any)=>s+(Number(x.amount)||0),0) : inv.amount;
+                                      const waiverType = classifyLienWaiver(cumulative, poTotal);
+                                      if (waiverType==='unknown') throw new Error('PO total unknown');
+                                      const kind = waiverType==='conditional-final' ? 'FINAL' : 'PARTIAL (draft wording)';
+                                      if (!window.confirm(`Invoice cumulative $${cumulative.toLocaleString()} vs PO $${poTotal.toLocaleString()} = ${kind} lien release for ${inv.vendor} on ${inv.jobName}. Confirm?`)) return;
                                       // Utah conditional FINAL boilerplate (email template): fill-in, then sub signs.
                                       const address = window.prompt('Property Location (address)', (inv as any).jobAddress || '') ?? '';
                                       const disputed = window.prompt('Amount of Disputed Claims (0 if none)', '0');
@@ -1024,7 +1039,7 @@ export default function AccountsPayable() {
                                       const signer = window.prompt('Signer name (By:)', '') ?? '';
                                       const title = window.prompt("Signer title (It's:)", '') ?? '';
                                       LienWaiverPDFService.download({
-                                        type: 'conditional-final',
+                                        type: waiverType, poTotal, cumulativeInvoiced: cumulative,
                                         subName: inv.vendor,
                                         subCompany: inv.vendor,
                                         customer: 'Skyeline Homes LLC',
