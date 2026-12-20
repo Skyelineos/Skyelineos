@@ -386,9 +386,50 @@ app.get('/api/projects/:projectId/client-summary', requireStaff, requireProjectA
   }
 });
 
-app.get('/api/project-managers', requireStaff, (req: any, res: any) => { res.json([]); });
+// Wave33: was a stub returning [] — every project list resolved its PM
+// to "Unassigned". Return staff users + PM-tagged contacts (the two id
+// spaces assignedProjectManager can hold), name/email/role only.
+app.get('/api/project-managers', requireStaff, async (req: any, res: any) => {
+  try {
+    const pmRole = (v: any) => ['projectmanager', 'pm', 'gc', 'admin', 'team', 'employee']
+      .includes(String(v || '').toLowerCase().replace(/_/g, ''));
+    const [usersSnap, contactsSnap] = await Promise.all([
+      db.collection('users').get(),
+      db.collection('contacts').get(),
+    ]);
+    const byId = new Map<string, any>();
+    const add = (id: string, d: any) => {
+      if (!byId.has(id)) byId.set(id, {
+        id, name: d.name || d.displayName || d.email || 'Unnamed',
+        email: d.email || '', role: d.role || d.type || '',
+        ...(d.orgId ? { orgId: d.orgId } : {}),
+      });
+    };
+    usersSnap.docs.forEach((d: any) => { const v = d.data(); if (pmRole(v.role) && v.isActive !== false) add(d.id, v); });
+    contactsSnap.docs.forEach((d: any) => { const v = d.data(); if ((pmRole(v.role) || pmRole(v.type)) && isUsableContact(v)) add(d.id, v); });
+    res.json(await orgFilterRowsForReq(req, Array.from(byId.values())));
+  } catch (e) {
+    if (e instanceof TenantAuthError) return res.status(403).json({ error: e.message });
+    console.error('[project-managers] error:', e);
+    res.status(500).json({ error: 'Failed to load project managers' });
+  }
+});
 
-app.get('/api/notifications', (req: any, res: any) => { res.json([]); });
+// Wave33: was a stub returning [] for every caller. Return the
+// caller's own notifications (same collection the real center reads).
+app.get('/api/notifications', async (req: any, res: any) => {
+  try {
+    const snap = await db.collection('notifications')
+      .where('userId', '==', req.user.uid)
+      .orderBy('createdAt', 'desc')
+      .limit(50)
+      .get();
+    res.json(snap.docs.map((d: any) => ({ id: d.id, ...d.data() })));
+  } catch (e) {
+    console.error('[notifications] error:', e);
+    res.status(500).json({ error: 'Failed to load notifications' });
+  }
+});
 
 // Individual project endpoints
 // requireProjectAccess: audit §5 — previously any signed-in user could read any project.
@@ -423,8 +464,24 @@ app.get('/api/projects/:id', requireProjectAccess, async (req: any, res: any) =>
 });
 
 // Archive is a project mutation — staff only + project ownership.
-app.patch('/api/projects/:id/archive', requireStaff, requireProjectAccess, (req: any, res: any) => {
-  res.json({ success: true, message: 'Project archived successfully' });
+app.patch('/api/projects/:id/archive', requireStaff, requireProjectAccess, async (req: any, res: any) => {
+  // Wave33: was a no-op fake success — reload resurrected the project.
+  try {
+    const ref = db.collection('projects').doc(req.params.id);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Project not found' });
+    await ref.update({
+      status: 'archived',
+      isArchived: true,
+      archivedAt: FieldValue.serverTimestamp(),
+      archivedBy: req.user.uid,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    res.json({ success: true, message: 'Project archived successfully' });
+  } catch (e) {
+    console.error('[archive project] error:', e);
+    res.status(500).json({ error: 'Failed to archive project' });
+  }
 });
 
 // DELETE endpoint for projects - FIXED FOR PRODUCTION
@@ -558,7 +615,9 @@ app.get('/api/projects/:id/schedule', requireProjectAccess, async (req: any, res
 
 // Schedule regeneration mutates project data — staff only.
 app.post('/api/projects/:id/schedule/generate', requireStaff, requireProjectAccess, (req: any, res: any) => {
-  res.json({ success: true, message: 'Schedule generated successfully' });
+  // Wave33: was fake success generating nothing. No client caller;
+  // honest 501 until a real generator exists.
+  res.status(501).json({ error: 'Schedule generation is not implemented' });
 });
 
 app.get('/api/projects/:id/dependencies', requireProjectAccess, async (req: any, res: any) => {
@@ -577,7 +636,7 @@ app.get('/api/projects/:id/dependencies', requireProjectAccess, async (req: any,
   } catch (error) {
     if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get project dependencies error:', error);
-    res.json([]); // Graceful fallback
+    res.status(500).json({ error: 'Failed to load records' }); // wave33: error is not empty
   }
 });
 
@@ -597,7 +656,7 @@ app.get('/api/projects/:id/photos', requireProjectAccess, async (req: any, res: 
   } catch (error) {
     if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get project photos error:', error);
-    res.json([]);
+    res.status(500).json({ error: 'Failed to load records' }); // wave33: error is not empty
   }
 });
 app.post('/api/projects/:id/photos', requireProjectAccess, async (req:any,res:any)=>{
@@ -693,7 +752,7 @@ app.get('/api/projects/:id/estimates/approved', requireProjectAccess, async (req
   } catch (error) {
     if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get approved estimates error:', error);
-    res.json([]);
+    res.status(500).json({ error: 'Failed to load records' }); // wave33: error is not empty
   }
 });
 
@@ -718,7 +777,7 @@ app.get('/api/estimates/approved/:projectId', requireProjectAccess, async (req: 
   } catch (error) {
     if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get approved estimates error:', error);
-    res.json([]);
+    res.status(500).json({ error: 'Failed to load records' }); // wave33: error is not empty
   }
 });
 
@@ -740,7 +799,7 @@ app.get('/api/bids/:projectId', requireBidsStaff, requireProjectAccess, async (r
   } catch (error) {
     if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get bids error:', error);
-    res.json([]);
+    res.status(500).json({ error: 'Failed to load records' }); // wave33: error is not empty
   }
 });
 
@@ -959,7 +1018,7 @@ app.get('/api/documents', authMiddleware, async (req: any, res: any) => {
   } catch (error) {
     if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get documents error:', error);
-    res.json([]);
+    res.status(500).json({ error: 'Failed to load records' }); // wave33: error is not empty
   }
 });
 
@@ -978,7 +1037,7 @@ app.get('/api/tasks', requireStaff, async (req: any, res: any) => {
   } catch (error) {
     if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get tasks error:', error);
-    res.json([]);
+    res.status(500).json({ error: 'Failed to load records' }); // wave33: error is not empty
   }
 });
 
@@ -997,7 +1056,7 @@ app.get('/api/tasks/all-active', requireStaff, async (req: any, res: any) => {
   } catch (error) {
     if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get active tasks error:', error);
-    res.json([]);
+    res.status(500).json({ error: 'Failed to load records' }); // wave33: error is not empty
   }
 });
 
@@ -1054,7 +1113,7 @@ app.get('/api/search', requireStaff, async (req: any, res: any) => {
   } catch (error) {
     if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Search error:', error);
-    res.json([]);
+    res.status(500).json({ error: 'Failed to load records' }); // wave33: error is not empty
   }
 });
 
@@ -2041,14 +2100,22 @@ registerInstagramRoutes(app, authMiddleware);
 const QBO_REDIRECT_URI = 'https://skyelineos.web.app/qbo/oauth/callback';
 const QBO_APP_BASE     = 'https://skyelineos.web.app';
 
-app.get('/qbo/oauth/start', async (req: any, res: any) => {
+// Wave33 CRITICAL: start was public — anyone could mint a state,
+// authorize their own Intuit company, and overwrite the company QBO
+// connection. Now admin-only POST (Bearer) returning the authorize
+// URL, mirroring ingestionLab; state is crypto-random, bound to the
+// admin uid, and expires in 10 minutes (checked in callback).
+app.get('/qbo/oauth/start', (_req: any, res: any) => {
+  res.status(410).send('Start the QuickBooks connection from Skyeline OS Settings.');
+});
+app.post('/api/qbo/oauth/start', requireAdmin, async (req: any, res: any) => {
   try {
-    const state = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const state = require('crypto').randomBytes(32).toString('hex');
     await db.collection('qboOAuthStates').doc(state).set({
+      adminUid: req.user.uid,
       createdAt: FieldValue.serverTimestamp(),
+      expiresAtMs: Date.now() + 10 * 60 * 1000,
     });
-    // .trim() — Secret Manager values often have a trailing \n that breaks
-    // both the authorize URL and the token exchange Basic auth header.
     const params = new URLSearchParams({
       client_id: (process.env.QBO_CLIENT_ID || '').trim(),
       response_type: 'code',
@@ -2056,17 +2123,18 @@ app.get('/qbo/oauth/start', async (req: any, res: any) => {
       redirect_uri: QBO_REDIRECT_URI,
       state,
     });
-    res.redirect(`https://appcenter.intuit.com/connect/oauth2?${params.toString()}`);
+    res.json({ url: `https://appcenter.intuit.com/connect/oauth2?${params.toString()}` });
   } catch (e: any) {
     console.error('[qbo/oauth/start] failed:', e);
-    res.status(500).send(`Start failed: ${e?.message || 'unknown'}`);
+    res.status(500).json({ error: 'Failed to start QuickBooks connection' });
   }
 });
 
 app.get('/qbo/oauth/callback', async (req: any, res: any) => {
   const { code, state, realmId, error: oauthError, error_description } = req.query;
+  const escHtml = (v: any) => String(v ?? '').replace(/[<>&"']/g, (c: string) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[c] as string));
   if (oauthError) {
-    return res.status(400).send(`<h2>Connection cancelled</h2><p>${oauthError}: ${error_description || ''}</p><p><a href="${QBO_APP_BASE}/financials">Back to Skyeline OS</a></p>`);
+    return res.status(400).send(`<h2>Connection cancelled</h2><p>${escHtml(oauthError)}: ${escHtml(error_description || '')}</p><p><a href="${QBO_APP_BASE}/financials">Back to Skyeline OS</a></p>`);
   }
   if (!code || !state || !realmId) {
     return res.status(400).send('Missing code / state / realmId');
@@ -2076,7 +2144,11 @@ app.get('/qbo/oauth/callback', async (req: any, res: any) => {
     if (!stateDoc.exists) {
       return res.status(400).send('Invalid state token. Restart the connection from Skyeline OS.');
     }
+    const stateData = stateDoc.data() || {};
     await stateDoc.ref.delete();
+    if (!stateData.adminUid || typeof stateData.expiresAtMs !== 'number' || stateData.expiresAtMs < Date.now()) {
+      return res.status(400).send('Expired state token. Restart the connection from Skyeline OS.');
+    }
 
     const rawCid = process.env.QBO_CLIENT_ID || '';
     const rawSec = process.env.QBO_CLIENT_SECRET || '';
@@ -2106,7 +2178,7 @@ app.get('/qbo/oauth/callback', async (req: any, res: any) => {
     if (!tokenRes.ok) {
       const text = await tokenRes.text();
       console.error('[qbo/oauth/callback] token exchange failed:', tokenRes.status, text);
-      return res.status(500).send(`Token exchange failed: ${tokenRes.status} ${text}`);
+      return res.status(500).send(`Token exchange failed: ${tokenRes.status}`);
     }
     const tokens: any = await tokenRes.json();
 
@@ -2120,6 +2192,7 @@ app.get('/qbo/oauth/callback', async (req: any, res: any) => {
       env: process.env.QBO_ENV || 'sandbox',
       scope: 'com.intuit.quickbooks.accounting',
       connectedAt: FieldValue.serverTimestamp(),
+      connectedByUid: stateData.adminUid,
       updatedAt: FieldValue.serverTimestamp(),
     });
 
@@ -2135,13 +2208,13 @@ app.get('/qbo/oauth/callback', async (req: any, res: any) => {
       </head><body>
         <div class="check">✓</div>
         <h2>QuickBooks connected</h2>
-        <p>Skyeline OS is linked to your QuickBooks <strong>${process.env.QBO_ENV || 'sandbox'}</strong> company (realm <code>${realmId}</code>).</p>
+        <p>Skyeline OS is linked to your QuickBooks <strong>${process.env.QBO_ENV || 'sandbox'}</strong> company (realm <code>${escHtml(realmId)}</code>).</p>
         <a href="${QBO_APP_BASE}/financials">Back to Skyeline OS</a>
       </body></html>
     `);
   } catch (e: any) {
     console.error('[qbo/oauth/callback] failed:', e);
-    res.status(500).send(`Callback failed: ${e?.message || 'unknown'}`);
+    res.status(500).send('Callback failed. Restart the connection from Skyeline OS.');
   }
 });
 
@@ -2392,7 +2465,7 @@ app.get('/api/invoices', requireFinance, async (req: any, res: any) => {
       .get();
     const invoices = snap.docs.map(d => ({ id: d.id, ...d.data() }));
     res.json(await orgFilterFinancialForReq(req, invoices));
-  } catch (e) { res.json([]); }
+  } catch (e) { console.error('[money list] error:', e); res.status(500).json({ error: 'Failed to load records' }); }
 });
 
 // P0-2: `financials` read rule is isGCOnly() — PM/client/sub/designer → 403
@@ -2408,7 +2481,7 @@ app.get('/api/invoices/project/:projectId', requireProjectAccess, async (req: an
       .orderBy('createdAt', 'desc')
       .get();
     res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-  } catch (e) { res.json([]); }
+  } catch (e) { console.error('[money list] error:', e); res.status(500).json({ error: 'Failed to load records' }); }
 });
 
 app.post('/api/invoices/:id/payments', requireFinance, async (req: any, res: any) => {
@@ -2446,7 +2519,7 @@ app.get('/api/purchase-orders', requireStaff, async (req: any, res: any) => {
       ? (await db.collection('purchaseOrders').orderBy('createdAt', 'desc').get()).docs.map(d => ({ id: d.id, ...d.data() }))
       : await docsForProjects(db, 'purchaseOrders', scope);
     res.json(await orgFilterFinancialForReq(req, rows));
-  } catch (e) { res.json([]); }
+  } catch (e) { console.error('[money list] error:', e); res.status(500).json({ error: 'Failed to load records' }); }
 });
 
 // P0-2: both PO list routes mirror the `purchaseOrders` read rule —
@@ -2467,7 +2540,7 @@ app.get('/api/purchase-orders/project/:projectId', requireProjectAccess, async (
       req.user.uid,
       snap.docs.map((d: any) => ({ id: d.id, ...d.data() })),
     ) || []);
-  } catch (e) { res.json([]); }
+  } catch (e) { console.error('[money list] error:', e); res.status(500).json({ error: 'Failed to load records' }); }
 });
 
 app.get('/api/purchase-orders/available/:projectId', requireProjectAccess, async (req: any, res: any) => {
@@ -2484,7 +2557,7 @@ app.get('/api/purchase-orders/available/:projectId', requireProjectAccess, async
       req.user.uid,
       snap.docs.map((d: any) => ({ id: d.id, ...d.data() })),
     ) || []);
-  } catch (e) { res.json([]); }
+  } catch (e) { console.error('[money list] error:', e); res.status(500).json({ error: 'Failed to load records' }); }
 });
 
 app.get('/api/purchase-orders/subcontractor/:subId', requireStaff, async (req: any, res: any) => {
@@ -2493,13 +2566,24 @@ app.get('/api/purchase-orders/subcontractor/:subId', requireStaff, async (req: a
       .where('subId', '==', req.params.subId)
       .orderBy('createdAt', 'desc')
       .get();
-    res.json(await orgFilterFinancialForReq(req, snap.docs.map(d => ({ id: d.id, ...d.data() }))));
-  } catch (e) { res.json([]); }
+    // Wave33: PM sees only assigned-project POs.
+    const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
+    const rows = snap.docs.map(d => ({ id: d.id, ...d.data() } as any))
+      .filter((r: any) => scope === 'all' || scope.includes(String(r.projectId || '')));
+    res.json(await orgFilterFinancialForReq(req, rows));
+  } catch (e) { console.error('[money list] error:', e); res.status(500).json({ error: 'Failed to load records' }); }
 });
 
 app.post('/api/purchase-orders/:poId/send', requireStaff, async (req: any, res: any) => {
   try {
-    await db.collection('purchaseOrders').doc(req.params.poId).update({
+    // Wave33: PM only on assigned projects (derive project from PO).
+    const poSnap = await db.collection('purchaseOrders').doc(req.params.poId).get();
+    if (!poSnap.exists) return res.status(404).json({ error: 'Purchase order not found' });
+    const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
+    if (scope !== 'all' && !scope.includes(String((poSnap.data() as any).projectId || ''))) {
+      return res.status(403).json({ error: 'Not assigned to this project' });
+    }
+    await poSnap.ref.update({
       status: 'sent',
       sentAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
@@ -2557,7 +2641,7 @@ app.get('/api/client-payments', requireFinance, async (req: any, res: any) => {
       .orderBy('createdAt', 'desc')
       .get();
     res.json(await orgFilterFinancialForReq(req, snap.docs.map(d => ({ id: d.id, ...d.data() }))));
-  } catch (e) { res.json([]); }
+  } catch (e) { console.error('[money list] error:', e); res.status(500).json({ error: 'Failed to load records' }); }
 });
 
 app.post('/api/client-payments', requireFinance, async (req: any, res: any) => {
@@ -2596,14 +2680,15 @@ app.delete('/api/client-payments/:id', requireFinance, async (req: any, res: any
 
 // ── Estimates: approved (top-level, not project-scoped) ──────────────────────
 
-app.get('/api/estimates/approved', requireStaff, async (req: any, res: any) => {
+// Wave33: requireFinance — PM read all approved pricing company-wide.
+app.get('/api/estimates/approved', requireFinance, async (req: any, res: any) => {
   try {
     const snap = await db.collection('estimates')
       .where('status', '==', 'approved')
       .orderBy('updatedAt', 'desc')
       .get();
     res.json(await orgFilterFinancialForReq(req, snap.docs.map(d => ({ id: d.id, ...d.data() }))));
-  } catch (e) { res.json([]); }
+  } catch (e) { console.error('[money list] error:', e); res.status(500).json({ error: 'Failed to load records' }); }
 });
 
 // ── Deprecated legacy chat endpoints ─────────────────────────────────────────

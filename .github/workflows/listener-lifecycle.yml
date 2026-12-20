@@ -142,3 +142,6 @@ jobs:
 
       - name: Wave29 import collections rules (materialTakeoffs/equipmentLog/warrantyClaims)
         run: npm run test:wave29-rules
+
+      - name: Wave33 rules test (settings/catalogs/timesheets)
+        run: npm run test:wave33-rules

@@ -100,6 +100,7 @@ function registerProviderRoutes(
         provider,
         adminUid: req.user.uid,
         createdAt: FieldValue.serverTimestamp(),
+        expiresAtMs: Date.now() + 10 * 60 * 1000,
       });
       const params = new URLSearchParams({
         client_id: googleClientId(),
@@ -144,6 +145,10 @@ function registerProviderRoutes(
         return;
       }
       await stateDocRef.delete();
+      if (!stateData.adminUid || typeof stateData.expiresAtMs !== 'number' || stateData.expiresAtMs < Date.now()) {
+        res.status(400).send(errorPage('Expired state. Restart the connection.'));
+        return;
+      }
 
       // Exchange code for tokens.
       const tokenBody = new URLSearchParams({
@@ -222,11 +227,8 @@ function registerProviderRoutes(
 }
 
 function randomState(): string {
-  return (
-    Math.random().toString(36).slice(2) +
-    Date.now().toString(36) +
-    Math.random().toString(36).slice(2)
-  );
+  // Wave33: crypto-random (was Math.random).
+  return require('crypto').randomBytes(32).toString('hex');
 }
 
 function successPage(provider: Provider, email: string): string {

@@ -289,7 +289,8 @@ service firebase.storage {
 
     match /styleQuiz/{allPaths=**} {
       allow read: if true;
-      allow write: if isStaff() && uploaderUidBound();
+      // Wave33: GC/admin write (public-read assets; PM excluded).
+      allow write: if isGCOnly() && uploaderUidBound();
     }
 
     match /styleLibrary/{allPaths=**} {
@@ -300,17 +301,20 @@ service firebase.storage {
 
     match /public/{allPaths=**} {
       allow read: if true;
-      allow write: if isStaff() && uploaderUidBound();
+      // Wave33: GC/admin write (public-read assets; PM excluded).
+      allow write: if isGCOnly() && uploaderUidBound();
     }
 
     match /branding/{allPaths=**} {
       allow read: if true;
-      allow write: if isStaff() && uploaderUidBound();
+      // Wave33: GC/admin write (public-read assets; PM excluded).
+      allow write: if isGCOnly() && uploaderUidBound();
     }
 
     match /salesPitch/{allPaths=**} {
       allow read: if true;
-      allow write: if isStaff() && uploaderUidBound();
+      // Wave33: GC/admin write (public-read assets; PM excluded).
+      allow write: if isGCOnly() && uploaderUidBound();
     }
   }
 }

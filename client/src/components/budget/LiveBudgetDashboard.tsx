@@ -55,28 +55,28 @@ export default function LiveBudgetDashboard({ projectId }: LiveBudgetDashboardPr
   const [autoRefresh, setAutoRefresh] = useState(true);
 
   // Fetch approved estimates
-  const { data: estimates = [] } = useQuery<any>({
+  const { data: estimates = [], isLoading: estimatesLoading, isError: estimatesError, refetch: refetchEstimates } = useQuery<any>({
     queryKey: ['/api/estimates/approved', projectId],
     queryFn: async () => { const r = await apiRequest(`/api/estimates/approved/${encodeURIComponent(String(projectId))}`); return Array.isArray(r) ? r : []; },
     refetchInterval: autoRefresh ? 30000 : false, // Refresh every 30 seconds
   });
 
   // Fetch invoices
-  const { data: invoices = [] } = useQuery<any>({
+  const { data: invoices = [], isLoading: invoicesLoading, isError: invoicesError, refetch: refetchInvoices } = useQuery<any>({
     queryKey: ['/api/invoices/project', projectId],
     queryFn: async () => { const r = await apiRequest(`/api/invoices/project/${encodeURIComponent(String(projectId))}`); return Array.isArray(r) ? r : []; },
     refetchInterval: autoRefresh ? 30000 : false,
   });
 
   // Fetch client payments
-  const { data: clientPayments = [] } = useQuery<any>({
+  const { data: clientPayments = [], isLoading: clientPaymentsLoading, isError: clientPaymentsError, refetch: refetchClientPayments } = useQuery<any>({
     queryKey: ['/api/projects', projectId, 'client-payments'],
     queryFn: async () => { const r = await apiRequest('/api/client-payments'); return Array.isArray(r) ? r.filter((x:any)=>String(x.projectId)===String(projectId)) : []; },
     refetchInterval: autoRefresh ? 30000 : false,
   });
 
   // Fetch purchase orders
-  const { data: purchaseOrders = [] } = useQuery<any>({
+  const { data: purchaseOrders = [], isLoading: purchaseOrdersLoading, isError: purchaseOrdersError, refetch: refetchPurchaseOrders } = useQuery<any>({
     queryKey: ['/api/purchase-orders/project', projectId],
     queryFn: async () => { const r = await apiRequest(`/api/purchase-orders/project/${encodeURIComponent(String(projectId))}`); return Array.isArray(r) ? r : []; },
     refetchInterval: autoRefresh ? 30000 : false,
@@ -294,6 +294,16 @@ export default function LiveBudgetDashboard({ projectId }: LiveBudgetDashboardPr
         return 'text-yellow-600';
     }
   }
+
+  const anyLoading = estimatesLoading || invoicesLoading || clientPaymentsLoading || purchaseOrdersLoading;
+  const anyError = estimatesError || invoicesError || clientPaymentsError || purchaseOrdersError;
+  if (anyLoading) return <div className="p-6 text-sm text-gray-500">Loading budget…</div>;
+  if (anyError) return (
+    <div className="rounded-md border border-red-200 bg-red-50 p-4 text-sm text-red-800 flex items-center justify-between gap-3">
+      <span>Couldn't load budget records — totals are unknown, not $0.</span>
+      <Button variant="outline" size="sm" onClick={() => { refetchEstimates(); refetchInvoices(); refetchClientPayments(); refetchPurchaseOrders(); }}>Retry</Button>
+    </div>
+  );
 
   return (
     <div className="space-y-6">

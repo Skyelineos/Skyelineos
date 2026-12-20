@@ -19,7 +19,7 @@ import {
 } from '@/components/ui/select';
 import { useToast } from '@/hooks/use-toast';
 import {
-  ChevronLeft, Plus, Settings, GripVertical, Trash2, ListChecks,
+  ChevronLeft, Plus, GripVertical, Trash2, ListChecks,
   Edit3, Send, Calendar, Link2, Tag, User, Building2, Bell, X, Check,
 } from 'lucide-react';
 
@@ -769,9 +769,6 @@ export function JobTemplateEditor({
             style={{ backgroundColor: '#C9A96E' }}
           >
             <Send className="w-4 h-4" /> Apply to Job
-          </Button>
-          <Button variant="outline" className="gap-2">
-            <Settings className="w-4 h-4" /> Settings
           </Button>
         </div>
       </div>

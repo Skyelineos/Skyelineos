@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { downloadCsv } from '@/lib/exportCsv';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -50,7 +51,7 @@ export function ClientPaymentsTab() {
   });
 
   // Fetch data
-  const { data: clientPayments = [], isLoading } = useQuery<any>({
+  const { data: clientPayments = [], isLoading, isError, refetch } = useQuery<any>({
     queryKey: ['/api/client-payments'],
   });
 
@@ -248,12 +249,20 @@ export function ClientPaymentsTab() {
             <Plus className="w-4 h-4" />
             Add Payment
           </Button>
-          <Button variant="outline" size="sm">
+          <Button variant="outline" size="sm" disabled={!filteredPayments.length}
+            onClick={() => downloadCsv('client-payments.csv', filteredPayments as any)}>
             <Download className="w-4 h-4 mr-2" />
             Export
           </Button>
         </div>
       </div>
+
+      {isError && (
+        <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800 flex items-center justify-between gap-3">
+          <span>Couldn't load these records — totals below are unknown, not $0.</span>
+          <Button variant="outline" size="sm" onClick={() => refetch()}>Retry</Button>
+        </div>
+      )}
 
       {/* Summary Cards */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">

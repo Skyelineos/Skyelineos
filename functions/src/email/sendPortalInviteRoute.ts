@@ -21,7 +21,9 @@ import { toE164, isSmsOptedOut } from '../notifications/sms';
 const LOGO_URL =
   'https://skyelineos.web.app/logos/logo-transparent-cropped.png';
 
-const ALLOWED_ROLES = new Set(['admin', 'gc', 'projectManager']);
+// Wave33: GC/admin only (rules already deny PM invite minting; the
+// send route must not undo it with arbitrary token + recipient).
+const ALLOWED_ROLES = new Set(['admin', 'gc']);
 
 function escapeHtml(s: string): string {
   return s
@@ -78,6 +80,16 @@ export function registerSendPortalInviteRoute(
       }
       if (!templateId || typeof templateId !== 'string') {
         return res.status(400).json({ error: 'Missing templateId' });
+      }
+      // Token must be a real pending invite for this recipient.
+      const inviteQ = await db.collection('portalInvites').where('token', '==', token).limit(1).get();
+      if (inviteQ.empty) return res.status(400).json({ error: 'Invite token not found' });
+      const invite = inviteQ.docs[0].data() as any;
+      if (invite.status && invite.status !== 'pending') {
+        return res.status(409).json({ error: 'Invite is no longer pending' });
+      }
+      if (String(invite.email || '').trim().toLowerCase() !== to) {
+        return res.status(403).json({ error: 'Recipient does not match the invite' });
       }
 
       // 3. Load the chosen template (built-in or uploaded — same path).
@@ -189,6 +201,15 @@ export function registerSendPortalInviteRoute(
       }
       if (await isSmsOptedOut(db, toNumber)) {
         return res.status(409).json({ error: 'This number has opted out of texts (replied STOP)' });
+      }
+      const inviteQ = await db.collection('portalInvites').where('token', '==', token).limit(1).get();
+      if (inviteQ.empty) return res.status(400).json({ error: 'Invite token not found' });
+      const invite = inviteQ.docs[0].data() as any;
+      if (invite.status && invite.status !== 'pending') {
+        return res.status(409).json({ error: 'Invite is no longer pending' });
+      }
+      if (invite.phone && toE164(invite.phone) !== toNumber) {
+        return res.status(403).json({ error: 'Recipient does not match the invite' });
       }
 
       // 3. Twilio config.

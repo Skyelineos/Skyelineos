@@ -43,14 +43,22 @@ export default function Reports() {
   const [leads, setLeads]         = useState<any[]>([]);
   const [bills, setBills]         = useState<any[]>([]);
 
+  const [loaded, setLoaded] = useState<Record<string, boolean>>({});
+  const [loadError, setLoadError] = useState<string | null>(null);
   useEffect(() => {
-    const u1 = onSnapshot(collection(db, 'contracts'), s => setContracts(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))));
-    const u2 = onSnapshot(query(collection(db, 'projects'), orderBy('createdAt', 'desc')), s => setProjects(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))));
-    const u3 = onSnapshot(collection(db, 'estimates'), s => setEstimates(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))));
-    const u4 = onSnapshot(collection(db, 'clients'),  s => setLeads(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))));
-    const u5 = onSnapshot(collection(db, 'bills'),    s => setBills(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))));
+    const ok = (k: string) => () => setLoaded(prev => ({ ...prev, [k]: true }));
+    const bad = (k: string) => (e: any) => {
+      setLoaded(prev => ({ ...prev, [k]: true }));
+      setLoadError(`Couldn't load ${k} (${e?.code || 'error'}) — figures below may be incomplete, not $0.`);
+    };
+    const u1 = onSnapshot(collection(db, 'contracts'), s => { setContracts(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))); ok('contracts')(); }, bad('contracts'));
+    const u2 = onSnapshot(query(collection(db, 'projects'), orderBy('createdAt', 'desc')), s => { setProjects(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))); ok('projects')(); }, bad('projects'));
+    const u3 = onSnapshot(collection(db, 'estimates'), s => { setEstimates(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))); ok('estimates')(); }, bad('estimates'));
+    const u4 = onSnapshot(collection(db, 'clients'),  s => { setLeads(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))); ok('leads')(); }, bad('leads'));
+    const u5 = onSnapshot(collection(db, 'bills'),    s => { setBills(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))); ok('bills')(); }, bad('bills'));
     return () => { u1(); u2(); u3(); u4(); u5(); };
   }, []);
+  const allLoaded = ['contracts','projects','estimates','leads','bills'].every(k => loaded[k]);
 
   return (
     <AppLayout>
@@ -61,6 +69,10 @@ export default function Reports() {
           icon={<BarChart2 className="w-6 h-6" />}
         />
 
+        {!allLoaded && <p className="text-sm text-gray-500">Loading report data…</p>}
+        {loadError && (
+          <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800">{loadError}</div>
+        )}
         <div className="grid grid-cols-1 lg:grid-cols-[260px_1fr] gap-6">
           <div className="space-y-1">
             {REPORTS.map(r => {

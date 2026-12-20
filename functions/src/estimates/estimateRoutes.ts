@@ -29,6 +29,7 @@ import { Resend } from 'resend';
 import { fireTriggerForMany } from '../notifications/fireTrigger';
 import { resolveClientOfProject } from '../notifications/audienceResolvers';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
+import { staffProjectAccess } from '../bids/pmAssignment';
 
 const STAFF_ROLES = new Set(['admin', 'gc', 'projectManager']);
 // Estimates carry internal cost/margin data, so the Firestore read rule is
@@ -140,6 +141,15 @@ export function registerEstimateRoutes(
         return res.status(404).json({ error: 'Estimate not found' });
       const estimate = estSnap.data() as any;
       const projectId: string = String(estimate.projectId || '');
+      // Wave33: PM must be assigned to the estimate's project (was any
+      // PM, any estimate, arbitrary recipient + arbitrary bucket file).
+      const access = await staffProjectAccess(db, uid, projectId);
+      if (!access.allowed) {
+        return res.status(403).json({ error: 'Not assigned to this project' });
+      }
+      if (pdfStoragePath && !pdfStoragePath.startsWith(`projects/${projectId}/`)) {
+        return res.status(403).json({ error: 'pdfStoragePath must live under this project' });
+      }
       const title: string = String(estimate.title || 'Estimate');
       const totalAmount: number = Number(estimate.totalAmount || 0);
 
@@ -155,8 +165,10 @@ export function registerEstimateRoutes(
 
       // Recipient resolution: explicit body.recipientEmail > project.clientEmail >
       // first project clientId -> contacts/{id}.email.
+      // Body recipient override is GC/admin only; a PM sends to the
+      // project's recorded client email.
       let recipientEmail =
-        typeof body.recipientEmail === 'string'
+        role !== 'projectManager' && typeof body.recipientEmail === 'string'
           ? body.recipientEmail.trim()
           : '';
       if (!recipientEmail && project?.clientEmail)
@@ -468,11 +480,10 @@ export function registerEstimateRoutes(
           });
       }
 
-      // Verify caller is on this project's client audience (or is staff
-      // acting on behalf — staff also get the read pass to test the flow).
-      const role = normalizeRole(profile.role);
-      let allowed = STAFF_ROLES.has(role);
-      if (!allowed) {
+      // Wave33: NO staff bypass — staff approving here forges a client
+      // acceptance. Only the project's client audience may respond.
+      let allowed = false;
+      {
         try {
           const clientUids = await resolveClientOfProject(db, projectId);
           allowed = clientUids.includes(uid);

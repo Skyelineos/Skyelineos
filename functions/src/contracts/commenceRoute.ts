@@ -21,6 +21,7 @@ import * as admin from 'firebase-admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { fireTrigger } from '../notifications/fireTrigger';
+import { staffProjectAccess } from '../bids/pmAssignment';
 
 const STAFF_ROLES = new Set(['gc', 'admin', 'projectManager']);
 
@@ -102,6 +103,10 @@ export function registerCommenceRoute(
       const projectSnap = await projectRef.get();
       if (!projectSnap.exists) return res.status(404).json({ error: 'Project not found' });
       const project = projectSnap.data() as any;
+
+      // Wave33: PM must be assigned to this project.
+      const access = await staffProjectAccess(db, reviewerUid, String(projectId));
+      if (!access.allowed) return res.status(403).json({ error: 'Not assigned to this project' });
 
       // ── Idempotency guard ──────────────────────────────────────────────────
       if (project.commencedAt) {

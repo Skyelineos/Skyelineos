@@ -14,11 +14,18 @@
 // for unitCost when both are present, falls back to unit_cost otherwise.
 
 import * as admin from 'firebase-admin';
+import { requireGcOnly } from '../middleware/rbac';
+import { requireAuthorizedStoragePath } from '../middleware/projectScope';
 
 export function registerExtractEstimateRoute(app: any, authMiddleware: any): void {
-  app.post('/api/extract-estimate', authMiddleware, async (req: any, res: any) => {
+  // Wave33 HIGH: was auth-only with caller-supplied storagePath read via
+  // Admin SDK — any portal user could extract W-9s/bids/bills. Now
+  // GC/admin only + estimate-imports prefix policy + size cap.
+  app.post('/api/extract-estimate', authMiddleware, requireGcOnly,
+    requireAuthorizedStoragePath('estimateImport'), async (req: any, res: any) => {
     try {
-      const { storagePath, mimeType } = req.body || {};
+      const storagePath = req.authorizedStoragePath;
+      const { mimeType } = req.body || {};
       if (!storagePath) return res.status(400).json({ error: 'storagePath required' });
 
       const Anthropic = require('@anthropic-ai/sdk');
@@ -28,9 +35,12 @@ export function registerExtractEstimateRoute(app: any, authMiddleware: any): voi
       const bucket = admin.storage().bucket();
       const file = bucket.file(storagePath);
       const [exists] = await file.exists();
-      if (!exists) return res.status(404).json({ error: `File not found at ${storagePath}` });
-      const [buffer] = await file.download();
+      if (!exists) return res.status(404).json({ error: 'File not found' });
       const [metadata] = await file.getMetadata();
+      if (Number(metadata.size || 0) > 25 * 1024 * 1024) {
+        return res.status(413).json({ error: 'File too large to extract (25 MB max)' });
+      }
+      const [buffer] = await file.download();
       const detectedMime = mimeType || metadata.contentType || 'application/pdf';
 
       const supportedImageTypes = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
