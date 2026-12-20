@@ -379,7 +379,12 @@ only stamped-org and explicit-draft data gained gates.
    fallback). Known Builder-2 gate: legacy unfiltered lists fail closed
    once another org's stamped template shares a category — backfill +
    org-filtered queries are part of the Tyler-gated enforcement wave;
-   non-legacy org lists already query by orgId.
+   non-legacy org lists already query by orgId. Emulator proof (wave23
+   CI): direct get of another org's stamped template is denied and
+   org-filtered lists are exact, but an UNFILTERED list returns mixed-org
+   docs (legacy dual-read branch is satisfiable in query semantics) —
+   closing that is the backfill + split get/list enforcement wave, a
+   hard Builder-2 gate. Same shape for inspiration lists.
 2. **Inspiration/comparisons designer read surface** — StyleProfileCard
    now shows the client's pre-project inspiration board (notes/category),
    project style uploads, and head-to-head comparison picks (all were
