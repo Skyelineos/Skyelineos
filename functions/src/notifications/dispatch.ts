@@ -14,6 +14,8 @@ import { Resend } from 'resend';
 import twilio from 'twilio';
 import { toE164, isSmsOptedOut } from './sms';
 import { sendPushNotification } from './fcmService';
+import { isDeactivatedProfile } from '../middleware/authMiddleware';
+import { isUsableContact } from '../contacts/archivedContact';
 
 if (!admin.apps.length) admin.initializeApp();
 const db = admin.firestore();
@@ -121,12 +123,24 @@ export const dispatchNotification = onDocumentCreated(
         return;
       }
       const contact = contactSnap.data() as UserDoc;
-      await sendAll(contact, notif, errors, (sent) => {
+      // Wave17: archived/blacklisted contact receives nothing.
+      if (!isUsableContact(contactSnap.data())) {
+        errors.push('recipient contact archived/blacklisted — dispatch skipped');
+      } else await sendAll(contact, notif, errors, (sent) => {
         emailSent = sent.email; smsSent = sent.sms; pushSent = sent.push;
       });
     } else {
       const user = userSnap.data() as UserDoc;
-      await sendAll(user, notif, errors, (sent) => {
+      // Wave17: deactivated user (or archived linked contact) gets nothing.
+      let skip = isDeactivatedProfile(userSnap.data());
+      const linkedContactId = (userSnap.data() as any)?.linkedContactId;
+      if (!skip && typeof linkedContactId === 'string' && linkedContactId) {
+        const c = await db.collection('contacts').doc(linkedContactId).get();
+        if (c.exists && !isUsableContact(c.data())) skip = true;
+      }
+      if (skip) {
+        errors.push('recipient deactivated/archived — dispatch skipped');
+      } else await sendAll(user, notif, errors, (sent) => {
         emailSent = sent.email; smsSent = sent.sms; pushSent = sent.push;
       });
     }

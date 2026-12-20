@@ -19,6 +19,7 @@ import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { roleFromContactRole } from './postSignupLinkRoute';
+import { isUsableContact } from '../contacts/archivedContact';
 
 type ResolverAction = 'link' | 'new_contact' | 'no_match';
 
@@ -126,6 +127,16 @@ export function registerLinkQueueResolveRoute(
         if (!contactSnap.exists) {
           return res.status(404).json({ error: 'Contact not found' });
         }
+        // Wave17: archived/blacklisted contact cannot be linked; a PM
+        // may not override an existing link to a different uid
+        // (GC/admin override stays, audited via linkUpdatedBy).
+        if (!isUsableContact(contactSnap.data())) {
+          return res.status(409).json({ error: 'Contact is archived or blacklisted — restore it before linking' });
+        }
+        const existingLink = (contactSnap.data() as any)?.linkedUserId;
+        if (existingLink && existingLink !== subUid && reviewerRole === 'projectManager') {
+          return res.status(403).json({ error: 'Only GC/admin can override an existing contact link' });
+        }
         // Bidirectional link (override any existing linkedUserId — audit captured below)
         // SKY-003 round 5 (Finding 3): staff approval is a trusted
         // provenance — stamp linkedVia 'staff_approved' so /api/bids/submit
@@ -160,7 +171,20 @@ export function registerLinkQueueResolveRoute(
           isActive: true,
           hasPortalAccess: true,
         };
-        const newContactData = { ...seed, ...(payload.newContactData || {}) };
+        // Wave17: newContactData is allowlisted — no role escalation
+        // (role canonicalized to sub/designer/client), no linkage,
+        // archive/blacklist, org or portal fields from the caller.
+        const rawNew = (payload.newContactData || {}) as Record<string, any>;
+        const cleanNew: Record<string, any> = {};
+        for (const f of ['name', 'email', 'phone', 'company', 'trade']) {
+          if (typeof rawNew[f] === 'string') cleanNew[f] = rawNew[f].slice(0, 300);
+        }
+        if (Array.isArray(rawNew.trades)) {
+          cleanNew.trades = rawNew.trades.filter((x: any) => typeof x === 'string').slice(0, 20);
+        }
+        const cleanRole = roleFromContactRole(rawNew.role);
+        if (cleanRole) cleanNew.role = cleanRole;
+        const newContactData = { ...seed, ...cleanNew };
         const contactRef = await db.collection('contacts').add({
           ...newContactData,
           linkedUserId: subUid,

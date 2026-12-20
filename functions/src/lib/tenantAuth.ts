@@ -111,7 +111,7 @@ export function requireRole(membership: Membership, roles: string[]): void {
  */
 export async function resolveOrgIdForWrite(
   db: TenantDb,
-  opts: { parentOrgId?: unknown; projectId?: string | null; uid?: string | null },
+  opts: { parentOrgId?: unknown; projectId?: string | null; uid?: string | null; requestedOrgId?: unknown },
 ): Promise<string | undefined> {
   try {
     let memberships: Membership[] = [];
@@ -143,6 +143,10 @@ export async function resolveOrgIdForWrite(
       // Project given but legacy: do NOT uid-fallback (row/project mismatch).
       return undefined;
     }
+    // Wave17: validated requested org (X-Org-Id) stamps multi-org writes;
+    // a requested org the caller is not a member of never stamps.
+    if (typeof opts.requestedOrgId === 'string' && opts.requestedOrgId
+      && memberOf(opts.requestedOrgId)) return opts.requestedOrgId;
     if (memberships.length === 1) return memberships[0].orgId;
   } catch (e) { console.warn('[tenant] stamp lookup failed', (e as Error)?.message); }
   return undefined;
@@ -177,7 +181,13 @@ export async function resolveCallerOrgId(
   }
   const memberships = await activeMemberships(db, uid);
   if (memberships.length === 0) {
-    if (requestedOrgId) throw new TenantAuthError('not a member of requested organization');
+    // Wave17 legacy exception (gated legacy mode, pre-Builder-2): a
+    // zero-membership caller explicitly selecting the legacy org is in
+    // legacy mode (null), not a forgery. Any other requested org with
+    // zero memberships is still a hard deny — no legacy leak.
+    if (requestedOrgId && requestedOrgId !== LEGACY_ORG_ID) {
+      throw new TenantAuthError('not a member of requested organization');
+    }
     return null;
   }
   return (await requireOrgAccess(db, uid, requestedOrgId)).orgId;
@@ -233,11 +243,11 @@ export function filterFinancialRowsForOrg<T extends { orgId?: unknown; projectId
 
 /** Wave 11: caller org + project-org map for money scans outside index.ts.
  * Legacy mode (no memberships) returns orgId null and callers keep rows. */
-export async function financialOrgScope(db: any, uid: string): Promise<{
+export async function financialOrgScope(db: any, uid: string, requestedOrgId?: unknown): Promise<{
   orgId: string | null;
   projectOrgById: Map<string, string | null>;
 }> {
-  const orgId = await resolveCallerOrgId(db, uid);
+  const orgId = await resolveCallerOrgId(db, uid, requestedOrgId);
   // Wave15: map populated even in legacy-null so inherited other-org
   // financial rows are dropped, not leaked.
   const snap = await db.collection('projects').select('orgId').get();

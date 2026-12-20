@@ -10,7 +10,7 @@
 
 import * as admin from 'firebase-admin';
 import { requireStaff } from '../middleware/rbac';
-import { resolveOrgIdForWrite } from '../lib/tenantAuth';
+import { resolveOrgIdForWrite, requestedOrgIdFromReq, TenantAuthError } from '../lib/tenantAuth';
 import { contactsForCaller, listUnclaimedSubsForCaller, listMineForCaller, pmContactCreateAllowed, preferredVendorsForCaller } from './contactScope';
 import { normalizeRole } from '../middleware/rbac';
 import { CONTACT_PROTECTED_FIELDS } from '../middleware/projectScope';
@@ -53,13 +53,14 @@ export function registerContactDirectoryRoutes(
   // 403 at requireStaff.
   app.get('/api/contacts', requireStaff, async (req: any, res: any) => {
     try {
-      const result = await contactsForCaller(db, req.user.uid, req.userProfile?.role);
+      const result = await contactsForCaller(db, req.user.uid, req.userProfile?.role, requestedOrgIdFromReq(req));
       if (result.scope === 'all' && result.contacts.length === 0) {
         res.json(DEFAULT_CONTACTS);
         return;
       }
       res.json(result.contacts);
     } catch (error) {
+      if (error instanceof TenantAuthError) { res.status(403).json({ error: error.message }); return; }
       console.error('❌ Firebase Functions get contacts error:', error);
       res.status(500).json({ error: 'Failed to fetch contacts' });
     }
@@ -71,10 +72,11 @@ export function registerContactDirectoryRoutes(
   // Preferred vendors for a selection category (designer bid picker).
   app.get('/api/contacts/preferred-vendors', authMiddleware, async (req: any, res: any) => {
     try {
-      const result = await preferredVendorsForCaller(db, req.user?.uid, req.userProfile?.role, req.query?.category);
+      const result = await preferredVendorsForCaller(db, req.user?.uid, req.userProfile?.role, req.query?.category, requestedOrgIdFromReq(req));
       if (result.ok === false) { res.status(result.status).json({ error: result.error }); return; }
       res.json(result.vendors);
     } catch (error) {
+      if (error instanceof TenantAuthError) { res.status(403).json({ error: error.message }); return; }
       console.error('preferred-vendors error:', error);
       res.status(500).json({ error: 'Failed to fetch preferred vendors' });
     }
@@ -91,6 +93,7 @@ export function registerContactDirectoryRoutes(
           emailVerified: req.user?.email_verified,
         },
         req.body?.email,
+        requestedOrgIdFromReq(req),
       );
       if (!result.ok) {
         const denied = result as { status: number; error: string };
@@ -99,6 +102,7 @@ export function registerContactDirectoryRoutes(
       }
       res.json({ contacts: result.contacts });
     } catch (e: any) {
+      if (e instanceof TenantAuthError) { res.status(403).json({ error: e.message }); return; }
       console.error('[contacts/list-unclaimed-subs]', e);
       res.status(500).json({ error: 'Failed to list contacts' });
     }
@@ -178,7 +182,7 @@ export function registerContactCreateRoute(
         for (const f of CONTACT_PROTECTED_FIELDS) delete safeContact[f];
         delete safeContact.createdBy;
       }
-      const contactOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user?.uid });
+      const contactOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user?.uid, requestedOrgId: requestedOrgIdFromReq(req) });
       const docRef = await db.collection('contacts').add({
         ...safeContact,
         ...(contactOrgId ? { orgId: contactOrgId } : {}),

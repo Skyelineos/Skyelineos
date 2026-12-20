@@ -14,7 +14,7 @@ import * as admin from 'firebase-admin';
 import { requireFinance } from '../middleware/rbac';
 import { todayYmd } from '../payments/clientInvoice';
 import { computeCashflowForecast } from './cashflowForecast';
-import { financialOrgScope, financialRowInOrg } from '../lib/tenantAuth';
+import { financialOrgScope, financialRowInOrg, requestedOrgIdFromReq, TenantAuthError } from '../lib/tenantAuth';
 
 export function registerCashflowForecastRoutes(
   app: Express,
@@ -44,7 +44,7 @@ export function registerCashflowForecastRoutes(
         res.status(400).json({ error: 'openingBalanceCents must be a number of cents' });
         return;
       }
-      const scope = await financialOrgScope(db as any, req.user.uid);
+      const scope = await financialOrgScope(db as any, req.user.uid, requestedOrgIdFromReq(req));
       const inOrg = (r: any) => financialRowInOrg(r, scope.orgId, scope.projectOrgById);
       res.json(computeCashflowForecast({
         clientInvoices: invoicesSnap.docs.filter(underProjects).map(withProjectId).filter(inOrg),
@@ -56,6 +56,7 @@ export function registerCashflowForecastRoutes(
       }));
     } catch (err: any) {
       console.error('[financial/cashflow-forecast] error:', err);
+      if (err instanceof TenantAuthError) { res.status(403).json({ error: err.message }); return; }
       res.status(500).json({ error: 'Failed to build cashflow forecast' });
     }
   });

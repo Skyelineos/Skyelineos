@@ -20,6 +20,7 @@ import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 import { defineSecret } from 'firebase-functions/params';
 import * as admin from 'firebase-admin';
 import { Resend } from 'resend';
+import { isUsableContact } from '../contacts/archivedContact';
 
 if (!admin.apps.length) admin.initializeApp();
 const db = admin.firestore();
@@ -118,7 +119,7 @@ export const ensureContactAuthAccount = onDocumentWritten(
     const after = event.data?.after?.data() as any;
     if (!after) return; // deleted
     if (after.linkedUserId) return; // already linked
-    if (after.isActive === false) return; // skip disabled contacts
+    if (!isUsableContact(after)) return; // wave17 skip archived/blacklisted
     const email = String(after.email || '').trim().toLowerCase();
     if (!email || !email.includes('@')) return;
 

@@ -68,6 +68,9 @@ export function invitePrefill(inv: Record<string, any> | null | undefined, nowMs
   if (isInviteExpired(inv.expiresAt, nowMs)) return null;
   const out: Record<string, string> = {};
   for (const f of INVITE_PREFILL_FIELDS) out[f] = typeof inv[f] === 'string' ? inv[f] : '';
+  // Wave17: prefill role allowlist — never surface admin/gc/pm.
+  if (!['sub', 'subcontractor', 'vendor', 'supplier', 'designer', 'client', 'homeowner']
+    .includes(out.role.toLowerCase())) out.role = '';
   return out;
 }
 

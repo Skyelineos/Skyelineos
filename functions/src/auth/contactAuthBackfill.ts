@@ -13,6 +13,7 @@
 
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import * as admin from 'firebase-admin';
+import { isUsableContact } from '../contacts/archivedContact';
 
 if (!admin.apps.length) admin.initializeApp();
 const db = admin.firestore();
@@ -60,7 +61,7 @@ export const oneShotContactAuthBackfill = onSchedule(
       const data = d.data() as any;
       if (!data.email || typeof data.email !== 'string') return false;
       if (data.linkedUserId) return false;
-      if (data.isActive === false) return false;
+      if (!isUsableContact(data)) return false; // wave17
       return data.email.trim().includes('@');
     });
 

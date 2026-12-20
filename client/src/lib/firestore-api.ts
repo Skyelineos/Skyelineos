@@ -16,13 +16,14 @@ import {
 } from 'firebase/firestore';
 import { db } from './firebase';
 import { getAuth } from 'firebase/auth';
+import { orgHeaders } from './orgHeader';
 
 const getAuthHeaders = async (): Promise<Record<string, string>> => {
   const auth = getAuth();
   const user = auth.currentUser;
   if (!user) return {};
   const token = await user.getIdToken();
-  return { Authorization: `Bearer ${token}` };
+  return { Authorization: `Bearer ${token}`, ...orgHeaders() };
 };
 
 // Firebase error wrapper for consistent error handling
@@ -249,11 +250,13 @@ export const apiRequest = async (url: string, options: RequestInit = {}) => {
   const method = options.method || 'GET';
   const baseUrl = '/api'; // Use Firebase Hosting proxy
   
-  const requestHeaders = {
+  const requestHeaders: Record<string, string> = {
     'Content-Type': 'application/json',
     ...headers,
-    ...(options.headers || {}),
+    ...((options.headers || {}) as Record<string, string>),
+    ...orgHeaders(),
   };
+  if (!orgHeaders()['X-Org-Id']) delete requestHeaders['X-Org-Id'];
   
   const response = await fetch(`${baseUrl}${url}`, {
     ...options,

@@ -27,9 +27,9 @@ import { requireFinance } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
 import { todayYmd } from '../payments/clientInvoice';
 import { buildCostLedger, type CostLedger } from './costLedger';
-import { financialOrgScope, financialRowInOrg, filterDocsForOrg } from '../lib/tenantAuth';
+import { financialOrgScope, financialRowInOrg, filterDocsForOrg, requestedOrgIdFromReq, TenantAuthError } from '../lib/tenantAuth';
 
-async function loadLedger(db: admin.firestore.Firestore, uid: string): Promise<CostLedger> {
+async function loadLedger(db: admin.firestore.Firestore, uid: string, requestedOrgId?: unknown): Promise<CostLedger> {
   const [projectsSnap, apSnap, expensesSnap, clientInvoicesSnap] =
     await Promise.all([
       db.collection('projects').get(),
@@ -47,7 +47,7 @@ async function loadLedger(db: admin.firestore.Firestore, uid: string): Promise<C
       : null;
   };
 
-  const scope = await financialOrgScope(db as any, uid);
+  const scope = await financialOrgScope(db as any, uid, requestedOrgId);
   const inOrg = (r: any) => financialRowInOrg(r, scope.orgId, scope.projectOrgById);
   const projectRows = projectsSnap.docs.map((d) => ({ id: d.id, name: d.data()?.name, orgId: d.data()?.orgId }));
   return buildCostLedger({
@@ -84,7 +84,7 @@ export function registerCostLedgerRoutes(
 ): void {
   app.get('/api/financial/cost-ledger', requireFinance, async (req: any, res: any) => {
     try {
-      const ledger = await loadLedger(db, req.user.uid);
+      const ledger = await loadLedger(db, req.user.uid, requestedOrgIdFromReq(req));
       const projectId = String(req.query?.projectId || '').trim();
       if (projectId) {
         const project = ledger.projects.find((p) => p.projectId === projectId);
@@ -109,6 +109,7 @@ export function registerCostLedgerRoutes(
       });
     } catch (err: any) {
       console.error('[cost-ledger] error:', err);
+      if (err instanceof TenantAuthError) { res.status(403).json({ error: err.message }); return; }
       res.status(500).json({ error: 'Failed to build cost ledger' });
     }
   });
@@ -120,7 +121,7 @@ export function registerCostLedgerRoutes(
     async (req: any, res: any) => {
       try {
         const projectId = String(req.params.projectId || '').trim();
-        const ledger = await loadLedger(db, req.user.uid);
+        const ledger = await loadLedger(db, req.user.uid, requestedOrgIdFromReq(req));
         const project = ledger.projects.find((p) => p.projectId === projectId);
         if (!project) {
           res.status(404).json({ error: 'Project not found' });
@@ -134,7 +135,8 @@ export function registerCostLedgerRoutes(
         });
       } catch (err: any) {
         console.error('[cost-ledger/project] error:', err);
-        res.status(500).json({ error: 'Failed to build cost ledger' });
+        if (err instanceof TenantAuthError) { res.status(403).json({ error: err.message }); return; }
+      res.status(500).json({ error: 'Failed to build cost ledger' });
       }
     },
   );

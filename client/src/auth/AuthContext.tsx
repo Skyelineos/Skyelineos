@@ -7,6 +7,8 @@ import {
 } from "firebase/firestore";
 import { resolveClientOrg, LEGACY_MODE, type MembershipDoc } from "../../../shared/tenant-types";
 import { logClientActivity } from "@/lib/clientActivity";
+import { setActiveOrgSelection, clearActiveOrgSelection } from "@/lib/orgHeader";
+import { isUsableContact } from "@shared/contactArchive";
 
 // Portal (non-staff) roles whose engagement we log for the GC's activity view.
 const PORTAL_ROLES = new Set(["client", "designer", "sub"]);
@@ -164,12 +166,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // it against active memberships; forged/stale selection = deny.
   // Legacy mode ON (single-tenant today); Builder 2 gate turns it off.
   useEffect(() => {
-    if (!firebaseUser) { setMemberships([]); setActiveOrgId(null); setOrgStatus('unknown'); localStorage.removeItem('activeOrgId'); return; }
+    if (!firebaseUser) { setMemberships([]); setActiveOrgId(null); setOrgStatus('unknown'); localStorage.removeItem('activeOrgId'); clearActiveOrgSelection(); return; }
     const uid = firebaseUser.uid;
     const q = query(collection(db, 'orgMemberships'), where('userId', '==', uid));
     return onSnapshot(q, (snap) => {
       const docs = snap.docs.map(d => ({ id: d.id, ...(d.data() as any) })) as MembershipDoc[];
-      let requested = localStorage.getItem(`activeOrgId:${uid}`) || localStorage.getItem('activeOrgId') || undefined;
+      let requested = localStorage.getItem(`activeOrgId:${uid}`) || undefined;
       if (requested && !docs.some(d => d.orgId === requested && d.status === 'active')) {
         localStorage.removeItem(`activeOrgId:${uid}`); localStorage.removeItem('activeOrgId'); requested = undefined;
       }
@@ -177,9 +179,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setMemberships(res.memberships);
       setActiveOrgId(res.activeOrgId);
       setOrgStatus(res.status);
+      // Wave17: AuthContext owns selection; fetchers read orgHeader.
+      // Deny/needs-selection clears the per-uid key so a stale/forged
+      // selection cannot wedge every later sign-in.
+      if (res.status === 'deny') localStorage.removeItem(`activeOrgId:${uid}`);
+      setActiveOrgSelection(uid, res.activeOrgId, res.status);
       if (res.activeOrgId) localStorage.setItem('activeOrgId', res.activeOrgId);
       else localStorage.removeItem('activeOrgId');
-    }, () => { setMemberships([]); setActiveOrgId(null); setOrgStatus('deny'); localStorage.removeItem('activeOrgId'); });
+    }, () => { setMemberships([]); setActiveOrgId(null); setOrgStatus('deny'); localStorage.removeItem('activeOrgId'); localStorage.removeItem(`activeOrgId:${uid}`); clearActiveOrgSelection(); });
   }, [firebaseUser]);
 
   // SKY-003 round 5 (Finding 10): the verified-later link recovery
@@ -243,15 +250,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             try {
               const emailLower = (firebaseUser.email || '').toLowerCase().trim();
               const rawEmail = (firebaseUser.email || '').trim();
-              let match = (await getDocs(
-                query(collection(db, 'contacts'), where('email', '==', rawEmail)),
-              )).docs[0];
-              if (!match && rawEmail !== emailLower) {
-                match = (await getDocs(
-                  query(collection(db, 'contacts'), where('email', '==', emailLower)),
-                )).docs[0];
+              const found = new Map<string, any>();
+              for (const v of [...new Set([rawEmail, emailLower].filter(Boolean))]) {
+                (await getDocs(query(collection(db, 'contacts'), where('email', '==', v))))
+                  .docs.forEach((d) => found.set(d.id, d));
               }
-              if (!match) return;
+              const usable = [...found.values()].filter((d) => isUsableContact(d.data()));
+              if (usable.length !== 1) return; // none or ambiguous: no auto-link
               const idToken = await firebaseUser.getIdToken();
               const resp = await fetch('/api/sub/post-signup-link', {
                 method: 'POST',
@@ -302,14 +307,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (emailLower && firebaseUser.emailVerified) {
           try {
             const rawEmail = (firebaseUser.email || '').trim();
-            let match = (await getDocs(
-              query(collection(db, 'contacts'), where('email', '==', rawEmail)),
-            )).docs[0];
-            if (!match && rawEmail !== emailLower) {
-              match = (await getDocs(
-                query(collection(db, 'contacts'), where('email', '==', emailLower)),
-              )).docs[0];
+            const found = new Map<string, any>();
+            for (const v of [...new Set([rawEmail, emailLower].filter(Boolean))]) {
+              (await getDocs(query(collection(db, 'contacts'), where('email', '==', v))))
+                .docs.forEach((d) => found.set(d.id, d));
             }
+            const usableMatches = [...found.values()].filter((d) => isUsableContact(d.data()));
+            const match = usableMatches.length === 1 ? usableMatches[0] : undefined;
             if (match) {
               const c = match.data() as any;
               // Never claim a contact already linked to a DIFFERENT user
@@ -654,6 +658,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     localStorage.setItem(`activeOrgId:${firebaseUser.uid}`, orgId);
     localStorage.setItem('activeOrgId', orgId);
     setActiveOrgId(orgId); setOrgStatus('active');
+    setActiveOrgSelection(firebaseUser.uid, orgId, 'active');
     return true;
   };
 

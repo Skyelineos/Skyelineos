@@ -27,7 +27,7 @@ import {
   type ProjectRef,
 } from './projectAttribution';
 import { recomputePoCommitment, VOID_PO_STATUSES } from '../budget/poBudget';
-import { financialOrgScope, financialRowInOrg, resolveOrgIdForWrite } from '../lib/tenantAuth';
+import { financialOrgScope, financialRowInOrg, resolveOrgIdForWrite, requestedOrgIdFromReq, TenantAuthError } from '../lib/tenantAuth';
 
 /** All projects as {id, name} refs for AP attribution resolution. */
 async function fetchProjectRefs(
@@ -63,7 +63,7 @@ export function registerApRoutes(
   app.post('/api/ap/ocr-backfill', requireApAdmin, async (req: any, res: any) => {
     try {
       const snap = await db.collection('ap_invoices').get();
-      const ocrScope = await financialOrgScope(db as any, req.user?.uid || '');
+      const ocrScope = await financialOrgScope(db as any, req.user?.uid || '', requestedOrgIdFromReq(req));
       const candidates = snap.docs.filter((d) => financialRowInOrg({ id: d.id, ...d.data() }, ocrScope.orgId, ocrScope.projectOrgById)).filter((d) => {
         const inv = d.data();
         const amt = Number(inv.amount);
@@ -100,6 +100,7 @@ export function registerApRoutes(
 
       return res.json({ ok: true, candidates: candidates.length, updated, failed, errors });
     } catch (e: any) {
+      if (e instanceof TenantAuthError) return res.status(403).json({ error: e.message });
       return res.status(500).json({ error: e.message });
     }
   });
@@ -148,7 +149,7 @@ export function registerApRoutes(
       // Firestore doesn't support true pagination with offset on filtered queries easily;
       // we pull with a reasonable limit and return the page slice.
       const snap = await q.limit(pageSize * pageNum + 1).get();
-      const scope = await financialOrgScope(db as any, req.user.uid);
+      const scope = await financialOrgScope(db as any, req.user.uid, requestedOrgIdFromReq(req));
       const allDocs = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
         .filter((r: any) => financialRowInOrg(r, scope.orgId, scope.projectOrgById));
       const total = snap.size < pageSize * pageNum + 1 ? allDocs.length : null; // null = "more exist"
@@ -164,6 +165,7 @@ export function registerApRoutes(
       });
     } catch (e: any) {
       console.error('[apRoutes] list invoices error:', e?.message);
+      if (e instanceof TenantAuthError) return res.status(403).json({ error: e.message });
       return res.status(500).json({ error: 'Failed to fetch invoices' });
     }
   });
@@ -533,7 +535,7 @@ export function registerApRoutes(
                   existingDrawPeriodId = existing.drawPeriodId || null;
                 } else {
                   try {
-                    const autoExpenseOrgId = await resolveOrgIdForWrite(db as any, { projectId, uid: req.user?.uid });
+                    const autoExpenseOrgId = await resolveOrgIdForWrite(db as any, { projectId, uid: req.user?.uid, requestedOrgId: requestedOrgIdFromReq(req) });
                     await expensesCol.doc(expenseId).create({
                       ...(autoExpenseOrgId ? { orgId: autoExpenseOrgId } : {}),
                       apInvoiceId: id,               // link back to AP record
@@ -694,7 +696,7 @@ export function registerApRoutes(
       const now = new Date();
       const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 
-      const scope = await financialOrgScope(db as any, req.user.uid);
+      const scope = await financialOrgScope(db as any, req.user.uid, requestedOrgIdFromReq(req));
       for (const d of snap.docs) {
         const inv = d.data() as any;
         if (!financialRowInOrg(inv, scope.orgId, scope.projectOrgById)) continue;
@@ -761,6 +763,7 @@ export function registerApRoutes(
       });
     } catch (e: any) {
       console.error('[apRoutes] summary error:', e?.message);
+      if (e instanceof TenantAuthError) return res.status(403).json({ error: e.message });
       return res.status(500).json({ error: 'Failed to compute summary' });
     }
   });

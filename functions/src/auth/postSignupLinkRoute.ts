@@ -63,7 +63,8 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
-import { isSessionAfterCutoff } from '../middleware/authMiddleware';
+import { isSessionAfterCutoff, isDeactivatedProfile } from '../middleware/authMiddleware';
+import { isUsableContact } from '../contacts/archivedContact';
 import { isInviteExpired } from '../lib/expiry';
 
 interface PostSignupPayload {
@@ -152,6 +153,7 @@ export function registerPostSignupLinkRoute(
       }
       const uid = decoded.uid;
       const email = decoded.email?.toLowerCase();
+      const rawEmail = typeof decoded.email === 'string' ? decoded.email.trim() : '';
       const emailVerified = decoded.email_verified === true;
 
       const payload = (req.body || {}) as PostSignupPayload;
@@ -168,7 +170,7 @@ export function registerPostSignupLinkRoute(
       // token never lingers as pending. Only an invite that is pending AND
       // names the caller's email is consumed; best-effort, never fails
       // the request.
-      const consumePresentedInvite = async (): Promise<void> => {
+      const consumePresentedInvite = async (expectedContactId?: string | null): Promise<void> => {
         if (!inviteToken || !email) return;
         try {
           const snap = await db.collection('portalInvites')
@@ -181,6 +183,11 @@ export function registerPostSignupLinkRoute(
             const cur = await tx.get(ref);
             const inv = cur.exists ? (cur.data() as any) : null;
             if (!inv || inv.status !== 'pending' || inv.token !== inviteToken) return;
+            // Wave17: never burn an expired invite or one naming a
+            // different contact than the link that just landed.
+            if (isInviteExpired(inv.expiresAt)) return;
+            if (expectedContactId && typeof inv.contactId === 'string' && inv.contactId
+              && inv.contactId !== expectedContactId) return;
             if (String(inv.email || '').toLowerCase().trim() !== email) return;
             tx.update(ref, {
               status: 'used',
@@ -199,8 +206,12 @@ export function registerPostSignupLinkRoute(
       // client matcher missed.
       const userSnap = await db.collection('users').doc(uid).get();
       const existingUser = userSnap.exists ? (userSnap.data() as any) : null;
+      // Wave17: deactivated/archived user gets no (re)linking or role upgrade.
+      if (existingUser && isDeactivatedProfile(existingUser)) {
+        return res.status(403).json({ ok: false, outcome: 'deactivated', error: 'Account is deactivated' });
+      }
       if (existingUser?.linkedContactId) {
-        await consumePresentedInvite();
+        await consumePresentedInvite(existingUser.linkedContactId);
         return res.json({
           ok: true,
           outcome: 'already_linked',
@@ -216,25 +227,70 @@ export function registerPostSignupLinkRoute(
       const linkContact = async (
         contactDoc: admin.firestore.DocumentSnapshot,
         linkedVia: 'verified_email' | 'invite',
-      ): Promise<{ contactId: string; role: string | null }> => {
-        const c = contactDoc.data() as any;
-        const newRole = roleFromContactRole(c.role);
-        await contactDoc.ref.update({
-          linkedUserId: uid,
-          linkedVia,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        });
-        const userUpdate: Record<string, any> = {
-          linkedContactId: contactDoc.id,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        };
-        let role: string | null = existingUser?.role || null;
-        if (newRole && newRole !== 'client' && existingUser?.role === 'client') {
-          userUpdate.role = newRole;
-          role = newRole;
+      ): Promise<{ contactId: string; role: string | null } | null> => {
+        // Wave17: transactional — re-read contact + user inside the tx so
+        // a concurrent archive/blacklist/link cannot be raced, and the
+        // two writes land together or not at all. Null = abort.
+        const ABORT = 'link-tx-abort';
+        try {
+          return await db.runTransaction(async (tx: any) => {
+            const contactSnap = await tx.get(contactDoc.ref);
+            if (!contactSnap.exists) throw new Error(ABORT);
+            const c = contactSnap.data() as any;
+            if (!isUsableContact(c)) throw new Error(ABORT);
+            if (c.linkedUserId && c.linkedUserId !== uid) throw new Error(ABORT);
+            const userRef = db.collection('users').doc(uid);
+            const userSnapNow = await tx.get(userRef);
+            const currentUser = userSnapNow.exists ? (userSnapNow.data() as any) : null;
+            if (currentUser && isDeactivatedProfile(currentUser)) throw new Error(ABORT);
+            if (currentUser?.linkedContactId && currentUser.linkedContactId !== contactDoc.id) {
+              throw new Error(ABORT);
+            }
+            const newRole = roleFromContactRole(c.role);
+            tx.update(contactDoc.ref, {
+              linkedUserId: uid,
+              linkedVia,
+              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            });
+            const userUpdate: Record<string, any> = {
+              linkedContactId: contactDoc.id,
+              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            };
+            let role: string | null = currentUser?.role || null;
+            if (newRole && newRole !== 'client' && currentUser?.role === 'client') {
+              userUpdate.role = newRole;
+              role = newRole;
+            }
+            tx.set(userRef, userUpdate, { merge: true });
+            return { contactId: contactDoc.id, role };
+          });
+        } catch (e: any) {
+          if (e?.message === ABORT) return null;
+          throw e;
         }
-        await db.collection('users').doc(uid).set(userUpdate, { merge: true });
-        return { contactId: contactDoc.id, role };
+      };
+
+      // Wave17 deterministic review queue: one pending entry per uid,
+      // re-calls refresh candidates instead of piling up duplicates.
+      const queueForReview = async (candidates: FuzzyCandidate[], source: string): Promise<string> => {
+        const ref = db.collection('linkReviewQueue').doc(`signup_${uid}`);
+        await db.runTransaction(async (tx: any) => {
+          const cur = await tx.get(ref);
+          const data = {
+            userId: uid,
+            userEmail: email || null,
+            userVendorName: vendorName || null,
+            userPhone: payload.phone || null,
+            userCompany: company || null,
+            candidates,
+            status: 'pending',
+            source,
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          };
+          if (cur.exists && (cur.data() as any)?.status === 'pending') tx.update(ref, data);
+          else tx.set(ref, { ...data, createdAt: admin.firestore.FieldValue.serverTimestamp() });
+        });
+        return ref.id;
       };
 
       // ── 1. Email exact match (VERIFIED only) ───────────────────────
@@ -243,28 +299,51 @@ export function registerPostSignupLinkRoute(
       // unregistered email was linked straight onto their contact — and
       // the link was then trusted as vendor identity by /api/bids/submit.
       if (email && emailVerified) {
-        const exact = await db.collection('contacts')
-          .where('email', '==', email)
-          .limit(1)
-          .get();
-        if (!exact.empty) {
-          const contactDoc = exact.docs[0];
+        // Wave17: stored email may be mixed-case (query raw + lower,
+        // dedupe) and duplicates must not first-doc-win: >1 usable
+        // match = ambiguous, no auto-link (invite path may still
+        // resolve by contactId; otherwise queue + 409).
+        const variants = [...new Set([rawEmail, email].filter(Boolean))];
+        const byId = new Map<string, admin.firestore.DocumentSnapshot>();
+        for (const v of variants) {
+          const snap = await db.collection('contacts')
+            .where('email', '==', v)
+            .limit(2)
+            .get();
+          snap.docs.forEach((d: any) => byId.set(d.id, d));
+        }
+        const usable = [...byId.values()].filter((d) => isUsableContact(d.data()));
+        if (usable.length > 1 && !inviteToken) {
+          const queueId = await queueForReview(usable.slice(0, 5).map((d) => {
+            const c = d.data() as any;
+            return {
+              contactId: d.id, vendorName: c.name || '(no name)',
+              email: c.email, phone: c.phone, company: c.company,
+              matchScore: 1, matchReasons: ['duplicate verified-email contacts — ambiguous'],
+            };
+          }), 'ambiguous_email');
+          return res.status(409).json({
+            ok: false, outcome: 'ambiguous_email_match', linkReviewQueueId: queueId,
+            error: 'Multiple contacts share this email; staff review required',
+          });
+        }
+        if (usable.length === 1) {
+          const contactDoc = usable[0];
           const linkedTo = (contactDoc.data() as any)?.linkedUserId;
           if (linkedTo && linkedTo !== uid) {
-            // Already linked to someone else — never steal the link.
-            // Fall through to the invite/fuzzy paths; staff can
-            // reconcile the dispute via the link review queue.
             console.warn('[post-signup-link] email match contact already linked to another uid:', contactDoc.id);
           } else {
             const linked = await linkContact(contactDoc, 'verified_email');
-            await consumePresentedInvite();
-            return res.json({
-              ok: true,
-              outcome: 'email_match',
-              contactId: linked.contactId,
-              contactName: (contactDoc.data() as any).name,
-              role: linked.role,
-            });
+            if (linked) {
+              await consumePresentedInvite(linked.contactId);
+              return res.json({
+                ok: true,
+                outcome: 'email_match',
+                contactId: linked.contactId,
+                contactName: (contactDoc.data() as any).name,
+                role: linked.role,
+              });
+            }
           }
         }
       }
@@ -312,11 +391,17 @@ export function registerPostSignupLinkRoute(
               if (c.exists) contactId = c.id;
             }
             if (!contactId && email) {
-              const byEmail = await db.collection('contacts')
-                .where('email', '==', email)
-                .limit(1)
-                .get();
-              if (!byEmail.empty) contactId = byEmail.docs[0].id;
+              const variants = [...new Set([rawEmail, email].filter(Boolean))];
+              const byId = new Map<string, any>();
+              for (const v of variants) {
+                const byEmail = await db.collection('contacts')
+                  .where('email', '==', v)
+                  .limit(2)
+                  .get();
+                byEmail.docs.forEach((d: any) => byId.set(d.id, d));
+              }
+              const usable = [...byId.values()].filter((d) => isUsableContact(d.data()));
+              if (usable.length === 1) contactId = usable[0].id;
             }
             if (contactId) {
               // SKY-003 round 10 (F1): ATOMIC redemption. The old
@@ -378,6 +463,7 @@ export function registerPostSignupLinkRoute(
                     const contactEmailNow = String(contactData?.email || '').toLowerCase().trim();
                     if (contactEmailNow === '' || contactEmailNow !== email) throw new Error(INVITE_TX_ABORT);
                   }
+                  if (!isUsableContact(contactData)) throw new Error(INVITE_TX_ABORT);
                   const linkedTo = contactData?.linkedUserId;
                   if (linkedTo && linkedTo !== uid) throw new Error(INVITE_TX_ABORT);
                   const userRef = db.collection('users').doc(uid);
@@ -392,6 +478,7 @@ export function registerPostSignupLinkRoute(
                   // silently overwrite the first. Abort if the user is
                   // already linked to a DIFFERENT contact; allow if it
                   // already names this contact (idempotent re-run).
+                  if (currentUser && isDeactivatedProfile(currentUser)) throw new Error(INVITE_TX_ABORT);
                   const currentLinked = currentUser?.linkedContactId;
                   if (currentLinked && currentLinked !== contactId) throw new Error(INVITE_TX_ABORT);
                   // Prefer the CONTACT's role for the upgrade; fall
@@ -403,7 +490,10 @@ export function registerPostSignupLinkRoute(
                     linkedVia: 'invite',
                     updatedAt: admin.firestore.FieldValue.serverTimestamp(),
                   };
-                  if (!contactData.role && invNow.role) contactUpdate.role = invNow.role;
+                  // Wave17: invite role stamp allowlist — never raw
+                  // (an invite with role 'admin' must not stamp admin).
+                  const stampRole = roleFromContactRole(invNow.role);
+                  if (!contactData.role && stampRole) contactUpdate.role = stampRole;
                   tx.update(contactRef, contactUpdate);
                   const userUpdate: Record<string, any> = {
                     linkedContactId: contactId,
@@ -458,6 +548,7 @@ export function registerPostSignupLinkRoute(
       const candidates: FuzzyCandidate[] = [];
       for (const c of subContacts.docs) {
         const d = c.data() as any;
+        if (d.linkedUserId || !isUsableContact(d)) continue;
         const cPhoneNorm = normalizePhone(d.phone);
         const reasons: string[] = [];
         let score = 0;
@@ -504,21 +595,11 @@ export function registerPostSignupLinkRoute(
         return res.json({ ok: true, outcome: 'no_match' });
       }
 
-      const queueDoc = await db.collection('linkReviewQueue').add({
-        userId: uid,
-        userEmail: email || null,
-        userVendorName: vendorName || null,
-        userPhone: payload.phone || null,
-        userCompany: company || null,
-        candidates: top,
-        status: 'pending',
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-
+      const queueId = await queueForReview(top, 'fuzzy_signup');
       return res.json({
         ok: true,
         outcome: 'queued_for_review',
-        linkReviewQueueId: queueDoc.id,
+        linkReviewQueueId: queueId,
         candidateCount: top.length,
       });
     } catch (e: any) {

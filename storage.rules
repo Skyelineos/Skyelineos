@@ -286,7 +286,8 @@ service firebase.storage {
 
     match /styleLibrary/{allPaths=**} {
       allow read: if true;
-      allow write: if isStaff() && uploaderUidBound();
+      // Wave17: admin/GC only write/delete (PM excluded).
+      allow write: if isGCOnly() && uploaderUidBound();
     }
 
     match /public/{allPaths=**} {

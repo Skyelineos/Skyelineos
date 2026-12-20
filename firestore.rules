@@ -172,9 +172,21 @@ service cloud.firestore {
     // to a DIFFERENT user. (Re-linking the caller's own contact is
     // idempotent.) Used by the users-create rule so a new account can
     // only claim a contact it actually owns.
+    // Wave17 canonical archived/blacklisted contact (mirror of
+    // functions/src/contacts/archivedContact.ts): do-not-use contacts
+    // cannot be claimed/linked or grant a portal role.
+    function contactUsableData(data) {
+      let s = data.get('status', '');
+      return data.get('isActive', true) != false
+        && data.get('active', true) != false
+        && data.get('archived', false) != true
+        && data.get('blacklisted', false) != true
+        && !((s is string ? s.lower() : '') in ['archived','deactivated','disabled','inactive','suspended','deleted']);
+    }
     function verifiedContactLink(contactId) {
       return contactId is string
         && exists(/databases/$(database)/documents/contacts/$(contactId))
+        && contactUsableData(get(/databases/$(database)/documents/contacts/$(contactId)).data)
         && emailVerified()
         && request.auth.token.email is string
         && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('email', '') is string
@@ -188,6 +200,7 @@ service cloud.firestore {
     // is the trusted attestation for a self-registered designer/sub.
     function contactRoleIs(contactId, role) {
       return exists(/databases/$(database)/documents/contacts/$(contactId))
+        && contactUsableData(get(/databases/$(database)/documents/contacts/$(contactId)).data)
         && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('role', '') is string
         && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('role', '').lower() == role;
     }
@@ -195,6 +208,7 @@ service cloud.firestore {
     // True when the contact's role is a subcontractor-type role.
     function contactRoleIsSub(contactId) {
       return exists(/databases/$(database)/documents/contacts/$(contactId))
+        && contactUsableData(get(/databases/$(database)/documents/contacts/$(contactId)).data)
         && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('role', '') is string
         && get(/databases/$(database)/documents/contacts/$(contactId)).data.get('role', '').lower() in ['sub', 'subcontractor', 'vendor', 'supplier'];
     }
@@ -323,12 +337,19 @@ service cloud.firestore {
     // on update (backfill is server-only). Hides nothing; only denies
     // forged/moved orgId on sensitive collections.
     function orgIdCreateOk(data) {
+      // Wave17: charset (no '_' membership-id collision), role allowlist,
+      // org not suspended/archived (missing org doc = legacy pre-seed,
+      // mirrors server activeMemberships until Tyler-gated backfill).
       return !('orgId' in data)
-        || (data.orgId is string && data.orgId != ''
+        || (data.orgId is string && data.orgId.matches('^[A-Za-z0-9][A-Za-z0-9-]*$')
           && exists(/databases/$(database)/documents/orgMemberships/$(data.orgId + '_' + request.auth.uid))
           && get(/databases/$(database)/documents/orgMemberships/$(data.orgId + '_' + request.auth.uid)).data.status == 'active'
           && get(/databases/$(database)/documents/orgMemberships/$(data.orgId + '_' + request.auth.uid)).data.orgId == data.orgId
-          && get(/databases/$(database)/documents/orgMemberships/$(data.orgId + '_' + request.auth.uid)).data.userId == request.auth.uid);
+          && get(/databases/$(database)/documents/orgMemberships/$(data.orgId + '_' + request.auth.uid)).data.userId == request.auth.uid
+          && get(/databases/$(database)/documents/orgMemberships/$(data.orgId + '_' + request.auth.uid)).data.get('role', '')
+             in ['admin','gc','projectManager','designer','client','sub','subcontractor','vendor']
+          && (!exists(/databases/$(database)/documents/organizations/$(data.orgId))
+              || get(/databases/$(database)/documents/organizations/$(data.orgId)).data.get('status', 'active') == 'active'));
     }
     function orgIdImmutable() {
       // No move/removal; stamping a legacy doc with own org allowed
@@ -533,6 +554,7 @@ service cloud.firestore {
       // someone else's unregistered email), so unverified users get no
       // carve-out at all.
       allow read: if isSignedIn()
+        && contactUsableData(resource.data)
         && request.auth.token.email_verified == true
         && request.auth.token.email is string
         && resource.data.get('email', '') is string
@@ -568,6 +590,7 @@ service cloud.firestore {
       // profile. (Manual contact claiming is moot: its clause was
       // removed in item 2.)
       allow update: if isSignedIn()
+        && contactUsableData(resource.data)
         && request.auth.token.email_verified == true
         && resource.data.email is string
         && request.auth.token.email is string
@@ -825,14 +848,27 @@ service cloud.firestore {
     // own (by uid or linked contact id); GC + designers read all. The homeowner
     // creates their own items; owner or GC can remove.
     match /inspiration/{itemId} {
-      allow read: if isGCOnly() || isDesigner()
+      // Wave17 owner-binding: client role only, contact must be the
+      // caller's linked contact (no arbitrary clientContactId spoof),
+      // owner/contact/org pinned on update, deactivated writes denied
+      // (isClient role is deactivation-stripped).
+      allow read: if isGCOnly() || isDesignerOnly()
         || (isClient() && (
               resource.data.clientUid == request.auth.uid
               || (clientLinkedContactId() != null && resource.data.clientContactId == clientLinkedContactId())
             ));
-      allow create: if isSignedIn() && request.resource.data.clientUid == request.auth.uid;
-      allow update, delete: if isGCOnly()
-        || (isSignedIn() && resource.data.clientUid == request.auth.uid);
+      allow create: if isClient()
+        && request.resource.data.clientUid == request.auth.uid
+        && (!('clientContactId' in request.resource.data)
+            || request.resource.data.clientContactId == clientLinkedContactId())
+        && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly()
+        || (isClient() && resource.data.clientUid == request.auth.uid
+            && request.resource.data.clientUid == resource.data.clientUid
+            && request.resource.data.get('clientContactId', '') == resource.data.get('clientContactId', '')
+            && orgIdImmutable());
+      allow delete: if isGCOnly()
+        || (isClient() && resource.data.clientUid == request.auth.uid);
     }
 
     // ── Style Discovery ──────────────────────────────────────────────────────
@@ -849,14 +885,23 @@ service cloud.firestore {
     // Per-contact like/pass reactions. Contact-scoped so leads can run Design
     // Discovery before a project exists. Mirrors /inspiration ownership.
     match /styleReactions/{reactionId} {
-      allow read: if isGCOnly() || isDesigner()
+      allow read: if isGCOnly() || isDesignerOnly()
         || (isClient() && resource != null && (
               resource.data.clientUid == request.auth.uid
               || (clientLinkedContactId() != null && resource.data.clientContactId == clientLinkedContactId())
             ));
-      allow create: if isSignedIn() && request.resource.data.clientUid == request.auth.uid && orgIdCreateOk(request.resource.data);
-      allow update: if isSignedIn() && request.resource.data.clientUid == request.auth.uid && orgIdImmutable();
-      allow delete: if isGCOnly() || (isSignedIn() && resource.data.clientUid == request.auth.uid);
+      allow create: if isClient()
+        && request.resource.data.clientUid == request.auth.uid
+        && (!('clientContactId' in request.resource.data)
+            || request.resource.data.clientContactId == clientLinkedContactId())
+        && orgIdCreateOk(request.resource.data);
+      // Wave17: update checks the EXISTING owner (was new-doc only = hijack).
+      allow update: if isClient()
+        && resource.data.clientUid == request.auth.uid
+        && request.resource.data.clientUid == resource.data.clientUid
+        && request.resource.data.get('clientContactId', '') == resource.data.get('clientContactId', '')
+        && orgIdImmutable();
+      allow delete: if isGCOnly() || (isClient() && resource.data.clientUid == request.auth.uid);
     }
 
     // Computed style profile per contact (top styles + per-room lean). The
@@ -864,11 +909,21 @@ service cloud.firestore {
     // Path-based ownership clause first so reading a not-yet-created profile
     // doesn't touch a null `resource`.
     match /styleProfiles/{contactId} {
-      allow read: if isGCOnly() || isDesigner()
+      allow read: if isGCOnly() || isDesignerOnly()
         || (isClient() && clientLinkedContactId() != null && contactId == clientLinkedContactId())
         || (isClient() && resource != null && resource.data.clientUid == request.auth.uid);
-      allow create: if isSignedIn() && request.resource.data.clientUid == request.auth.uid && orgIdCreateOk(request.resource.data);
-      allow update: if isSignedIn() && request.resource.data.clientUid == request.auth.uid && orgIdImmutable();
+      // Wave17: doc id bound to the caller's linked contact.
+      allow create: if isClient()
+        && clientLinkedContactId() != null && contactId == clientLinkedContactId()
+        && request.resource.data.clientUid == request.auth.uid
+        && request.resource.data.get('clientContactId', contactId) == contactId
+        && orgIdCreateOk(request.resource.data);
+      allow update: if isClient()
+        && clientLinkedContactId() != null && contactId == clientLinkedContactId()
+        && resource.data.clientUid == request.auth.uid
+        && request.resource.data.clientUid == resource.data.clientUid
+        && request.resource.data.get('clientContactId', contactId) == contactId
+        && orgIdImmutable();
       allow delete: if isAdmin();
     }
 
@@ -2351,10 +2406,12 @@ service cloud.firestore {
     //     its redemption transaction (Admin SDK), so no client needs it.
     //   * create/update/delete unchanged for staff (isGC()).
     match /portalInvites/{inviteId} {
+      // Wave17: PM may not mint/edit/delete portal invites (any
+      // contact/email/role) — GC/admin only.
       allow read: if isGCOnly();
-      allow create: if isGC() && orgIdCreateOk(request.resource.data);
-      allow update: if isGC() && orgIdImmutable();
-      allow delete: if isGC();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Portal-invite email templates — staff-managed library of selectable
@@ -2522,13 +2579,16 @@ service cloud.firestore {
         || isAssignedDesigner(resource.data.get('projectId', ''))
         || (clientOwns(resource.data));
       allow create: if (isProjectScopedStaff(request.resource.data.get('projectId', ''))
-        || isAssignedDesigner(request.resource.data.get('projectId', '')))
+        || (isAssignedDesigner(request.resource.data.get('projectId', ''))
+            && request.resource.data.get('designerId', request.auth.uid) == request.auth.uid))
         && orgIdCreateOk(request.resource.data);
       allow update: if (isGCOnly()
         || ((pmAssignedTo(resource.data.get('projectId', ''))
             || isAssignedDesigner(resource.data.get('projectId', ''))
-            || (isDesignerOnly() && resource.data.get('designerId', '') == request.auth.uid))
-          && request.resource.data.get('projectId', '') == resource.data.get('projectId', '')))
+            || (isDesignerOnly() && resource.data.get('designerId', '') == request.auth.uid
+                && isAssignedDesigner(resource.data.get('projectId', ''))))
+          && request.resource.data.get('projectId', '') == resource.data.get('projectId', '')
+          && request.resource.data.get('designerId', '') == resource.data.get('designerId', '')))
         && orgIdImmutable();
       // (`allow write` used to grant delete to any GC/PM/designer too.)
       allow delete: if isProjectScopedStaff(resource.data.get('projectId', ''))
@@ -2553,10 +2613,13 @@ service cloud.firestore {
         && request.resource.data.get('savedBy', '') == request.auth.uid
         && orgIdCreateOk(request.resource.data);
       allow update: if (isGCOnly()
-        || resource.data.get('savedBy', '') == request.auth.uid)
+        || (isActiveSignedIn() && (isGC() || isDesignerOnly())
+            && resource.data.get('savedBy', '') == request.auth.uid
+            && request.resource.data.get('savedBy', '') == resource.data.get('savedBy', '')))
         && orgIdImmutable();
       allow delete: if isGCOnly()
-        || resource.data.get('savedBy', '') == request.auth.uid;
+        || (isActiveSignedIn() && (isGC() || isDesignerOnly())
+            && resource.data.get('savedBy', '') == request.auth.uid);
     }
 
     // Document & email templates
@@ -2564,7 +2627,7 @@ service cloud.firestore {
       // Staff/designer all templates; clients only style-quiz templates
       // (their portal query filters category == 'styleQuiz').
       allow read: if isGC() || isDesignerOnly()
-        || resource.data.get('category', '') == 'styleQuiz';
+        || (isClient() && resource.data.get('category', '') == 'styleQuiz');
       allow create: if isGC() && orgIdCreateOk(request.resource.data);
       allow update: if isGC() && orgIdImmutable();
       allow delete: if isAdmin() || isGC();
@@ -2840,7 +2903,7 @@ service cloud.firestore {
       // self-grant chain (create own membership in another org). No client
       // UI writes orgs/memberships. Suspended/archived org: member read
       // denied (status was dead code); GC legacy read kept until Tyler gate.
-      allow read: if isGCOnly() || (isSignedIn() && (resource == null || resource.data.get('status','active') == 'active')
+      allow read: if isGCOnly() || (isActiveSignedIn() && (resource == null || resource.data.get('status','active') == 'active')
         && exists(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid))
         && get(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)).data.status == 'active'
         && get(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)).data.orgId == orgId
@@ -2848,7 +2911,10 @@ service cloud.firestore {
       allow write: if false;
     }
     match /orgMemberships/{membershipId} {
-      allow read: if isGCOnly() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      // Wave17 residual: GC/admin blanket read kept (admin tooling lists
+      // memberships; narrowing needs UI proof + Tyler gate). Deactivated
+      // member self-read denied.
+      allow read: if isGCOnly() || (isActiveSignedIn() && resource.data.userId == request.auth.uid);
       allow write: if false;
     }
 
