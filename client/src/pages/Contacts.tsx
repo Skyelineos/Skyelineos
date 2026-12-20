@@ -940,7 +940,7 @@ export default function Contacts() {
                   onClick={() => setShowImportModal(true)}
                 >
                   <Upload className="h-4 w-4 mr-2" />
-                  Import CSV/Excel
+                  Import CSV
                 </Button>
                 <Button
                   onClick={() => setShowAddModal(true)}
@@ -1161,7 +1161,7 @@ export default function Contacts() {
                     <p className="text-gray-600 mb-4">
                       {searchTerm
                         ? 'Try adjusting your search terms'
-                        : 'Get started by adding a contact or importing from CSV/Excel'}
+                        : 'Get started by adding a contact or importing from CSV'}
                     </p>
                     {!searchTerm && (
                       <div className="flex justify-center space-x-2">

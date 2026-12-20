@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { calculateLiveProgress } from '@/lib/progressUtils';
+import { knownProgress, formatProgress, progressBarValue } from '@/lib/projectProgress';
 import {
   Card,
   CardContent,
@@ -103,12 +104,11 @@ function ProjectCard({
     },
   });
 
-  // Handle progress display with error states
-  const displayProgress = progressLoading
-    ? 0
-    : progressError
-      ? 0
-      : liveProgress?.completionPercentage || 0;
+  // Unknown progress (loading, error, or nothing to measure) stays
+  // null and renders "Not set" — never a fabricated 0%.
+  const displayProgress = progressLoading || progressError
+    ? null
+    : knownProgress(liveProgress?.completionPercentage);
 
   return (
     <Card
@@ -164,7 +164,7 @@ function ProjectCardContent({
   handleDeleteProject,
 }: {
   project: any;
-  displayProgress: number;
+  displayProgress: number | null;
   progressLoading: boolean;
   isEditMode: boolean;
   handleArchiveProject?: (id: number) => void;
@@ -248,9 +248,9 @@ function ProjectCardContent({
           <div>
             <div className="flex justify-between text-sm mb-2">
               <span className="font-medium">Progress</span>
-              <span>{progressLoading ? '...' : `${displayProgress}%`}</span>
+              <span>{progressLoading ? '...' : formatProgress(displayProgress)}</span>
             </div>
-            <Progress value={displayProgress} className="h-2" />
+            <Progress value={progressBarValue(displayProgress)} className="h-2" />
           </div>
 
           {/* Budget */}
@@ -369,9 +369,10 @@ export default function Projects() {
         case 'budget-desc':
           return b.budget - a.budget;
         case 'progress':
-          return (a.progress || 0) - (b.progress || 0);
+          // Unknown progress sorts last, not as a fake 0%.
+          return (knownProgress(a.progress) ?? Infinity) - (knownProgress(b.progress) ?? Infinity);
         case 'progress-desc':
-          return (b.progress || 0) - (a.progress || 0);
+          return (knownProgress(b.progress) ?? -Infinity) - (knownProgress(a.progress) ?? -Infinity);
         case 'status':
           return a.status.localeCompare(b.status);
         case 'client': {
@@ -915,11 +916,11 @@ export default function Projects() {
                     <td className="p-4">
                       <div className="flex items-center gap-2">
                         <Progress
-                          value={project.progress || 0}
+                          value={progressBarValue(project.progress)}
                           className="h-2 w-16"
                         />
                         <span className="text-xs text-gray-600">
-                          {project.progress || 0}%
+                          {formatProgress(project.progress)}
                         </span>
                       </div>
                     </td>

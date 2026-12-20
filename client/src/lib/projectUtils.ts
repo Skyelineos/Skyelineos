@@ -238,7 +238,7 @@ export interface ScheduleSlip {
 export function computeScheduleSlip(
   targetCompletion: string | null | undefined,
   status: string,
-  progress: number,
+  progress: number | null, // null = unknown; never treated as 0%
 ): ScheduleSlip | null {
   if (!targetCompletion) return null;
   const target = new Date(targetCompletion);
@@ -262,7 +262,7 @@ export function computeScheduleSlip(
   }
   // Time looks fine — flag if progress is lagging significantly behind elapsed time.
   // (We don't know start date here, so this is a soft "at risk" hint.)
-  if (progress > 0 && progress < 25 && days <= 30) {
+  if (progress !== null && progress > 0 && progress < 25 && days <= 30) {
     return { label: `${days}d left · at risk`, tone: 'amber', days };
   }
   return { label: `${days}d remaining`, tone: 'green', days };

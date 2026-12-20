@@ -25,7 +25,6 @@ import {
 } from '@/components/ui/alert-dialog';
 import {
   Users,
-  Plus,
   Search,
   Edit,
   Trash2,
@@ -38,7 +37,6 @@ import {
   XCircle,
   Clock,
 } from 'lucide-react';
-import { CreateUserModal } from './CreateUserModal';
 import { EditUserModal } from './EditUserModal';
 import { useToast } from '@/hooks/use-toast';
 import { apiRequest } from '@/lib/queryClient';
@@ -75,7 +73,6 @@ export function UserManagement() {
   const [searchTerm, setSearchTerm] = useState('');
   const [roleFilter, setRoleFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
-  const [createModalOpen, setCreateModalOpen] = useState(false);
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [selectedUser, setSelectedUser] = useState<User | null>(null);
 
@@ -226,16 +223,13 @@ export function UserManagement() {
         <div>
           <h2 className="text-2xl font-bold text-gray-900">User Management</h2>
           <p className="text-sm text-gray-600">
-            Manage system users, roles, and permissions
+            Manage system users, roles, and permissions. New users sign up themselves; approve them and set their role here.
           </p>
         </div>
-        <Button 
-          onClick={() => setCreateModalOpen(true)}
-          className="flex items-center space-x-2"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Create User</span>
-        </Button>
+        {/* Wave 25-B: no admin "Create User" — that button called a
+            POST /api/admin/users route that never existed and promised
+            a temporary password. New users sign up themselves and an
+            admin approves/assigns their role here. */}
       </div>
 
       {/* Designer Access Requests */}
@@ -538,11 +532,7 @@ export function UserManagement() {
       </Card>
 
       {/* Modals */}
-      <CreateUserModal 
-        open={createModalOpen} 
-        onOpenChange={setCreateModalOpen}
-      />
-      
+
       <EditUserModal 
         open={editModalOpen} 
         onOpenChange={setEditModalOpen}
