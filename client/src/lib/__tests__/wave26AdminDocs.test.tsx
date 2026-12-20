@@ -28,6 +28,18 @@ describe('wave26 admin user client', () => {
     expect(modal).not.toContain("value: 'subcontractor'");
   });
 
+  test('string JSON bodies carry an explicit JSON content-type', () => {
+    // Claude NO-GO (PR #171): EditUser relied on apiRequest's default.
+    // The default does set application/json for non-FormData bodies
+    // (pinned below), but every string-body callsite here states it.
+    expect(modal.match(/headers: \{ 'Content-Type': 'application\/json' \}/g)).toHaveLength(3);
+    expect(um.match(/headers: \{ 'Content-Type': 'application\/json' \}/g)?.length)
+      .toBeGreaterThanOrEqual(2);
+    const queryClient = src('../queryClient.ts');
+    expect(queryClient).toContain("headers['Content-Type'] = 'application/json'");
+    expect(queryClient).toContain("delete headers['Content-Type']"); // FormData boundary
+  });
+
   test('submit is one sequential mutation (profile -> role -> status)', () => {
     expect(modal).not.toContain('updateRoleMutation');
     expect(modal).not.toContain('updateStatusMutation');

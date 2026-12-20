@@ -4,10 +4,13 @@
 // the requireGcOnly gate is exercised through the chain head.
 
 import { describe, test, expect, jest, beforeEach } from '@jest/globals';
+import { Readable } from 'stream';
 import { registerAdminUsersRoutes } from '../auth/adminUsersRoute';
 import {
   registerSubcontractorDocumentsRoutes,
   isPdfUpload,
+  isOwnDocPath,
+  isComplianceDocPath,
 } from '../contacts/subcontractorDocumentsRoute';
 
 const POST_CUTOFF = 1796582401;
@@ -46,7 +49,15 @@ function makeDb(seed: Record<string, any>) {
   const apply = (path: string, data: any) => {
     const next = { ...(store.get(path) || {}) };
     for (const [k, v] of Object.entries(data)) {
-      if (v && typeof v === 'object' && (v as any).__delete) delete next[k];
+      const isDelete = v && typeof v === 'object' && (v as any).__delete;
+      if (k.includes('.')) {
+        // Firestore dot-notation field path (e.g. compliance.w9 delete).
+        const [head, ...rest] = k.split('.');
+        const sub = { ...(next[head] || {}) };
+        if (isDelete) delete sub[rest.join('.')];
+        else sub[rest.join('.')] = v;
+        next[head] = sub;
+      } else if (isDelete) delete next[k];
       else next[k] = v;
     }
     store.set(path, next);
@@ -461,5 +472,278 @@ describe('subcontractor documents', () => {
     expect((await call('GET /api/contacts/:id/documents', gcReq({
       params: { id: 'c2' },
     }))).statusCode).toBe(404);
+  });
+
+  // ── Claude NO-GO (PR #171): compliance fallback coherence ──────────
+  // entryFor falls back to the sub self-service compliance record;
+  // DELETE/POST must never delete that object while leaving its
+  // pointer + flags behind (dead signed URL), and a stored path is
+  // signed/deleted only under the prefix expected for this contact.
+
+  const complianceW9 = {
+    storagePath: 'projects/proj1/compliance/c1/w9-1700000000000.pdf',
+    fileName: 'w9.pdf', sizeBytes: 8, mimeType: 'application/pdf',
+  };
+  const ownW9 = {
+    storagePath: 'contact-documents/legacy/c1/w9-1700000000000-ab12cd.pdf',
+    fileName: 'w9.pdf', sizeBytes: 8, mimeType: 'application/pdf',
+    uploadedAt: '2026-12-20T00:00:00.000Z', uploadedBy: 'gc-1',
+  };
+
+  test('path prefix guards pin own + compliance trees to this contact/type', () => {
+    const contact = { orgId: 'skyeline' };
+    expect(isOwnDocPath('contact-documents/skyeline/c1/w9-1-ab.pdf', contact, 'c1', 'w9')).toBe(true);
+    expect(isOwnDocPath('contact-documents/legacy/c1/w9-1-ab.pdf', contact, 'c1', 'w9')).toBe(true);
+    expect(isOwnDocPath('contact-documents/builder2/c1/w9-1-ab.pdf', contact, 'c1', 'w9')).toBe(false);
+    expect(isOwnDocPath('contact-documents/skyeline/c2/w9-1-ab.pdf', contact, 'c1', 'w9')).toBe(false);
+    expect(isOwnDocPath('contact-documents/skyeline/c1/insurance-1-ab.pdf', contact, 'c1', 'w9')).toBe(false);
+    expect(isOwnDocPath('projects/proj1/compliance/c1/w9-1700000000000.pdf', contact, 'c1', 'w9')).toBe(false);
+    expect(isComplianceDocPath('projects/proj1/compliance/c1/w9-1700000000000.pdf', 'c1', 'w9')).toBe(true);
+    expect(isComplianceDocPath('projects/proj1/compliance/c1/coi-1700000000000.png', 'c1', 'insurance')).toBe(true);
+    expect(isComplianceDocPath('projects/proj1/compliance/c2/w9-1700000000000.pdf', 'c1', 'w9')).toBe(false);
+    expect(isComplianceDocPath('projects/proj1/compliance/c1/coi-1700000000000.pdf', 'c1', 'w9')).toBe(false);
+    expect(isComplianceDocPath('contact-documents/legacy/c1/w9-1-ab.pdf', 'c1', 'w9')).toBe(false);
+    expect(isComplianceDocPath('../../etc/passwd', 'c1', 'w9')).toBe(false);
+  });
+
+  test('GET signs a compliance-only record; DELETE clears entry+flags+object together', async () => {
+    const db = makeDb({
+      'contacts/c1': {
+        role: 'subcontractor', linkedUserId: 'sub-1', w9Uploaded: false,
+        compliance: { w9: complianceW9 },
+        subcontractorDocuments: {
+          insurance: { ...ownW9, storagePath: 'contact-documents/legacy/c1/insurance-1-ab.pdf' },
+          agreement: { ...ownW9, storagePath: 'contact-documents/legacy/c1/agreement-1-ab.pdf' },
+        },
+        documentationCompletedAt: '2026-12-19T00:00:00.000Z',
+      },
+      'users/sub-1': { role: 'sub', w9Filed: true },
+    });
+    const fb = fakeBucket();
+    const { call } = harness(db, fb.bucket);
+    const got = await call('GET /api/contacts/:id/documents', gcReq({ params: { id: 'c1' } }));
+    expect(got.body.w9Uploaded).toBe(true);
+    expect(decodeURIComponent(got.body.w9FileUrl)).toContain(complianceW9.storagePath);
+
+    const del = await call('DELETE /api/contacts/:id/documents/:type', gcReq({
+      params: { id: 'c1', type: 'w9' },
+    }));
+    expect(del.statusCode).toBe(200);
+    // No dead pointer: status no longer claims the doc or signs it.
+    expect(del.body.w9Uploaded).toBe(false);
+    expect(del.body.w9FileUrl).toBeNull();
+    expect(del.body.documentationCompletedAt).toBeNull();
+    const c = db.store.get('contacts/c1');
+    expect(c.compliance.w9).toBeUndefined();
+    expect(c.w9Uploaded).toBe(false);
+    expect('documentationCompletedAt' in c).toBe(false);
+    expect(fb.deleted).toEqual([complianceW9.storagePath]);
+    expect(db.store.get('users/sub-1').w9Filed).toBe(false);
+    // And it stays gone.
+    const after = await call('GET /api/contacts/:id/documents', gcReq({ params: { id: 'c1' } }));
+    expect(after.body.w9Uploaded).toBe(false);
+    expect(after.body.w9FileUrl).toBeNull();
+    expect((await call('DELETE /api/contacts/:id/documents/:type', gcReq({
+      params: { id: 'c1', type: 'w9' },
+    }))).statusCode).toBe(404);
+  });
+
+  test('DELETE with both records removes own only; compliance keeps doc satisfied', async () => {
+    const db = makeDb({
+      'contacts/c1': {
+        role: 'subcontractor', linkedUserId: 'sub-1', w9Uploaded: true,
+        compliance: { w9: complianceW9 },
+        subcontractorDocuments: { w9: ownW9 },
+      },
+      'users/sub-1': { role: 'sub', w9Filed: true },
+    });
+    const fb = fakeBucket();
+    const { call } = harness(db, fb.bucket);
+    const del = await call('DELETE /api/contacts/:id/documents/:type', gcReq({
+      params: { id: 'c1', type: 'w9' },
+    }));
+    expect(del.statusCode).toBe(200);
+    expect(del.body.w9Uploaded).toBe(true); // compliance record survives
+    expect(decodeURIComponent(del.body.w9FileUrl)).toContain(complianceW9.storagePath);
+    const c = db.store.get('contacts/c1');
+    expect(c.subcontractorDocuments.w9).toBeUndefined();
+    expect(c.compliance.w9).toEqual(complianceW9);
+    expect(c.w9Uploaded).toBe(true); // flag follows the surviving record
+    expect(fb.deleted).toEqual([ownW9.storagePath]); // compliance object untouched
+    expect(db.store.get('users/sub-1').w9Filed).toBe(true);
+    // Second DELETE now clears the compliance record itself.
+    const del2 = await call('DELETE /api/contacts/:id/documents/:type', gcReq({
+      params: { id: 'c1', type: 'w9' },
+    }));
+    expect(del2.body.w9Uploaded).toBe(false);
+    expect(db.store.get('contacts/c1').compliance.w9).toBeUndefined();
+    expect(fb.deleted).toEqual([ownW9.storagePath, complianceW9.storagePath]);
+    expect(db.store.get('users/sub-1').w9Filed).toBe(false);
+  });
+
+  test('POST replace supersedes compliance: pointer cleared, object deleted, expiry kept', async () => {
+    const coi = {
+      storagePath: 'projects/proj1/compliance/c1/coi-1700000000000.pdf',
+      fileName: 'coi.pdf', sizeBytes: 8, mimeType: 'application/pdf',
+      expiresAt: '2027-06-01',
+    };
+    const db = makeDb({
+      'contacts/c1': {
+        role: 'subcontractor', linkedUserId: 'sub-1',
+        compliance: {
+          coi,
+          contractorLicense: { storagePath: 'projects/proj1/compliance/c1/contractorLicense-1700000000000.pdf' },
+        },
+      },
+      'users/sub-1': { role: 'sub', insuranceCurrent: true, insuranceExpiresAt: '2027-06-01' },
+    });
+    const fb = fakeBucket();
+    const { call } = harness(db, fb.bucket);
+    const res = await call('POST /api/contacts/:id/documents', gcReq({
+      params: { id: 'c1' }, body: { documentType: 'insurance' }, file: pdfFile('new-coi.pdf'),
+    }));
+    expect(res.statusCode).toBe(200);
+    expect(res.body.insuranceUploaded).toBe(true);
+    const c = db.store.get('contacts/c1');
+    expect(c.compliance.coi).toBeUndefined(); // no dead pointer left
+    expect(c.compliance.contractorLicense).toBeDefined(); // other keys untouched
+    expect(c.subcontractorDocuments.insurance.expiresAt).toBe('2027-06-01');
+    expect(decodeURIComponent(res.body.insuranceFileUrl))
+      .toContain(c.subcontractorDocuments.insurance.storagePath);
+    expect(fb.deleted).toEqual([coi.storagePath]);
+    expect(db.store.get('users/sub-1').insuranceCurrent).toBe(true);
+    // Deleting the staff doc afterwards cannot resurrect the old COI.
+    const del = await call('DELETE /api/contacts/:id/documents/:type', gcReq({
+      params: { id: 'c1', type: 'insurance' },
+    }));
+    expect(del.body.insuranceUploaded).toBe(false);
+    expect(del.body.insuranceFileUrl).toBeNull();
+  });
+
+  test('foreign stored paths are never signed or deleted; pointers still cleared', async () => {
+    const foreignOwn = { ...ownW9, storagePath: 'contact-documents/legacy/c2/w9-1-ab.pdf' };
+    const foreignCompliance = {
+      ...complianceW9, storagePath: 'projects/proj1/compliance/c2/w9-1700000000000.pdf',
+    };
+    const db = makeDb({
+      'contacts/c1': {
+        role: 'subcontractor', linkedUserId: 'sub-1', w9Uploaded: false,
+        compliance: { w9: foreignCompliance },
+        subcontractorDocuments: { w9: foreignOwn },
+      },
+      'users/sub-1': { role: 'sub', w9Filed: true },
+    });
+    const fb = fakeBucket();
+    const { call } = harness(db, fb.bucket);
+    const got = await call('GET /api/contacts/:id/documents', gcReq({ params: { id: 'c1' } }));
+    expect(got.body.w9Uploaded).toBe(false);
+    expect(got.body.w9FileUrl).toBeNull();
+    expect(fb.signed).toEqual([]);
+
+    const res = await call('POST /api/contacts/:id/documents', gcReq({
+      params: { id: 'c1' }, body: { documentType: 'w9' }, file: pdfFile(),
+    }));
+    expect(res.statusCode).toBe(200);
+    expect(fb.deleted).toEqual([]); // neither foreign object touched
+    const c = db.store.get('contacts/c1');
+    expect(c.compliance.w9).toBeUndefined();
+    expect(c.subcontractorDocuments.w9.storagePath)
+      .toMatch(/^contact-documents\/legacy\/c1\/w9-/);
+  });
+
+  test('DELETE compliance-only with foreign path clears pointer+flags, keeps object', async () => {
+    const foreign = {
+      ...complianceW9, storagePath: 'projects/proj1/compliance/c2/w9-1700000000000.pdf',
+    };
+    const db = makeDb({
+      'contacts/c1': {
+        role: 'subcontractor', linkedUserId: 'sub-1', w9Uploaded: true,
+        compliance: { w9: foreign },
+      },
+      'users/sub-1': { role: 'sub', w9Filed: true },
+    });
+    const fb = fakeBucket();
+    const { call } = harness(db, fb.bucket);
+    const del = await call('DELETE /api/contacts/:id/documents/:type', gcReq({
+      params: { id: 'c1', type: 'w9' },
+    }));
+    expect(del.statusCode).toBe(200);
+    expect(del.body.w9Uploaded).toBe(false);
+    expect(del.body.w9FileUrl).toBeNull();
+    expect(fb.deleted).toEqual([]);
+    expect(db.store.get('contacts/c1').compliance.w9).toBeUndefined();
+    expect(db.store.get('contacts/c1').w9Uploaded).toBe(false);
+    expect(db.store.get('users/sub-1').w9Filed).toBe(false);
+  });
+
+  test('invalid own path falls through to valid compliance on GET and DELETE', async () => {
+    const db = makeDb({
+      'contacts/c1': {
+        role: 'subcontractor', w9Uploaded: true,
+        compliance: { w9: complianceW9 },
+        subcontractorDocuments: {
+          w9: { ...ownW9, storagePath: 'contact-documents/builder2/c1/w9-1-ab.pdf' },
+        },
+      },
+    });
+    const fb = fakeBucket();
+    const { call } = harness(db, fb.bucket);
+    const got = await call('GET /api/contacts/:id/documents', gcReq({ params: { id: 'c1' } }));
+    expect(decodeURIComponent(got.body.w9FileUrl)).toContain(complianceW9.storagePath);
+    const del = await call('DELETE /api/contacts/:id/documents/:type', gcReq({
+      params: { id: 'c1', type: 'w9' },
+    }));
+    expect(del.body.w9Uploaded).toBe(true);
+    expect(fb.deleted).toEqual([]); // foreign own object not deleted
+    expect(db.store.get('contacts/c1').subcontractorDocuments.w9).toBeUndefined();
+    expect(db.store.get('contacts/c1').compliance.w9).toEqual(complianceW9);
+  });
+
+  // ── Claude NO-GO (PR #171): multer in Cloud Functions ──────────────
+  // The parse middleware must read a real multipart body both as a
+  // live stream (gen2 onRequest) and replayed from req.rawBody (a
+  // runtime that buffers/consumes the stream first).
+  test('multipart middleware parses stream and rawBody-replay bodies', async () => {
+    const db = makeDb({ 'contacts/c1': { role: 'subcontractor' } });
+    const { routes } = harness(db, fakeBucket().bucket);
+    const parse = routes['POST /api/contacts/:id/documents'][1];
+    const boundary = '----w26testboundary';
+    const body = Buffer.concat([
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="documentType"\r\n\r\nw9\r\n`
+        + `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="w9.pdf"\r\n`
+        + 'Content-Type: application/pdf\r\n\r\n',
+      ),
+      Buffer.from('%PDF-1.7'),
+      Buffer.from(`\r\n--${boundary}--\r\n`),
+    ]);
+    const headers = {
+      'content-type': `multipart/form-data; boundary=${boundary}`,
+      'content-length': String(body.length), // type-is requires a body header
+    };
+    const runParse = (req: any) => new Promise<any>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('parse middleware hung')), 5000);
+      const settle = (v: any) => { clearTimeout(timer); resolve(v); };
+      const res: any = { statusCode: 200, body: null };
+      res.status = (c: number) => { res.statusCode = c; return res; };
+      res.json = (b: any) => { res.body = b; settle({ req, res, nexted: false }); return res; };
+      parse(req, res, () => settle({ req, res, nexted: true }));
+    });
+
+    const streamed: any = Readable.from([body]);
+    streamed.headers = headers;
+    const a = await runParse(streamed);
+    expect(a.nexted).toBe(true);
+    expect(a.req.body.documentType).toBe('w9');
+    expect(a.req.file.originalname).toBe('w9.pdf');
+    expect(isPdfUpload(a.req.file)).toBe(true);
+
+    // Stream already consumed by the runtime; only rawBody remains.
+    const buffered: any = { headers, rawBody: body };
+    const b = await runParse(buffered);
+    expect(b.nexted).toBe(true);
+    expect(b.req.body.documentType).toBe('w9');
+    expect(b.req.file.originalname).toBe('w9.pdf');
+    expect(isPdfUpload(b.req.file)).toBe(true);
   });
 });

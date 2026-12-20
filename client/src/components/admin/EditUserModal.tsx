@@ -97,18 +97,23 @@ export function EditUserModal({ open, onOpenChange, user }: EditUserModalProps) 
       if (Object.keys(profile).length > 0) {
         await apiRequest(`/api/admin/users/${user.id}`, {
           method: 'PATCH',
+          // Explicit: a string body otherwise relies on apiRequest's
+          // default JSON content-type (verified in queryClient.ts).
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(profile),
         });
       }
       if (formData.role !== user.role) {
         await apiRequest(`/api/admin/users/${user.id}/role`, {
           method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ role: formData.role }),
         });
       }
       if (formData.isActive !== (user.isActive !== false)) {
         await apiRequest(`/api/admin/users/${user.id}/status`, {
           method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ isActive: formData.isActive }),
         });
       }
