@@ -1,5 +1,5 @@
 import { describe, test, expect } from '@jest/globals';
-import { assertDocInOrg, requireOrgAccess, requireRole, resolveOrgIdForWrite, TenantAuthError, TenantDb } from '../lib/tenantAuth';
+import { assertDocInOrg, requireOrgAccess, requireRole, resolveOrgIdForWrite, TenantAuthError, TenantDb, filterRowsToOrg, orgQueryDescriptor } from '../lib/tenantAuth';
 
 function mockDb(memberships: Array<Record<string, unknown>>): TenantDb {
   return {
@@ -97,7 +97,6 @@ describe('resolveOrgIdForWrite (prep stamping)', () => {
   });
 });
 
-import { filterRowsToOrg, orgQueryDescriptor } from '../lib/tenantAuth';
 describe('wave5 tenant query prep', () => {
   test('filterRowsToOrg drops other-org, legacy only legacy org', () => {
     const rows = [{ orgId: 'a' }, { orgId: 'b' }, {}];

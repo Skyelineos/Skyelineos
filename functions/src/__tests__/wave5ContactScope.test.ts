@@ -23,3 +23,14 @@ describe('wave5 PM contact scope',()=>{
     expect(await pmContactCreateAllowed(db,'pm1',{})).toBe(false);
   });
 });
+
+import { accessibleProjectIds } from '../middleware/projectScope';
+describe('wave5 designer document scope basis',()=>{
+  test('designer scope is assigned only, never all',async()=>{
+    const db=fakeDb();
+    // fakeDb projects assignedUserIds pm1/pm2; designer uid not assigned
+    expect(await accessibleProjectIds(db,'designer1','designer')).toEqual([]);
+    expect(await accessibleProjectIds(db,'pm1','projectManager')).toEqual(['projA']);
+    expect(await accessibleProjectIds(db,'x','client')).toEqual([]);
+  });
+});
