@@ -161,6 +161,10 @@ describe('Twilio claim replay defense', () => {
       // Wrong account / duplicate-param arrays rejected:
       expect(verifyTwilioSignature(req('/api/sms/inbound', {}, { ...body, AccountSid: 'AC999' }))).toBe(false);
       expect(verifyTwilioSignature(req('/api/sms/inbound', {}, { ...body, Body: ['a', 'b'] }))).toBe(false);
+      // Stale/malformed env origin cannot break canonical webhooks:
+      process.env.TWILIO_WEBHOOK_URL = 'not a url';
+      process.env.APP_BASE_URL = 'https://stale.example.com';
+      expect(verifyTwilioSignature(req('/api/sms/inbound'))).toBe(true);
     } finally {
       process.env = prev;
     }

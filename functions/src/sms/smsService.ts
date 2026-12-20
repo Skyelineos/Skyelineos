@@ -83,13 +83,22 @@ export function verifyTwilioSignature(req: Request): boolean {
   // operator config only; the path always comes from this request.
   const path = String(req.originalUrl || req.url || '').split('?')[0];
   if (!path.startsWith('/api/')) return false;
-  const origins = new Set<string>();
+  // Canonical production origins are always accepted (both are this
+  // app's own Hosting hosts; exact path + HMAC still required), so a
+  // stale/malformed env secret can never silently break webhooks.
+  // Env-configured origins are added for a future custom domain.
+  const origins = new Set<string>([
+    'https://skyelineos.web.app',
+    'https://skyelineos.firebaseapp.com',
+  ]);
   for (const raw of [process.env.TWILIO_WEBHOOK_URL, process.env.APP_BASE_URL]) {
     const v = (raw || '').trim();
     if (!v) continue;
-    try { origins.add(new URL(v).origin); } catch { /* ignore malformed config */ }
+    try {
+      const u = new URL(v);
+      if (u.protocol === 'https:') origins.add(u.origin);
+    } catch { /* ignore malformed config */ }
   }
-  if (origins.size === 0) origins.add('https://skyelineos.web.app');
   for (const origin of origins) {
     try {
       if (twilio.validateRequest(authToken, signature, `${origin}${path}`, body)) {
