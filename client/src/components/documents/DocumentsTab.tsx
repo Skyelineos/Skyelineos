@@ -1,7 +1,11 @@
-import { useState, useRef } from 'react';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useMemo, useRef, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { addDoc, collection, deleteDoc, doc, Timestamp } from 'firebase/firestore';
+import { deleteObject, getDownloadURL, ref as storageRef, uploadBytesResumable } from 'firebase/storage';
 import { useAuth } from '@/hooks/use-auth';
 import { apiRequest } from '@/lib/queryClient';
+import { authFetch } from '@/lib/authFetch';
+import { db, storage } from '@/lib/firebase';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -10,1986 +14,507 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { useToast } from '@/hooks/use-toast';
 import {
-  FileText,
-  Upload,
-  Download,
-  Send,
-  CheckCircle,
-  XCircle,
-  Clock,
-  Plus,
-  Filter,
-  Search,
-  Eye,
-  Edit,
-  Trash2,
-  FilePlus,
-  FileCheck,
-  DollarSign,
-  Calendar,
-  User,
-  Phone,
-  Mail,
-  Image,
-  FileIcon,
-  X,
-  Paperclip,
-  MoreVertical,
-  Edit2,
-  Save
+  CheckCircle, Download, FileCheck, FileText, Paperclip, Plus, Search,
+  Send, Trash2, Upload, X, XCircle,
 } from 'lucide-react';
-import type { ProjectDocument, PurchaseOrder, ChangeOrder, Invoice } from '@shared/schema';
-import { SubcontractorComboBox } from '@/components/ui/subcontractor-combobox';
-import { TradeTypeComboBox } from '@/components/contacts/TradeTypeComboBox';
 
-interface DocumentsTabProps {
-  projectId: string;
+/**
+ * Project documents — staff surface (admin/gc/PM; clients never render it,
+ * see SkyelineClientPortal canOpenStaffDocuments).
+ *
+ * Wave21 rebuild: the legacy tab called routes that do not exist
+ * (POST/PATCH/DELETE /api/purchase-orders, POST /api/documents/upload,
+ * POST /api/invoices, /approve, /mark-paid) and faked CO approve/reject.
+ * Everything here now rides a canonical surface:
+ *   documents  GET /api/documents?projectId= ; upload = Firebase Storage
+ *              projects/{id}/documents/* + `documents` doc (same shape as
+ *              GlobalDocuments); delete = admin-only deleteDoc (rules).
+ *   POs        GET/POST-send /api/projects/:id/purchase-orders[/:poId/send]
+ *              (bid-award generates POs; there is no manual create/edit/
+ *              delete — those legacy buttons are retired, not faked).
+ *   COs        GET /api/projects/:id/change-orders;
+ *              PATCH .../:coId/decision (admin/gc decide; PM read-only).
+ *   invoices   GET /api/invoices/project/:id (admin/gc only server-side;
+ *              PM sees an explicit finance-only note, no 403 query).
+ *              Create/approve/pay live in AP, not here.
+ */
+
+type DocType = 'build_plan' | 'purchase_order' | 'change_order' | 'invoice';
+
+const CATEGORY: Record<DocType, string> = {
+  build_plan: 'drawing',
+  purchase_order: 'other',
+  change_order: 'other',
+  invoice: 'other',
+};
+
+const ACCEPT: Record<DocType, string> = {
+  build_plan: '.pdf,.jpg,.jpeg,.png,.dwg,.dxf',
+  purchase_order: '.pdf,.jpg,.jpeg,.png',
+  change_order: '.pdf,.jpg,.jpeg,.png,.doc,.docx',
+  invoice: '.pdf,.jpg,.jpeg,.png',
+};
+
+function docName(d: any): string {
+  return d?.originalFileName || d?.name || d?.fileName || 'Untitled document';
+}
+function docDate(d: any): string {
+  const v = d?.createdAt;
+  const date = v?.toDate?.() || (v?.seconds ? new Date(v.seconds * 1000) : v ? new Date(v) : null);
+  return date && !Number.isNaN(date.getTime()) ? date.toLocaleDateString() : 'No date';
+}
+function money(v: unknown): string {
+  const n = typeof v === 'number' ? v : Number(v);
+  return Number.isFinite(n) && v !== null && v !== undefined && v !== ''
+    ? `$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+    : 'Amount unknown';
+}
+function statusBadge(status?: string) {
+  const s = String(status || 'unknown');
+  const tone = ['signed', 'approved', 'paid', 'completed'].includes(s.toLowerCase())
+    ? 'bg-green-100 text-green-800 border-green-300'
+    : ['sent', 'pending'].includes(s.toLowerCase())
+      ? 'bg-blue-100 text-blue-800 border-blue-300'
+      : ['declined', 'rejected', 'void', 'voided', 'cancelled', 'canceled'].includes(s.toLowerCase())
+        ? 'bg-red-100 text-red-800 border-red-300'
+        : 'bg-gray-100 text-gray-800 border-gray-300';
+  return <Badge variant="outline" className={tone}>{s}</Badge>;
+}
+async function errorFrom(res: Response): Promise<{ message: string; code?: string }> {
+  try {
+    const body = await res.json();
+    return { message: body?.error || `Request failed (${res.status})`, code: body?.code };
+  } catch {
+    return { message: `Request failed (${res.status})` };
+  }
 }
 
-export default function DocumentsTab({ projectId }: DocumentsTabProps) {
+export default function DocumentsTab({ projectId }: { projectId: string }) {
   const { user, hasRole } = useAuth();
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Helper function to get proper status colors for PO badges
-  const getStatusBadgeProps = (status: string) => {
-    switch (status.toLowerCase()) {
-      case 'draft': 
-        return { 
-          variant: "outline" as const, 
-          className: "bg-gray-100 text-gray-800 border-gray-300" 
-        };
-      case 'sent': 
-        return { 
-          variant: "outline" as const, 
-          className: "bg-blue-100 text-blue-800 border-blue-300" 
-        };
-      case 'signed': 
-        return { 
-          variant: "outline" as const, 
-          className: "bg-green-100 text-green-800 border-green-300" 
-        };
-      case 'completed': 
-        return { 
-          variant: "outline" as const, 
-          className: "bg-emerald-100 text-emerald-800 border-emerald-300" 
-        };
-      case 'cancelled': 
-        return { 
-          variant: "outline" as const, 
-          className: "bg-red-100 text-red-800 border-red-300" 
-        };
-      default: 
-        return { 
-          variant: "secondary" as const, 
-          className: "" 
-        };
-    }
-  };
-  
-  const [activeTab, setActiveTab] = useState('build-plans');
-  const [searchTerm, setSearchTerm] = useState('');
+  const isStaff = hasRole(['admin', 'gc', 'projectManager']);
+  const isFinance = hasRole(['admin', 'gc']); // invoices + CO decisions
+  const isAdmin = hasRole(['admin']); // document delete (firestore.rules)
+
+  const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
-  const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
-  const [uploadType, setUploadType] = useState<'build_plan' | 'purchase_order' | 'change_order' | 'invoice'>('build_plan');
-  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const [uploadType, setUploadType] = useState<DocType>('build_plan');
   const [targetId, setTargetId] = useState<string | null>(null);
-  const [uploadDescription, setUploadDescription] = useState('');
-  
-  // PO creation states
-  const [createPOOpen, setCreatePOOpen] = useState(false);
-  const [selectedEstimateItem, setSelectedEstimateItem] = useState<any>(null);
-  const [selectedSubcontractor, setSelectedSubcontractor] = useState<any>(null);
-  const [poStartDate, setPOStartDate] = useState('');
-  const [poAmount, setPOAmount] = useState('');
-  const [poDescription, setPODescription] = useState('');
+  const [files, setFiles] = useState<File[]>([]);
+  const [description, setDescription] = useState('');
+  const [preview, setPreview] = useState<any>(null);
   const [selectedPO, setSelectedPO] = useState<any>(null);
-  const [poDetailsOpen, setPODetailsOpen] = useState(false);
-  const [editingTerms, setEditingTerms] = useState(false);
-  const [termsAndConditions, setTermsAndConditions] = useState('');
-  
-  // Invoice creation states
-  const [createInvoiceOpen, setCreateInvoiceOpen] = useState(false);
-  const [invoiceFormData, setInvoiceFormData] = useState({
-    invoiceNumber: '',
-    trade: '',
-    contactId: '',
-    amount: '',
-    laborCost: '',
-    materialCost: '',
-    workPeriod: '',
-    description: '',
-    submittedDate: new Date().toISOString().split('T')[0],
-  });
 
-  // Document preview states
-  const [previewDocument, setPreviewDocument] = useState<ProjectDocument | null>(null);
-  const [previewDialogOpen, setPreviewDialogOpen] = useState(false);
-
-  // Get vendor details for selected PO
-  const { data: poVendorDetails } = useQuery<any>({
-    queryKey: ['/api/contacts', selectedPO?.subcontractorId],
-    queryFn: () => apiRequest(`/api/contacts/${selectedPO.subcontractorId}`),
-    enabled: !!selectedPO?.subcontractorId,
-  });
-
-  // Fetch project documents
-  const { data: documents = [], isLoading: documentsLoading } = useQuery<any>({
+  const documentsQ = useQuery<any[]>({
     queryKey: ['/api/documents', projectId],
-    queryFn: () => apiRequest(`/api/documents?projectId=${projectId}`),
+    queryFn: () => apiRequest(`/api/documents?projectId=${encodeURIComponent(projectId)}`),
   });
-
-  // Fetch purchase orders
-  const { data: purchaseOrders = [], isLoading: posLoading } = useQuery<any>({
-    queryKey: ['/api/purchase-orders', projectId],
-    queryFn: () => apiRequest(`/api/purchase-orders?projectId=${projectId}`),
+  const posQ = useQuery<any[]>({
+    queryKey: ['/api/projects', projectId, 'purchase-orders'],
+    queryFn: () => apiRequest(`/api/projects/${encodeURIComponent(projectId)}/purchase-orders`),
   });
-
-  // Fetch change orders
-  const { data: changeOrders = [], isLoading: changeOrdersLoading } = useQuery<any>({
+  const cosQ = useQuery<any[]>({
     queryKey: ['/api/projects', projectId, 'change-orders'],
-    queryFn: () => apiRequest(`/api/projects/${projectId}/change-orders`),
+    queryFn: () => apiRequest(`/api/projects/${encodeURIComponent(projectId)}/change-orders`),
+  });
+  const invoicesQ = useQuery<any[]>({
+    queryKey: ['/api/invoices/project', projectId],
+    queryFn: () => apiRequest(`/api/invoices/project/${encodeURIComponent(projectId)}`),
+    enabled: isFinance,
   });
 
-  // Fetch invoices
-  const { data: invoices = [], isLoading: invoicesLoading } = useQuery<any>({
-    queryKey: ['/api/invoices', projectId],
-    queryFn: () => apiRequest(`/api/invoices?projectId=${projectId}`),
-  });
+  const documents = Array.isArray(documentsQ.data) ? documentsQ.data : [];
+  const purchaseOrders = Array.isArray(posQ.data) ? posQ.data : [];
+  const changeOrders = Array.isArray(cosQ.data) ? cosQ.data : [];
+  const invoices = Array.isArray(invoicesQ.data) ? invoicesQ.data : [];
 
-  // Fetch approved estimate items
-  const { data: approvedEstimateItems = [], isLoading: estimateItemsLoading } = useQuery<any>({
-    queryKey: ['/api/estimates/approved', projectId],
-    queryFn: () => apiRequest(`/api/estimates/approved/${projectId}`),
-  });
+  const q = search.trim().toLowerCase();
+  const match = (...vals: unknown[]) => !q || vals.some((v) => String(v ?? '').toLowerCase().includes(q));
+  const matchStatus = (s?: string) => statusFilter === 'all' || String(s || '').toLowerCase() === statusFilter;
 
-  // Fetch contacts/subcontractors
-  const { data: contacts = [] } = useQuery<any>({
-    queryKey: ['/api/contacts'],
-  });
+  const buildPlans = useMemo(
+    () => documents.filter((d) => (d.documentType === 'build_plan' || d.category === 'drawing') && match(docName(d), d.description)),
+    [documents, q],
+  );
+  const attached = (type: DocType, id: unknown) =>
+    documents.filter((d) => d.documentType === type && String(d.targetId ?? '') === String(id ?? ''));
 
-  // Fetch project tasks for schedule integration
-  const { data: projectTasks = [] } = useQuery<any>({
-    queryKey: [`/api/projects/${projectId}/tasks`],
-  });
+  const invalidateDocs = () => queryClient.invalidateQueries({ queryKey: ['/api/documents', projectId] });
 
-  const subcontractors = Array.isArray(contacts) ? contacts.filter((contact: any) => contact.role === 'subcontractor') : [];
-
-  // Create PO mutation
-  const createPOMutation = useMutation({
-    mutationFn: async (poData: any) => {
-      return await apiRequest('/api/purchase-orders', 'POST', poData);
-    },
-    onSuccess: () => {
-      toast({ title: "Success", description: "Purchase order created successfully" });
-      setCreatePOOpen(false);
-      setSelectedEstimateItem(null);
-      setSelectedSubcontractor(null);
-      setPOStartDate('');
-      setPOAmount('');
-      setPODescription('');
-      queryClient.invalidateQueries({ queryKey: ['/api/purchase-orders', projectId] });
-    },
-    onError: (error: any) => {
-      // Check if it's a compliance error and show detailed message
-      const errorMessage = error.message || "Failed to create purchase order";
-      
-      if (errorMessage.includes("missing:")) {
-        toast({
-          title: "Subcontractor Compliance Required",
-          description: errorMessage,
-          variant: "destructive",
+  const uploadMutation = useMutation({
+    mutationFn: async () => {
+      const uid = String((user as any)?.firebaseUid || user?.id || '');
+      if (!uid) throw new Error('Sign in required to upload');
+      for (const file of files) {
+        const safe = file.name.replace(/[^\w.\- ]+/g, '_');
+        const storagePath = `projects/${projectId}/documents/${Date.now()}_${safe}`;
+        const task = uploadBytesResumable(storageRef(storage, storagePath), file, {
+          customMetadata: { uploaderUid: uid },
+          ...(file.type ? { contentType: file.type } : {}),
         });
-      } else {
-        toast({
-          title: "Error",
-          description: errorMessage,
-          variant: "destructive",
-        });
+        await new Promise<void>((resolve, reject) => task.on('state_changed', undefined, reject, resolve));
+        const fileUrl = await getDownloadURL(task.snapshot.ref);
+        try {
+          await addDoc(collection(db, 'documents'), {
+          projectId,
+          name: file.name.replace(/\.[^.]+$/, ''),
+          originalFileName: file.name,
+          fileUrl,
+          fileType: file.name.split('.').pop()?.toLowerCase() || '',
+          fileSize: file.size,
+          category: CATEGORY[uploadType],
+          documentType: uploadType,
+          targetId: targetId || null,
+          description: description || '',
+          storagePath,
+          uploadedBy: uid,
+          uploadedByName: user?.name || user?.email || '',
+          visibleToClient: false,
+          inSsot: false,
+            createdAt: Timestamp.now(),
+            updatedAt: Timestamp.now(),
+          });
+        } catch (e) {
+          // No orphaned storage file when the doc write fails.
+          await deleteObject(storageRef(storage, storagePath)).catch(() => {});
+          throw e;
+        }
       }
     },
-  });
-
-  const handleCreatePO = () => {
-    // Prevent double submissions
-    if (createPOMutation.isPending) {
-      return;
-    }
-
-    if (!selectedEstimateItem || !selectedSubcontractor || !poStartDate || !poAmount) {
-      toast({
-        title: "Missing Information",
-        description: "Please fill in all required fields",
-        variant: "destructive",
-      });
-      return;
-    }
-
-    const poData = {
-      projectId: parseInt(projectId),
-      estimateItemId: selectedEstimateItem.id,
-      contactId: selectedSubcontractor.id,
-      trade: selectedEstimateItem.trade,
-      amount: parseFloat(poAmount),
-      description: poDescription || selectedEstimateItem.description,
-      startDate: poStartDate,
-      status: 'Draft',
-    };
-
-    createPOMutation.mutate(poData);
-  };
-
-  // Update PO terms and conditions
-  const updatePOTermsMutation = useMutation({
-    mutationFn: async (data: { id: number; termsAndConditions: string }) => {
-      return await apiRequest(`/api/purchase-orders/${data.id}`, 'PATCH', { termsAndConditions: data.termsAndConditions });
-    },
     onSuccess: () => {
-      toast({ title: "Success", description: "Terms and conditions updated successfully" });
-      setEditingTerms(false);
-      queryClient.invalidateQueries({ queryKey: ['/api/purchase-orders'] });
+      invalidateDocs();
+      toast({ title: 'Uploaded', description: `${files.length} file(s) added.` });
+      setUploadOpen(false); setFiles([]); setDescription(''); setTargetId(null);
     },
-    onError: (error: any) => {
-      toast({
-        title: "Error",
-        description: error.message || "Failed to update terms and conditions",
-        variant: "destructive",
-      });
-    },
+    onError: (e: any) => toast({ title: 'Upload failed', description: e?.message || 'Try again.', variant: 'destructive' }),
   });
 
-  // Send PO to subcontractor
+  const deleteMutation = useMutation({
+    mutationFn: async (d: any) => {
+      await deleteDoc(doc(db, 'documents', String(d.id)));
+      if (d.storagePath) await deleteObject(storageRef(storage, d.storagePath)).catch(() => {});
+    },
+    onSuccess: () => { invalidateDocs(); toast({ title: 'Document deleted' }); },
+    onError: (e: any) => toast({ title: 'Delete failed', description: e?.message || 'Admin only.', variant: 'destructive' }),
+  });
+
   const sendPOMutation = useMutation({
-    mutationFn: async (poId: number) => {
-      return await apiRequest(`/api/purchase-orders/${poId}/send`, 'POST');
+    mutationFn: async (po: any) => {
+      const url = `/api/projects/${encodeURIComponent(projectId)}/purchase-orders/${encodeURIComponent(po.id)}/send`;
+      const post = (body: Record<string, unknown>) => authFetch(url, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      let res = await post({});
+      if (!res.ok) {
+        const err = await errorFrom(res.clone());
+        // Budget gate: GC/admin may override an over-budget issue with a
+        // reason (server stamps it). Never auto-override.
+        if (err.code === 'PO_OVER_BUDGET' && isFinance) {
+          const reason = window.prompt(`${err.message}\n\nOverride reason (required, recorded on the PO):`)?.trim();
+          if (!reason) throw new Error('PO not sent — override cancelled.');
+          res = await post({ overrideReason: reason });
+        }
+      }
+      if (!res.ok) throw new Error((await errorFrom(res)).message);
+      return res.json().catch(() => ({}));
     },
     onSuccess: (data: any) => {
-      toast({ 
-        title: "PO Sent Successfully", 
-        description: `Purchase Order ${data.poNumber} has been sent to the subcontractor for electronic signing` 
-      });
-      queryClient.invalidateQueries({ queryKey: ['/api/purchase-orders'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'purchase-orders'] });
+      toast({ title: 'PO sent', description: data?.sentTo ? `Sent to ${data.sentTo} for signing.` : 'Sent for signing.' });
     },
-    onError: (error: any) => {
-      toast({
-        title: "Failed to Send PO",
-        description: error.message || "Unable to send purchase order to subcontractor",
-        variant: "destructive",
-      });
-    },
+    onError: (e: any) => toast({ title: 'PO not sent', description: e?.message || 'Try again.', variant: 'destructive' }),
   });
 
-  const handleSaveTerms = () => {
-    if (selectedPO) {
-      updatePOTermsMutation.mutate({
-        id: selectedPO.id,
-        termsAndConditions,
-      });
-    }
-  };
-
-  // Delete PO mutation
-  const deletePOMutation = useMutation({
-    mutationFn: async (poId: number) => {
-      return apiRequest(`/api/purchase-orders/${poId}`, 'DELETE');
+  const coDecisionMutation = useMutation({
+    mutationFn: async ({ co, decision }: { co: any; decision: 'approved' | 'declined' }) => {
+      const res = await authFetch(
+        `/api/projects/${encodeURIComponent(projectId)}/change-orders/${encodeURIComponent(co.id)}/decision`,
+        { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ decision }) },
+      );
+      if (!res.ok) throw new Error((await errorFrom(res)).message);
+      return res.json().catch(() => ({}));
     },
-    onSuccess: () => {
-      toast({
-        title: "Purchase Order Deleted",
-        description: "The purchase order has been successfully deleted.",
-      });
-      queryClient.invalidateQueries({ queryKey: ['/api/purchase-orders'] });
-      setPODetailsOpen(false);
-      setSelectedPO(null);
-    },
-    onError: (error) => {
-      console.error('Error deleting PO:', error);
-      toast({
-        title: "Error",
-        description: "Failed to delete purchase order. Please try again.",
-        variant: "destructive",
-      });
-    },
-  });
-
-  // Filter subcontractors by trade for the selected estimate item
-  const filteredSubcontractors = selectedEstimateItem ? 
-    subcontractors.filter((sub: any) => 
-      sub.trade && sub.trade.toLowerCase() === selectedEstimateItem.trade.toLowerCase()
-    ) : subcontractors;
-
-  // File upload mutation
-  const uploadMutation = useMutation({
-    mutationFn: async (data: { files: File[], type: string, targetId?: string, description?: string }) => {
-      const formData = new FormData();
-      
-      // Add all files to form data
-      data.files.forEach((file, index) => {
-        formData.append(`files`, file);
-      });
-      
-      formData.append('projectId', projectId);
-      formData.append('documentType', data.type);
-      formData.append('description', data.description || '');
-      formData.append('uploadedBy', user?.id?.toString() || '1');
-      
-      if (data.targetId) {
-        formData.append('targetId', data.targetId);
-      }
-
-      const response = await fetch(`/api/documents/upload`, {
-        method: 'POST',
-        body: formData,
-      });
-      if (!response.ok) throw new Error('Upload failed');
-      return response.json();
-    },
-    onSuccess: () => {
-      // Invalidate all relevant queries
-      queryClient.invalidateQueries({ queryKey: ['/api/documents', projectId] });
-      queryClient.invalidateQueries({ queryKey: ['/api/purchase-orders', projectId] });
+    onSuccess: (_d, vars) => {
       queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'change-orders'] });
-      queryClient.invalidateQueries({ queryKey: ['/api/invoices', projectId] });
-      
-      toast({
-        title: "Success",
-        description: `${selectedFiles.length} file(s) uploaded successfully`,
-      });
-      
-      // Reset form
-      setUploadDialogOpen(false);
-      setSelectedFiles([]);
-      setUploadDescription('');
-      setTargetId(null);
+      toast({ title: `Change order ${vars.decision}` });
     },
-    onError: (error) => {
-      toast({
-        title: "Error",
-        description: error.message || "Failed to upload files",
-        variant: "destructive",
-      });
-    },
+    onError: (e: any) => toast({ title: 'Decision failed', description: e?.message || 'Try again.', variant: 'destructive' }),
   });
 
-  // Generate PO mutation
-  const generatePOMutation = useMutation({
-    mutationFn: async (data: any) => {
-      return await apiRequest(`/api/purchase-orders`, 'POST', data);
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['/api/purchase-orders', projectId] });
-      toast({
-        title: "Success",
-        description: "Purchase order generated successfully",
-      });
-    },
-    onError: (error) => {
-      toast({
-        title: "Error",
-        description: error.message || "Failed to generate purchase order",
-        variant: "destructive",
-      });
-    },
-  });
-
-  const deleteDocumentMutation = useMutation({
-    mutationFn: async (documentId: number) => {
-      return await apiRequest(`/api/documents/${documentId}`, 'DELETE');
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['/api/documents', projectId] });
-      toast({
-        title: 'Success',
-        description: 'Document deleted successfully',
-      });
-    },
-    onError: (error) => {
-      toast({
-        title: 'Error',
-        description: 'Failed to delete document',
-        variant: 'destructive',
-      });
-    },
-  });
-
-  // Create invoice mutation
-  const createInvoiceMutation = useMutation({
-    mutationFn: async (data: any) => {
-      return await apiRequest('POST', '/api/invoices', {
-        ...data,
-        projectId: parseInt(projectId),
-        contactId: parseInt(data.contactId),
-        amount: parseFloat(data.amount),
-        laborCost: parseFloat(data.laborCost) || 0,
-        materialCost: parseFloat(data.materialCost) || 0,
-        submittedDate: new Date(data.submittedDate).toISOString(),
-      });
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['/api/invoices', projectId] });
-      toast({
-        title: 'Success',
-        description: 'Invoice created successfully',
-      });
-      setCreateInvoiceOpen(false);
-      setInvoiceFormData({
-        invoiceNumber: '',
-        trade: '',
-        contactId: '',
-        amount: '',
-        laborCost: '',
-        materialCost: '',
-        workPeriod: '',
-        description: '',
-        submittedDate: new Date().toISOString().split('T')[0],
-      });
-    },
-    onError: (error) => {
-      toast({
-        title: 'Error',
-        description: error.message || 'Failed to create invoice',
-        variant: 'destructive',
-      });
-    },
-  });
-
-  // Approve invoice mutation
-  const approveInvoiceMutation = useMutation({
-    mutationFn: async (invoiceId: number) => {
-      return await apiRequest('PATCH', `/api/invoices/${invoiceId}/approve`);
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['/api/invoices', projectId] });
-      toast({
-        title: 'Success',
-        description: 'Invoice approved successfully',
-      });
-    },
-    onError: (error) => {
-      toast({
-        title: 'Error',
-        description: error.message || 'Failed to approve invoice',
-        variant: 'destructive',
-      });
-    },
-  });
-
-  // Mark invoice as paid mutation
-  const markInvoicePaidMutation = useMutation({
-    mutationFn: async (invoiceId: number) => {
-      return await apiRequest('PATCH', `/api/invoices/${invoiceId}/mark-paid`);
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['/api/invoices', projectId] });
-      toast({
-        title: 'Success',
-        description: 'Invoice marked as paid',
-      });
-    },
-    onError: (error) => {
-      toast({
-        title: 'Error',
-        description: error.message || 'Failed to mark invoice as paid',
-        variant: 'destructive',
-      });
-    },
-  });
-
-  const handleFileSelect = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const files = event.target.files;
-    if (files) {
-      setSelectedFiles(Array.from(files));
-    }
+  const openUpload = (type: DocType, id?: string) => {
+    setUploadType(type); setTargetId(id || null); setFiles([]); setDescription(''); setUploadOpen(true);
   };
 
-  const removeFile = (index: number) => {
-    setSelectedFiles(files => files.filter((_, i) => i !== index));
-  };
-
-  const handleFileUpload = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    
-    if (selectedFiles.length === 0) {
-      toast({
-        title: "Error",
-        description: "Please select at least one file to upload",
-        variant: "destructive",
-      });
-      return;
-    }
-    
-    uploadMutation.mutate({
-      files: selectedFiles,
-      type: uploadType,
-      targetId: targetId || undefined,
-      description: uploadDescription,
-    });
-  };
-
-  const openUploadDialog = (type: 'build_plan' | 'purchase_order' | 'change_order' | 'invoice', id?: string) => {
-    setUploadType(type);
-    setTargetId(id || null);
-    setSelectedFiles([]);
-    setUploadDescription('');
-    setUploadDialogOpen(true);
-  };
-
-  const handleCreateInvoice = (e: React.FormEvent) => {
-    e.preventDefault();
-    
-    // Validate required fields
-    if (!invoiceFormData.invoiceNumber || !invoiceFormData.trade || !invoiceFormData.contactId || !invoiceFormData.amount) {
-      toast({
-        title: 'Error',
-        description: 'Please fill in all required fields',
-        variant: 'destructive',
-      });
-      return;
-    }
-    
-    createInvoiceMutation.mutate(invoiceFormData);
-  };
-
-  const handleInvoiceFormChange = (field: string, value: string) => {
-    setInvoiceFormData(prev => ({ ...prev, [field]: value }));
-  };
-
-  const getFileIcon = (fileName: string) => {
-    const extension = fileName.split('.').pop()?.toLowerCase();
-    switch (extension) {
-      case 'pdf':
-        return <FileText className="h-4 w-4 text-red-500" />;
-      case 'jpg':
-      case 'jpeg':
-      case 'png':
-      case 'gif':
-        return <Image className="h-4 w-4 text-blue-500" />;
-      case 'dwg':
-      case 'dxf':
-        return <FileIcon className="h-4 w-4 text-green-500" />;
-      default:
-        return <FileIcon className="h-4 w-4 text-gray-500" />;
-    }
-  };
-
-  const formatFileSize = (bytes: number) => {
-    if (bytes === 0) return '0 Bytes';
-    const k = 1024;
-    const sizes = ['Bytes', 'KB', 'MB', 'GB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-  };
-
-  const getAcceptedFileTypes = (type: string) => {
-    switch (type) {
-      case 'build_plan':
-        return '.pdf,.jpg,.jpeg,.png,.dwg,.dxf';
-      case 'purchase_order':
-        return '.pdf,.jpg,.jpeg,.png';
-      case 'change_order':
-        return '.pdf,.jpg,.jpeg,.png,.doc,.docx';
-      case 'invoice':
-        return '.pdf,.jpg,.jpeg,.png';
-      default:
-        return '';
-    }
-  };
-
-  const getStatusBadge = (status: string | undefined, type: 'po' | 'change' | 'invoice') => {
-    if (!status) return <Badge variant="secondary">Unknown</Badge>;
-    
-    const variants = {
-      po: {
-        draft: 'secondary',
-        sent: 'default',
-        signed: 'success',
-        completed: 'success',
-      },
-      change: {
-        pending: 'warning',
-        approved: 'success',
-        rejected: 'destructive',
-      },
-      invoice: {
-        pending: 'warning',
-        approved: 'default',
-        paid: 'success',
-        disputed: 'destructive',
-      },
-    } as const;
-
-    const statusLower = status.toLowerCase();
-    const variant = variants[type][statusLower as keyof typeof variants[typeof type]] || 'secondary';
-
+  const attachRow = (type: DocType, id: unknown) => {
+    const docs = attached(type, id);
     return (
-      <Badge variant={variant as any}>
-        {status.charAt(0).toUpperCase() + status.slice(1)}
-      </Badge>
+      <div className="flex flex-wrap items-center gap-2">
+        {docs.map((d) => (
+          <Button key={d.id} size="sm" variant="outline" className="min-h-11 max-w-full"
+            onClick={() => window.open(d.fileUrl, '_blank', 'noopener')}>
+            <Paperclip className="mr-1 h-4 w-4 shrink-0" />
+            <span className="truncate">{docName(d)}</span>
+          </Button>
+        ))}
+        {isStaff && (
+          <Button size="sm" variant="ghost" className="min-h-11" onClick={() => openUpload(type, String(id))}>
+            <Plus className="mr-1 h-4 w-4" /> Attach
+          </Button>
+        )}
+      </div>
     );
   };
 
-  const filteredDocuments = (Array.isArray(documents) ? documents : []).filter((doc: ProjectDocument) => {
-    const matchesSearch = (doc.originalFileName?.toLowerCase() || '').includes(searchTerm.toLowerCase()) ||
-                         (doc.description?.toLowerCase() || '').includes(searchTerm.toLowerCase());
-    return matchesSearch;
-  });
-
-  const filteredPOs = (Array.isArray(purchaseOrders) ? purchaseOrders : []).filter((po: PurchaseOrder) => {
-    const matchesSearch = (po.trade?.toLowerCase() || '').includes(searchTerm.toLowerCase()) ||
-                         (po.description?.toLowerCase() || '').includes(searchTerm.toLowerCase());
-    const matchesStatus = statusFilter === 'all' || po.status === statusFilter;
-    return matchesSearch && matchesStatus;
-  });
-
-  const filteredChangeOrders = (Array.isArray(changeOrders) ? changeOrders : []).filter((co: ChangeOrder) => {
-    const matchesSearch = (co.description?.toLowerCase() || '').includes(searchTerm.toLowerCase());
-    const matchesStatus = statusFilter === 'all' || co.status === statusFilter;
-    return matchesSearch && matchesStatus;
-  });
-
-  const filteredInvoices = (Array.isArray(invoices) ? invoices : []).filter((invoice: Invoice) => {
-    const matchesSearch = (invoice.trade?.toLowerCase() || '').includes(searchTerm.toLowerCase()) ||
-                         (invoice.description?.toLowerCase() || '').includes(searchTerm.toLowerCase());
-    const matchesStatus = statusFilter === 'all' || invoice.status === statusFilter;
-    return matchesSearch && matchesStatus;
-  });
-
-  // Handle document preview
-  const handleDocumentPreview = (doc: ProjectDocument) => {
-    setPreviewDocument(doc);
-    setPreviewDialogOpen(true);
-  };
-
-  // Get file extension for preview type
-  const getFileExtension = (filename: string) => {
-    return filename?.split('.').pop()?.toLowerCase() || '';
-  };
-
-  // Check if file can be previewed inline
-  const canPreviewInline = (filename: string) => {
-    const ext = getFileExtension(filename);
-    return ['pdf', 'jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp'].includes(ext);
-  };
+  const queryState = (query: { isLoading: boolean; isError: boolean }, label: string) =>
+    query.isLoading ? <div className="py-8 text-center text-sm text-gray-500">Loading {label}…</div>
+    : query.isError ? <div className="py-8 text-center text-sm text-red-600">Couldn’t load {label}. Pull to retry or reopen the tab.</div>
+    : null;
 
   return (
-    <div className="space-y-6">
-      {/* Header with search and filters */}
-      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-        <div className="flex flex-col sm:flex-row sm:items-center gap-3 sm:space-x-4 w-full sm:w-auto min-w-0">
-          <div className="relative">
-            <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400 h-4 w-4" />
-            <Input
-              placeholder="Search documents..."
-              className="pl-10 w-full sm:w-64"
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-            />
+    <div className="min-w-0 space-y-4">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex min-w-0 flex-col gap-2 sm:flex-row">
+          <div className="relative min-w-0">
+            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
+            <Input placeholder="Search documents…" className="min-h-11 w-full pl-10 sm:w-64"
+              value={search} onChange={(e) => setSearch(e.target.value)} />
           </div>
           <Select value={statusFilter} onValueChange={setStatusFilter}>
-            <SelectTrigger className="w-full sm:w-40">
-              <SelectValue placeholder="Filter by status" />
-            </SelectTrigger>
+            <SelectTrigger className="min-h-11 w-full sm:w-40"><SelectValue placeholder="Status" /></SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All Status</SelectItem>
-              <SelectItem value="draft">Draft</SelectItem>
-              <SelectItem value="sent">Sent</SelectItem>
-              <SelectItem value="signed">Signed</SelectItem>
-              <SelectItem value="pending">Pending</SelectItem>
-              <SelectItem value="approved">Approved</SelectItem>
-              <SelectItem value="rejected">Rejected</SelectItem>
-              <SelectItem value="paid">Paid</SelectItem>
+              {['all', 'draft', 'sent', 'signed', 'pending', 'approved', 'declined', 'paid', 'void'].map((s) => (
+                <SelectItem key={s} value={s}>{s === 'all' ? 'All status' : s}</SelectItem>
+              ))}
             </SelectContent>
           </Select>
         </div>
-
-        {hasRole(['admin', 'gc', 'projectManager']) && (
-          <Dialog open={uploadDialogOpen} onOpenChange={setUploadDialogOpen}>
-            <DialogTrigger asChild>
-              <Button>
-                <Plus className="mr-2 h-4 w-4" />
-                Upload Document
-              </Button>
-            </DialogTrigger>
-            <DialogContent className="sm:max-w-2xl">
-              <DialogHeader>
-                <DialogTitle>Upload Document</DialogTitle>
-              </DialogHeader>
-              <form onSubmit={handleFileUpload} className="space-y-6">
-                <div>
-                  <Label htmlFor="document-type">Document Type</Label>
-                  <Select value={uploadType} onValueChange={(value: any) => setUploadType(value)}>
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="build_plan">📁 Build Plan</SelectItem>
-                      <SelectItem value="purchase_order">📄 Purchase Order</SelectItem>
-                      <SelectItem value="change_order">🔁 Change Order</SelectItem>
-                      <SelectItem value="invoice">🧾 Invoice</SelectItem>
-                    </SelectContent>
-                  </Select>
-                  <p className="text-sm text-gray-500 mt-1">
-                    Accepted files: {getAcceptedFileTypes(uploadType)}
-                  </p>
-                </div>
-
-                <div>
-                  <Label htmlFor="files">Files</Label>
-                  <div className="mt-2">
-                    <div className="flex items-center justify-center w-full">
-                      <label className="flex flex-col items-center justify-center w-full h-32 border-2 border-gray-300 border-dashed rounded-lg cursor-pointer bg-gray-50 hover:bg-gray-100">
-                        <div className="flex flex-col items-center justify-center pt-5 pb-6">
-                          <Upload className="w-8 h-8 mb-4 text-gray-500" />
-                          <p className="mb-2 text-sm text-gray-500">
-                            <span className="font-semibold">Click to upload</span> or drag and drop
-                          </p>
-                          <p className="text-xs text-gray-500">
-                            Multiple files supported
-                          </p>
-                        </div>
-                        <input
-                          ref={fileInputRef}
-                          type="file"
-                          className="hidden"
-                          multiple
-                          accept={getAcceptedFileTypes(uploadType)}
-                          onChange={handleFileSelect}
-                        />
-                      </label>
-                    </div>
-                  </div>
-
-                  {/* Selected files display */}
-                  {selectedFiles.length > 0 && (
-                    <div className="mt-4 space-y-2">
-                      <Label>Selected Files ({selectedFiles.length})</Label>
-                      <div className="max-h-40 overflow-y-auto space-y-2">
-                        {selectedFiles.map((file, index) => (
-                          <div key={index} className="flex items-center justify-between p-3 bg-gray-50 rounded-lg">
-                            <div className="flex items-center space-x-3">
-                              {getFileIcon(file.name)}
-                              <div>
-                                <p className="text-sm font-medium">{file.name}</p>
-                                <p className="text-xs text-gray-500">{formatFileSize(file.size)}</p>
-                              </div>
-                            </div>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => removeFile(index)}
-                            >
-                              <X className="h-4 w-4" />
-                            </Button>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                <div>
-                  <Label htmlFor="description">Description</Label>
-                  <Textarea 
-                    id="description" 
-                    value={uploadDescription}
-                    onChange={(e) => setUploadDescription(e.target.value)}
-                    placeholder="Optional description or notes about these files"
-                    className="mt-1"
-                  />
-                </div>
-
-                <div className="flex justify-end space-x-2">
-                  <Button type="button" variant="outline" onClick={() => setUploadDialogOpen(false)}>
-                    Cancel
-                  </Button>
-                  <Button type="submit" disabled={uploadMutation.isPending || selectedFiles.length === 0}>
-                    {uploadMutation.isPending ? 'Uploading...' : `Upload ${selectedFiles.length} File(s)`}
-                  </Button>
-                </div>
-              </form>
-            </DialogContent>
-          </Dialog>
+        {isStaff && (
+          <Button className="min-h-11" onClick={() => openUpload('build_plan')}>
+            <Plus className="mr-2 h-4 w-4" /> Upload document
+          </Button>
         )}
       </div>
 
-      {/* Document tabs */}
-      <Tabs value={activeTab} onValueChange={setActiveTab}>
-        <TabsList className="grid w-full grid-cols-4">
-          <TabsTrigger value="build-plans">Build Plans</TabsTrigger>
-          <TabsTrigger value="purchase-orders">Purchase Orders</TabsTrigger>
-          <TabsTrigger value="change-orders">Change Orders</TabsTrigger>
-          <TabsTrigger value="invoices">Invoices</TabsTrigger>
+      <Tabs defaultValue="build-plans">
+        <TabsList className="grid h-auto w-full grid-cols-2 sm:grid-cols-4">
+          <TabsTrigger className="min-h-11" value="build-plans">Build plans</TabsTrigger>
+          <TabsTrigger className="min-h-11" value="purchase-orders">Purchase orders</TabsTrigger>
+          <TabsTrigger className="min-h-11" value="change-orders">Change orders</TabsTrigger>
+          <TabsTrigger className="min-h-11" value="invoices">Invoices</TabsTrigger>
         </TabsList>
 
-        {/* Build Plans Tab */}
-        <TabsContent value="build-plans" className="space-y-4">
-          <Card className="bg-gray-50">
-            <CardHeader>
-              <CardTitle className="flex items-center">
-                <FileText className="mr-2 h-5 w-5" />
-                Build Plans
-              </CardTitle>
-            </CardHeader>
-            <CardContent>
-              {documentsLoading ? (
-                <div className="text-center py-8">Loading documents...</div>
-              ) : filteredDocuments.filter((doc: ProjectDocument) => doc.documentType === 'build_plan').length === 0 ? (
-                <div className="text-center py-8 text-gray-500">
-                  <FileText className="mx-auto h-12 w-12 text-gray-400 mb-4" />
-                  <p>No build plans uploaded yet.</p>
-                  <p className="text-sm mt-2">Upload PDFs, images, or CAD files to get started.</p>
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  {filteredDocuments
-                    .filter((doc: ProjectDocument) => doc.documentType === 'build_plan')
-                    .map((doc: ProjectDocument) => (
-                      <div key={doc.id} className="flex items-center justify-between p-4 border rounded-lg hover:bg-gray-50 cursor-pointer" onClick={() => handleDocumentPreview(doc)}>
-                        <div className="flex flex-col sm:flex-row sm:items-center gap-3 sm:space-x-4 w-full sm:w-auto min-w-0">
-                          {getFileIcon(doc.originalFileName)}
-                          <div>
-                            <p className="font-medium">{doc.originalFileName}</p>
-                            <p className="text-sm text-gray-500">
-                              {doc.createdAt ? new Date(doc.createdAt).toLocaleDateString() : 'No date'}
-                              {doc.fileSize && ` • ${formatFileSize(doc.fileSize)}`}
-                            </p>
-                            {doc.description && (
-                              <p className="text-sm text-gray-600 mt-1">{doc.description}</p>
-                            )}
-                          </div>
-                        </div>
-                        <div className="flex items-center" onClick={(e) => e.stopPropagation()}>
-                          <DropdownMenu>
-                            <DropdownMenuTrigger asChild>
-                              <Button variant="ghost" size="sm">
-                                <MoreVertical className="h-4 w-4" />
-                              </Button>
-                            </DropdownMenuTrigger>
-                            <DropdownMenuContent align="end">
-                              <DropdownMenuItem onClick={() => window.open(doc.fileUrl, '_blank')}>
-                                <Download className="mr-2 h-4 w-4" />
-                                Download
-                              </DropdownMenuItem>
-                              {hasRole(['admin', 'gc', 'projectManager']) && (
-                                <DropdownMenuItem onClick={() => openUploadDialog('build_plan', doc.id.toString())}>
-                                  <Edit className="mr-2 h-4 w-4" />
-                                  Replace
-                                </DropdownMenuItem>
-                              )}
-                              {hasRole(['admin', 'gc', 'projectManager']) && (
-                                <DropdownMenuItem 
-                                  onClick={() => deleteDocumentMutation.mutate(doc.id)}
-                                  className="text-red-600 focus:text-red-600"
-                                >
-                                  <Trash2 className="mr-2 h-4 w-4" />
-                                  Delete
-                                </DropdownMenuItem>
-                              )}
-                            </DropdownMenuContent>
-                          </DropdownMenu>
-                        </div>
-                      </div>
-                    ))}
-                </div>
-              )}
-            </CardContent>
-          </Card>
+        <TabsContent value="build-plans">
+          <Card><CardHeader><CardTitle className="flex items-center text-base"><FileText className="mr-2 h-5 w-5" />Build plans</CardTitle></CardHeader>
+            <CardContent className="space-y-3">
+              {queryState(documentsQ, 'documents') || (buildPlans.length === 0
+                ? <p className="py-8 text-center text-sm text-gray-500">No build plans yet. Upload PDFs, images, or CAD files.</p>
+                : buildPlans.map((d) => (
+                  <div key={d.id} className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border p-3">
+                    <button type="button" className="min-h-11 min-w-0 text-left" onClick={() => setPreview(d)}>
+                      <span className="block break-words font-medium">{docName(d)}</span>
+                      <span className="block text-sm text-gray-500">{docDate(d)}{d.description ? ` · ${d.description}` : ''}</span>
+                    </button>
+                    <div className="flex flex-wrap gap-1">
+                      <Button size="sm" variant="outline" className="min-h-11" onClick={() => window.open(d.fileUrl, '_blank', 'noopener')}>
+                        <Download className="mr-1 h-4 w-4" /> Open
+                      </Button>
+                      {isStaff && <Button size="sm" variant="outline" className="min-h-11" onClick={() => openUpload('build_plan', String(d.id))}>Replace</Button>}
+                      {isAdmin && (
+                        <Button size="sm" variant="outline" className="min-h-11 text-red-600" disabled={deleteMutation.isPending}
+                          onClick={() => { if (window.confirm(`Delete ${docName(d)}?`)) deleteMutation.mutate(d); }}>
+                          <Trash2 className="mr-1 h-4 w-4" /> Delete
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                )))}
+            </CardContent></Card>
         </TabsContent>
 
-        {/* Purchase Orders Tab */}
-        <TabsContent value="purchase-orders" className="space-y-4">
-          <Card className="bg-gray-50">
-            <CardHeader>
-              <div className="flex justify-between items-center">
-                <CardTitle className="flex items-center">
-                  <FileCheck className="mr-2 h-5 w-5" />
-                  Purchase Orders
-                </CardTitle>
-                {hasRole(['admin', 'gc', 'projectManager']) && (
-                  <Button 
-                    onClick={() => setCreatePOOpen(true)}
-                    className="flex items-center gap-2"
-                  >
-                    <Plus className="h-4 w-4" />
-                    Create from Estimate
-                  </Button>
-                )}
-              </div>
-              <p className="text-sm text-muted-foreground">
-                Manage purchase orders for approved work
-              </p>
-            </CardHeader>
-            <CardContent>
-              <div className="space-y-4">
-                {/* Purchase Orders List */}
-                {posLoading ? (
-                  <div className="text-center py-8">
-                    <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary mx-auto"></div>
-                    <p className="text-muted-foreground mt-2">Loading purchase orders...</p>
-                  </div>
-                ) : purchaseOrders.length === 0 ? (
-                  <div className="text-center py-8 text-gray-500">
-                    <FileText className="h-12 w-12 text-muted-foreground mx-auto mb-4" />
-                    <p>No purchase orders found.</p>
-                    <p className="text-sm mt-2">Create your first purchase order from an approved estimate.</p>
-                  </div>
-                ) : (
-                  <div className="space-y-4">
-                    {purchaseOrders.map((po: any) => (
-                      <Card 
-                        key={po.id} 
-                        className="hover:shadow-md transition-shadow"
-                      >
-                        <CardContent className="p-4">
-                          <div className="flex justify-between items-start">
-                            <div 
-                              className="flex-1 cursor-pointer"
-                              onClick={() => {
-                                setSelectedPO(po);
-                                setTermsAndConditions(po.termsAndConditions || '');
-                                setPODetailsOpen(true);
-                              }}
-                            >
-                              <h4 className="font-semibold">{po.poNumber}</h4>
-                              <p className="text-sm text-muted-foreground">
-                                {po.trade} - ${po.amount?.toLocaleString()}
-                              </p>
-                              <p className="text-xs text-muted-foreground mt-1">
-                                Click to view details
-                              </p>
-                            </div>
-                            <div className="flex items-center space-x-2">
-                              <Badge {...getStatusBadgeProps(po.status)}>{po.status}</Badge>
-                              {hasRole(['admin', 'gc', 'projectManager']) && po.status === 'draft' && (
-                                <Button
-                                  size="sm"
-                                  className="bg-theme-primary hover:bg-theme-primary-hover"
-                                  disabled={sendPOMutation.isPending}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    sendPOMutation.mutate(po.id);
-                                  }}
-                                >
-                                  <Send className="h-4 w-4 mr-1" />
-                                  {sendPOMutation.isPending ? 'Sending...' : 'Send'}
-                                </Button>
-                              )}
-                            </div>
-                          </div>
-                        </CardContent>
-                      </Card>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        {/* Change Orders Tab */}
-        <TabsContent value="change-orders" className="space-y-4">
-          <Card className="bg-gray-50">
-            <CardHeader>
-              <CardTitle className="flex items-center">
-                <FileText className="mr-2 h-5 w-5" />
-                Change Orders
-              </CardTitle>
-            </CardHeader>
-            <CardContent>
-              {changeOrdersLoading ? (
-                <div className="text-center py-8">Loading change orders...</div>
-              ) : filteredChangeOrders.length === 0 ? (
-                <div className="text-center py-8 text-gray-500">
-                  No change orders found.
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  {filteredChangeOrders.map((co: ChangeOrder) => {
-                    const subcontractor = subcontractors.find((s: any) => s.id === co.contactId);
-                    return (
-                      <div key={co.id} className="border rounded-lg p-4 cursor-pointer hover:bg-gray-50" onClick={() => {
-                        // Find the first document for this Change Order to preview
-                        const coDoc = filteredDocuments.find((doc: ProjectDocument) => 
-                          doc.documentType === 'change_order' && doc.targetId === co.id
-                        );
-                        if (coDoc) {
-                          window.open(coDoc.fileUrl, '_blank');
-                        }
-                      }}>
-                        <div className="flex justify-between items-start">
-                          <div className="space-y-2">
-                            <div className="flex items-center space-x-2">
-                              <h3 className="font-medium">CO #{co.changeOrderNumber}</h3>
-                              {getStatusBadge(co.status || 'pending', 'change')}
-                            </div>
-                            <div className="text-sm text-gray-600 space-y-1">
-                              <p><strong>Subcontractor:</strong> {subcontractor?.name || 'Unknown'}</p>
-                              <p><strong>Description:</strong> {co.description}</p>
-                              <p className={`flex items-center ${(co.costImpact ?? 0) >= 0 ? 'text-red-600' : 'text-green-600'}`}>
-                                <DollarSign className="mr-1 h-4 w-4" />
-                                <strong>Cost Impact:</strong> {(co.costImpact ?? 0) >= 0 ? '+' : ''}${(co.costImpact ?? 0).toLocaleString()}
-                              </p>
-                              {co.timeImpact !== null && co.timeImpact !== 0 && (
-                                <p className={`flex items-center ${(co.timeImpact || 0) > 0 ? 'text-red-600' : 'text-green-600'}`}>
-                                  <Calendar className="mr-1 h-4 w-4" />
-                                  <strong>Time Impact:</strong> {(co.timeImpact || 0) > 0 ? '+' : ''}{co.timeImpact} days
-                                </p>
-                              )}
-                              
-                              {/* Display attached files */}
-                              {filteredDocuments.filter((doc: ProjectDocument) => 
-                                doc.documentType === 'change_order' && doc.targetId === co.id
-                              ).length > 0 && (
-                                <div className="mt-2 pt-2 border-t">
-                                  <p className="text-xs font-medium text-gray-500 mb-2">Attached Files:</p>
-                                  <div className="flex flex-wrap gap-2">
-                                    {filteredDocuments
-                                      .filter((doc: ProjectDocument) => 
-                                        doc.documentType === 'change_order' && doc.targetId === co.id
-                                      )
-                                      .map((doc: ProjectDocument) => (
-                                        <div key={doc.id} className="flex items-center space-x-1 bg-gray-100 px-2 py-1 rounded text-xs">
-                                          {getFileIcon(doc.originalFileName)}
-                                          <span className="truncate max-w-20">{doc.originalFileName}</span>
-                                        </div>
-                                      ))}
-                                  </div>
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                          <div className="flex items-center space-x-2" onClick={(e) => e.stopPropagation()}>
-                            <DropdownMenu>
-                              <DropdownMenuTrigger asChild>
-                                <Button variant="ghost" size="sm">
-                                  <MoreVertical className="h-4 w-4" />
-                                </Button>
-                              </DropdownMenuTrigger>
-                              <DropdownMenuContent align="end">
-                                <DropdownMenuItem onClick={() => {
-                                  const coDoc = filteredDocuments.find((doc: ProjectDocument) => 
-                                    doc.documentType === 'change_order' && doc.targetId === co.id
-                                  );
-                                  if (coDoc) {
-                                    window.open(coDoc.fileUrl, '_blank');
-                                  }
-                                }}>
-                                  <Download className="mr-2 h-4 w-4" />
-                                  Download
-                                </DropdownMenuItem>
-                                {hasRole(['admin', 'gc', 'projectManager']) && (
-                                <DropdownMenuItem onClick={() => openUploadDialog('change_order', co.id.toString())}>
-                                  <Edit className="mr-2 h-4 w-4" />
-                                  Replace
-                                </DropdownMenuItem>
-                                )}
-                                {hasRole(['admin', 'gc', 'projectManager']) && (
-                                  <DropdownMenuItem 
-                                    onClick={() => {
-                                      const coDoc = filteredDocuments.find((doc: ProjectDocument) => 
-                                        doc.documentType === 'change_order' && doc.targetId === co.id
-                                      );
-                                      if (coDoc) {
-                                        deleteDocumentMutation.mutate(coDoc.id);
-                                      }
-                                    }}
-                                    className="text-red-600 focus:text-red-600"
-                                  >
-                                    <Trash2 className="mr-2 h-4 w-4" />
-                                    Delete
-                                  </DropdownMenuItem>
-                                )}
-                              </DropdownMenuContent>
-                            </DropdownMenu>
-                            {hasRole(['admin', 'gc', 'projectManager']) && (
-                              <Button 
-                                variant="outline" 
-                                size="sm"
-                                onClick={() => openUploadDialog('change_order', co.id.toString())}
-                              >
-                                <Paperclip className="mr-2 h-4 w-4" />
-                                Attach Files
-                              </Button>
-                            )}
-                            {co.status === 'pending' && hasRole(['admin', 'gc', 'projectManager']) && (
-                              <>
-                                <Button variant="outline" size="sm" className="text-green-600">
-                                  <CheckCircle className="mr-2 h-4 w-4" />
-                                  Approve
-                                </Button>
-                                <Button variant="outline" size="sm" className="text-red-600">
-                                  <XCircle className="mr-2 h-4 w-4" />
-                                  Reject
-                                </Button>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        {/* Invoices Tab */}
-        <TabsContent value="invoices" className="space-y-4">
-          <Card className="bg-gray-50">
-            <CardHeader>
-              <div className="flex items-center justify-between">
-                <CardTitle className="flex items-center">
-                  <FileText className="mr-2 h-5 w-5" />
-                  Subcontractor Invoices
-                </CardTitle>
-                {hasRole(['admin', 'gc', 'projectManager']) && (
-                  <Button onClick={() => setCreateInvoiceOpen(true)} className="bg-theme-primary hover:bg-theme-primary-hover">
-                    <Plus className="mr-2 h-4 w-4" />
-                    Create Invoice
-                  </Button>
-                )}
-              </div>
-            </CardHeader>
-            <CardContent>
-              {invoicesLoading ? (
-                <div className="text-center py-8">Loading invoices...</div>
-              ) : filteredInvoices.length === 0 ? (
-                <div className="text-center py-8 text-gray-500">
-                  No invoices found.
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  {filteredInvoices.map((invoice: Invoice) => {
-                    const subcontractor = subcontractors.find((s: any) => s.id === invoice.contactId);
-                    return (
-                      <div key={invoice.id} className="border rounded-lg p-4 cursor-pointer hover:bg-gray-50" onClick={() => {
-                        // Find the first document for this Invoice to preview
-                        const invoiceDoc = filteredDocuments.find((doc: ProjectDocument) => 
-                          doc.documentType === 'invoice' && doc.targetId === invoice.id
-                        );
-                        if (invoiceDoc) {
-                          window.open(invoiceDoc.fileUrl, '_blank');
-                        }
-                      }}>
-                        <div className="flex justify-between items-start">
-                          <div className="space-y-2">
-                            <div className="flex items-center space-x-2">
-                              <h3 className="font-medium">Invoice #{invoice.invoiceNumber}</h3>
-                              {getStatusBadge(invoice.status || 'pending', 'invoice')}
-                            </div>
-                            <div className="text-sm text-gray-600 space-y-1">
-                              <p><strong>Subcontractor:</strong> {subcontractor?.name || 'Unknown'}</p>
-                              <p><strong>Trade:</strong> {invoice.trade}</p>
-                              <p><strong>Amount:</strong> ${(invoice.amount ?? 0).toLocaleString()}</p>
-                              <p><strong>Date:</strong> {invoice.submittedDate ? new Date(invoice.submittedDate).toLocaleDateString() : 'No date'}</p>
-                              {invoice.workPeriod && (
-                                <p><strong>Work Period:</strong> {invoice.workPeriod}</p>
-                              )}
-                              {invoice.description && (
-                                <p><strong>Description:</strong> {invoice.description}</p>
-                              )}
-                              
-                              {/* Display attached files */}
-                              {filteredDocuments.filter((doc: ProjectDocument) => 
-                                doc.documentType === 'invoice' && doc.targetId === invoice.id
-                              ).length > 0 && (
-                                <div className="mt-2 pt-2 border-t">
-                                  <p className="text-xs font-medium text-gray-500 mb-2">Attached Files:</p>
-                                  <div className="flex flex-wrap gap-2">
-                                    {filteredDocuments
-                                      .filter((doc: ProjectDocument) => 
-                                        doc.documentType === 'invoice' && doc.targetId === invoice.id
-                                      )
-                                      .map((doc: ProjectDocument) => (
-                                        <div key={doc.id} className="flex items-center space-x-1 bg-gray-100 px-2 py-1 rounded text-xs">
-                                          {getFileIcon(doc.originalFileName)}
-                                          <span className="truncate max-w-20">{doc.originalFileName}</span>
-                                        </div>
-                                      ))}
-                                  </div>
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                          <div className="flex items-center space-x-2" onClick={(e) => e.stopPropagation()}>
-                            <DropdownMenu>
-                              <DropdownMenuTrigger asChild>
-                                <Button variant="ghost" size="sm">
-                                  <MoreVertical className="h-4 w-4" />
-                                </Button>
-                              </DropdownMenuTrigger>
-                              <DropdownMenuContent align="end">
-                                <DropdownMenuItem onClick={() => {
-                                  const invoiceDoc = filteredDocuments.find((doc: ProjectDocument) => 
-                                    doc.documentType === 'invoice' && doc.targetId === invoice.id
-                                  );
-                                  if (invoiceDoc) {
-                                    window.open(invoiceDoc.fileUrl, '_blank');
-                                  }
-                                }}>
-                                  <Download className="mr-2 h-4 w-4" />
-                                  Download
-                                </DropdownMenuItem>
-                                {hasRole(['admin', 'gc', 'projectManager']) && (
-                                <DropdownMenuItem onClick={() => openUploadDialog('invoice', invoice.id.toString())}>
-                                  <Edit className="mr-2 h-4 w-4" />
-                                  Replace
-                                </DropdownMenuItem>
-                                )}
-                                {hasRole(['admin', 'gc', 'projectManager']) && (
-                                  <DropdownMenuItem 
-                                    onClick={() => {
-                                      const invoiceDoc = filteredDocuments.find((doc: ProjectDocument) => 
-                                        doc.documentType === 'invoice' && doc.targetId === invoice.id
-                                      );
-                                      if (invoiceDoc) {
-                                        deleteDocumentMutation.mutate(invoiceDoc.id);
-                                      }
-                                    }}
-                                    className="text-red-600 focus:text-red-600"
-                                  >
-                                    <Trash2 className="mr-2 h-4 w-4" />
-                                    Delete
-                                  </DropdownMenuItem>
-                                )}
-                              </DropdownMenuContent>
-                            </DropdownMenu>
-                            {hasRole(['admin', 'gc', 'projectManager']) && (
-                            <Button 
-                              variant="outline" 
-                              size="sm"
-                              onClick={() => openUploadDialog('invoice', invoice.id.toString())}
-                            >
-                              <Paperclip className="mr-2 h-4 w-4" />
-                              Attach Files
+        <TabsContent value="purchase-orders">
+          <Card><CardHeader>
+            <CardTitle className="flex items-center text-base"><FileCheck className="mr-2 h-5 w-5" />Purchase orders</CardTitle>
+            <p className="text-sm text-muted-foreground">POs are created when a bid is awarded. Send a draft here for vendor signing.</p>
+          </CardHeader>
+            <CardContent className="space-y-3">
+              {queryState(posQ, 'purchase orders') || (
+                purchaseOrders.filter((po) => match(po.poNumber, po.trade, po.vendorName, po.description) && matchStatus(po.status)).length === 0
+                  ? <p className="py-8 text-center text-sm text-gray-500">No purchase orders on this project yet.</p>
+                  : purchaseOrders.filter((po) => match(po.poNumber, po.trade, po.vendorName, po.description) && matchStatus(po.status)).map((po) => (
+                    <div key={po.id} className="min-w-0 rounded-lg border p-3">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <button type="button" className="min-h-11 min-w-0 text-left" onClick={() => setSelectedPO(po)}>
+                          <span className="block break-words font-medium">{po.poNumber || 'Purchase order'}</span>
+                          <span className="block text-sm text-gray-500">{po.trade || 'Trade unknown'} · {po.vendorName || 'Vendor unknown'} · {money(po.amount)}</span>
+                        </button>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {statusBadge(po.status)}
+                          {isStaff && String(po.status || '').toLowerCase() === 'draft' && (
+                            <Button size="sm" className="min-h-11" disabled={sendPOMutation.isPending}
+                              onClick={() => sendPOMutation.mutate(po)}>
+                              <Send className="mr-1 h-4 w-4" /> {sendPOMutation.isPending ? 'Sending…' : 'Send'}
                             </Button>
-                            )}
-                            {invoice.status === 'pending' && hasRole(['admin', 'gc', 'projectManager']) && (
-                              <Button 
-                                variant="outline" 
-                                size="sm" 
-                                className="text-green-600 hover:text-green-700 hover:bg-green-50"
-                                onClick={() => approveInvoiceMutation.mutate(invoice.id)}
-                                disabled={approveInvoiceMutation.isPending}
-                              >
-                                <CheckCircle className="mr-2 h-4 w-4" />
-                                {approveInvoiceMutation.isPending ? 'Approving...' : 'Approve'}
-                              </Button>
-                            )}
-                            {invoice.status === 'approved' && (hasRole('Admin')) && (
-                              <Button 
-                                variant="outline" 
-                                size="sm" 
-                                className="text-theme-primary hover:text-theme-primary hover:bg-blue-50"
-                                onClick={() => markInvoicePaidMutation.mutate(invoice.id)}
-                                disabled={markInvoicePaidMutation.isPending}
-                              >
-                                <DollarSign className="mr-2 h-4 w-4" />
-                                {markInvoicePaidMutation.isPending ? 'Processing...' : 'Mark Paid'}
-                              </Button>
-                            )}
-                          </div>
+                          )}
                         </div>
                       </div>
-                    );
-                  })}
-                </div>
-              )}
-            </CardContent>
-          </Card>
+                      <div className="mt-2">{attachRow('purchase_order', po.id)}</div>
+                    </div>
+                  )))}
+            </CardContent></Card>
         </TabsContent>
 
+        <TabsContent value="change-orders">
+          <Card><CardHeader><CardTitle className="flex items-center text-base"><FileText className="mr-2 h-5 w-5" />Change orders</CardTitle></CardHeader>
+            <CardContent className="space-y-3">
+              {queryState(cosQ, 'change orders') || (
+                changeOrders.filter((co) => match(co.description, co.changeOrderNumber, co.title) && matchStatus(co.status)).length === 0
+                  ? <p className="py-8 text-center text-sm text-gray-500">No change orders found.</p>
+                  : changeOrders.filter((co) => match(co.description, co.changeOrderNumber, co.title) && matchStatus(co.status)).map((co) => (
+                    <div key={co.id} className="min-w-0 rounded-lg border p-3">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="break-words font-medium">{co.title || `CO ${co.changeOrderNumber || ''}`.trim() || 'Change order'}</p>
+                          <p className="break-words text-sm text-gray-600">{co.description || ''}</p>
+                          <p className="text-sm">Cost impact: {money(co.costImpact ?? co.totalAmount ?? co.amount)}</p>
+                        </div>
+                        {statusBadge(co.status)}
+                      </div>
+                      <div className="mt-2 flex flex-wrap items-center gap-2">
+                        {attachRow('change_order', co.id)}
+                        {isFinance && String(co.status || '').toLowerCase() === 'pending' && (
+                          <>
+                            <Button size="sm" variant="outline" className="min-h-11 text-green-700" disabled={coDecisionMutation.isPending}
+                              onClick={() => { if (window.confirm('Approve this change order?')) coDecisionMutation.mutate({ co, decision: 'approved' }); }}>
+                              <CheckCircle className="mr-1 h-4 w-4" /> Approve
+                            </Button>
+                            <Button size="sm" variant="outline" className="min-h-11 text-red-700" disabled={coDecisionMutation.isPending}
+                              onClick={() => { if (window.confirm('Decline this change order?')) coDecisionMutation.mutate({ co, decision: 'declined' }); }}>
+                              <XCircle className="mr-1 h-4 w-4" /> Decline
+                            </Button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )))}
+            </CardContent></Card>
+        </TabsContent>
 
+        <TabsContent value="invoices">
+          <Card><CardHeader>
+            <CardTitle className="flex items-center text-base"><FileText className="mr-2 h-5 w-5" />Subcontractor invoices</CardTitle>
+            <p className="text-sm text-muted-foreground">Read-only here. Create, approve, and pay invoices in <a className="underline" href="/ap">Accounts Payable</a>.</p>
+          </CardHeader>
+            <CardContent className="space-y-3">
+              {!isFinance
+                ? <p className="py-8 text-center text-sm text-gray-500">Invoices are finance-only (admin/GC).</p>
+                : queryState(invoicesQ, 'invoices') || (
+                  invoices.filter((inv) => match(inv.invoiceNumber, inv.trade, inv.vendorName, inv.description) && matchStatus(inv.status)).length === 0
+                    ? <p className="py-8 text-center text-sm text-gray-500">No invoices on this project yet.</p>
+                    : invoices.filter((inv) => match(inv.invoiceNumber, inv.trade, inv.vendorName, inv.description) && matchStatus(inv.status)).map((inv) => (
+                      <div key={inv.id} className="min-w-0 rounded-lg border p-3">
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="break-words font-medium">Invoice {inv.invoiceNumber || inv.id}</p>
+                            <p className="text-sm text-gray-600">{inv.trade || 'Trade unknown'} · {inv.vendorName || inv.company || 'Vendor unknown'} · {money(inv.amount)}</p>
+                            {inv.description && <p className="break-words text-sm text-gray-600">{inv.description}</p>}
+                          </div>
+                          {statusBadge(inv.status)}
+                        </div>
+                        <div className="mt-2">{attachRow('invoice', inv.id)}</div>
+                      </div>
+                    )))}
+            </CardContent></Card>
+        </TabsContent>
       </Tabs>
 
-      {/* Purchase Order Creation Dialog */}
-      <Dialog open={createPOOpen} onOpenChange={setCreatePOOpen}>
-        <DialogContent className="max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>Create Purchase Order from Estimate</DialogTitle>
-          </DialogHeader>
+      <Dialog open={uploadOpen} onOpenChange={setUploadOpen}>
+        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
+          <DialogHeader><DialogTitle>Upload document</DialogTitle></DialogHeader>
           <div className="space-y-4">
             <div>
-              <Label>Select Approved Estimate Item</Label>
-              <Select
-                value={selectedEstimateItem?.id?.toString()}
-                onValueChange={(value) => {
-                  const item = approvedEstimateItems.find((i: any) => i.id.toString() === value);
-                  setSelectedEstimateItem(item);
-                  setPOAmount(item?.estimatedCost?.toString() || '');
-                  setPODescription(item?.description || '');
-                  
-                  // Auto-populate start date from schedule
-                  // Development logging removed
-                  // Development logging removed
-                  
-                  const matchingTask = Array.isArray(projectTasks) ? projectTasks.find((task: any) => 
-                    task.trade?.toLowerCase() === item?.trade?.toLowerCase() ||
-                    task.estimateItemId === item?.id
-                  ) : null;
-                  
-                  // Development logging removed
-                  
-                  if (matchingTask?.startDate) {
-                    const formattedDate = new Date(matchingTask.startDate).toISOString().split('T')[0];
-                    setPOStartDate(formattedDate);
-                  } else {
-                    // If no schedule exists, offer to create one or use default date
-                    const today = new Date().toISOString().split('T')[0];
-                    setPOStartDate(today);
-                  }
-
-                  // Auto-select vendor/subcontractor if they match
-                  if (item?.vendor && subcontractors.length > 0) {
-                    const matchingSubcontractor = subcontractors.find(sub => {
-                      // Try exact company name match first
-                      if (sub.company && sub.company.toLowerCase() === item.vendor.toLowerCase()) {
-                        return true;
-                      }
-                      // Try exact name match
-                      if (sub.name && sub.name.toLowerCase() === item.vendor.toLowerCase()) {
-                        return true;
-                      }
-                      // Try partial match
-                      if (sub.company && sub.company.toLowerCase().includes(item.vendor.toLowerCase())) {
-                        return true;
-                      }
-                      if (sub.name && sub.name.toLowerCase().includes(item.vendor.toLowerCase())) {
-                        return true;
-                      }
-                      // Try trade match as fallback
-                      if (sub.trade && item.trade) {
-                        return sub.trade.toLowerCase() === item.trade.toLowerCase();
-                      }
-                      return false;
-                    });
-                    
-                    setSelectedSubcontractor(matchingSubcontractor || null);
-                  } else {
-                    setSelectedSubcontractor(null);
-                  }
-                }}
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="Select an approved estimate item" />
-                </SelectTrigger>
+              <Label>Document type</Label>
+              <Select value={uploadType} onValueChange={(v) => setUploadType(v as DocType)}>
+                <SelectTrigger className="min-h-11"><SelectValue /></SelectTrigger>
                 <SelectContent>
-                  {approvedEstimateItems.map((item: any) => (
-                    <SelectItem key={item.id} value={item.id.toString()}>
-                      {item.trade} - ${item.estimatedCost?.toLocaleString()} ({item.vendor})
-                    </SelectItem>
-                  ))}
+                  <SelectItem value="build_plan">Build plan</SelectItem>
+                  <SelectItem value="purchase_order">Purchase order attachment</SelectItem>
+                  <SelectItem value="change_order">Change order attachment</SelectItem>
+                  <SelectItem value="invoice">Invoice attachment</SelectItem>
                 </SelectContent>
               </Select>
+              <p className="mt-1 text-sm text-gray-500">Accepted: {ACCEPT[uploadType]}</p>
             </div>
-
-            {selectedEstimateItem && (
-              <div>
-                <Label>Select Subcontractor</Label>
-                <SubcontractorComboBox
-                  subcontractors={filteredSubcontractors}
-                  value={selectedSubcontractor?.id?.toString()}
-                  onValueChange={(value) => {
-                    const sub = filteredSubcontractors.find(s => s.id.toString() === value);
-                    setSelectedSubcontractor(sub);
-                  }}
-                  placeholder="Select a subcontractor"
-                />
-              </div>
-            )}
-
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <Label>Amount</Label>
-                <Input
-                  type="number"
-                  value={poAmount}
-                  onChange={(e) => setPOAmount(e.target.value)}
-                  placeholder="Enter amount"
-                />
-              </div>
-              <div>
-                <div className="flex items-center justify-between">
-                  <Label>
-                    Start Date 
-                    {Array.isArray(projectTasks) && projectTasks.find((task: any) => 
-                      task.trade?.toLowerCase() === selectedEstimateItem?.trade?.toLowerCase() ||
-                      task.estimateItemId === selectedEstimateItem?.id
-                    ) ? ' (from Schedule)' : ' (default: today)'}
-                  </Label>
-                  {selectedEstimateItem && (!Array.isArray(projectTasks) || !projectTasks.find((task: any) => 
-                    task.trade?.toLowerCase() === selectedEstimateItem?.trade?.toLowerCase() ||
-                    task.estimateItemId === selectedEstimateItem?.id
-                  )) && (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => {
-                        // Create a quick schedule task for this estimate item
-                        const taskData = {
-                          projectId: parseInt(projectId),
-                          title: `${selectedEstimateItem.trade} Work`,
-                          trade: selectedEstimateItem.trade,
-                          contactId: selectedSubcontractor?.id,
-                          estimateItemId: selectedEstimateItem.id,
-                          startDate: poStartDate,
-                          endDate: poStartDate, // Same day for now
-                          duration: 1,
-                          status: 'Scheduled',
-                          description: selectedEstimateItem.description || `${selectedEstimateItem.trade} work`,
-                          isAutoGenerated: false,
-                          createdBy: user?.id || 1
-                        };
-                        
-                        fetch(`/api/projects/${projectId}/tasks`, {
-                          method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify(taskData)
-                        }).then(() => {
-                          // Refresh tasks data
-                          queryClient.invalidateQueries({ queryKey: [`/api/projects/${projectId}/tasks`] });
-                          toast({
-                            title: "Schedule Task Created",
-                            description: `Added ${selectedEstimateItem.trade} to project schedule`,
-                          });
-                        });
-                      }}
-                    >
-                      Add to Schedule
-                    </Button>
-                  )}
-                </div>
-                <Input
-                  type="date"
-                  value={poStartDate}
-                  onChange={(e) => setPOStartDate(e.target.value)}
-                  className={poStartDate ? "bg-blue-50 border-blue-300" : ""}
-                />
-              </div>
-            </div>
-
             <div>
-              <Label>Description</Label>
-              <Textarea
-                value={poDescription}
-                onChange={(e) => setPODescription(e.target.value)}
-                placeholder="Enter work description"
-                rows={3}
-              />
-            </div>
-
-            {selectedEstimateItem && (
-              <div className="bg-blue-50 border border-blue-200 p-4 rounded">
-                <h4 className="font-medium mb-2 text-blue-800">Selected Estimate Details</h4>
-                <div className="grid grid-cols-2 gap-4 text-sm">
-                  <div>
-                    <p className="text-gray-600">Trade</p>
-                    <p className="font-medium">{selectedEstimateItem.trade}</p>
-                  </div>
-                  <div>
-                    <p className="text-gray-600">Subcontractor</p>
-                    <p className="font-medium">{selectedEstimateItem.vendor}</p>
-                  </div>
-                  <div>
-                    <p className="text-gray-600">Amount</p>
-                    <p className="font-medium text-green-600">${selectedEstimateItem.estimatedCost?.toLocaleString()}</p>
-                  </div>
-                  <div>
-                    <p className="text-gray-600">Status</p>
-                    <p className="font-medium text-theme-primary">{selectedEstimateItem.status}</p>
-                  </div>
+              <Label htmlFor="documents-files">Files</Label>
+              <button type="button" className="mt-1 flex min-h-24 w-full flex-col items-center justify-center rounded-lg border-2 border-dashed p-4 text-sm text-gray-500"
+                onClick={() => fileInputRef.current?.click()}>
+                <Upload className="mb-2 h-6 w-6" /> Tap to choose files
+              </button>
+              <input id="documents-files" ref={fileInputRef} type="file" className="hidden" multiple
+                accept={ACCEPT[uploadType]} onChange={(e) => setFiles(Array.from(e.target.files || []))} />
+              {files.map((f, i) => (
+                <div key={`${f.name}-${i}`} className="mt-2 flex items-center justify-between gap-2 rounded bg-gray-50 p-2 text-sm">
+                  <span className="min-w-0 break-words">{f.name}</span>
+                  <Button type="button" size="sm" variant="ghost" className="min-h-11" aria-label={`Remove ${f.name}`}
+                    onClick={() => setFiles(files.filter((_, j) => j !== i))}><X className="h-4 w-4" /></Button>
                 </div>
-                {selectedEstimateItem.description && (
-                  <div className="mt-3 pt-3 border-t border-blue-200">
-                    <p className="text-gray-600 text-sm">Description</p>
-                    <p className="text-sm">{selectedEstimateItem.description}</p>
-                  </div>
-                )}
-              </div>
-            )}
-
-            <div className="flex justify-end space-x-2">
-              <Button variant="outline" onClick={() => setCreatePOOpen(false)}>
-                Cancel
-              </Button>
-              <Button 
-                onClick={handleCreatePO}
-                disabled={createPOMutation.isPending || !selectedEstimateItem || !selectedSubcontractor || !poStartDate || !poAmount}
-              >
-                {createPOMutation.isPending ? 'Creating...' : 'Create Purchase Order'}
+              ))}
+            </div>
+            <div>
+              <Label htmlFor="documents-description">Description</Label>
+              <Textarea id="documents-description" value={description} onChange={(e) => setDescription(e.target.value)}
+                placeholder="Optional notes" />
+            </div>
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button variant="outline" className="min-h-11" onClick={() => setUploadOpen(false)}>Cancel</Button>
+              <Button className="min-h-11" disabled={uploadMutation.isPending || files.length === 0}
+                onClick={() => uploadMutation.mutate()}>
+                {uploadMutation.isPending ? 'Uploading…' : `Upload ${files.length || ''} file(s)`}
               </Button>
             </div>
           </div>
         </DialogContent>
       </Dialog>
 
-      {/* Purchase Order Details Modal */}
-      <Dialog open={poDetailsOpen} onOpenChange={setPODetailsOpen}>
-        <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle className="flex items-center justify-between">
-              Purchase Order Details - {selectedPO?.poNumber}
-              <Badge variant="secondary">{selectedPO?.status}</Badge>
-            </DialogTitle>
-          </DialogHeader>
-          
-          {selectedPO && (
-            <div className="space-y-6">
-              {/* PO Overview */}
-              <div className="grid grid-cols-2 gap-6">
-                <Card className="bg-gray-50">
-                  <CardHeader>
-                    <CardTitle className="text-lg">Purchase Order Information</CardTitle>
-                  </CardHeader>
-                  <CardContent className="space-y-3">
-                    <div>
-                      <Label className="text-sm font-medium text-gray-600">PO Number</Label>
-                      <p className="text-lg font-semibold">{selectedPO.poNumber}</p>
-                    </div>
-                    <div>
-                      <Label className="text-sm font-medium text-gray-600">Trade</Label>
-                      <p>{selectedPO.trade}</p>
-                    </div>
-                    <div>
-                      <Label className="text-sm font-medium text-gray-600">Amount</Label>
-                      <p className="text-lg font-semibold text-green-600">
-                        ${selectedPO.amount?.toLocaleString()}
-                      </p>
-                    </div>
-                    <div>
-                      <Label className="text-sm font-medium text-gray-600">Start Date</Label>
-                      <p>{selectedPO.startDate ? new Date(selectedPO.startDate).toLocaleDateString() : 'Not set'}</p>
-                    </div>
-                    <div>
-                      <Label className="text-sm font-medium text-gray-600">Description</Label>
-                      <p className="text-sm">{selectedPO.description}</p>
-                    </div>
-                  </CardContent>
-                </Card>
-
-                {/* Vendor Information */}
-                <Card className="bg-gray-50">
-                  <CardHeader>
-                    <CardTitle className="text-lg">Vendor Information</CardTitle>
-                  </CardHeader>
-                  <CardContent className="space-y-3">
-                    {poVendorDetails ? (
-                      <>
-                        <div>
-                          <Label className="text-sm font-medium text-gray-600">Company</Label>
-                          <p className="font-semibold">{poVendorDetails.company || poVendorDetails.name}</p>
-                        </div>
-                        <div>
-                          <Label className="text-sm font-medium text-gray-600">Contact</Label>
-                          <p>{poVendorDetails.name}</p>
-                        </div>
-                        <div className="flex items-center space-x-2">
-                          <Mail className="h-4 w-4 text-gray-500" />
-                          <p className="text-sm">{poVendorDetails.email}</p>
-                        </div>
-                        <div className="flex items-center space-x-2">
-                          <Phone className="h-4 w-4 text-gray-500" />
-                          <p className="text-sm">{poVendorDetails.phone}</p>
-                        </div>
-                        <div>
-                          <Label className="text-sm font-medium text-gray-600">Trade Specialization</Label>
-                          <p>{poVendorDetails.trade}</p>
-                        </div>
-                        {poVendorDetails.insurance_expiry_date && (
-                          <div>
-                            <Label className="text-sm font-medium text-gray-600">Insurance Expires</Label>
-                            <p className={`text-sm ${new Date(poVendorDetails.insurance_expiry_date) < new Date() ? 'text-red-600' : 'text-green-600'}`}>
-                              {new Date(poVendorDetails.insurance_expiry_date).toLocaleDateString()}
-                            </p>
-                          </div>
-                        )}
-                      </>
-                    ) : (
-                      <p className="text-gray-500">Loading vendor details...</p>
-                    )}
-                  </CardContent>
-                </Card>
-              </div>
-
-              {/* Status History */}
-              {selectedPO.statusHistory && (
-                <Card className="bg-gray-50">
-                  <CardHeader>
-                    <CardTitle className="text-lg">Status History</CardTitle>
-                  </CardHeader>
-                  <CardContent>
-                    <div className="space-y-3">
-                      {(typeof selectedPO.statusHistory === 'string' 
-                        ? JSON.parse(selectedPO.statusHistory) 
-                        : selectedPO.statusHistory || []
-                      ).map((history: any, index: number) => (
-                        <div key={index} className="flex items-center space-x-3 border-l-2 border-blue-200 pl-4">
-                          <div className="w-2 h-2 bg-blue-500 rounded-full"></div>
-                          <div className="flex-1">
-                            <div className="flex justify-between items-center">
-                              <span className="font-medium capitalize">{history.status}</span>
-                              <span className="text-sm text-gray-500">
-                                {new Date(history.date).toLocaleDateString()}
-                              </span>
-                            </div>
-                            {history.note && <p className="text-sm text-gray-600">{history.note}</p>}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </CardContent>
-                </Card>
-              )}
-
-              {/* Terms and Conditions */}
-              <Card className="bg-gray-50">
-                <CardHeader>
-                  <CardTitle className="text-lg flex items-center justify-between">
-                    Terms and Conditions
-                    {hasRole(['admin', 'gc', 'projectManager']) && (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => {
-                          if (editingTerms) {
-                            handleSaveTerms();
-                          } else {
-                            setEditingTerms(true);
-                          }
-                        }}
-                        disabled={updatePOTermsMutation.isPending}
-                      >
-                        {editingTerms ? (
-                          <>
-                            <Save className="h-4 w-4 mr-2" />
-                            {updatePOTermsMutation.isPending ? 'Saving...' : 'Save'}
-                          </>
-                        ) : (
-                          <>
-                            <Edit2 className="h-4 w-4 mr-2" />
-                            Edit
-                          </>
-                        )}
-                      </Button>
-                    )}
-                  </CardTitle>
-                </CardHeader>
-                <CardContent>
-                  {editingTerms ? (
-                    <div className="space-y-3">
-                      <Textarea
-                        value={termsAndConditions}
-                        onChange={(e) => setTermsAndConditions(e.target.value)}
-                        placeholder="Enter terms and conditions for this purchase order..."
-                        rows={8}
-                        className="w-full"
-                      />
-                      <div className="flex justify-end space-x-2">
-                        <Button
-                          variant="outline"
-                          onClick={() => {
-                            setEditingTerms(false);
-                            setTermsAndConditions(selectedPO.termsAndConditions || '');
-                          }}
-                        >
-                          <X className="h-4 w-4 mr-2" />
-                          Cancel
-                        </Button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="min-h-[100px] p-4 bg-gray-50 rounded border">
-                      {termsAndConditions ? (
-                        <pre className="whitespace-pre-wrap text-sm">{termsAndConditions}</pre>
-                      ) : (
-                        <p className="text-gray-500 italic">No terms and conditions specified</p>
-                      )}
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
-
-              {/* Action Buttons */}
-              <div className="flex justify-between items-center pt-4 border-t">
-                <div>
-                  {hasRole(['admin', 'gc', 'projectManager']) && (
-                    <Button
-                      variant="destructive"
-                      onClick={() => {
-                        if (confirm(`Are you sure you want to delete ${selectedPO.poNumber}? This action cannot be undone.`)) {
-                          deletePOMutation.mutate(selectedPO.id);
-                        }
-                      }}
-                      disabled={deletePOMutation.isPending}
-                    >
-                      <Trash2 className="h-4 w-4 mr-2" />
-                      {deletePOMutation.isPending ? 'Deleting...' : 'Delete PO'}
-                    </Button>
-                  )}
-                </div>
-                
-                <div className="flex space-x-3">
-                  <Button variant="outline" onClick={() => setPODetailsOpen(false)}>
-                    Close
-                  </Button>
-                  {hasRole(['admin', 'gc', 'projectManager']) && selectedPO.status === 'draft' && (
-                    <Button className="bg-theme-primary hover:bg-theme-primary-hover">
-                      <Send className="h-4 w-4 mr-2" />
-                      Send to Subcontractor
-                    </Button>
-                  )}
-                </div>
-              </div>
-            </div>
+      <Dialog open={!!preview} onOpenChange={(open) => { if (!open) setPreview(null); }}>
+        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-3xl">
+          <DialogHeader><DialogTitle className="break-words">{preview ? docName(preview) : ''}</DialogTitle></DialogHeader>
+          {preview && (/\.(png|jpe?g|gif|webp)$/i.test(docName(preview))
+            ? <img src={preview.fileUrl} alt={docName(preview)} className="max-h-[65vh] w-full object-contain" />
+            : /\.pdf$/i.test(docName(preview))
+              ? <iframe title={docName(preview)} src={preview.fileUrl} className="h-[65vh] w-full" />
+              : <p className="text-sm text-gray-500">No inline preview for this file type.</p>)}
+          {preview && (
+            <Button className="min-h-11" onClick={() => window.open(preview.fileUrl, '_blank', 'noopener')}>
+              <Download className="mr-2 h-4 w-4" /> Open / download
+            </Button>
           )}
         </DialogContent>
       </Dialog>
 
-      {/* Invoice Creation Dialog */}
-      <Dialog open={createInvoiceOpen} onOpenChange={setCreateInvoiceOpen}>
-        <DialogContent className="max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>Create New Invoice</DialogTitle>
-          </DialogHeader>
-          <form onSubmit={handleCreateInvoice} className="space-y-4">
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <Label htmlFor="invoice-number">Invoice Number *</Label>
-                <Input
-                  id="invoice-number"
-                  value={invoiceFormData.invoiceNumber}
-                  onChange={(e) => handleInvoiceFormChange('invoiceNumber', e.target.value)}
-                  placeholder="INV-2025-001"
-                  required
-                />
-              </div>
-              <div>
-                <Label htmlFor="trade">Trade *</Label>
-                <TradeTypeComboBox
-                  value={invoiceFormData.trade}
-                  onValueChange={(value) => handleInvoiceFormChange('trade', value)}
-                />
-              </div>
-            </div>
-
-            <div>
-              <Label htmlFor="subcontractor">Subcontractor *</Label>
-              <SubcontractorComboBox
-                subcontractors={subcontractors}
-                value={invoiceFormData.contactId}
-                onValueChange={(value) => handleInvoiceFormChange('contactId', value)}
-                placeholder="Select subcontractor"
-              />
-            </div>
-
-            <div className="grid grid-cols-3 gap-4">
-              <div>
-                <Label htmlFor="amount">Total Amount *</Label>
-                <Input
-                  id="amount"
-                  type="number"
-                  step="0.01"
-                  value={invoiceFormData.amount}
-                  onChange={(e) => handleInvoiceFormChange('amount', e.target.value)}
-                  placeholder="0.00"
-                  required
-                />
-              </div>
-              <div>
-                <Label htmlFor="labor-cost">Labor Cost</Label>
-                <Input
-                  id="labor-cost"
-                  type="number"
-                  step="0.01"
-                  value={invoiceFormData.laborCost}
-                  onChange={(e) => handleInvoiceFormChange('laborCost', e.target.value)}
-                  placeholder="0.00"
-                />
-              </div>
-              <div>
-                <Label htmlFor="material-cost">Material Cost</Label>
-                <Input
-                  id="material-cost"
-                  type="number"
-                  step="0.01"
-                  value={invoiceFormData.materialCost}
-                  onChange={(e) => handleInvoiceFormChange('materialCost', e.target.value)}
-                  placeholder="0.00"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <Label htmlFor="work-period">Work Period</Label>
-                <Input
-                  id="work-period"
-                  value={invoiceFormData.workPeriod}
-                  onChange={(e) => handleInvoiceFormChange('workPeriod', e.target.value)}
-                  placeholder="e.g., Jan 1-15, 2025"
-                />
-              </div>
-              <div>
-                <Label htmlFor="submitted-date">Submitted Date</Label>
-                <Input
-                  id="submitted-date"
-                  type="date"
-                  value={invoiceFormData.submittedDate}
-                  onChange={(e) => handleInvoiceFormChange('submittedDate', e.target.value)}
-                />
-              </div>
-            </div>
-
-            <div>
-              <Label htmlFor="description">Description</Label>
-              <Textarea
-                id="description"
-                value={invoiceFormData.description}
-                onChange={(e) => handleInvoiceFormChange('description', e.target.value)}
-                placeholder="Enter detailed description of work performed..."
-                rows={3}
-              />
-            </div>
-
-            <div className="flex justify-end space-x-2 pt-4">
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setCreateInvoiceOpen(false)}
-              >
-                Cancel
-              </Button>
-              <Button
-                type="submit"
-                disabled={createInvoiceMutation.isPending}
-                className="bg-theme-primary hover:bg-theme-primary-hover"
-              >
-                {createInvoiceMutation.isPending ? 'Creating...' : 'Create Invoice'}
-              </Button>
-            </div>
-          </form>
+      <Dialog open={!!selectedPO} onOpenChange={(open) => { if (!open) setSelectedPO(null); }}>
+        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
+          <DialogHeader><DialogTitle className="break-words">{selectedPO?.poNumber || 'Purchase order'}</DialogTitle></DialogHeader>
+          {selectedPO && (
+            <dl className="space-y-2 text-sm">
+              <div><dt className="font-medium">Vendor</dt><dd className="break-words">{selectedPO.vendorName || 'Unknown'}{selectedPO.vendorEmail ? ` · ${selectedPO.vendorEmail}` : ''}</dd></div>
+              <div><dt className="font-medium">Trade</dt><dd>{selectedPO.trade || 'Unknown'}</dd></div>
+              <div><dt className="font-medium">Amount</dt><dd>{money(selectedPO.amount)}</dd></div>
+              <div><dt className="font-medium">Status</dt><dd>{statusBadge(selectedPO.status)}</dd></div>
+              {selectedPO.description && <div><dt className="font-medium">Description</dt><dd className="break-words">{selectedPO.description}</dd></div>}
+              {selectedPO.termsAndConditions && <div><dt className="font-medium">Terms</dt><dd className="whitespace-pre-wrap break-words">{selectedPO.termsAndConditions}</dd></div>}
+              {selectedPO.signedByName && <div><dt className="font-medium">Signed by</dt><dd>{selectedPO.signedByName}</dd></div>}
+            </dl>
+          )}
         </DialogContent>
       </Dialog>
-
-      {/* Document Preview Dialog */}
-      <Dialog open={previewDialogOpen} onOpenChange={setPreviewDialogOpen}>
-        <DialogContent className="max-w-4xl max-h-[90vh] overflow-hidden">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Eye className="h-5 w-5" />
-              Document Preview: {previewDocument?.originalFileName}
-            </DialogTitle>
-          </DialogHeader>
-          
-          <div className="flex-1 overflow-hidden">
-            {previewDocument && (
-              <div className="h-[70vh] w-full">
-                {canPreviewInline(previewDocument.originalFileName) ? (
-                  <div className="h-full w-full">
-                    {getFileExtension(previewDocument.originalFileName) === 'pdf' ? (
-                      <div className="h-full w-full flex flex-col">
-                        <div className="flex-1 bg-gray-100 rounded border flex items-center justify-center">
-                          <div className="text-center space-y-4">
-                            <div className="mx-auto w-16 h-16 bg-red-100 rounded-full flex items-center justify-center">
-                              <FileText className="h-8 w-8 text-red-600" />
-                            </div>
-                            <div>
-                              <h3 className="text-lg font-medium text-gray-900 mb-2">PDF Document Preview</h3>
-                              <p className="text-sm text-gray-600 mb-4">
-                                {previewDocument.originalFileName}
-                              </p>
-                              <div className="space-y-2">
-                                <Button
-                                  onClick={() => window.open(previewDocument.fileUrl, '_blank')}
-                                  className="bg-blue-600 hover:bg-blue-700 text-white"
-                                >
-                                  <Eye className="mr-2 h-4 w-4" />
-                                  Open in New Tab
-                                </Button>
-                                <Button
-                                  variant="outline"
-                                  onClick={() => {
-                                    const link = document.createElement('a');
-                                    link.href = previewDocument.fileUrl;
-                                    link.download = previewDocument.originalFileName;
-                                    document.body.appendChild(link);
-                                    link.click();
-                                    document.body.removeChild(link);
-                                  }}
-                                >
-                                  <Download className="mr-2 h-4 w-4" />
-                                  Download PDF
-                                </Button>
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="h-full w-full flex items-center justify-center bg-gray-50 rounded">
-                        <img
-                          src={previewDocument.fileUrl}
-                          alt={previewDocument.originalFileName}
-                          className="max-w-full max-h-full object-contain"
-                        />
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="h-full w-full flex flex-col items-center justify-center bg-gray-50 rounded">
-                    <FileIcon className="h-16 w-16 text-gray-400 mb-4" />
-                    <p className="text-lg font-medium text-gray-600 mb-2">
-                      Preview not available
-                    </p>
-                    <p className="text-sm text-gray-500 mb-4">
-                      This file type cannot be previewed inline
-                    </p>
-                    <Button
-                      onClick={() => window.open(previewDocument.fileUrl, '_blank')}
-                      className="bg-theme-primary hover:bg-theme-primary-hover"
-                    >
-                      <Download className="mr-2 h-4 w-4" />
-                      Download to View
-                    </Button>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          <div className="flex items-center justify-between pt-4 border-t">
-            <div className="flex items-center gap-4 text-sm text-gray-600">
-              <span>File size: {previewDocument?.fileSize ? formatFileSize(previewDocument.fileSize) : 'Unknown'}</span>
-              <span>•</span>
-              <span>Uploaded: {previewDocument?.createdAt ? new Date(previewDocument.createdAt).toLocaleDateString() : 'Unknown'}</span>
-            </div>
-            <div className="flex gap-2">
-              <Button
-                variant="outline"
-                onClick={() => window.open(previewDocument?.fileUrl, '_blank')}
-              >
-                <Download className="mr-2 h-4 w-4" />
-                Download
-              </Button>
-              <Button
-                variant="outline"
-                onClick={() => setPreviewDialogOpen(false)}
-              >
-                Close
-              </Button>
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
-
     </div>
   );
 }

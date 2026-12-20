@@ -255,3 +255,56 @@ Tyler-gated / held (unchanged): live per-role TEST login + Sam takeoff
 end-to-end, authenticated mobile audit, prod backfill/enforcement,
 Builder 2, public signup, Stripe keys/real money, Nicole pilot, legal
 wording, backup PITR/export rehearsal, test-password rotation.
+
+---
+
+# Wave21 continuation — Dec 20, 2026 (base `6a8e7fb`, PR #161 merged)
+
+Honest ~93% unchanged. Holds unchanged.
+
+## Gaps closed in wave21
+
+1. **DocumentsTab rebuilt on canonical surfaces** (1,994 → ~450 lines):
+   documents via GET `/api/documents?projectId=` + Storage
+   `projects/{id}/documents/*` upload + `documents` doc
+   (`visibleToClient:false`, `inSsot:false`, uploader-bound metadata,
+   same shape as GlobalDocuments); admin-only delete (rules parity).
+   POs via GET/POST-send `/api/projects/:id/purchase-orders[/:poId/send]`
+   with the budget gate surfaced — over-budget requires a GC/admin
+   override reason (prompted, server-stamped), never auto-overridden.
+   Manual PO create/terms-edit/delete retired (bid award generates POs;
+   no such server routes exist). CO approve/decline now real
+   (PATCH `.../change-orders/:coId/decision`, admin/gc only; PM
+   read-only). Invoices read-only via `/api/invoices/project/:id`
+   (admin/gc; PM gets an explicit finance-only note, no 403 query);
+   create/approve/pay stay in AP. Unknown amounts render
+   "Amount unknown", never $0. Mobile: 2-col tabs, 44px targets,
+   wrapping cards. Source-guard suite
+   `documentsTabLegacy.test.tsx` (5 tests) pins the retired routes out.
+2. **Dead Gantt/legacy deleted** — 20 files, ~6,400 lines, each
+   grep/import-graph verified unrouted and unimported outside the dead
+   set: `components/gantt/*` (sample-data builder), `advanced/GanttChart`
+   + `useAdvancedGantt` + `types/gantt`, `timeline/CleanTimelineBuilder`
+   + `timeline/GanttChart` + `timeline/PhaseGanttChart`, both legacy
+   `PurchaseOrdersSection`s, `AutomatedInvoiceManagement`,
+   `SubcontractorPurchaseOrders`, `EditEstimateItemDialog` (last live
+   `/api/documents/upload` caller). Live `modules/gantt/*` (SkyelineGantt)
+   and routed `AdvancedTimelineBuilder` untouched.
+3. **Mobile audit `--role` is real** — see script; per-role route subsets
+   + forbidden-route probes. Authenticated run still Tyler-gated
+   (TEST accounts/password), not executed.
+
+## Suites run this round (direct binaries, no `npx`)
+
+Client non-emulator 27 suites / 271 tests passed; functions 61 suites /
+942 tests passed; root `tsc --noEmit` clean; `vite build` ok.
+Emulator rules suites: CI is the proof (no Java locally).
+
+## Gaps remaining
+
+Buildable: other unrouted legacy components facet-by-facet; two
+`PurchaseOrdersSection` TODO comments in `functions/src/index.ts`
+(cosmetic). Tyler-gated/held unchanged: live per-role TEST login + Sam
+takeoff, authenticated mobile audit, backfill/enforcement, Builder 2,
+public signup, Stripe/money, Nicole pilot, legal, backup, password
+rotation.
