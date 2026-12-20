@@ -302,6 +302,17 @@ describe('GET /api/bid-requests/by-token/:token', () => {
     expect(r.res._get().statusCode).toBe(404);
   });
 
+  test('Wave37: expired token returns stub only — no scope/plans/selections', async () => {
+    const { handler } = setup();
+    const r = makeReqRes({ token: 'token-expired-123456789' });
+    await handler(r.req, r.res);
+    const out = r.res._get();
+    expect(out.payload.tokenExpired).toBe(true);
+    expect(out.payload.plans).toBeUndefined();
+    expect(out.payload.scope).toBeUndefined();
+    expect(out.payload.selections).toBeUndefined();
+  });
+
   test('malformed (short) token is 400', async () => {
     const { handler } = setup();
     const { req, res } = makeReqRes({ token: 'short' });

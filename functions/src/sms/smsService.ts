@@ -60,7 +60,7 @@ export function verifyTwilioSignature(req: Request): boolean {
   const authToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
   // Wave35 fail-closed: missing token rejects, except explicit
   // emulator/test. A secret-binding lapse must not open the webhook.
-  if (!authToken) return process.env.FUNCTIONS_EMULATOR === 'true' || process.env.NODE_ENV === 'test';
+  if (!authToken) return process.env.FUNCTIONS_EMULATOR === 'true';
   const signature = String(req.headers['x-twilio-signature'] || '');
   if (!signature) return false;
 

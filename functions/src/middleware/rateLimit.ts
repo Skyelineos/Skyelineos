@@ -105,6 +105,45 @@ export const RATE_LIMIT_BUCKETS: RateLimitBucket[] = [
     test: (m, p) => m === 'POST' && PAID_AI_PATHS.some((re) => re.test(p)),
   },
   {
+    // OAuth callbacks: state guessing + a Firestore tx per hit.
+    name: 'oauth-callback',
+    limit: 60,
+    windowMs: 10 * MIN,
+    keyBy: 'ip',
+    test: (_m, p) => p === '/qbo/oauth/callback'
+      || /^\/api\/ingestionlab\/oauth\/(gmail|drive|calendar)\/callback$/.test(p),
+  },
+  {
+    name: 'health',
+    limit: 120,
+    windowMs: 10 * MIN,
+    keyBy: 'ip',
+    test: (_m, p) => p === '/api/health',
+  },
+  {
+    // Authenticated outbound comms / dispatch: spam + cost surface.
+    name: 'outbound-comms',
+    limit: 120,
+    windowMs: HOUR,
+    keyBy: 'auth',
+    test: (m, p) => m === 'POST' && (
+      p === '/api/sms/send' || p === '/api/send-portal-invite'
+      || p === '/api/send-portal-invite-sms'
+      || p === '/api/bid-packages/dispatch'
+      || p === '/api/bid-requests/send'
+      || /^\/api\/estimates\/[^/]+\/send-to-client$/.test(p)
+      || /^\/api\/ingestionlab\/(ingest\/|upload)/.test(p)),
+  },
+  {
+    // Default POST cap: unbucketed paths still get a flood ceiling
+    // (parser runs before auth on public allowlist; see index.ts).
+    name: 'default-post',
+    limit: 600,
+    windowMs: HOUR,
+    keyBy: 'ip',
+    test: (m, p) => m === 'POST' && p.startsWith('/api/') && !p.startsWith('/api/places/'),
+  },
+  {
     // Google Places proxy: autocomplete fires per keystroke burst.
     name: 'places',
     limit: 600,
@@ -209,8 +248,19 @@ export function authSubject(req: any): string | null {
   } catch { return null; }
 }
 
+function bucketIdentityIp(req: any): string {
+  const ip = clientIp(req);
+  if (ip.includes(':')) {
+    // Collapse IPv6 to /64: privacy-address rotation within a LAN
+    // must not mint fresh buckets.
+    const groups = ip.split('::')[0].split(':').filter(Boolean);
+    return groups.slice(0, 4).join(':') + '::/64';
+  }
+  return ip;
+}
+
 function bucketKey(bucket: RateLimitBucket, req: any): string {
-  let identity = clientIp(req);
+  let identity = bucketIdentityIp(req);
   if (bucket.keyBy === 'auth') {
     // Verified uid (set by authMiddleware) is the only unforgeable,
     // IP-rotation-proof key. The unverified-sub+IP fallback exists
@@ -221,7 +271,7 @@ function bucketKey(bucket: RateLimitBucket, req: any): string {
     if (typeof uid === 'string' && uid) identity = `uid:${uid}`;
     else {
       const sub = authSubject(req);
-      if (sub) identity = `${sub}@${clientIp(req)}`;
+      if (sub) identity = `${sub}@${bucketIdentityIp(req)}`;
     }
   }
   return createHash('sha256').update(`${bucket.name}:${identity}`).digest('hex');
@@ -247,9 +297,14 @@ export function createRateLimiter(now: () => number = Date.now) {
         (b) => (!keyBy || b.keyBy === keyBy) && b.test(method, path));
       if (!bucket) return { allowed: true };
       const t = now();
-      // Opportunistic sweep so the map cannot grow unbounded.
+      // Hard cap: sweep expired, then evict oldest-reset entries so
+      // rotating keys cannot grow the map unboundedly in a window.
       if (windows.size > 10_000) {
         for (const [k, v] of windows) if (v.resetAt <= t) windows.delete(k);
+        if (windows.size > 10_000) {
+          const sorted = [...windows.entries()].sort((a, b) => a[1].resetAt - b[1].resetAt);
+          for (const [k] of sorted.slice(0, windows.size - 10_000)) windows.delete(k);
+        }
       }
       const key = bucketKey(bucket, req);
       let entry = windows.get(key);

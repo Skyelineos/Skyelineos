@@ -44,7 +44,7 @@ export function redactToken(token: string): string {
 // stops working within the hour instead of granting permanent file access.
 // Best-effort: if signing fails (missing file / IAM), we fall back to the
 // caller-provided long-lived URL so the sub can still see their plans.
-async function signPlanUrl(storagePath: string, fallbackUrl: string): Promise<string> {
+async function signPlanUrl(storagePath: string): Promise<string | null> {
   try {
     const file = admin.storage().bucket().file(storagePath);
     const [url] = await file.getSignedUrl({
@@ -55,7 +55,7 @@ async function signPlanUrl(storagePath: string, fallbackUrl: string): Promise<st
     return url;
   } catch (e: any) {
     console.warn('[bidToken] signed URL failed for', storagePath, e?.message || e);
-    return fallbackUrl;
+    return null; // never fall back to a long-lived stored URL
   }
 }
 
@@ -289,6 +289,16 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
       // The GET itself still serves the invitation (a read); only the
       // flip is suspended. A skipped flip is harmless — the vendor
       // still sees 'pending' and the next unsuspended view flips it.
+      if (tokenExpired) {
+        // Expired link: minimal stub only. Returning scope/plans/
+        // selections + minting fresh signed URLs made expiry cosmetic.
+        return res.json({
+          bidRequestId, projectId, projectName,
+          trade: br.trade || undefined,
+          vendor: { vendorName: vendor.vendorName, bidStatus: vendor.bidStatus, alreadyResponded: !!vendor.bidResponseId },
+          tokenExpired: true,
+        });
+      }
       const suspended = await isBidsWriteSuspended(db);
       if (vendor.bidStatus === 'pending' && !tokenExpired && !suspended) {
         const vendorsArr = [...(br.vendors as any[])];
@@ -304,14 +314,29 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
       // refs the sub doesn't need, keep download url + filename + size for the
       // UI listing.
       const rawPlans = Array.isArray(br.plans) ? (br.plans as any[]) : [];
-      const publicPlans: PublicBidPlan[] = await Promise.all(
+      const planPrefix = `projects/${projectId}/`;
+      const publicPlans: PublicBidPlan[] = (await Promise.all(
         rawPlans
           .filter(p => p && typeof p.url === 'string' && p.url)
           .map(async p => {
             const storagePath = typeof p.storagePath === 'string' ? p.storagePath : undefined;
-            const url = storagePath
-              ? await signPlanUrl(storagePath, String(p.url))
-              : String(p.url);
+            // Only sign objects under THIS project — a stored plan
+            // pointing at another project's file must not mint a URL.
+            if (storagePath && !storagePath.startsWith(planPrefix)) return null;
+            let url: string | null;
+            if (storagePath) {
+              url = await signPlanUrl(storagePath);
+            } else {
+              // Legacy plan without storagePath: only Google Storage
+              // https URLs, never an arbitrary stored link.
+              try {
+                const u = new URL(String(p.url));
+                url = u.protocol === 'https:'
+                  && (u.hostname === 'firebasestorage.googleapis.com' || u.hostname === 'storage.googleapis.com')
+                  ? u.href : null;
+              } catch { url = null; }
+            }
+            if (!url) return null;
             return {
               name: typeof p.name === 'string' && p.name ? p.name : 'Plan',
               url,
@@ -319,7 +344,7 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
               size: typeof p.size === 'number' ? p.size : undefined,
             };
           }),
-      );
+      )).filter(Boolean) as PublicBidPlan[];
 
       // Resolve attached selection IDs into public-safe records. The token IS
       // the auth for this view — any sub holding a valid invite token to this

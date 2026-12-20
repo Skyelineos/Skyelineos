@@ -208,11 +208,11 @@ service firebase.storage {
 
     // ── User-owned scratch space ──────────────────────────────────────────────
     match /users/{userId}/{allPaths=**} {
-      allow read: if isSignedIn() && request.auth.uid == userId;
-      allow create, update: if isSignedIn() && request.auth.uid == userId
+      allow read: if isSignedIn() && userRole() != 'deactivated' && request.auth.uid == userId;
+      allow create, update: if isSignedIn() && userRole() != 'deactivated' && request.auth.uid == userId
         && uploaderUidBound() && sizeUnderMB(25)
         && (isMedia() || ct() == 'application/pdf');
-      allow delete: if isSignedIn() && request.auth.uid == userId;
+      allow delete: if isSignedIn() && userRole() != 'deactivated' && request.auth.uid == userId;
     }
 
     // ── Project files ─────────────────────────────────────────────────────────
@@ -232,7 +232,7 @@ service firebase.storage {
     // object (customMetadata.uploaderUid) for the getDownloadURL call every
     // upload helper makes right after uploading.
     function sensitiveProjectFolder(folder) {
-      return folder in ['bid-packages', 'bid-submissions', 'bid-compare',
+      return folder.lower() in ['bid-packages', 'bid-submissions', 'bid-compare',
                         'estimate-imports', 'estimates', 'lumberTakeoffs',
                         'compliance', 'sub-invoices'];
     }
@@ -241,30 +241,54 @@ service firebase.storage {
         && resource.metadata != null
         && resource.metadata.get('uploaderUid', '') == request.auth.uid;
     }
+    // Uploader grant requires CURRENT project membership — removal
+    // from the project revokes read/overwrite/delete of own uploads.
+    function isProjectMember(projectId) {
+      // Lean on purpose: cross-service get() budget. Staff reach the
+      // uploader branch via isProjectStaff in each allow; here only
+      // assigned members (PM/designer/sub in assignedUserIds) and
+      // the project client count as current members.
+      return isAssigned(projectId) || isProjectClient(projectId);
+    }
+    // Single function with lets: repeated predicate calls in the
+    // create allow blew the cross-service get() budget (emulator
+    // denied the uploader's own overwrite).
+    function projectFolderCreateOk(projectId, folder) {
+      let staff = isProjectStaff(projectId);
+      let assigned = isAssigned(projectId);
+      let role = userRole();
+      let client = isProjectClient(projectId);
+      let overwriteOk = resource == null || staff
+        || ((assigned || client) && isUploader());
+      let folderOk = staff
+        || (folder in ['takeoffs', 'rfis', 'channels', 'documents']
+            && role == 'designer'
+            && (assigned || project(projectId).get('assignedDesignerId', '') == request.auth.uid))
+        || (folder in ['rfis', 'channels', 'compliance', 'sub-invoices']
+            && role == 'sub' && assigned)
+        || (folder in ['recommendationPhotos', 'channels'] && client);
+      return overwriteOk && folderOk;
+    }
     match /projects/{projectId}/{folder}/{allPaths=**} {
       allow read: if isProjectStaff(projectId)
         || (!sensitiveProjectFolder(folder)
             && (isAssignedDesigner(projectId)
                 || isAssignedSub(projectId)
                 || isProjectClient(projectId)))
-        || (isSignedIn() && isUploader());
+        || (isProjectMember(projectId) && isUploader());
       // Storage `create` covers overwrite uploads too (`update` is
       // metadata-only), so the overwrite guard lives here: replacing
       // an existing object (resource != null) is staff/uploader only.
       allow create: if uploaderUidBound() && sizeUnderMB(100) && isProjectFile()
-        && (resource == null || isProjectStaff(projectId) || (isSignedIn() && isUploader()))
-        && (isProjectStaff(projectId)
-        || (folder in ['takeoffs', 'rfis', 'channels', 'documents'] && isAssignedDesigner(projectId))
-        || (folder in ['rfis', 'channels', 'compliance', 'sub-invoices'] && isAssignedSub(projectId))
-        || (folder in ['recommendationPhotos', 'channels'] && isProjectClient(projectId)));
+        && projectFolderCreateOk(projectId, folder);
       // Wave35 overwrite-split: update (destroy/tamper existing) is
       // staff or the object's uploader — folder scope alone let any
       // assigned sub/designer/client overwrite anyone else's file.
       allow update: if uploaderUidBound() && sizeUnderMB(100) && isProjectFile()
-        && (isProjectStaff(projectId) || (isSignedIn() && isUploader()));
+        && (isProjectStaff(projectId) || (isProjectMember(projectId) && isUploader()));
       // Delete-split: project staff, or the uploader of that object.
       allow delete: if isProjectStaff(projectId)
-        || (isSignedIn() && isUploader());
+        || (isProjectMember(projectId) && isUploader());
     }
 
     // ── Bid attachments — staff + the OWNING sub only ─────────────────────────
@@ -360,19 +384,19 @@ service firebase.storage {
       return firestore.get(/databases/(default)/documents/communications/$(threadId)).data;
     }
     match /communications/{threadId}/{allPaths=**} {
-      allow read: if isStaff()
-        || (isSignedIn() && userRole() != 'deactivated'
-            && firestore.exists(/databases/(default)/documents/communications/$(threadId))
-            && request.auth.uid in commThread(threadId).get('memberUids', []));
+      // PM only when a thread member; GC/admin anywhere. Uploader
+      // overwrite/delete requires current membership.
+      function commMember() {
+        return isSignedIn() && userRole() != 'deactivated'
+          && firestore.exists(/databases/(default)/documents/communications/$(threadId))
+          && request.auth.uid in commThread(threadId).get('memberUids', []);
+      }
+      allow read: if isGCOnly() || commMember();
       allow create: if uploaderUidBound() && sizeUnderMB(100) && isProjectFile()
-        && (resource == null || isStaff() || (isSignedIn() && isUploader()))
-        && (isStaff()
-        || (isSignedIn() && userRole() != 'deactivated'
-            && firestore.exists(/databases/(default)/documents/communications/$(threadId))
-            && request.auth.uid in commThread(threadId).get('memberUids', [])));
+        && (isGCOnly() || (commMember() && (resource == null || isUploader())));
       allow update: if uploaderUidBound() && sizeUnderMB(100) && isProjectFile()
-        && (isStaff() || (isSignedIn() && isUploader()));
-      allow delete: if isStaff() || (isSignedIn() && isUploader());
+        && (isGCOnly() || (commMember() && isUploader()));
+      allow delete: if isGCOnly() || (commMember() && isUploader());
     }
 
     // ── Subcontractor documents (W-9 / insurance / agreement) ───────────────

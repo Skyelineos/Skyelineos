@@ -128,7 +128,7 @@ export function registerEstimateRoutes(
         typeof body.pdfStoragePath === 'string'
           ? body.pdfStoragePath.trim()
           : '';
-      const pdfDownloadUrl =
+      let pdfDownloadUrl =
         typeof body.pdfDownloadUrl === 'string'
           ? body.pdfDownloadUrl.trim()
           : '';
@@ -178,6 +178,9 @@ export function registerEstimateRoutes(
           }
         } catch { okUrl = false; }
         if (!okUrl) return res.status(400).json({ error: 'pdfDownloadUrl must be the storage URL of this estimate PDF' });
+        // Emit canonical href only — raw caller string could carry
+        // embedded newlines that inject lines into the text email.
+        pdfDownloadUrl = new URL(pdfDownloadUrl).href;
       }
       const title: string = String(estimate.title || 'Estimate');
       const totalAmount: number = Number(estimate.totalAmount || 0);

@@ -920,3 +920,17 @@ rejected only in authority position. (10) Timesheet userId pinned
 ZWSP/C0 formula guard. Catalog dialogs gated.
 Local: functions 70 suites/1032+ tests, client unit 37/365+, tsc
 clean root+functions. Emulator rules: CI is proof on exact SHA.
+
+# Wave37 — audit residuals after PR184
+Expired bid token stub-only (no scope/plans/selections/signed URLs);
+plan signing pinned to projects/{projectId}/, no long-lived URL
+fallback; auth before 30mb parser for non-allowlisted /api + 256KB
+public body cap; rate buckets oauth-callback/health/outbound-comms/
+default-post, limiter map hard cap, IPv6 /64 bucket identity;
+Twilio emulator-only bypass (NODE_ENV=test removed); estimate URL
+canonical href emitted; dispatch email stored URLs https+escaped;
+storage uploader grant requires current project/thread membership,
+comms PM member-only, sensitive folder case-fold, deactivated
+scratch closed; firestore settings duplicate block removed +
+orgReadOk, timesheet approved freeze (GC status-only un-approve),
+status enum, userId nonempty, owner PM assigned-only.

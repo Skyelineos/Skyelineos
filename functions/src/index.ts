@@ -92,6 +92,47 @@ app.use(cors({ origin: true }));
 import { rateLimitMiddleware } from './middleware/rateLimit';
 import { hashBearerToken } from './lib/tokenHash';
 app.use(rateLimitMiddleware);
+// ── Auth middleware helper ────────────────────────────────────────────────────
+// Verifies the caller's Firebase ID token and populates req.user + req.userProfile.
+// Declared up here (rather than inline at first use) so that `app.use('/api', authMiddleware)`
+// below can gate the legacy Express routes wholesale. Closes the unauthed
+// /api/** exposure called out in docs/Security_Exposure_Assessment.md.
+// SKY-003 round 6 (P4): the implementation lives in
+// ./middleware/authMiddleware so the cutoff + profile resolution are
+// regression-testable without importing this file (which boots the
+// whole app at import time). The middleware also enforces the
+// emergency session cutoff (auth_time > 1796582400, same as
+// firestore.rules:18) — a pre-cutoff session is rejected with 401.
+import { createAuthMiddleware } from './middleware/authMiddleware';
+const authMiddleware = createAuthMiddleware(db);
+
+// Wave37: auth BEFORE the 30mb parser for non-allowlisted /api paths
+// (unauthenticated flood must not be parsed/retained first), and a
+// small body cap for public allowlisted posts.
+import { normalizeRatePath } from './middleware/rateLimit';
+const PUBLIC_API_PATHS = [
+  /^\/api\/health$/, /^\/api\/contact$/, /^\/api\/feedback\/guest$/,
+  /^\/api\/sms\/(inbound|webhook)$/, /^\/api\/voice\//,
+  /^\/api\/bid-requests\/by-token\//, /^\/api\/proposals\/sign\//,
+  /^\/api\/leads\/(intake|public-intake)$/,
+  /^\/api\/portal-invites\/resolve$/,
+  /^\/api\/(qbo|stripe)\/webhook$/,
+  /^\/api\/ingestionlab\/oauth\/(gmail|drive|calendar)\/callback$/,
+];
+app.use((req: any, res: any, next: any) => {
+  const path = normalizeRatePath(String(req.path || req.url || ''));
+  const isPublic = PUBLIC_API_PATHS.some((re) => re.test(path));
+  if (isPublic && req.method === 'POST') {
+    const len = Number(req.headers?.['content-length'] || 0);
+    if (len > 256 * 1024) return res.status(413).json({ error: 'Request body too large' });
+    return next();
+  }
+  if (path.startsWith('/api/') && !isPublic && req.method !== 'OPTIONS') {
+    return authMiddleware(req, res, next);
+  }
+  return next();
+});
+
 // Raised from the 100kb default so the AI Inbox ingest route can accept
 // base64-encoded invoice PDFs / receipt images inline (a ~20MB PDF is ~27MB
 // base64). Other routes are unaffected — this is just an upper bound.
@@ -110,19 +151,6 @@ app.use(express.json({
 app.use(express.urlencoded({ extended: false }));
 
 
-// ── Auth middleware helper ────────────────────────────────────────────────────
-// Verifies the caller's Firebase ID token and populates req.user + req.userProfile.
-// Declared up here (rather than inline at first use) so that `app.use('/api', authMiddleware)`
-// below can gate the legacy Express routes wholesale. Closes the unauthed
-// /api/** exposure called out in docs/Security_Exposure_Assessment.md.
-// SKY-003 round 6 (P4): the implementation lives in
-// ./middleware/authMiddleware so the cutoff + profile resolution are
-// regression-testable without importing this file (which boots the
-// whole app at import time). The middleware also enforces the
-// emergency session cutoff (auth_time > 1796582400, same as
-// firestore.rules:18) — a pre-cutoff session is rejected with 401.
-import { createAuthMiddleware } from './middleware/authMiddleware';
-const authMiddleware = createAuthMiddleware(db);
 
 // ── Public route allowlist ────────────────────────────────────────────────────
 // These MUST be registered BEFORE `app.use('/api', authMiddleware)` so they
