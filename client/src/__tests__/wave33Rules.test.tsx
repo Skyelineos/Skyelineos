@@ -47,7 +47,8 @@ describe('wave33 settings allowlist', () => {
     await assertFails(getDoc(doc(as('sub1'), 'settings/financialPosition')));
     await assertFails(getDoc(doc(as('client1'), 'settings/futureSecret')));
     await assertFails(getDoc(doc(as('designer1'), 'settings/futureSecret')));
-    await assertSucceeds(getDoc(doc(as('pm1'), 'settings/futureSecret')));
+    await assertFails(getDoc(doc(as('pm1'), 'settings/futureSecret')));
+    await assertFails(getDoc(doc(as('pm1'), 'settings/financialPosition')));
     await assertSucceeds(getDoc(doc(as('gc1'), 'settings/financialPosition')));
   });
 });

@@ -2623,9 +2623,9 @@ service cloud.firestore {
     // Single-doc settings (e.g., settings/google with placeId). GC manages.
     match /settings/{settingId} {
       // Wave33 allowlist (was denylist: any future settings doc was
-      // born readable by every signed-in role). Staff read all;
+      // born readable by every signed-in role). GC/admin read all;
       // portal roles only the three docs their surfaces use.
-      allow read: if isGC() || (isActiveSignedIn() && settingId in ['companyInfo','google','pipeline']);
+      allow read: if isGCOnly() || (isGC() && settingId in ['companyInfo','google','pipeline','projectDefaults']) || (isActiveSignedIn() && settingId in ['companyInfo','google','pipeline']);
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
       allow update: if isGCOnly() && orgIdImmutable();
       allow delete: if isGCOnly();
@@ -2816,7 +2816,7 @@ service cloud.firestore {
 
     // App-wide settings (pipeline stages, etc.)
     match /settings/{docId} {
-      allow read: if isGC() || (isActiveSignedIn() && docId in ['companyInfo','google','pipeline']);
+      allow read: if isGCOnly() || (isGC() && docId in ['companyInfo','google','pipeline','projectDefaults']) || (isActiveSignedIn() && docId in ['companyInfo','google','pipeline']);
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
       allow update: if isGCOnly() && orgIdImmutable();
       allow delete: if isGCOnly();
