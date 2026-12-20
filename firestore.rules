@@ -1438,7 +1438,7 @@ service cloud.firestore {
             && request.resource.data.memberUids.hasAll(resource.data.memberUids)
             && commProjectId(resource.data) != ''
             && request.resource.data.memberUids.hasOnly(resource.data.memberUids.concat(
-                 get(/databases/$(database)/documents/projects/$(commProjectId(resource.data))).data.get('assignedUserIds', []))))
+                 get(/databases/$(database)/documents/projects/$(commProjectId(resource.data))).data.get('assignedUserIds', [])))))
         && orgIdImmutable();
       allow delete: if isAdmin();
 
@@ -1965,7 +1965,7 @@ service cloud.firestore {
                  .hasOnly(['lastMessageAt', 'lastMessageText', 'memberUids'])
             && request.resource.data.memberUids.hasAll(resource.data.memberUids)
             && request.resource.data.memberUids.hasOnly(resource.data.memberUids.concat(
-                 get(/databases/$(database)/documents/projects/$(projectId)).data.get('assignedUserIds', []))))
+                 get(/databases/$(database)/documents/projects/$(projectId)).data.get('assignedUserIds', [])))))
         && orgIdImmutable();
       allow delete: if isProjectScopedStaff(projectId);
 
