@@ -19,6 +19,7 @@
 import { onDocumentCreated } from 'firebase-functions/v2/firestore';
 import * as admin from 'firebase-admin';
 import { fireTriggerForMany } from '../notifications/fireTrigger';
+import { isDeactivatedProfile } from '../middleware/authMiddleware';
 
 if (!admin.apps.length) admin.initializeApp();
 
@@ -90,7 +91,7 @@ export const newLeadAlert = onDocumentCreated(
   };
   await fireTriggerForMany(
     { db, triggerKey: 'lead_created', audience: 'team', variables, projectId: undefined },
-    adminsSnap.docs.map(d => d.id),
+    adminsSnap.docs.filter(d => !isDeactivatedProfile(d.data())).map(d => d.id),
   );
   console.log(`[newLeadAlert] lead ${event.params.clientId} (${where}) → ${adminsSnap.size} admin(s) via fireTrigger`);
   },
