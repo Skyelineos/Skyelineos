@@ -33,7 +33,7 @@ describe('wave15 residuals', () => {
     for (const f of ['firestore.rules', 'storage.rules']) {
       const t = fs.readFileSync(path.join(root, f), 'utf8');
       expect(t).toContain("u.get('archived', false) == true");
-      expect(t).toContain(".lower() in ['deactivated'");
+      expect(t).toContain("s in ['deactivated'");
     }
     const signin = fs.readFileSync(path.join(root, 'client/src/pages/SignIn.tsx'), 'utf8');
     expect(signin).not.toContain("getDocs(collection(db, 'contacts'))");
