@@ -269,7 +269,11 @@ service cloud.firestore {
       return isGCOnly() || pmAssignedTo(pid);
     }
     function isAssignedDesigner(pid) {
-      return isDesignerOnly() && projectAssigned(pid);
+      // Wave 6: designer-of-record (assignedDesignerId) counts, not only assignedUserIds.
+      return isDesignerOnly() && (projectAssigned(pid)
+        || (pid is string && pid != ''
+          && exists(/databases/$(database)/documents/projects/$(pid))
+          && get(/databases/$(database)/documents/projects/$(pid)).data.get('assignedDesignerId', '') == request.auth.uid));
     }
     function isAssignedSub(pid) {
       return isSubOnly() && projectAssigned(pid);
@@ -389,7 +393,7 @@ service cloud.firestore {
       // not subject to this read rule. The PM update allowlist below stays.
       allow read: if isGCOnly()
         || (clientOwns(resource.data))
-        || (isDesigner() && request.auth.uid in resource.data.assignedUserIds)
+        || (isDesigner() && (request.auth.uid in resource.data.get('assignedUserIds', []) || resource.data.get('assignedDesignerId','') == request.auth.uid))
         || (isSub() && request.auth.uid in resource.data.assignedUserIds);
       // Only admin/GC create new projects (D-001: PMs can't create/delete).
       // Tenancy prep: a client-written orgId must match an active own

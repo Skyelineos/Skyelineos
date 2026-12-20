@@ -13,6 +13,7 @@ import { requireStaff } from '../middleware/rbac';
 import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 import { contactsForCaller, listUnclaimedSubsForCaller, listMineForCaller, pmContactCreateAllowed } from './contactScope';
 import { normalizeRole } from '../middleware/rbac';
+import { CONTACT_PROTECTED_FIELDS } from '../middleware/projectScope';
 
 // Placeholder directory shown to GC/admin on an empty install (legacy
 // behavior, unchanged). Never shown to a PM.
@@ -158,7 +159,13 @@ export function registerContactCreateRoute(
         && !(await pmContactCreateAllowed(db, req.user.uid, contactData))) {
         return res.status(403).json({ error: 'PM contacts must belong to an assigned project' });
       }
-      const { orgId: _org, ...safeContact } = contactData;
+      const { orgId: _org, ...restContact } = contactData;
+      // Wave 6: PM create cannot seed protected identity/compliance fields.
+      const safeContact: Record<string, any> = { ...restContact };
+      if (normalizeRole(req.userProfile?.role) === 'projectManager') {
+        for (const f of CONTACT_PROTECTED_FIELDS) delete safeContact[f];
+        delete safeContact.createdBy;
+      }
       const contactOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user?.uid });
       const docRef = await db.collection('contacts').add({
         ...safeContact,

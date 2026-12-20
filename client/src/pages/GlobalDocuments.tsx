@@ -146,7 +146,7 @@ function UploadDialog({ open, onClose, projects, userId, userName }: UploadDialo
     setUploading(true);
     try {
       const ext = file.name.split('.').pop() ?? '';
-      const storagePath = `documents/${projectId}/${Date.now()}_${file.name}`;
+      const storagePath = `projects/${projectId}/documents/${Date.now()}_${file.name}`;
       const storageRef = ref(storage, storagePath);
       const uploadTask = uploadBytesResumable(storageRef, file);
 
@@ -172,6 +172,7 @@ function UploadDialog({ open, onClose, projects, userId, userName }: UploadDialo
         uploadedBy: userId,
         uploadedByName: userName,
         visibleToClient,
+        storagePath,
         createdAt: Timestamp.now(),
       });
 

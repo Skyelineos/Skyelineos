@@ -2313,10 +2313,14 @@ app.post('/api/invoices/:id/link-po/:poId', requireFinance, async (req: any, res
 
 // ── Purchase Orders ──────────────────────────────────────────────────────────
 
-app.get('/api/purchase-orders', requireStaff, async (_req: any, res: any) => {
+app.get('/api/purchase-orders', requireStaff, async (req: any, res: any) => {
   try {
-    const snap = await db.collection('purchaseOrders').orderBy('createdAt', 'desc').get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    // Wave 6: PM only assigned-project POs (was every PO).
+    const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
+    const rows = scope === 'all'
+      ? (await db.collection('purchaseOrders').orderBy('createdAt', 'desc').get()).docs.map(d => ({ id: d.id, ...d.data() }))
+      : await docsForProjects(db, 'purchaseOrders', scope);
+    res.json(rows);
   } catch (e) { res.json([]); }
 });
 
