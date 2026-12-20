@@ -626,10 +626,10 @@ app.post('/api/bids/request-revision', requireGcOnly, async(req:any,res:any)=>{
 app.get('/api/estimates', requireGcOnly, async (req: any, res: any) => {
   try {
     const estimatesSnapshot = await db.collection('estimates').get();
-    const estimates = estimatesSnapshot.docs.map(doc => ({
+    const estimates = await orgFilterFinancial(req.user.uid, estimatesSnapshot.docs.map(doc => ({
       id: doc.id,
       ...doc.data()
-    }));
+    })));
     
     console.log(`📊 Retrieved ${estimates.length} estimates from Firestore`);
     res.json(estimates);

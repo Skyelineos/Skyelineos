@@ -25,6 +25,7 @@ import type { Express, Request, Response } from 'express';
 import type { firestore as adminFirestore } from 'firebase-admin';
 import * as admin from 'firebase-admin';
 import { qboRequest, getQboConnection } from './qboClient';
+import { financialOrgScope, financialRowInOrg } from '../lib/tenantAuth';
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -283,6 +284,15 @@ export function registerQboSyncRoutes(
           candidates.push({ ref: d.ref, data: ex });
         }
       }
+
+      const recScope = await financialOrgScope(db as any, uid || '');
+      const scopedCandidates = candidates.filter((c) => {
+        const parts = c.ref.path.split('/');
+        const projectId = parts[0] === 'projects' ? parts[1] : c.data.projectId;
+        return financialRowInOrg({ ...c.data, projectId }, recScope.orgId, recScope.projectOrgById);
+      });
+      candidates.length = 0;
+      candidates.push(...scopedCandidates);
 
       // 3. For each QBO purchase, find the best Skyeline match.
       const matched: any[] = [];

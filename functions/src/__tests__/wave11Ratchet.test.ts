@@ -10,8 +10,8 @@ describe('wave11 org ratchet + PM contacts rules', () => {
   test('ratchet guards cover the widened collection set', () => {
     const creates = (rules.match(/orgIdCreateOk\(request\.resource\.data\)/g) || []).length;
     const updates = (rules.match(/orgIdImmutable\(\)/g) || []).length;
-    expect(creates).toBeGreaterThanOrEqual(30);
-    expect(updates).toBeGreaterThanOrEqual(28);
+    expect(creates).toBeGreaterThanOrEqual(60);
+    expect(updates).toBeGreaterThanOrEqual(59);
   });
   test('contacts direct read/create/update is GC-only (PM uses API DTO)', () => {
     const block = rules.slice(rules.indexOf('match /contacts/{contactId}'));
