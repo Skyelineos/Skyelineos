@@ -116,6 +116,8 @@ describe('wave6 dual-read org', () => {
     const rows=[{orgId:'skyeline'},{orgId:'b'},{}];
     expect(filterDocsForOrg(rows,null)).toHaveLength(3);
     expect(filterDocsForOrg(rows,'skyeline')).toHaveLength(2);
-    expect(filterDocsForOrg(rows,'b')).toHaveLength(1);
+    // orgB member must NOT receive legacy (no-orgId) Skyeline docs
+    expect(filterDocsForOrg(rows,'b')).toEqual([{orgId:'b'}]);
+    expect(filterDocsForOrg(rows,'skyeline')).toEqual([{orgId:'skyeline'},{}]);
   });
 });

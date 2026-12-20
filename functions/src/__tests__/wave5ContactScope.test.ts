@@ -34,3 +34,34 @@ describe('wave5 designer document scope basis',()=>{
     expect(await accessibleProjectIds(db,'x','client')).toEqual([]);
   });
 });
+
+import { preferredVendorsForCaller } from '../contacts/contactScope';
+describe('wave7 designer preferred vendors', () => {
+  const contacts: any = {
+    v1: { name: 'Vendor One', email: 'v1@test', role: 'sub', preferredCategories: ['Kitchen'], compliance: 'secret' },
+    v2: { name: 'Blacklisted', role: 'vendor', preferredCategories: ['Kitchen'], blacklisted: true },
+    v3: { name: 'Client', role: 'client', preferredCategories: ['Kitchen'] },
+    v4: { name: 'Other Org', role: 'sub', preferredCategories: ['Kitchen'], orgId: 'orgB' },
+  };
+  const db: any = { collection: (name: string) => ({
+    where: (f: string, _op: string, val: string) => ({
+      limit: () => ({ get: async () => ({ docs: Object.entries(contacts)
+        .filter(([, c]: any) => (c[f] || []).includes(val))
+        .map(([id, c]) => ({ id, data: () => c })) }) }),
+      get: async () => ({ docs: name === 'orgMemberships'
+        ? [{ id: 'skyeline_des1', data: () => ({ orgId: 'skyeline', userId: 'des1', role: 'designer', status: 'active' }) }]
+        : [] }),
+    }),
+    doc: () => ({ get: async () => ({ exists: false, data: () => undefined }) }),
+  }) };
+  test('designer gets category DTO, blacklist/client/other-org excluded, no compliance', async () => {
+    const r: any = await preferredVendorsForCaller(db, 'des1', 'designer', 'Kitchen');
+    expect(r.ok).toBe(true);
+    expect(r.vendors.map((v: any) => v.id)).toEqual(['v1']);
+    expect(r.vendors[0].compliance).toBeUndefined();
+  });
+  test('client/sub denied, empty category 400', async () => {
+    expect((await preferredVendorsForCaller(db, 'c', 'client', 'Kitchen') as any).status).toBe(403);
+    expect((await preferredVendorsForCaller(db, 'des1', 'designer', '') as any).status).toBe(400);
+  });
+});

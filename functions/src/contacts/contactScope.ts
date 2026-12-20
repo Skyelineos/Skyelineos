@@ -249,3 +249,39 @@ export async function listMineForCaller(
   } catch { /* index may not exist — ignore */ }
   return Array.from(out.values());
 }
+
+// ── preferred vendors by selection category (wave 7 designer facet) ─────
+// Designer cannot read contacts directly (isGC read rule) and is 403 on
+// GET /api/contacts, so RequestBidUpdate's vendor picker was always empty
+// for a designer. Category-scoped DTO only; blacklisted excluded.
+export async function preferredVendorsForCaller(
+  db: admin.firestore.Firestore, uid: string, rawRole: unknown, category: unknown,
+): Promise<{ ok: true; vendors: Record<string, any>[] } | { ok: false; status: number; error: string }> {
+  const role = normalizeRole(rawRole);
+  if (!GC_ROLES.has(role) && role !== 'designer') {
+    return { ok: false, status: 403, error: 'Insufficient permissions' };
+  }
+  const cat = typeof category === 'string' ? category.trim() : '';
+  if (!cat || cat.length > 200) return { ok: false, status: 400, error: 'category required' };
+  const snap = await db.collection('contacts')
+    .where('preferredCategories', 'array-contains', cat).limit(200).get();
+  let rows = snap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) })) as Record<string, any>[];
+  const orgId = await resolveCallerOrgId(db as any, uid);
+  rows = filterDocsForOrg(rows, orgId);
+  const vendors = rows
+    .filter((r) => r.blacklisted !== true && isSubOrVendorContact(r))
+    .map((r) => ({
+      id: r.id,
+      name: r.name || [r.firstName, r.lastName].filter(Boolean).join(' ') || r.company || 'Unnamed',
+      email: typeof r.email === 'string' ? r.email : undefined,
+      phone: typeof r.phone === 'string' ? r.phone : undefined,
+      trade: r.trade || (Array.isArray(r.trades) ? r.trades[0] : undefined),
+      preferredCategories: Array.isArray(r.preferredCategories) ? r.preferredCategories : [],
+    }));
+  return { ok: true, vendors };
+}
+function isSubOrVendorContact(data: Record<string, any>): boolean {
+  const role = String(data.role || '').toLowerCase().trim();
+  const type = String(data.type || '').toLowerCase().trim();
+  return SUB_ROLES.has(role) || SUB_ROLES.has(type);
+}

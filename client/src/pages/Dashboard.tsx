@@ -67,15 +67,15 @@ export default function Dashboard() {
                 Bid Follow-Up card, whose unanswered-bid rows live here
                 now with a consequence and a deep link. */}
             <ActionCenterCard showFinancials={showFinancials} />
-            <TeamAccessRequestsCard />
+            {showFinancials && <TeamAccessRequestsCard />}
             <RemindersCard />
-            <PendingReviewsCard />
+            {showFinancials && <PendingReviewsCard />}
             <SignoffQueueCard />
             <UnsignedSchedulesCard />
             <MissingTasksAlertCard />
             <MissingTradeAlertCard />
             <MissingTradeScopesCard />
-            <GCTodayFeed />
+            {showFinancials && <GCTodayFeed />}
           </>
         )}
 

@@ -59,7 +59,7 @@ import { callerCanAccessProject as callerCanAccessProjectP0 } from './middleware
 import { loadProjectContacts } from './contacts/projectContacts';
 // P0 round 3 — PM project DTO, contact scoping, social publish routes.
 import { sanitizeProjectForRole } from './projects/projectDto';
-import { resolveOrgIdForWrite } from './lib/tenantAuth';
+import { resolveOrgIdForWrite, resolveCallerOrgId, filterDocsForOrg } from './lib/tenantAuth';
 import { sanitizeSelectionForRole } from './projects/selectionDto';
 import {
   splitSelectionInternal, mergeSelectionInternal, selectionInternalRef,
@@ -274,12 +274,23 @@ registerQbExportRoutes(app, db);  // GET /api/financial/qb-export/preview + POST
 // P0-4 (isolation round 2b): was company-wide for any staff role. admin/gc
 // still get every project; a PM gets ONLY assigned projects (projects read
 // rule: isGCOnly() || pmInList()).
+// Wave 7 tenant scan filter: dual-read org filter for whole-collection
+// server scans. No memberships = legacy unchanged; skyeline org = skyeline
+// + legacy (no-orgId) docs; any other org = only its own docs, legacy
+// excluded (filterDocsForOrg legacyOrgId='skyeline'); multi-org without
+// selection throws (fail closed 500).
+async function orgFilterRows<T extends { orgId?: unknown }>(uid: string, rows: T[]): Promise<T[]> {
+  const orgId = await resolveCallerOrgId(db as any, uid);
+  return filterDocsForOrg(rows, orgId);
+}
+
 app.get('/api/projects', requireStaff, async (req: any, res: any) => {
   try {
     const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
-    const rows = scope === 'all'
+    const rawRows = scope === 'all'
       ? (await db.collection('projects').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
       : await projectsByIds(db, scope);
+    const rows = await orgFilterRows(req.user.uid, rawRows);
     // P0 round 3 (Blocker 1): a PM gets the operational allowlist only.
     const projects = rows.map((p: any) => sanitizeProjectForRole(req.userProfile?.role, p));
 
@@ -955,9 +966,9 @@ app.get('/api/search', requireStaff, async (req: any, res: any) => {
     const searchResults: any[] = [];
 
     // Search projects
-    const projectRows: any[] = scope === 'all'
+    const projectRows: any[] = await orgFilterRows(req.user.uid, scope === 'all'
       ? (await db.collection('projects').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
-      : await projectsByIds(db, scope);
+      : await projectsByIds(db, scope));
     // P0 round 3 (Blocker 1): PM project hits carry the operational allowlist only.
     const projects = projectRows.map((p: any) => ({
       type: 'project',
@@ -972,9 +983,9 @@ app.get('/api/search', requireStaff, async (req: any, res: any) => {
     const contacts = await searchContactsForCaller(db, req.user.uid, req.userProfile?.role, query);
     
     // Search tasks
-    const taskRows: any[] = scope === 'all'
+    const taskRows: any[] = await orgFilterRows(req.user.uid, scope === 'all'
       ? (await db.collection('tasks').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
-      : await docsForProjects(db, 'tasks', scope);
+      : await docsForProjects(db, 'tasks', scope));
     const tasks = taskRows.map((t: any) => ({
       type: 'task',
       ...t,
@@ -1264,9 +1275,9 @@ app.get('/api/dashboard', async (req: any, res: any) => {
     const isGc = scope === 'all';
 
     // Get project statistics
-    const projects: any[] = isGc
+    const projects: any[] = await orgFilterRows(uid, isGc
       ? (await db.collection('projects').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
-      : await projectsByIds(db, scope);
+      : await projectsByIds(db, scope));
 
     const activeProjects = projects.filter((p: any) => p.status === 'in_progress' || p.status === 'active');
     const completedProjects = projects.filter((p: any) => p.status === 'completed');
@@ -1279,9 +1290,9 @@ app.get('/api/dashboard', async (req: any, res: any) => {
       : null;
 
     // Get task statistics
-    const rawTasks: any[] = isGc
+    const rawTasks: any[] = await orgFilterRows(uid, isGc
       ? (await db.collection('tasks').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
-      : await docsForProjects(db, 'tasks', scope);
+      : await docsForProjects(db, 'tasks', scope));
     const tasks = filterTasksForRole(role, uid, rawTasks);
     const completedTasks = tasks.filter((t: any) => t.status === 'completed');
     const overdueTasks = tasks.filter((t: any) => t.status !== 'completed' && new Date(t.dueDate) < new Date());

@@ -27,12 +27,12 @@ import { canonicalRole } from '@shared/roleNormalize';
  * rejects an unfiltered PM/designer list), nothing for anyone else.
  * One-shot read, refreshed when the scope changes.
  */
-export function useScopedProjectList(): { id: string; name: string }[] {
+export function useScopedProjectList(): { id: string; name: string; status?: string }[] {
   const scope = useProjectScope();
   const { user } = useAuth();
   const uid = user?.firebaseUid || (user?.id != null ? String(user.id) : '');
   const isPm = canonicalRole(user?.role) === 'projectManager';
-  const [list, setList] = useState<{ id: string; name: string }[]>([]);
+  const [list, setList] = useState<{ id: string; name: string; status?: string }[]>([]);
   useEffect(() => {
     if (scope.kind === 'loading') return;
     if (scope.kind === 'none') { setList([]); return; }
@@ -45,13 +45,25 @@ export function useScopedProjectList(): { id: string; name: string }[] {
         .catch(() => { if (!cancelled) setList([]); });
       return () => { cancelled = true; };
     }
-    const q = scope.kind === 'projects'
-      ? query(collection(db, 'projects'), where('assignedUserIds', 'array-contains', uid))
-      : collection(db, 'projects');
-    getDocs(q)
-      .then((snap) => {
+    const queries = scope.kind === 'projects'
+      ? [query(collection(db, 'projects'), where('assignedUserIds', 'array-contains', uid)),
+         // Designer-of-record projects may not list the designer in
+         // assignedUserIds (wave 6) — merge both, dedupe by id.
+         ...(canonicalRole(user?.role) === 'designer'
+           ? [query(collection(db, 'projects'), where('assignedDesignerId', '==', uid))] : [])]
+      : [collection(db, 'projects')];
+    Promise.allSettled(queries.map((q) => getDocs(q as any))).then((rs) => rs.filter((r): r is PromiseFulfilledResult<any> => r.status === 'fulfilled').map((r) => r.value))
+      .then((snaps) => {
         if (cancelled) return;
-        setList(snap.docs.map((d) => ({ id: d.id, name: (d.data() as { name?: string }).name ?? d.id })));
+        const byId = new Map<string, { id: string; name: string; status?: string }>();
+        snaps.forEach((snap) => snap.docs.forEach((d) => {
+          const data = d.data() as { name?: string; status?: string };
+          byId.set(d.id, { id: d.id, name: data.name ?? d.id, status: data.status });
+        }));
+        // Designer scope is assignment-bound: drop anything outside scope ids
+        // (defense if a query shape widens later).
+        const rows = [...byId.values()];
+        setList(scope.kind === 'projects' ? rows.filter((r) => scope.projectIds.includes(r.id)) : rows);
       })
       .catch(() => { if (!cancelled) setList([]); });
     return () => { cancelled = true; };
