@@ -29,7 +29,7 @@ beforeAll(async () => {
     await setDoc(doc(db, 'users/client1'), { role: 'client' });
     await setDoc(doc(db, 'users/sub1'), { role: 'sub' });
     await setDoc(doc(db, 'users/worker1'), { role: 'projectManager' });
-    await setDoc(doc(db, 'projects/p1'), { name: 'P1', assignedUserIds: ['pm1'] });
+    await setDoc(doc(db, 'projects/p1'), { name: 'P1', assignedUserIds: ['pm1', 'worker1'] });
     await setDoc(doc(db, 'settings/pipeline'), { stages: ['lead'] });
     await setDoc(doc(db, 'timesheets/tsPm'), { userId: 'pm1', projectId: 'p1', hours: 8, status: 'submitted', date: '2026-12-20' });
     await setDoc(doc(db, 'settings/companyInfo'), { gcName: 'Tyler' });
@@ -97,5 +97,9 @@ describe('wave33 timesheets owner', () => {
       { userId: 'pm1', projectId: 'p1', hours: -4, status: 'draft', date: '2026-12-20' }));
     await assertFails(setDoc(doc(as('pm1'), 'timesheets/tsBig'),
       { userId: 'pm1', projectId: 'p1', hours: 100, status: 'draft', date: '2026-12-20' }));
+    // Wave37: approved sheets frozen; GC status-only un-approve works.
+    await assertFails(updateDoc(doc(as('pm1'), 'timesheets/ts1'), { hours: 20 }));
+    await assertFails(updateDoc(doc(as('pm1'), 'timesheets/ts1'), { status: 'submitted' }));
+    await assertSucceeds(updateDoc(doc(as('gc1'), 'timesheets/ts1'), { status: 'submitted' }));
   });
 });

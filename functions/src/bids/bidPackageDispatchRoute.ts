@@ -123,6 +123,15 @@ function escapeHtml(s: string): string {
     .replace(/'/g, '&#39;');
 }
 
+/** Stored URLs go into vendor email href/src: https-only + escaped,
+ *  so a stored '"><a href=evil>' cannot break out of the attribute. */
+function safeHref(raw: unknown): string {
+  try {
+    const u = new URL(String(raw || ''));
+    return u.protocol === 'https:' ? escapeHtml(u.href) : '#';
+  } catch { return '#'; }
+}
+
 function buildPackageEmailHtml(args: {
   vendorName: string;
   projectName: string;
@@ -153,7 +162,7 @@ function buildPackageEmailHtml(args: {
     const plansHtml = td.plans && td.plans.length > 0
       ? `<div style="margin:12px 0 4px 0;">
           <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.6px;color:#8a6a2c;margin-bottom:6px;">Plans / Documents (${td.plans.length})</div>
-          ${td.plans.map(p => `<div style="margin:0 0 6px 0;"><a href="${p.url}" style="display:inline-block;background:#ffffff;border:1px solid #C9A96E;color:#141414;text-decoration:none;padding:8px 14px;border-radius:4px;font-size:13px;font-weight:500;">⬇ ${escapeHtml(p.name)}${typeof p.size === 'number' && p.size > 0 ? ` <span style="color:#888;font-weight:400;">(${formatBytes(p.size)})</span>` : ''}</a></div>`).join('')}
+          ${td.plans.map(p => `<div style="margin:0 0 6px 0;"><a href="${safeHref(p.url)}" style="display:inline-block;background:#ffffff;border:1px solid #C9A96E;color:#141414;text-decoration:none;padding:8px 14px;border-radius:4px;font-size:13px;font-weight:500;">⬇ ${escapeHtml(p.name)}${typeof p.size === 'number' && p.size > 0 ? ` <span style="color:#888;font-weight:400;">(${formatBytes(p.size)})</span>` : ''}</a></div>`).join('')}
         </div>`
       : '';
     // Selections table — surfaces what the client picked so subs bid against
@@ -168,7 +177,7 @@ function buildPackageEmailHtml(args: {
               ${td.selections.map(s => `
                 <tr>
                   <td style="vertical-align:top;padding:6px 8px 6px 0;width:64px;">
-                    ${s.imageUrl ? `<img src="${s.imageUrl}" alt="${escapeHtml(s.productName || s.category || 'Selection')}" style="width:56px;height:56px;object-fit:cover;border-radius:4px;border:1px solid #e5e3da;display:block;" />` : `<div style="width:56px;height:56px;border-radius:4px;border:1px solid #e5e3da;background:#FAFAF6;"></div>`}
+                    ${s.imageUrl ? `<img src="${safeHref(s.imageUrl)}" alt="${escapeHtml(s.productName || s.category || 'Selection')}" style="width:56px;height:56px;object-fit:cover;border-radius:4px;border:1px solid #e5e3da;display:block;" />` : `<div style="width:56px;height:56px;border-radius:4px;border:1px solid #e5e3da;background:#FAFAF6;"></div>`}
                   </td>
                   <td style="vertical-align:top;padding:6px 0;">
                     <div style="font-size:13px;font-weight:600;color:#141414;">${escapeHtml(s.productName || s.category || 'Selection')}</div>
@@ -179,7 +188,7 @@ function buildPackageEmailHtml(args: {
                       ${s.category && s.description ? ' · ' : ''}
                       ${s.description ? `<span>${escapeHtml(s.description)}</span>` : ''}
                     </div>
-                    ${s.productUrl ? `<div style="margin-top:4px;"><a href="${s.productUrl}" style="font-size:12px;color:#8a6a2c;text-decoration:underline;">View product</a></div>` : ''}
+                    ${s.productUrl ? `<div style="margin-top:4px;"><a href="${safeHref(s.productUrl)}" style="font-size:12px;color:#8a6a2c;text-decoration:underline;">View product</a></div>` : ''}
                   </td>
                 </tr>
               `).join('')}
