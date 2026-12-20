@@ -46,6 +46,14 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+// Modular FieldValue, NOT admin.firestore.FieldValue: the functions
+// emulator proxies firebase-admin and returns admin.firestore as a
+// bound function, which drops the statics Object.assign'ed onto it —
+// admin.firestore.FieldValue is undefined there (Wave27 smoke: POST
+// 500 'Cannot read properties of undefined (reading delete)' at the
+// ref.update literal, after the Storage save had already succeeded).
+// Production is unaffected, which is why only the emulator caught it.
+import { FieldValue } from 'firebase-admin/firestore';
 import multer from 'multer';
 import { randomBytes } from 'crypto';
 import { Readable } from 'stream';
@@ -310,9 +318,9 @@ export function registerSubcontractorDocumentsRoutes(
   /** documentationCompletedAt: set when the last required doc lands,
    *  cleared when any doc is removed. Returns the value to store. */
   function completedAtValue(contact: Record<string, any>, contactId: string): any {
-    if (!allUploaded(contact, contactId)) return admin.firestore.FieldValue.delete();
+    if (!allUploaded(contact, contactId)) return FieldValue.delete();
     return contact.documentationCompletedAt
-      || admin.firestore.FieldValue.serverTimestamp();
+      || FieldValue.serverTimestamp();
   }
 
   /** Mirror the award-gate flag on the linked user doc, if any. The
@@ -326,7 +334,7 @@ export function registerSubcontractorDocumentsRoutes(
       await db.collection('users').doc(uid).set(
         {
           [TYPE_META[type].userFlag]: value,
-          complianceUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          complianceUpdatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true },
       );
@@ -397,12 +405,6 @@ export function registerSubcontractorDocumentsRoutes(
         };
         await bucket().file(storagePath).save(file.buffer, {
           contentType: 'application/pdf',
-          // Simple upload, like every other save() in functions/src:
-          // the buffer is already in memory (≤10MB), so a resumable
-          // session only adds a failure mode (Wave27 emulator smoke:
-          // POST 500 'Cannot read properties of undefined (reading
-          // delete)' with the default resumable upload).
-          resumable: false,
           metadata: { metadata: { uploaderUid: req.user.uid, contactId, documentType: type } },
         });
 
@@ -421,13 +423,13 @@ export function registerSubcontractorDocumentsRoutes(
         await ref.update({
           subcontractorDocuments: nextContact.subcontractorDocuments,
           ...(previousCompliance
-            ? { [`compliance.${TYPE_META[type].complianceKey}`]: admin.firestore.FieldValue.delete() }
+            ? { [`compliance.${TYPE_META[type].complianceKey}`]: FieldValue.delete() }
             : {}),
           [TYPE_META[type].flag]: true,
           // Purge any legacy stored URL: paths only, signed on read.
-          [TYPE_META[type].urlField]: admin.firestore.FieldValue.delete(),
+          [TYPE_META[type].urlField]: FieldValue.delete(),
           documentationCompletedAt: completedAtValue(nextContact, contactId),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
           updatedBy: req.user.uid,
         });
         const committedPath = storagePath;
@@ -510,12 +512,12 @@ export function registerSubcontractorDocumentsRoutes(
         await ref.update({
           subcontractorDocuments: docs,
           ...(clearCompliance
-            ? { [`compliance.${TYPE_META[type].complianceKey}`]: admin.firestore.FieldValue.delete() }
+            ? { [`compliance.${TYPE_META[type].complianceKey}`]: FieldValue.delete() }
             : {}),
           [TYPE_META[type].flag]: complianceSurvives,
-          [TYPE_META[type].urlField]: admin.firestore.FieldValue.delete(),
+          [TYPE_META[type].urlField]: FieldValue.delete(),
           documentationCompletedAt: completedAtValue(nextContact, contactId),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
           updatedBy: req.user.uid,
         });
         // Objects after pointers, each only under its expected prefix.

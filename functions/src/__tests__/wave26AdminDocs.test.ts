@@ -16,6 +16,13 @@ import {
 const POST_CUTOFF = 1796582401;
 const DELETE_SENTINEL = { __delete: true };
 
+jest.mock('firebase-admin/firestore', () => ({
+  FieldValue: {
+    serverTimestamp: () => 'SERVER_TS',
+    delete: () => ({ __delete: true }),
+  },
+}));
+
 jest.mock('firebase-admin', () => {
   const verifyIdToken = jest.fn(async (_t: string) => ({
     auth_time: 1796582401, uid: 'admin-1', email: 'admin@test.local', email_verified: true,
@@ -298,14 +305,12 @@ describe('PATCH role/status hardening', () => {
 // ── Subcontractor documents ──────────────────────────────────────────
 
 function fakeBucket() {
-  const saved: Array<{ path: string; contentType: string; resumable?: boolean }> = [];
+  const saved: Array<{ path: string; contentType: string }> = [];
   const deleted: string[] = [];
   const signed: Array<{ path: string; expires: number }> = [];
   const bucket = () => ({
     file: (p: string) => ({
-      save: async (_buf: any, o: any) => {
-        saved.push({ path: p, contentType: o.contentType, resumable: o.resumable });
-      },
+      save: async (_buf: any, o: any) => { saved.push({ path: p, contentType: o.contentType }); },
       delete: async () => { deleted.push(p); },
       getSignedUrl: async (o: any) => {
         signed.push({ path: p, expires: o.expires });
@@ -369,12 +374,7 @@ describe('subcontractor documents', () => {
     expect(entry.storagePath).toMatch(/^contact-documents\/legacy\/c1\/w9-\d+-[0-9a-f]+\.pdf$/);
     expect(entry).toMatchObject({ fileName: 'w9.pdf', mimeType: 'application/pdf', uploadedBy: 'gc-1' });
     expect(JSON.stringify(c)).not.toContain('signed.test');
-    // Wave27: simple (non-resumable) upload — the in-memory buffer
-    // needs no resumable session; the default resumable save 500'd
-    // in the emulator smoke ('reading delete' of undefined).
-    expect(fb.saved).toEqual([{
-      path: entry.storagePath, contentType: 'application/pdf', resumable: false,
-    }]);
+    expect(fb.saved).toEqual([{ path: entry.storagePath, contentType: 'application/pdf' }]);
     expect(db.store.get('users/sub-1').w9Filed).toBe(true);
   });
 
@@ -752,5 +752,24 @@ describe('subcontractor documents', () => {
     expect(b.req.body.documentType).toBe('w9');
     expect(b.req.file.originalname).toBe('w9.pdf');
     expect(isPdfUpload(b.req.file)).toBe(true);
+  });
+});
+
+describe('wave27 subdocs FieldValue regression guard', () => {
+  test('route uses modular FieldValue, never admin.firestore.FieldValue', () => {
+    // The functions emulator proxies firebase-admin and returns
+    // admin.firestore as a bound function without its statics, so
+    // admin.firestore.FieldValue is undefined there and POST 500'd
+    // ('reading delete') after the Storage save succeeded. The
+    // emulator smoke in CI is the end-to-end proof; this pins the
+    // import shape so it cannot regress silently.
+    const fs = require('fs');
+    const path = require('path');
+    const src = fs.readFileSync(
+      path.join(__dirname, '..', 'contacts', 'subcontractorDocumentsRoute.ts'), 'utf8',
+    );
+    expect(src).toContain("import { FieldValue } from 'firebase-admin/firestore';");
+    const code = src.split('\n').filter((l: string) => !l.trim().startsWith('//')).join('\n');
+    expect(code).not.toContain('admin.firestore.FieldValue');
   });
 });
