@@ -45,7 +45,7 @@ service firebase.storage {
     function roleOf(u) {
       return (u.get('active', true) == false
         || u.get('isActive', true) == false
-        || u.get('status', '') == 'deactivated') ? 'deactivated' : u.role;
+        || u.get('status', '') in ['deactivated','disabled','inactive','suspended']) ? 'deactivated' : u.role;
     }
 
     // Admin / GC / PM. Matches firestore.rules isStaff() (which folds in PM).

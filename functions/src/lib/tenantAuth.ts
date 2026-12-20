@@ -35,13 +35,26 @@ export async function activeMemberships(db: TenantDb, uid: string): Promise<Memb
   // are GC/server-only in rules, so a self-granted membership cannot exist.
   const snap = await db.collection('orgMemberships').where('userId', '==', uid).get();
   const byOrg = new Map<string, Membership>();
+  const ROLES = ['admin','gc','projectManager','designer','client','sub','subcontractor','vendor'];
   for (const d of snap.docs) {
     const m = d.data() as unknown as Membership;
     if (m.status !== 'active' || !m.orgId || m.userId !== uid) continue;
+    // Wave14: orgId charset (no '_' = membership-id collision), role allowlist.
+    if (!/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(m.orgId)) continue;
+    if (!ROLES.includes(m.role)) continue;
     if (d.id !== `${m.orgId}_${uid}`) continue;
     if (!byOrg.has(m.orgId)) byOrg.set(m.orgId, m);
   }
-  return [...byOrg.values()];
+  // Wave14 org status join: explicit suspended/archived grants nothing
+  // (status was dead code). Missing org doc = legacy pre-seed, treated
+  // active until backfill creates organizations/{id} (Tyler gate);
+  // denying it would flip callers to legacy-null and widen shadow filters.
+  const out: Membership[] = [];
+  for (const m of byOrg.values()) {
+    const org = await db.collection('organizations').doc(m.orgId).get();
+    if (!org.exists || (org.data()?.status ?? 'active') === 'active') out.push(m);
+  }
+  return out;
 }
 
 /**

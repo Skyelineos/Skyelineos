@@ -9,6 +9,7 @@ import {
   type ProjectScope,
 } from '@/lib/projectScope';
 import { canonicalRole } from '@shared/roleNormalize';
+import { LEGACY_ORG_ID } from '@shared/tenant-types';
 
 /**
  * The caller's project scope for company-wide list screens — see
@@ -29,7 +30,7 @@ import { canonicalRole } from '@shared/roleNormalize';
  */
 export function useScopedProjectList(): { id: string; name: string; status?: string }[] {
   const scope = useProjectScope();
-  const { user } = useAuth();
+  const { user, activeOrgId } = useAuth();
   const uid = user?.firebaseUid || (user?.id != null ? String(user.id) : '');
   const isPm = canonicalRole(user?.role) === 'projectManager';
   const [list, setList] = useState<{ id: string; name: string; status?: string }[]>([]);
@@ -57,7 +58,11 @@ export function useScopedProjectList(): { id: string; name: string; status?: str
         if (cancelled) return;
         const byId = new Map<string, { id: string; name: string; status?: string }>();
         snaps.forEach((snap) => snap.docs.forEach((d) => {
-          const data = d.data() as { name?: string; status?: string };
+          const data = d.data() as { name?: string; status?: string; orgId?: string };
+          // Wave14 client org filter (dual-read): other-org rows dropped;
+          // legacy no-orgId rows only for legacy org. Null activeOrg = legacy.
+          if (activeOrgId && data.orgId && data.orgId !== activeOrgId) return;
+          if (activeOrgId && !data.orgId && activeOrgId !== LEGACY_ORG_ID) return;
           byId.set(d.id, { id: d.id, name: data.name ?? d.id, status: data.status });
         }));
         // Designer scope is assignment-bound: drop anything outside scope ids
@@ -67,7 +72,7 @@ export function useScopedProjectList(): { id: string; name: string; status?: str
       })
       .catch(() => { if (!cancelled) setList([]); });
     return () => { cancelled = true; };
-  }, [scope, uid, isPm]);
+  }, [scope, uid, isPm, activeOrgId]);
   return list;
 }
 

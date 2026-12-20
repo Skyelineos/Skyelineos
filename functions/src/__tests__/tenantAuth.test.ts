@@ -4,7 +4,7 @@ import { assertDocInOrg, requireOrgAccess, requireRole, resolveOrgIdForWrite, Te
 function mockDb(memberships: Array<Record<string, unknown>>): TenantDb {
   return {
     collection: () => ({
-      doc: () => ({ get: async () => ({ exists: false, data: () => undefined }) }),
+      doc: () => ({ get: async () => ({ exists: true, data: () => ({ status: 'active' }) }) }),
       where: (field: string) => ({ get: async () => { if (field !== 'userId') throw new Error('wrong field'); return { docs: memberships.map((m) => ({ id: `${m.orgId}_u1`, data: () => m })) }; } }),
     }),
   };
@@ -48,7 +48,7 @@ describe('tenantAuth (two-org prep)', () => {
   test('forged membership doc (id/field mismatch) ignored', async () => {
     const db: TenantDb = {
       collection: () => ({
-        doc: () => ({ get: async () => ({ exists: false, data: () => undefined }) }),
+        doc: () => ({ get: async () => ({ exists: true, data: () => ({ status: 'active' }) }) }),
         where: () => ({ get: async () => ({ docs: [
           { id: 'orgB_someoneElse', data: () => ({ orgId: 'orgB', userId: 'u1', role: 'gc', status: 'active' }) },
           { id: 'orgA_u1', data: () => ({ orgId: 'orgA', userId: 'u2', role: 'gc', status: 'active' }) },
@@ -78,7 +78,7 @@ describe('resolveOrgIdForWrite (prep stamping)', () => {
     collection: (name: string) => ({
       doc: () => ({ get: async () => name === 'projects'
         ? { exists: true, data: () => ({ orgId: projectOrgId }) }
-        : { exists: false, data: () => undefined } }),
+        : { exists: true, data: () => ({ status: 'active' }) } }),
       where: () => ({ get: async () => ({ docs: memberships.map((m) => ({ id: `${m.orgId}_u1`, data: () => m })) }) }),
     }),
   });

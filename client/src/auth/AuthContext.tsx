@@ -210,7 +210,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       if (userDoc.exists()) {
         const data = userDoc.data();
-        const deactivated = data.active === false || data.isActive === false || String(data.status || '').toLowerCase() === 'deactivated';
+        const deactivated = data.active === false || data.isActive === false || ['deactivated','disabled','inactive','suspended'].includes(String(data.status || '').toLowerCase());
         const role = deactivated ? 'deactivated' : (data.role || 'client');
         setUser({
           id: 0,
