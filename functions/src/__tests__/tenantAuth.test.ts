@@ -82,12 +82,16 @@ describe('resolveOrgIdForWrite (prep stamping)', () => {
       where: () => ({ get: async () => ({ docs: memberships.map((m) => ({ id: `${m.orgId}_u1`, data: () => m })) }) }),
     }),
   });
-  test('parent orgId wins; project orgId next', async () => {
-    await expect(resolveOrgIdForWrite(dbWith('orgP', [A]), { parentOrgId: 'orgParent', projectId: 'p1', uid: 'u1' })).resolves.toBe('orgParent');
-    await expect(resolveOrgIdForWrite(dbWith('orgP', [A]), { projectId: 'p1', uid: 'u1' })).resolves.toBe('orgP');
+  test('wave9: parent/project org stamps only if caller member (or legacy no-membership)', async () => {
+    await expect(resolveOrgIdForWrite(dbWith('orgA', [A]), { parentOrgId: 'orgA', projectId: 'p1', uid: 'u1' })).resolves.toBe('orgA');
+    await expect(resolveOrgIdForWrite(dbWith('orgP', [A]), { parentOrgId: 'orgParent', uid: 'u1' })).resolves.toBeUndefined();
+    await expect(resolveOrgIdForWrite(dbWith('orgP', [A]), { projectId: 'p1', uid: 'u1' })).resolves.toBeUndefined();
+    await expect(resolveOrgIdForWrite(dbWith('orgP', []), { projectId: 'p1', uid: 'u1' })).resolves.toBe('orgP');
   });
   test('single membership stamps; zero or many omit (legacy shape)', async () => {
-    await expect(resolveOrgIdForWrite(dbWith(undefined, [A]), { projectId: 'p1', uid: 'u1' })).resolves.toBe('orgA');
+    // wave9: legacy project + uid must NOT uid-fallback (mismatch)
+    await expect(resolveOrgIdForWrite(dbWith(undefined, [A]), { projectId: 'p1', uid: 'u1' })).resolves.toBeUndefined();
+    await expect(resolveOrgIdForWrite(dbWith(undefined, [A]), { uid: 'u1' })).resolves.toBe('orgA');
     await expect(resolveOrgIdForWrite(dbWith(undefined, []), { uid: 'u1' })).resolves.toBeUndefined();
     await expect(resolveOrgIdForWrite(dbWith(undefined, [A, B]), { uid: 'u1' })).resolves.toBeUndefined();
     await expect(resolveOrgIdForWrite(dbWith(undefined, [A]), {})).resolves.toBeUndefined();
@@ -119,5 +123,28 @@ describe('wave6 dual-read org', () => {
     // orgB member must NOT receive legacy (no-orgId) Skyeline docs
     expect(filterDocsForOrg(rows,'b')).toEqual([{orgId:'b'}]);
     expect(filterDocsForOrg(rows,'skyeline')).toEqual([{orgId:'skyeline'},{}]);
+  });
+});
+
+import { filterFinancialRowsForOrg } from '../lib/tenantAuth';
+describe('wave9 financial shadow filter', () => {
+  const map = new Map<string, string | null>([['pA', 'orgA'], ['pLegacy', null]]);
+  const rows = [
+    { id: 'ownA', orgId: 'orgA', projectId: 'pA' },
+    { id: 'inheritA', projectId: 'pA' },
+    { id: 'mismatch', orgId: 'orgB', projectId: 'pA' },
+    { id: 'legacyProj', projectId: 'pLegacy' },
+    { id: 'unassigned' },
+    { id: 'unknownProj', projectId: 'nope' },
+    { id: 'ownB', orgId: 'orgB' },
+  ];
+  test('legacy mode unchanged', () => {
+    expect(filterFinancialRowsForOrg(rows, null, map)).toHaveLength(rows.length);
+  });
+  test('orgA sees own+inherited only', () => {
+    expect(filterFinancialRowsForOrg(rows, 'orgA', map).map(r => r.id)).toEqual(['ownA', 'inheritA']);
+  });
+  test('legacy org sees legacy+unassigned, not orgA/B', () => {
+    expect(filterFinancialRowsForOrg(rows, 'skyeline', map).map(r => r.id)).toEqual(['legacyProj', 'unassigned', 'unknownProj']);
   });
 });

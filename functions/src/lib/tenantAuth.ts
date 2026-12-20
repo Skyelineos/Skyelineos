@@ -101,17 +101,28 @@ export async function resolveOrgIdForWrite(
   opts: { parentOrgId?: unknown; projectId?: string | null; uid?: string | null },
 ): Promise<string | undefined> {
   try {
-    if (typeof opts.parentOrgId === 'string' && opts.parentOrgId) return opts.parentOrgId;
+    const memberships = opts.uid ? await activeMemberships(db, opts.uid) : [];
+    const memberOf = (org: string) => memberships.some((m) => m.orgId === org);
+    if (typeof opts.parentOrgId === 'string' && opts.parentOrgId) {
+      // Wave 9: never stamp an org the caller isn't a member of (when uid
+      // known and memberships exist). Legacy/no-membership: parent wins.
+      if (!opts.uid || memberships.length === 0 || memberOf(opts.parentOrgId)) return opts.parentOrgId;
+      console.warn('[tenant] stamp refused: parent org not caller membership');
+      return undefined;
+    }
     if (opts.projectId) {
       const snap = await db.collection('projects').doc(opts.projectId).get();
       const orgId = snap.exists ? snap.data()?.orgId : undefined;
-      if (typeof orgId === 'string' && orgId) return orgId;
+      if (typeof orgId === 'string' && orgId) {
+        if (!opts.uid || memberships.length === 0 || memberOf(orgId)) return orgId;
+        console.warn('[tenant] stamp refused: project org not caller membership');
+        return undefined;
+      }
+      // Project given but legacy: do NOT uid-fallback (row/project mismatch).
+      return undefined;
     }
-    if (opts.uid) {
-      const memberships = await activeMemberships(db, opts.uid);
-      if (memberships.length === 1) return memberships[0].orgId;
-    }
-  } catch { /* prep-mode: a failed lookup must never break the write */ }
+    if (memberships.length === 1) return memberships[0].orgId;
+  } catch (e) { console.warn('[tenant] stamp lookup failed', (e as Error)?.message); }
   return undefined;
 }
 
@@ -146,4 +157,32 @@ export function filterDocsForOrg<T extends { orgId?: unknown }>(
 ): T[] {
   if (!orgId) return rows;
   return filterRowsToOrg(rows, orgId, { legacyOrgId: LEGACY_ORG_ID });
+}
+
+/**
+ * Wave 9 financial shadow filter. Row org resolution: own orgId, else
+ * parent project orgId (projectOrgById map from already-scoped projects),
+ * else legacy. Mismatch own-vs-project dropped. Unassigned (no project)
+ * legacy rows visible only to legacy org / legacy mode (orgId null).
+ * Legacy mode (null) unchanged until memberships exist — shadow only.
+ */
+export function filterFinancialRowsForOrg<T extends { orgId?: unknown; projectId?: unknown }>(
+  rows: T[], orgId: string | null,
+  projectOrgById: ReadonlyMap<string, string | null | undefined> = new Map(),
+): T[] {
+  if (!orgId) return rows;
+  return rows.filter((r) => {
+    const own = typeof r.orgId === 'string' && r.orgId ? r.orgId : null;
+    const pid = typeof r.projectId === 'string' && r.projectId ? r.projectId : null;
+    const projOrgRaw = pid ? projectOrgById.get(pid) : undefined;
+    const projOrg = typeof projOrgRaw === 'string' && projOrgRaw ? projOrgRaw : null;
+    if (own && projOrg && own !== projOrg) return false; // mismatch: drop
+    const effective = own || projOrg;
+    if (effective) return effective === orgId;
+    // Legacy row: only the legacy org sees it (incl. unassigned AP).
+    // If project is known-legacy (in map, no org) same rule. If project
+    // unknown to scoped map and caller is non-legacy, drop.
+    if (pid && !projectOrgById.has(pid) && orgId !== LEGACY_ORG_ID) return false;
+    return orgId === LEGACY_ORG_ID;
+  });
 }

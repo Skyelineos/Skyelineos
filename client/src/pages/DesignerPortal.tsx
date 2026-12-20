@@ -126,30 +126,37 @@ export default function DesignerPortal() {
   const userName = user?.name || '';
   const isGcOrAdmin = userRole === 'gc' || userRole === 'admin';
 
+  // Wave 9: designer-of-record (assignedDesignerId) counts like
+  // assignedUserIds (rules parity); admin view-as scopes to viewed designer
+  // instead of every project. Revocation = remove both fields.
+  const effectiveDesignerId = isAdminView && viewedUser ? viewedUser.id : userId;
   useEffect(() => {
-    const q = isGcOrAdmin
-      ? query(collection(db, 'projects'), orderBy('name', 'asc'))
-      : query(
-          collection(db, 'projects'),
-          where('assignedUserIds', 'array-contains', userId),
-          orderBy('name', 'asc')
-        );
-
-    const unsub = onSnapshot(
-      q,
-      snap => {
-        setRawProjects(
-          snap.docs.map(d => ({ id: d.id, ...d.data() } as FirestoreProject))
-        );
-        setProjectsLoading(false);
-      },
-      err => {
-        console.error('projects onSnapshot error', err);
-        setProjectsLoading(false);
-      }
-    );
-    return unsub;
-  }, [isGcOrAdmin, userId]);
+    if (isGcOrAdmin && !(isAdminView && viewedUser)) {
+      const unsub = onSnapshot(
+        query(collection(db, 'projects'), orderBy('name', 'asc')),
+        snap => { setRawProjects(snap.docs.map(d => ({ id: d.id, ...d.data() } as FirestoreProject))); setProjectsLoading(false); },
+        err => { console.error('projects onSnapshot error', err); setProjectsLoading(false); },
+      );
+      return unsub;
+    }
+    if (!effectiveDesignerId) { setRawProjects([]); setProjectsLoading(false); return; }
+    const sources: Array<Map<string, FirestoreProject>> = [new Map(), new Map()];
+    let settled = 0;
+    const apply = () => {
+      const merged = new Map<string, FirestoreProject>();
+      sources.forEach(m => m.forEach((v, k) => merged.set(k, v)));
+      setRawProjects([...merged.values()].sort((a, b) => (a.name || '').localeCompare(b.name || '')));
+      if (++settled >= 2) setProjectsLoading(false);
+    };
+    const listen = (idx: number, q: ReturnType<typeof query>) => onSnapshot(q,
+      snap => { sources[idx] = new Map(snap.docs.map(d => [d.id, { id: d.id, ...d.data() } as FirestoreProject])); apply(); },
+      err => { console.error('projects onSnapshot error', err); apply(); });
+    const unsubs = [
+      listen(0, query(collection(db, 'projects'), where('assignedUserIds', 'array-contains', effectiveDesignerId))),
+      listen(1, query(collection(db, 'projects'), where('assignedDesignerId', '==', effectiveDesignerId))),
+    ];
+    return () => unsubs.forEach(u => u());
+  }, [isGcOrAdmin, effectiveDesignerId, isAdminView, viewedUser?.id]);
 
   // Sidebar / today-feed keys that aren't project ids. Anything outside this
   // set is treated as a candidate project id for deep-link selection.
@@ -423,7 +430,7 @@ export default function DesignerPortal() {
                 </TabsContent>
 
                 <TabsContent value="catalog" className="m-0">
-                  <SelectionsCatalog allowManage={true} />
+                  <SelectionsCatalog allowManage={!isAdminView} />
                 </TabsContent>
 
                 <TabsContent value="plans" className="m-0">

@@ -59,7 +59,7 @@ import { callerCanAccessProject as callerCanAccessProjectP0 } from './middleware
 import { loadProjectContacts } from './contacts/projectContacts';
 // P0 round 3 — PM project DTO, contact scoping, social publish routes.
 import { sanitizeProjectForRole } from './projects/projectDto';
-import { resolveOrgIdForWrite, resolveCallerOrgId, filterDocsForOrg } from './lib/tenantAuth';
+import { resolveOrgIdForWrite, resolveCallerOrgId, filterDocsForOrg, filterFinancialRowsForOrg } from './lib/tenantAuth';
 import { sanitizeSelectionForRole } from './projects/selectionDto';
 import {
   splitSelectionInternal, mergeSelectionInternal, selectionInternalRef,
@@ -282,6 +282,15 @@ registerQbExportRoutes(app, db);  // GET /api/financial/qb-export/preview + POST
 async function orgFilterRows<T extends { orgId?: unknown }>(uid: string, rows: T[]): Promise<T[]> {
   const orgId = await resolveCallerOrgId(db as any, uid);
   return filterDocsForOrg(rows, orgId);
+}
+// Wave 9 financial shadow filter: project-org inheritance for unstamped
+// financial rows; legacy mode (no memberships) unchanged, no extra read.
+async function orgFilterFinancial<T extends { orgId?: unknown; projectId?: unknown }>(uid: string, rows: T[]): Promise<T[]> {
+  const orgId = await resolveCallerOrgId(db as any, uid);
+  if (!orgId) return rows;
+  const projSnap = await db.collection('projects').select('orgId').get();
+  const map = new Map<string, string | null>(projSnap.docs.map((d: any) => [d.id, typeof d.data()?.orgId === 'string' ? d.data().orgId : null]));
+  return filterFinancialRowsForOrg(rows, orgId, map);
 }
 
 app.get('/api/projects', requireStaff, async (req: any, res: any) => {
@@ -1876,7 +1885,7 @@ app.patch('/api/designer/access-requests/:reqId', authMiddleware, async (req: an
 
 // ── Selections Catalog ────────────────────────────────────────────────────────
 
-app.get('/api/catalog', authMiddleware, async (req: any, res: any) => {
+app.get('/api/catalog', authMiddleware, requireRole('admin','gc','projectManager','designer'), async (req: any, res: any) => {
   try {
     const snap = await db.collection('selectionsCatalog')
       .orderBy('usedCount', 'desc')
@@ -1885,7 +1894,7 @@ app.get('/api/catalog', authMiddleware, async (req: any, res: any) => {
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
-app.post('/api/catalog', authMiddleware, async (req: any, res: any) => {
+app.post('/api/catalog', authMiddleware, requireRole('admin','gc','projectManager','designer'), async (req: any, res: any) => {
   try {
     const { item } = req.body;
     if (!item) return res.status(400).json({ error: 'item required' });
@@ -1904,9 +1913,16 @@ app.post('/api/catalog', authMiddleware, async (req: any, res: any) => {
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
-app.delete('/api/catalog/:itemId', authMiddleware, async (req: any, res: any) => {
+app.delete('/api/catalog/:itemId', authMiddleware, requireRole('admin','gc','projectManager','designer'), async (req: any, res: any) => {
   try {
-    await db.collection('selectionsCatalog').doc(req.params.itemId).delete();
+    const ref = db.collection('selectionsCatalog').doc(req.params.itemId);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Catalog item not found' });
+    const role = String(req.userProfile?.role || '');
+    if (!isGcOrAdmin(role) && snap.data()?.savedBy !== req.user.uid) {
+      return res.status(403).json({ error: 'Only the saver or admin/GC can delete a catalog item' });
+    }
+    await ref.delete();
     res.json({ success: true });
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
@@ -2212,15 +2228,13 @@ app.get('/api/financial/enhanced-summary', requireFinance, async (req: any, res:
   try {
     const [projectsSnap, expensesSnap, purchaseOrdersSnap] = await Promise.all([
       db.collection('projects').get(),
-      // expenses live as subcollections: projects/{projectId}/expenses/{id}
       db.collectionGroup('expenses').get(),
       db.collection('purchaseOrders').get(),
     ]);
-    res.json(computeEnhancedSummary(
-      projectsSnap.docs.map(d => d.data()),
-      expensesSnap.docs.map(d => d.data()),
-      purchaseOrdersSnap.docs.map(d => d.data()),
-    ));
+    const projects = await orgFilterRows(req.user.uid, projectsSnap.docs.map(d => ({ id: d.id, ...d.data() })));
+    const expenses = await orgFilterFinancial(req.user.uid, expensesSnap.docs.filter(d => d.ref.path.startsWith('projects/')).map(d => ({ ...d.data(), projectId: d.ref.parent.parent?.id || '' })));
+    const pos = await orgFilterFinancial(req.user.uid, purchaseOrdersSnap.docs.map(d => d.data()));
+    res.json(computeEnhancedSummary(projects, expenses, pos));
   } catch (e) { res.status(500).json({ error: 'Failed to load financial summary' }); }
 });
 
@@ -2254,10 +2268,10 @@ app.get('/api/financial/cash-wip', requireFinance, async (req: any, res: any) =>
     });
     const underProjects = (d: any) => d.ref.path.startsWith('projects/');
     res.json(computeCashWip(
-      projectsSnap.docs.map(d => ({ ...d.data(), id: d.id })),
-      invoicesSnap.docs.filter(underProjects).map(withProjectId),
-      drawsSnap.docs.filter(underProjects).map(withProjectId),
-      apSnap.docs.map(d => ({ ...d.data(), id: d.id })),
+      await orgFilterRows(req.user.uid, projectsSnap.docs.map(d => ({ ...d.data(), id: d.id }))),
+      await orgFilterFinancial(req.user.uid, invoicesSnap.docs.filter(underProjects).map(withProjectId)),
+      await orgFilterFinancial(req.user.uid, drawsSnap.docs.filter(underProjects).map(withProjectId)),
+      await orgFilterFinancial(req.user.uid, apSnap.docs.map(d => ({ ...d.data(), id: d.id }))),
       todayYmd(),
     ));
   } catch (e) {
@@ -2270,14 +2284,14 @@ app.get('/api/financial/cash-wip', requireFinance, async (req: any, res: any) =>
 // The sub-invoice flow uses /financials in Firestore; these stubs satisfy the
 // frontend queries until a dedicated invoice collection is implemented.
 
-app.get('/api/invoices', requireFinance, async (_req: any, res: any) => {
+app.get('/api/invoices', requireFinance, async (req: any, res: any) => {
   try {
     const snap = await db.collection('financials')
       .where('type', '==', 'invoice')
       .orderBy('createdAt', 'desc')
       .get();
     const invoices = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    res.json(invoices);
+    res.json(await orgFilterFinancial(req.user.uid, invoices));
   } catch (e) { res.json([]); }
 });
 
@@ -2331,7 +2345,7 @@ app.get('/api/purchase-orders', requireStaff, async (req: any, res: any) => {
     const rows = scope === 'all'
       ? (await db.collection('purchaseOrders').orderBy('createdAt', 'desc').get()).docs.map(d => ({ id: d.id, ...d.data() }))
       : await docsForProjects(db, 'purchaseOrders', scope);
-    res.json(rows);
+    res.json(await orgFilterFinancial(req.user.uid, rows));
   } catch (e) { res.json([]); }
 });
 
@@ -2379,7 +2393,7 @@ app.get('/api/purchase-orders/subcontractor/:subId', requireStaff, async (req: a
       .where('subId', '==', req.params.subId)
       .orderBy('createdAt', 'desc')
       .get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    res.json(await orgFilterFinancial(req.user.uid, snap.docs.map(d => ({ id: d.id, ...d.data() }))));
   } catch (e) { res.json([]); }
 });
 
@@ -2436,13 +2450,13 @@ app.post('/api/purchase-orders/:poId/sign', requirePoProjectAccess, async (req: 
 
 // ── Client Payments ──────────────────────────────────────────────────────────
 
-app.get('/api/client-payments', requireFinance, async (_req: any, res: any) => {
+app.get('/api/client-payments', requireFinance, async (req: any, res: any) => {
   try {
     const snap = await db.collection('financials')
       .where('type', '==', 'client-payment')
       .orderBy('createdAt', 'desc')
       .get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    res.json(await orgFilterFinancial(req.user.uid, snap.docs.map(d => ({ id: d.id, ...d.data() }))));
   } catch (e) { res.json([]); }
 });
 
@@ -2482,13 +2496,13 @@ app.delete('/api/client-payments/:id', requireFinance, async (req: any, res: any
 
 // ── Estimates: approved (top-level, not project-scoped) ──────────────────────
 
-app.get('/api/estimates/approved', requireStaff, async (_req: any, res: any) => {
+app.get('/api/estimates/approved', requireStaff, async (req: any, res: any) => {
   try {
     const snap = await db.collection('estimates')
       .where('status', '==', 'approved')
       .orderBy('updatedAt', 'desc')
       .get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    res.json(await orgFilterFinancial(req.user.uid, snap.docs.map(d => ({ id: d.id, ...d.data() }))));
   } catch (e) { res.json([]); }
 });
 

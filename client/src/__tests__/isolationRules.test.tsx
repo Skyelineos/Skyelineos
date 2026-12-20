@@ -928,4 +928,37 @@ describe('P0 round 4', () => {
       .where('assignedDesignerId', '==', UID.designerA).get();
     expect(snap.docs.map((d: any) => d.id)).toContain('projC');
   });
+
+  test('wave9 catalog: client/sub denied, designer own delete only', async () => {
+    const item = await fs('designerA').collection('selectionsCatalog').add({ productName: 'Tile', savedBy: UID.designerA });
+    await assertSucceeds(fs('designerA').doc(`selectionsCatalog/${item.id}`).get());
+    await assertFails(fs('clientA').doc(`selectionsCatalog/${item.id}`).get());
+    await assertFails(fs('subA').collection('selectionsCatalog').add({ productName: 'x', savedBy: UID.subA }));
+    await assertFails(fs('pmA').doc(`selectionsCatalog/${item.id}`).delete());
+    await assertSucceeds(fs('designerA').doc(`selectionsCatalog/${item.id}`).delete());
+    const cat = await fs('gc').collection('catalogs').add({ name: 'Material' });
+    await assertFails(fs('clientA').doc(`catalogs/${cat.id}`).get());
+    await assertSucceeds(fs('designerA').doc(`catalogs/${cat.id}`).get());
+  });
+  test('wave9 org ratchet: forged/moved orgId denied, legacy absent ok', async () => {
+    await assertSucceeds(fs('gc').collection('financials').add({ type: 'invoice', amount: 1 }));
+    await assertFails(fs('gc').collection('financials').add({ type: 'invoice', orgId: 'orgB' }));
+    const f = await fs('gc').collection('financials').add({ type: 'invoice', amount: 2 });
+    await assertFails(fs('gc').doc(`financials/${f.id}`).update({ orgId: 'orgB' }));
+    await assertFails(fs('gc').collection('estimates').add({ orgId: 'orgB' }));
+    await assertFails(fs('gc').collection('purchaseOrders').add({ projectId: 'projA', orgId: 'orgB' }));
+    await assertFails(fs('gc').collection('projects/projA/expenses').add({ orgId: 'orgB' }));
+  });
+  test('wave9 comms revocation: removed designer memberUids no longer grants', async () => {
+    // designerA is on projA; thread on projB listing designerA as member.
+    const t = await fs('gc').collection('communications').add({
+      subjectRef: { type: 'project', id: 'projB' }, visibility: 'trade',
+      memberUids: [UID.designerA], createdBy: UID.gc,
+    });
+    await assertFails(fs('designerA').doc(`communications/${t.id}`).get());
+    await assertFails(fs('designerA').collection(`communications/${t.id}/messages`).add({ authorUid: UID.designerA, text: 'x', source: 'human' }));
+    const ch = await fs('gc').collection('projects/projB/channels').add({ name: 'revoked', memberUids: [UID.designerA], createdBy: UID.gc });
+    await assertFails(fs('designerA').doc(`projects/projB/channels/${ch.id}`).get());
+    await assertFails(fs('designerA').collection(`projects/projB/channels/${ch.id}/messages`).add({ authorUid: UID.designerA, text: 'x' }));
+  });
 });
