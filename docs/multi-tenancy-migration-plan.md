@@ -58,3 +58,11 @@ projectId on doc). Staging seed script + manual workflow ready
 on staging Firestore write for the GitHub identity (one Tyler IAM grant
 if 403). Backup rehearsal: read-only PITR/budget checks listed;
 execution Tyler-gated. No prod data touched; no enforcement changed.
+
+Wave 3 (Dec 19 night): contacts orgId create-match + immutable in rules
+(read enforcement still gated); forged body orgId stripped on contact
+update, invoice payment, change-order create, bid submit — CO/bid stamp
+orgId from project; token collections + portalInvites proof tests;
+orgId composite indexes (contacts/projects/changeOrders/bids) for
+tenant-filtered query wave. Staging seed EXECUTE succeeded Dec 19.
+Backup PITR/export/restore execution still Tyler-gated (billing/config).

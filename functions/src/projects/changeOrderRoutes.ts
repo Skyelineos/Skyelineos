@@ -59,6 +59,7 @@
 // the steps.
 
 import * as admin from 'firebase-admin';
+import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 import { requireRole, requireFinance } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
 import {
@@ -195,7 +196,7 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
           contractAmountApplied: _caa, contractDeltaApplied: _cda,
           budgetApplied: _ba, budgetDeltaApplied: _bda, budgetTrade: _bt,
           drawPeriodId: _dpi, drawPeriodLabel: _dpl, drawBilledAmount: _dba,
-          sourceSelectionId: _ss, sourceOptionId: _so, ...body
+          sourceSelectionId: _ss, sourceOptionId: _so, orgId: _fOrg, ...body
         } = req.body || {};
         // Optional trade/budget line the CO will move when approved.
         const rawTrade = body.tradeCategory ?? body.trade;
@@ -208,8 +209,10 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
           delete body.tradeCategory;
         }
         delete body.trade;
+        const coOrgId = await resolveOrgIdForWrite(db as any, { projectId });
         const ref = await db.collection('changeOrders').add({
           ...body,
+          ...(coOrgId ? { orgId: coOrgId } : {}),
           projectId,
           status: 'pending',
           origin: 'gc',
