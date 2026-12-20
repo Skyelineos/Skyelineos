@@ -35,7 +35,7 @@ export function isSessionAfterCutoff(decodedToken: any): boolean {
  * Legacy docs missing active/status stay active (no mass lockout). */
 export function isDeactivatedProfile(data: any): boolean {
   return data?.active === false || data?.isActive === false
-    || String(data?.status || '').toLowerCase() === 'deactivated';
+    || ['deactivated','disabled','inactive','suspended'].includes(String(data?.status || '').toLowerCase());
 }
 
 // Shared helper: resolve user profile from Firestore, fallback to token

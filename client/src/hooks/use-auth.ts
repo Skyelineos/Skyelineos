@@ -28,6 +28,8 @@ interface AuthContextType {
   isLoading: boolean;
   hasPermission: (permission: string) => boolean;
   hasRole: (role: string | string[]) => boolean;
+  activeOrgId: string | null;
+  orgStatus: string;
 }
 
 // Direct login is not supported — Firebase handles authentication.
@@ -103,7 +105,9 @@ export function useAuth(): AuthContextType {
     isLoading: auth.loading || auth.authLoading,
     hasPermission: auth.hasPermission,
     hasRole: auth.hasRole,
-  }), [legacyUser, auth.logout, auth.isAuthenticated, auth.loading, auth.authLoading, auth.hasPermission, auth.hasRole]);
+    activeOrgId: auth.activeOrgId,
+    orgStatus: auth.orgStatus,
+  }), [legacyUser, auth.logout, auth.isAuthenticated, auth.loading, auth.authLoading, auth.hasPermission, auth.hasRole, auth.activeOrgId, auth.orgStatus]);
 }
 
 /**

@@ -11,7 +11,7 @@ service cloud.firestore {
       let u = get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
       return (u.get('active', true) == false
         || u.get('isActive', true) == false
-        || u.get('status', '') == 'deactivated') ? 'deactivated' : u.role;
+        || u.get('status', '') in ['deactivated','disabled','inactive','suspended']) ? 'deactivated' : u.role;
     }
 
     // EMERGENCY SESSION CUTOFF — Dec 6, 2026. Only sessions that started
@@ -2846,16 +2846,20 @@ service cloud.firestore {
     // their own org/membership; only GC/admin writes (provisioning is a
     // server/admin act). No orgId enforcement elsewhere yet.
     match /organizations/{orgId} {
-      allow read: if isGCOnly() || (isSignedIn()
+      // Wave14: org lifecycle is server-only. Any GC client-write was a
+      // self-grant chain (create own membership in another org). No client
+      // UI writes orgs/memberships. Suspended/archived org: member read
+      // denied (status was dead code); GC legacy read kept until Tyler gate.
+      allow read: if isGCOnly() || (isSignedIn() && (resource == null || resource.data.get('status','active') == 'active')
         && exists(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid))
         && get(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)).data.status == 'active'
         && get(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)).data.orgId == orgId
         && get(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)).data.userId == request.auth.uid);
-      allow write: if isGCOnly();
+      allow write: if false;
     }
     match /orgMemberships/{membershipId} {
       allow read: if isGCOnly() || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow write: if isGCOnly();
+      allow write: if false;
     }
 
     // Deny everything else

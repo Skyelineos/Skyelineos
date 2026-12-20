@@ -214,7 +214,8 @@ export function resolveClientOrg(
   const seen = new Set<string>();
   const memberships = (docs || []).filter((m) => {
     if (!m || m.status !== 'active' || m.userId !== uid) return false;
-    if (typeof m.orgId !== 'string' || !m.orgId || m.orgId.includes('_')) return false;
+    if (typeof m.orgId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(m.orgId)) return false;
+    if (!['admin','gc','projectManager','designer','client','sub','subcontractor','vendor'].includes(m.role)) return false;
     if (m.id !== orgMembershipId(m.orgId, uid)) return false;
     if (seen.has(m.orgId)) return false;
     seen.add(m.orgId); return true;
