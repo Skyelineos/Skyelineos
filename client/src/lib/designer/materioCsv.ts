@@ -456,7 +456,7 @@ export function groupMaterioItems(rows: MaterioRow[]): MaterioItem[] {
 export interface MaterioStatusMapping {
   pipelineStatus: SelectionPipelineStatus;
   clientApprovalStatus: string;
-  /** Legacy `status` field (SelectionsTab / approve route vocabulary). */
+  /** Legacy `status` field (approve-route vocabulary). */
   status: string;
 }
 

@@ -1,15 +1,22 @@
 #!/usr/bin/env node
-// Wave25-C: import-graph dead-code guard for client/src.
+// Wave25-C/26-C: import-graph dead-code guard for client/src.
 //
 // Builds the static + dynamic import graph from the real entry points
 // (client/src/main.tsx plus every test file, which legitimately imports
 // modules the app entry may not reach) and reports client .ts/.tsx files
-// that nothing reachable imports. Known-unreachable files that are kept on
-// purpose (shadcn ui primitives, auth helpers, recently-touched modules
-// awaiting a routing decision) are listed in ALLOWLIST below; anything
-// unreachable that is NOT allowlisted fails the check, so new dead code
-// cannot land silently. `--list` prints the current unreachable set (used
-// to regenerate the allowlist after a deliberate cleanup).
+// that nothing reachable imports. Wave26-C reviewed the residual 44
+// allowlisted files: 40 truly dead were deleted, the ambient plotly.d.ts
+// was restored under the *.d.ts exemption below, and the one real missing
+// facet (RequestBidUpdate/RequestBidUpdateAuto/usePreferredVendors) was
+// wired into SelectionsManager, so the allowlist is now EMPTY — any
+// unreachable client file fails the check, so new dead code cannot land
+// silently. `--list` prints the current unreachable set.
+//
+// Ambient *.d.ts files are exempt: tsconfig `include` picks them up
+// globally, so they are live by inclusion, not by import (e.g.
+// types/plotly.d.ts declares the react-plotly.js module). They stay in
+// the import graph as resolution targets but are never reported
+// unreachable and must not be allowlisted.
 //
 // Resolution mirrors tsconfig/vite: "@/..." -> client/src, "@shared/..." ->
 // shared, relative paths, extensionless + /index resolution. Comments are
@@ -19,52 +26,9 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, normalize } from 'node:path';
 
-const ALLOWLIST = new Set([
-  'client/src/components/auth/AuthProvider.tsx',
-  'client/src/components/auth/ProtectedProjectRoute.tsx',
-  'client/src/components/auth/ProtectedRoute.tsx',
-  'client/src/components/client-portal/SelectionsTab.tsx',
-  'client/src/components/designer/RequestBidUpdate.tsx',
-  'client/src/components/designer/RequestBidUpdateAuto.tsx',
-  'client/src/components/layout/ClientSidebar.tsx',
-  'client/src/components/layout/DesignerLayout.tsx',
-  'client/src/components/layout/DesignerSidebar.tsx',
-  'client/src/components/ui/accordion.tsx',
-  'client/src/components/ui/aspect-ratio.tsx',
-  'client/src/components/ui/breadcrumb.tsx',
-  'client/src/components/ui/calendar.tsx',
-  'client/src/components/ui/carousel.tsx',
-  'client/src/components/ui/chart.tsx',
-  'client/src/components/ui/collapsible.tsx',
-  'client/src/components/ui/context-menu.tsx',
-  'client/src/components/ui/drawer.tsx',
-  'client/src/components/ui/hover-card.tsx',
-  'client/src/components/ui/input-otp.tsx',
-  'client/src/components/ui/loading-skeleton.tsx',
-  'client/src/components/ui/menubar.tsx',
-  'client/src/components/ui/mobile-nav.tsx',
-  'client/src/components/ui/mobile-table.tsx',
-  'client/src/components/ui/multi-subcontractor-select.tsx',
-  'client/src/components/ui/multi-trade-select.tsx',
-  'client/src/components/ui/navigation-menu.tsx',
-  'client/src/components/ui/pagination.tsx',
-  'client/src/components/ui/radio-group.tsx',
-  'client/src/components/ui/resizable.tsx',
-  'client/src/components/ui/sidebar.tsx',
-  'client/src/components/ui/slider.tsx',
-  'client/src/components/ui/theme-toggle.tsx',
-  'client/src/components/ui/tooltip.tsx',
-  'client/src/components/ui/virtualized-list.tsx',
-  'client/src/hooks/useFinancialData.ts',
-  'client/src/hooks/usePreferredVendors.ts',
-  'client/src/hooks/useProjectPermissions.ts',
-  'client/src/i18n.ts',
-  'client/src/lib/firestore-api.ts',
-  'client/src/modules/gantt/demo/sampleWbs.ts',
-  'client/src/pages/PortalLogin.tsx',
-  'client/src/types/plotly.d.ts',
-  'client/src/types/wbs.ts',
-]);
+// Empty since Wave26-C. Add an entry only with a comment here explaining
+// why a file must exist despite nothing importing it.
+const ALLOWLIST = new Set([]);
 
 function walk(dir) {
   const out = [];
@@ -118,7 +82,7 @@ while (stack.length) {
   stack.push(...(edges.get(file) || []));
 }
 
-const unreachable = clientFiles.filter((f) => !reachable.has(f)).sort();
+const unreachable = clientFiles.filter((f) => !f.endsWith('.d.ts') && !reachable.has(f)).sort();
 if (process.argv.includes('--list')) {
   console.log(unreachable.join('\n'));
   process.exit(0);

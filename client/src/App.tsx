@@ -2,7 +2,6 @@ import { Switch, Route, Redirect } from 'wouter';
 import { queryClient } from './lib/queryClient';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { Toaster } from '@/components/ui/toaster';
-// import { TooltipProvider } from "@/components/ui/tooltip"; // Temporarily disabled due to React hook error
 import { useAuth } from '@/auth/AuthContext';
 import { ThemeProvider } from '@/contexts/ThemeContext';
 import { UserPreferencesProvider } from '@/contexts/UserPreferencesContext';

@@ -18,6 +18,7 @@ import {
   Lock, LockOpen, ShieldCheck
 } from 'lucide-react';
 import type { Selection, SelectionItem, DesignerFile } from '@/types/selections';
+import RequestBidUpdateAuto from './RequestBidUpdateAuto';
 import {
   FLOOR_LEVELS, ROOMS_BY_FLOOR, SELECTION_CATEGORIES,
   AREAS_BY_CATEGORY, TILE_LAYOUTS, CLIENT_APPROVAL_STATUSES, ORDER_STATUSES
@@ -749,7 +750,7 @@ export default function SelectionsManager({ projectId, projectName, designerId, 
 
                     {/* Items */}
                     <div className="space-y-2 mb-3">
-                      {sel.items.filter(i => i.status !== 'removed').map(item => (
+                      {(sel.items ?? []).filter(i => i.status !== 'removed').map(item => (
                         <div key={item.id} className={`rounded-lg border p-3 ${item.status === 'approved' ? 'border-green-300 bg-green-50' : 'border-gray-200'}`}>
                           <div className="flex gap-3">
                             {item.imageUrls?.[0] && (
@@ -811,6 +812,24 @@ export default function SelectionsManager({ projectId, projectName, designerId, 
                           <Lock className="h-3 w-3" /> Locked — design is finalized
                         </span>
                       )}
+                      {/* Bid request to preferred vendors for this category:
+                          rough numbers before lock, updated final pricing
+                          once specs are locked. Server gate allows GC/admin
+                          anywhere and assigned PM/designer. */}
+                      <RequestBidUpdateAuto
+                        projectId={projectId}
+                        selectionId={sel.id}
+                        selectionTitle={`${sel.room} — ${sel.area}`}
+                        selectionCategory={sel.category}
+                        selectionSpecs={[
+                          sel.notes,
+                          ...(sel.items ?? [])
+                            .filter(i => i.status !== 'removed')
+                            .map(i => [i.productName, i.size, i.tileLayout && `Layout: ${i.tileLayout}`, i.grout && `Grout: ${i.grout}`, i.specialNotes].filter(Boolean).join(' · ')),
+                        ].filter(Boolean).join('\n')}
+                        stage={sel.locked ? 'final' : 'rough'}
+                        projectName={projectName}
+                      />
                       {isGC && !sel.locked && sel.clientApprovalStatus === 'Approved' && (
                         <Button size="sm" variant="outline" onClick={() => setFinalizeTarget(sel)}
                           className="ml-auto text-green-700 border-green-300 hover:bg-green-50">
