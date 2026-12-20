@@ -123,8 +123,10 @@ export function useAuthProvider(): AuthContextType {
 }
 
 export async function authenticatedFetch(url: string, options: RequestInit = {}): Promise<Response> {
+  const orgId = typeof localStorage !== 'undefined' ? localStorage.getItem('activeOrgId') : null;
   return fetch(url, {
     ...options,
-    credentials: 'include'
+    credentials: 'include',
+    headers: { ...(options.headers || {}), ...(orgId ? { 'X-Org-Id': orgId } : {}) },
   });
 }

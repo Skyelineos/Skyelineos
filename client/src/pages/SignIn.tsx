@@ -409,44 +409,10 @@ export default function SignIn() {
             }
           }
         } else {
-          // No direct contact match — but a CLIENT contact might have listed
-          // this person as their spouse (inline spouseEmail). In that case,
-          // create a new contact AND mirror the link both ways.
-          let spouseOfContactId = '';
-          const inlineSpouseMatch = contactsSnap.docs.find(d => {
-            const data = d.data() as any;
-            const e = String(data.spouseEmail || '').trim().toLowerCase();
-            return e && e === emailLower;
-          });
-          if (inlineSpouseMatch) spouseOfContactId = inlineSpouseMatch.id;
-
-          const newContactRef = await addDoc(collection(db, 'contacts'), {
-            name: regName,
-            email: regEmail,
-            phone: regPhone.trim(),
-            company: accountType === 'sub' ? (regCompany || '') : '',
-            role: contactRole,
-            trade: accountType === 'sub' && finalTrade ? finalTrade : '',
-            trades: accountType === 'sub' && finalTrade ? [finalTrade] : [],
-            isActive: true,
-            hasPortalAccess: true,
-            linkedUserId: uid,
-            spouseContactId: spouseOfContactId,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          linkedContactId = newContactRef.id;
-
-          // Mirror the spouse link back onto the existing client's contact —
-          // they had only inline spouse info before; now point to the real doc.
-          if (spouseOfContactId) {
-            try {
-              await setDoc(doc(db, 'contacts', spouseOfContactId), {
-                spouseContactId: newContactRef.id,
-                updatedAt: serverTimestamp(),
-              }, { merge: true });
-            } catch {/* best-effort */}
-          }
+          // Wave15: no email match => do NOT create a contact here
+          // (duplicate risk; rules deny it anyway). Server post-signup
+          // link / staff create or match the contact after verification.
+          console.log('No contact email match — server will resolve after verification.');
         }
       } catch (e: any) {
         // Surface but don't block signup — admin can fix later.

@@ -167,6 +167,7 @@ export async function fireTrigger(input: FireTriggerInput): Promise<void> {
     try {
       const u = await db.collection('users').doc(recipientUserId).get();
       const role = u.exists ? effectiveRole(u.data()) : undefined;
+      if (role === 'deactivated') return; // wave15: no audience for revoked users
       audience = roleToAudience(role);
     } catch { /* default team */ }
   }

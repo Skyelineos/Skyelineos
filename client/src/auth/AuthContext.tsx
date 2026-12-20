@@ -650,6 +650,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const switchOrg = (orgId: string): boolean => {
     if (!firebaseUser || !memberships.some((m) => m.orgId === orgId && m.status === 'active')) return false;
     localStorage.setItem(`activeOrgId:${firebaseUser.uid}`, orgId);
+    localStorage.setItem('activeOrgId', orgId);
     setActiveOrgId(orgId); setOrgStatus('active');
     return true;
   };

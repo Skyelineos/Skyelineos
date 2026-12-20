@@ -140,7 +140,7 @@ describe('wave9 financial shadow filter', () => {
   ];
   test('legacy mode drops other-org stamped rows (wave15)', () => {
     expect(filterFinancialRowsForOrg(rows, null, map).map(r => r.id))
-      .toEqual(['inheritA', 'legacyProj', 'unassigned', 'unknownProj']);
+      .toEqual(['legacyProj', 'unassigned', 'unknownProj']); // inheritA = orgA project, dropped
   });
   test('orgA sees own+inherited only', () => {
     expect(filterFinancialRowsForOrg(rows, 'orgA', map).map(r => r.id)).toEqual(['ownA', 'inheritA']);

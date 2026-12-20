@@ -209,7 +209,12 @@ export function filterFinancialRowsForOrg<T extends { orgId?: unknown; projectId
   rows: T[], orgId: string | null,
   projectOrgById: ReadonlyMap<string, string | null | undefined> = new Map(),
 ): T[] {
-  if (!orgId) return rows.filter((r) => r.orgId == null || r.orgId === '' || r.orgId === LEGACY_ORG_ID);
+  if (!orgId) return rows.filter((r) => {
+    if (!(r.orgId == null || r.orgId === '' || r.orgId === LEGACY_ORG_ID)) return false;
+    const pid = typeof r.projectId === 'string' && r.projectId ? r.projectId : null;
+    const projOrg = pid ? projectOrgById.get(pid) : undefined;
+    return !(typeof projOrg === 'string' && projOrg && projOrg !== LEGACY_ORG_ID);
+  });
   return rows.filter((r) => {
     const own = typeof r.orgId === 'string' && r.orgId ? r.orgId : null;
     const pid = typeof r.projectId === 'string' && r.projectId ? r.projectId : null;

@@ -100,7 +100,8 @@ export function registerLinkQueueResolveRoute(
       // designer, GC, or admin role is never changed here.
       const userSnap = await db.collection('users').doc(subUid).get();
       const currentRole = userSnap.exists ? effectiveRole(userSnap.data()) : null;
-      let appliedRole: string | null = typeof currentRole === 'string' ? currentRole : null;
+      let appliedRole: string | null = currentRole === 'deactivated'
+        ? ((userSnap.data() as any)?.role ?? null) : (typeof currentRole === 'string' ? currentRole : null);
       const maybeUpgradeRole = (contactRole: string | undefined) => {
         const newRole = roleFromContactRole(contactRole);
         if (newRole && newRole !== 'client' && currentRole === 'client') {
