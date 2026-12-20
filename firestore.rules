@@ -1389,10 +1389,10 @@ service cloud.firestore {
           && request.resource.data.source != 'ai'
           && commCanRead(commThread(threadId))
           && orgIdCreateOk(request.resource.data);
-        allow update: if (commStaff(commThread(threadId)) && request.resource.data.authorUid == resource.data.authorUid)
+        allow update: if ((commStaff(commThread(threadId)) && request.resource.data.authorUid == resource.data.authorUid)
           || (commCanRead(commThread(threadId)) && resource.data.authorUid == request.auth.uid
               && request.resource.data.diff(resource.data).affectedKeys()
-                   .hasOnly(['text', 'attachments', 'editedAt']))
+                   .hasOnly(['text', 'attachments', 'editedAt'])))
           && orgIdImmutable();
         allow delete: if commStaff(commThread(threadId))
           || (commCanRead(commThread(threadId)) && resource.data.authorUid == request.auth.uid);
@@ -1486,21 +1486,21 @@ service cloud.firestore {
         || (resource.data.get('inSsot', false) == true
             && isAssignedSub(resource.data.get('projectId', '')))
         || isAssignedDesigner(resource.data.get('projectId', ''));
-      allow create: if isProjectScopedStaff(request.resource.data.get('projectId', ''))
+      allow create: if (isProjectScopedStaff(request.resource.data.get('projectId', ''))
         || (isAssignedDesigner(request.resource.data.get('projectId', ''))
             && request.resource.data.get('visibleToClient', false) != true
-            && request.resource.data.get('inSsot', false) != true)
+            && request.resource.data.get('inSsot', false) != true))
         && orgIdCreateOk(request.resource.data);
-      allow update: if (isGCOnly()
+      allow update: if (((isGCOnly()
             || (isProjectScopedStaff(resource.data.get('projectId', ''))
                 && request.resource.data.get('projectId', '') == resource.data.get('projectId', '')
                 && !request.resource.data.diff(resource.data).affectedKeys()
                      .hasAny(['visibleToClient', 'inSsot'])))
-        && isProjectScopedStaff(request.resource.data.get('projectId', ''))
+        && isProjectScopedStaff(request.resource.data.get('projectId', '')))
         || (isAssignedDesigner(resource.data.get('projectId', ''))
             && resource.data.get('uploadedBy', resource.data.get('createdBy','')) == request.auth.uid
             && request.resource.data.get('projectId','') == resource.data.get('projectId','')
-            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['visibleToClient','inSsot','projectId','uploadedBy','createdBy']))
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['visibleToClient','inSsot','projectId','uploadedBy','createdBy'])))
         && orgIdImmutable();
       allow delete: if isAdmin();
     }
@@ -1591,10 +1591,10 @@ service cloud.firestore {
       allow create: if (isProjectScopedStaff(request.resource.data.get('projectId', ''))
         || isAssignedSub(request.resource.data.get('projectId', '')))
         && orgIdCreateOk(request.resource.data);
-      allow update: if (isProjectScopedStaff(resource.data.get('projectId', ''))
+      allow update: if ((isProjectScopedStaff(resource.data.get('projectId', ''))
             && isProjectScopedStaff(request.resource.data.get('projectId', '')))
         || (isAssignedSub(resource.data.get('projectId', ''))
-            && request.resource.data.get('projectId', '') == resource.data.get('projectId', ''))
+            && request.resource.data.get('projectId', '') == resource.data.get('projectId', '')))
         && orgIdImmutable();
       allow delete: if isAdmin();
     }
@@ -1891,11 +1891,11 @@ service cloud.firestore {
                           && (isProjectScopedStaff(projectId) || (portalProjectMember(projectId)
                           && request.auth.uid in channelMembers()))
           && orgIdCreateOk(request.resource.data);
-        allow update: if (isProjectScopedStaff(projectId) && request.resource.data.authorUid == resource.data.authorUid)
+        allow update: if ((isProjectScopedStaff(projectId) && request.resource.data.authorUid == resource.data.authorUid)
           || (portalProjectMember(projectId) && resource.data.authorUid == request.auth.uid
               && request.auth.uid in channelMembers()
               && request.resource.data.diff(resource.data).affectedKeys()
-                   .hasOnly(['text', 'attachments', 'editedAt']))
+                   .hasOnly(['text', 'attachments', 'editedAt'])))
           && orgIdImmutable();
         allow delete: if isProjectScopedStaff(projectId)
           || (portalProjectMember(projectId) && resource.data.authorUid == request.auth.uid
@@ -2406,11 +2406,11 @@ service cloud.firestore {
       allow create: if (isProjectScopedStaff(request.resource.data.get('projectId', ''))
         || isAssignedDesigner(request.resource.data.get('projectId', '')))
         && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly()
+      allow update: if (isGCOnly()
         || ((pmAssignedTo(resource.data.get('projectId', ''))
             || isAssignedDesigner(resource.data.get('projectId', ''))
             || (isDesignerOnly() && resource.data.get('designerId', '') == request.auth.uid))
-          && request.resource.data.get('projectId', '') == resource.data.get('projectId', ''))
+          && request.resource.data.get('projectId', '') == resource.data.get('projectId', '')))
         && orgIdImmutable();
       // (`allow write` used to grant delete to any GC/PM/designer too.)
       allow delete: if isProjectScopedStaff(resource.data.get('projectId', ''))

@@ -1,4 +1,4 @@
-import { collection, doc, getDoc, getDocs } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocs, FieldValue } from 'firebase/firestore';
 import { canonicalRole } from '@shared/roleNormalize';
 import { auth, db } from '@/lib/firebase';
 import { authFetch } from '@/lib/authFetch';
@@ -42,9 +42,10 @@ function jsonSafe(updates: Record<string, any>): Record<string, any> {
   const out: Record<string, any> = {};
   for (const [k, v] of Object.entries(updates)) {
     if (k === 'createdAt' || k === 'updatedAt') continue; // server stamps
-    if (v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date)
-      && Object.keys(v).length === 0) {
-      out[k] = new Date().toISOString(); // serverTimestamp sentinel
+    if (v instanceof FieldValue) {
+      // serverTimestamp() etc. cannot travel as JSON; server stamps time.
+      if ((v as any)._methodName === 'serverTimestamp') out[k] = new Date().toISOString();
+      // other sentinels (arrayUnion/deleteField) are dropped, never faked
     } else out[k] = v;
   }
   return out;

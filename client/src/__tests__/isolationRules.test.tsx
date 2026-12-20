@@ -964,6 +964,11 @@ describe('P0 round 4', () => {
     const dead = env.authenticatedContext('iso-designer-dead', { auth_time: FRESH_AUTH_TIME, email: 'dead@skyelineos.test', email_verified: true }).firestore();
     await assertFails(dead.doc('projects/projA').get());
     await assertFails(dead.collection('documents').add({ projectId: 'projA', name: 'x' }));
+    // Ratchet precedence: staff branch cannot forge/move orgId either.
+    await assertFails(fs('gc').collection('tasks').add({ projectId: 'projA', title: 'x', orgId: 'orgB' }));
+    const docRef = await fs('gc').collection('documents').add({ projectId: 'projA', name: 'ratchet' });
+    await assertFails(fs('gc').doc(`documents/${docRef.id}`).update({ orgId: 'orgB' }));
+    await assertFails(fs('gc').collection('documents').add({ projectId: 'projA', name: 'y', orgId: 'orgB' }));
     // Legacy designer (no active field) still works.
     await assertSucceeds(fs('designerA').doc('projects/projA').get());
   });
