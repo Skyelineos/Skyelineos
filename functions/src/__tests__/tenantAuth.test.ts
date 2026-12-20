@@ -96,3 +96,16 @@ describe('resolveOrgIdForWrite (prep stamping)', () => {
     await expect(resolveOrgIdForWrite(dbWith(undefined, [A]), { parentOrgId: { orgId: 'orgB' }, uid: 'u1' })).resolves.toBe('orgA');
   });
 });
+
+import { filterRowsToOrg, orgQueryDescriptor } from '../lib/tenantAuth';
+describe('wave5 tenant query prep', () => {
+  test('filterRowsToOrg drops other-org, legacy only legacy org', () => {
+    const rows = [{ orgId: 'a' }, { orgId: 'b' }, {}];
+    expect(filterRowsToOrg(rows, 'a', { legacyOrgId: 'a' })).toHaveLength(2);
+    expect(filterRowsToOrg(rows, 'b', { legacyOrgId: 'a' })).toHaveLength(1);
+  });
+  test('descriptor requires org', () => {
+    expect(orgQueryDescriptor('contacts', 'a').where[0]).toEqual(['orgId', '==', 'a']);
+    expect(() => orgQueryDescriptor('contacts', '')).toThrow();
+  });
+});

@@ -64,7 +64,7 @@ import { sanitizeSelectionForRole } from './projects/selectionDto';
 import {
   splitSelectionInternal, mergeSelectionInternal, selectionInternalRef,
 } from './projects/selectionInternal';
-import { searchContactsForCaller } from './contacts/contactScope';
+import { searchContactsForCaller, callerCanAccessContact } from './contacts/contactScope';
 import { registerContactDirectoryRoutes, registerContactCreateRoute } from './contacts/contactRoutes';
 // P0 round 4 — selection approve (Blocker C) + portal-invite resolve (Blocker A).
 import { registerSelectionApproveRoute } from './projects/selectionApproveRoute';
@@ -825,7 +825,10 @@ app.patch('/api/contacts/:id', requireStaff, async (req: any, res: any) => {
     const ref = db.collection('contacts').doc(contactId);
     const snap = await ref.get();
     if (!snap.exists) return res.status(404).json({ error: 'Contact not found' });
-
+    // Wave 5: PM may patch only contacts on assigned projects.
+    if (!(await callerCanAccessContact(db, req.user.uid, req.userProfile?.role, contactId, snap.data() || {}))) {
+      return res.status(403).json({ error: 'Contact is not on an assigned project' });
+    }
     if (!isGcOrAdmin(req.userProfile?.role)) {
       const denied = changedProtectedContactFields(body, snap.data() || {});
       if (denied.length > 0) {
@@ -872,12 +875,23 @@ app.delete('/api/contacts/:id', requireAdmin, async (req: any, res: any) => {
 // P0-4: admin/gc read all; a PM reads only documents on assigned projects
 // (documents read rule: isProjectScopedStaff(projectId)). Documents with no
 // projectId are GC-only, as in the rules.
-app.get('/api/documents', requireStaff, async (req: any, res: any) => {
+app.get('/api/documents', authMiddleware, async (req: any, res: any) => {
   try {
+    // Wave 5 designer scope: staff + assigned designer only; client/sub 403.
+    const docRole = normalizeRoleP0(req.userProfile?.role);
+    if (!['admin','gc','projectManager','designer'].includes(docRole)) {
+      return res.status(403).json({ error: 'Insufficient permissions' });
+    }
     const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
-    const documents = scope === 'all'
-      ? (await db.collection('documents').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
-      : await docsForProjects(db, 'documents', scope);
+    const wantedPid = req.query.projectId ? String(req.query.projectId) : '';
+    if (wantedPid && scope !== 'all' && !scope.includes(wantedPid)) {
+      return res.status(403).json({ error: 'Not assigned to this project' });
+    }
+    const documents = wantedPid
+      ? await docsForProjects(db, 'documents', [wantedPid])
+      : scope === 'all'
+        ? (await db.collection('documents').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
+        : await docsForProjects(db, 'documents', scope);
 
     console.log(`📄 Retrieved ${documents.length} documents from Firestore`);
     res.json(documents);

@@ -6,8 +6,10 @@
 // Read-only checks first (no cost): PITR state, budget alert presence.
 const staging = process.env.TENANT_STAGING_PROJECT || 'skyelineos-staging';
 const bucket = process.env.TENANT_BACKUP_BUCKET || '<locked-backup-bucket>';
-if (staging === 'skyelineos') {
-  console.error('Refused: restore target must never be prod (skyelineos).');
+const unknown=process.argv.slice(2).filter(a=>!['--execute','--plan'].includes(a));
+if(unknown.length){console.error('Unknown args: '+unknown.join(','));process.exit(2)}
+if (staging !== 'skyelineos-staging') {
+  console.error('Refused: restore target must be exactly skyelineos-staging.');
   process.exit(2);
 }
 console.log(JSON.stringify({
