@@ -152,3 +152,17 @@ describe('two-org wave 3: contacts orgId + token collections', () => {
     await assertFails(getDocs(collection(as('uShared'), 'portalInvites')));
   });
 });
+
+describe('two-org wave18: GC membership read narrowed to own orgs', () => {
+  test('GC reads memberships in own org, denied cross-org and unfiltered list', async () => {
+    await assertSucceeds(getDoc(doc(as('uGc'), 'orgMemberships/orgA_uA')));
+    await assertSucceeds(getDoc(doc(as('uGc'), 'orgMemberships/orgA_uGc')));
+    await assertFails(getDoc(doc(as('uGc'), 'orgMemberships/orgB_uB')));
+    const own = await assertSucceeds(getDocs(query(
+      collection(as('uGc'), 'orgMemberships'), where('orgId', '==', 'orgA'))));
+    expect(own.size).toBeGreaterThan(0);
+    await assertFails(getDocs(query(
+      collection(as('uGc'), 'orgMemberships'), where('orgId', '==', 'orgB'))));
+    await assertFails(getDocs(collection(as('uGc'), 'orgMemberships')));
+  });
+});

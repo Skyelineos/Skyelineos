@@ -69,6 +69,10 @@ import {
   type ScheduleTaskRef,
 } from '@/lib/designer/portalService';
 import { AiActionsMenu } from './AiActionsMenu';
+import {
+  normalizeProposals, proposalExpiryLabel, proposalIsExpired, proposalIsOpen,
+  type SelectionProposal,
+} from '@/components/client-portal/SelectionsBoard';
 import { EmptyState, StatusBadge } from './shared';
 
 // ── Materio-scale helpers (pure, exported for tests) ─────────────────────────
@@ -266,6 +270,43 @@ export function SelectionTrackerPanel({
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [confirmBulk, setConfirmBulk] = useState(false);
   const [sending, setSending] = useState(false);
+  // Staff view of e-sign packets: expiry + revoke (server-supported).
+  const [proposals, setProposals] = useState<SelectionProposal[]>([]);
+  const [proposalsError, setProposalsError] = useState<string | null>(null);
+  const [revoking, setRevoking] = useState<SelectionProposal | null>(null);
+  const [revokeReason, setRevokeReason] = useState('');
+  const [revokeBusy, setRevokeBusy] = useState(false);
+  async function loadProposals() {
+    try {
+      const res = await authFetch(`/api/projects/${projectId}/selection-proposals`);
+      if (res.status === 404 || res.status === 501) { setProposals([]); return; }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Could not load approval packets (${res.status})`);
+      setProposals(normalizeProposals(data));
+      setProposalsError(null);
+    } catch (e: any) {
+      setProposalsError(e?.message || 'Could not load approval packets');
+    }
+  }
+  useEffect(() => { if (canEdit) void loadProposals(); }, [projectId, canEdit]); // eslint-disable-line react-hooks/exhaustive-deps
+  async function revokeProposal() {
+    if (!revoking || revokeBusy) return;
+    setRevokeBusy(true);
+    try {
+      const res = await authFetch(
+        `/api/projects/${projectId}/selection-proposals/${revoking.id}/revoke`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason: revokeReason.trim() || undefined }) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Could not revoke packet (${res.status})`);
+      toast({ title: 'Approval packet revoked',
+        description: 'The client can no longer sign it. Selections stay awaiting client until you re-send or change them.' });
+      setRevoking(null); setRevokeReason('');
+      await loadProposals();
+    } catch (e: any) {
+      toast({ title: 'Revoke failed', description: e?.message, variant: 'destructive' });
+    } finally { setRevokeBusy(false); }
+  }
 
   const summary = useMemo(() => summarizeSelections(source), [source]);
   const filtered = useMemo(() => filterSelections(source, filters), [source, filters]);
@@ -391,6 +432,7 @@ export function SelectionTrackerPanel({
       ].filter(Boolean).join(' '),
       variant: failed.length && !sent ? 'destructive' : undefined,
     });
+    void loadProposals();
   }
 
   const filterSelect = (
@@ -439,6 +481,43 @@ export function SelectionTrackerPanel({
           )}
         </div>
       </div>
+
+      {/* E-sign packets (staff): expiry visible, pending packets revocable */}
+      {canEdit && (proposals.length > 0 || proposalsError) && (
+        <div className="space-y-2" aria-label="Approval packets">
+          <h5 className="text-xs font-semibold uppercase tracking-wide text-gray-400">
+            Approval packets sent to client
+          </h5>
+          {proposalsError && (
+            <p className="flex flex-wrap items-center gap-2 rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">
+              {proposalsError}
+              <button type="button" className="font-medium underline" onClick={() => void loadProposals()}>Retry</button>
+            </p>
+          )}
+          {proposals.slice(0, 10).map((pr) => (
+            <div key={pr.id} className="flex flex-wrap items-center gap-2 rounded-xl border border-gray-200 bg-white p-3 text-sm">
+              <span className="min-w-0 flex-1">
+                <span className="block truncate font-medium text-gray-800">{pr.title}</span>
+                <span className="block text-xs text-gray-500">
+                  {pr.items.length} item{pr.items.length === 1 ? '' : 's'}
+                  {pr.totalAmount !== null ? ` · $${pr.totalAmount.toLocaleString()}` : ' · total price unknown'}
+                  {proposalExpiryLabel(pr) ? ` · ${proposalExpiryLabel(pr)}` : ''}
+                  {pr.commentCount > 0 ? ` · ${pr.commentCount} client comment${pr.commentCount === 1 ? '' : 's'}` : ''}
+                </span>
+              </span>
+              <span className={`rounded-full px-2 py-0.5 text-xs ${proposalIsOpen(pr) ? 'bg-amber-100 text-amber-800' : proposalIsExpired(pr) ? 'bg-red-50 text-red-600' : 'bg-gray-100 text-gray-600'}`}>
+                {proposalIsOpen(pr) ? 'Awaiting signature' : proposalIsExpired(pr) ? 'Expired' : (pr.decision || pr.status)}
+              </span>
+              {proposalIsOpen(pr) && (
+                <Button size="sm" variant="outline" className="h-8 border-red-200 text-red-600"
+                  onClick={() => { setRevoking(pr); setRevokeReason(''); }}>
+                  Revoke
+                </Button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Status / option summary — counts, never invented dollars */}
       <div className="flex flex-wrap gap-1.5 text-xs" aria-label="Selection summary">
@@ -556,6 +635,7 @@ export function SelectionTrackerPanel({
             isDesigner={viewerRole === 'designer'}
             checked={canEdit ? checked.has(s.id) : undefined}
             onCheckedChange={canEdit ? (on) => toggleChecked(s.id, on) : undefined}
+            onSendSingle={canEdit ? () => { setChecked(new Set([s.id])); setConfirmBulk(true); } : undefined}
             onEdit={() => setEditing(s)}
           />
         ))}
@@ -644,6 +724,28 @@ export function SelectionTrackerPanel({
         </DialogContent>
       </Dialog>
 
+      <Dialog open={!!revoking} onOpenChange={(o) => { if (!o && !revokeBusy) setRevoking(null); }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader><DialogTitle>Revoke this approval packet?</DialogTitle></DialogHeader>
+          <div className="space-y-3 text-sm text-gray-600">
+            <p>The client will no longer be able to sign
+              {revoking ? <> <strong>{revoking.title}</strong></> : ' this packet'}.
+              Nothing is approved or rejected by revoking, and no purchase is authorized.
+              You can send a fresh packet after fixing the selections.</p>
+            <Textarea value={revokeReason} onChange={(e) => setRevokeReason(e.target.value)}
+              rows={2} maxLength={500} aria-label="Revoke reason (optional)"
+              placeholder="Reason (optional, kept in the audit record)" />
+          </div>
+          <DialogFooter>
+            <Button variant="ghost" disabled={revokeBusy} onClick={() => setRevoking(null)}>Cancel</Button>
+            <Button disabled={revokeBusy} onClick={revokeProposal}
+              className="bg-red-600 text-white hover:bg-red-700">
+              {revokeBusy ? 'Revoking…' : 'Revoke packet'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       {importing && (
         <MaterioImportDialog
           projectId={projectId}
@@ -699,6 +801,7 @@ function SelectionRow({
   isDesigner,
   checked,
   onCheckedChange,
+  onSendSingle,
   onEdit,
 }: {
   projectId: string;
@@ -712,9 +815,12 @@ function SelectionRow({
   isDesigner: boolean;
   checked?: boolean;
   onCheckedChange?: (on: boolean) => void;
+  /** Single-item send: same guarded packet flow as bulk, one selection. */
+  onSendSingle?: () => void;
   onEdit: () => void;
 }) {
   const { toast } = useToast();
+  const [lightbox, setLightbox] = useState<string | null>(null);
   const variance = computeVariance(s);
   const over = variance > 0;
   const hasLink = selectionHasRequiredLink(s);
@@ -817,8 +923,9 @@ function SelectionRow({
           </span>
         )}
         {imageUrl ? (
-          <img src={imageUrl} alt="" loading="lazy"
-            className="h-16 w-16 shrink-0 rounded-lg object-cover" />
+          <img src={imageUrl} alt={s.itemName || s.category || 'Selection'} loading="lazy"
+            className="h-16 w-16 shrink-0 cursor-pointer rounded-lg object-cover"
+            onClick={() => setLightbox(imageUrl)} />
         ) : (
           <span className="hidden h-16 w-16 shrink-0 items-center justify-center rounded-lg bg-gray-50 sm:flex" aria-hidden>
             <ImageIcon className="h-5 w-5 text-gray-300" />
@@ -1140,6 +1247,13 @@ function SelectionRow({
               </Select>
             </div>
           )}
+          {onSendSingle && readiness.eligible && (
+            <Button size="sm" variant="outline" className="h-8 gap-1 border-[#C9A96E] text-[#8a6a3a]"
+              onClick={onSendSingle}
+              title="Send just this selection to the client as a signable approval packet">
+              <Send className="h-3.5 w-3.5" /> Send for approval
+            </Button>
+          )}
           {canAuthorizePurchase && status === 'approved' && !purchaseAuthorized && (
             <span className="flex flex-col items-end gap-1">
               <Button
@@ -1187,6 +1301,11 @@ function SelectionRow({
           )}
         </div>
       </div>
+      <Dialog open={!!lightbox} onOpenChange={() => setLightbox(null)}>
+        <DialogContent className="max-w-3xl p-2">
+          {lightbox && <img src={lightbox} alt={s.itemName || 'Selection'} className="w-full rounded-lg" />}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

@@ -27,6 +27,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { auth, db } from '@/lib/firebase';
+import { authFetch } from '@/lib/authFetch';
 import {
   createChannel,
   listenMessages,
@@ -509,11 +510,18 @@ export async function authorizeSelectionPurchase(
   pid: string,
   sel: DesignSelection
 ): Promise<void> {
-  const patch = authorizePurchasePatch(sel, { uid: uid(), name: actorName() });
-  await updateDoc(doc(db, 'projects', pid, 'selections', sel.id), {
-    ...patch,
-    updatedAt: serverTimestamp(),
-  } as any);
+  // Client-side pre-check for a plain message; the server route is the
+  // authority (vendor / known price / changed-since-approval) and the
+  // only writer allowed to stamp 'authorized' (rules deny direct writes).
+  authorizePurchasePatch(sel, { uid: uid(), name: actorName() });
+  const res = await authFetch(
+    `/api/projects/${pid}/selections/${sel.id}/authorize-purchase`,
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+  );
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `Could not authorize purchase (${res.status})`);
+  }
 }
 
 export { derivePipelineStatus, legacyDesignStatusFor };

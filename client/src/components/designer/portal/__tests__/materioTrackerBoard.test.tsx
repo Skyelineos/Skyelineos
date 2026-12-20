@@ -27,7 +27,8 @@ import {
   purchaseBlockers, readyToSend, summarizeSelections,
 } from '../SelectionTrackerPanel';
 import {
-  buildSignPayload, normalizeProposals, proposalIsOpen,
+  buildCommentPayload, buildSignPayload, normalizeProposals, proposalExpiryLabel,
+  proposalIsExpired, proposalIsOpen,
 } from '../../../client-portal/SelectionsBoard';
 
 const base: any = {
@@ -136,5 +137,25 @@ describe('proposal normalization + sign guards', () => {
     expect(built.body.comment).toMatch(/do NOT approve these items: Faucet/);
     expect(built.body.exceptions).toEqual([
       { selectionId: 'a', action: 'reject', comment: 'Client exception: Faucet' }]);
+  });
+  test('comment-only payload decides nothing and needs a comment', () => {
+    const built: any = buildCommentPayload({ comment: ' Warmer tone? ', idempotencyKey: 'comment-test-1' });
+    expect(built.body).toEqual({ decision: 'comment', comment: 'Warmer tone?', idempotencyKey: 'comment-test-1' });
+    expect(buildCommentPayload({ comment: '  ' })).toHaveProperty('error');
+  });
+  test('expiry closes an open packet and labels plainly; images normalize', () => {
+    const now = Date.parse('2026-12-20T12:00:00Z');
+    const [live] = normalizeProposals([{ id: 'p2', status: 'pending',
+      expiresAtIso: '2026-12-27T12:00:00Z', commentCount: 2,
+      items: [{ selectionId: 'a', imageUrl: 'https://x/a.jpg' }] }]);
+    expect(proposalIsOpen(live, now)).toBe(true);
+    expect(proposalExpiryLabel(live, now)).toMatch(/7 days left/);
+    expect(live.items[0].imageUrl).toBe('https://x/a.jpg');
+    expect(live.commentCount).toBe(2);
+    const [dead] = normalizeProposals([{ id: 'p3', status: 'pending',
+      expiresAtIso: '2026-12-19T12:00:00Z', items: [{ selectionId: 'a' }] }]);
+    expect(proposalIsExpired(dead, now)).toBe(true);
+    expect(proposalIsOpen(dead, now)).toBe(false);
+    expect(proposalExpiryLabel(dead, now)).toMatch(/expired 2026-12-19/);
   });
 });

@@ -1816,9 +1816,39 @@ service cloud.firestore {
              'updatedAt'])
         && (!('lifecycle' in request.resource.data.diff(resource.data).affectedKeys())
             || request.resource.data.lifecycle == 'Client-Reviewing');
-      // GC (and an assigned PM) can always write (lock/unlock, order status, finalize)
-      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
-      allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
+      // GC (and an assigned PM) write (lock/unlock, order status, finalize),
+      // EXCEPT purchase authorization: only the server route
+      // (POST .../selections/:id/authorize-purchase, Admin SDK) may stamp
+      // 'authorized' or the authorized-by fields, after its vendor /
+      // known-price / changed-since-approval guards. Direct staff writes
+      // may keep an existing authorization or clear it (reopen), never set
+      // it. Moving to 'ordered' directly likewise requires the stored doc
+      // to already be authorized with a vendor and a known (non-zero or
+      // pricingComplete-confirmed) price.
+      allow create: if isProjectScopedStaff(projectId)
+        && request.resource.data.get('purchaseAuthorization', 'not_authorized') != 'authorized'
+        && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if isProjectScopedStaff(projectId) && orgIdImmutable()
+        && (request.resource.data.get('purchaseAuthorization', 'not_authorized')
+              == resource.data.get('purchaseAuthorization', 'not_authorized')
+            || request.resource.data.get('purchaseAuthorization', 'not_authorized') == 'not_authorized')
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny([
+              'purchaseAuthorizedBy', 'purchaseAuthorizedByName', 'purchaseAuthorizedAt'])
+            || (request.resource.data.get('purchaseAuthorizedBy', null) == null
+                && request.resource.data.get('purchaseAuthorizedAt', null) == null))
+        && (!('pipelineStatus' in request.resource.data.diff(resource.data).affectedKeys())
+            || request.resource.data.get('pipelineStatus', 'proposed') != 'ordered'
+            || resource.data.get('purchaseAuthorization', 'not_authorized') == 'authorized')
+        // Once authorized, commercial fields freeze for direct writes too
+        // (the server checked vendor/price at authorization; editing them
+        // after would re-price an authorized buy). Clearing authorization
+        // in the same write (reopen) lifts the freeze.
+        && (resource.data.get('purchaseAuthorization', 'not_authorized') != 'authorized'
+            || request.resource.data.get('purchaseAuthorization', 'not_authorized') == 'not_authorized'
+            || !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+                 'unitPrice', 'selectedAmount', 'allowanceAmount', 'varianceAmount',
+                 'vendor', 'sku', 'manufacturer', 'quantity', 'orderQuantity',
+                 'sqftOrQuantity', 'items', 'options', 'selectedOptionId']));
       // Designer can write only when not locked. Approval != purchase
       // authorization (Slice D): a designer may propose/approve and may
       // clear purchase authorization, but may never SET it to 'authorized'
@@ -2919,10 +2949,20 @@ service cloud.firestore {
       allow write: if false;
     }
     match /orgMemberships/{membershipId} {
-      // Wave17 residual: GC/admin blanket read kept (admin tooling lists
-      // memberships; narrowing needs UI proof + Tyler gate). Deactivated
-      // member self-read denied.
-      allow read: if isGCOnly() || (isActiveSignedIn() && resource.data.userId == request.auth.uid);
+      // Wave18: GC/admin blanket read closed. A GC reads memberships only
+      // in orgs where they hold an ACTIVE membership themselves (plus
+      // their own rows via the self branch); cross-org membership lists
+      // are denied. No client UI lists other users' memberships —
+      // AuthContext queries userId == own uid only. Legacy GCs with no
+      // membership doc yet keep self-read; provisioning stays server-side.
+      // This narrows reads only — no backfill/enforcement/Builder 2.
+      allow read: if (isActiveSignedIn() && resource.data.userId == request.auth.uid)
+        || (isGCOnly()
+          && resource.data.get('orgId', '') is string
+          && exists(/databases/$(database)/documents/orgMemberships/$(resource.data.orgId + '_' + request.auth.uid))
+          && get(/databases/$(database)/documents/orgMemberships/$(resource.data.orgId + '_' + request.auth.uid)).data.status == 'active'
+          && get(/databases/$(database)/documents/orgMemberships/$(resource.data.orgId + '_' + request.auth.uid)).data.orgId == resource.data.orgId
+          && get(/databases/$(database)/documents/orgMemberships/$(resource.data.orgId + '_' + request.auth.uid)).data.userId == request.auth.uid);
       allow write: if false;
     }
 

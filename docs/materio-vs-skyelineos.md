@@ -112,11 +112,16 @@ What that shape tells us about ease of use:
 | Approved + changed spec | Re-approve (new version) | Re-sign if packet flow used | Old snapshot stays on record |
 | Ordered → Delivered → Installed | Advance one step | View | Ordered requires purchase authorization; designers stop at Approved (rules) |
 
-Known audit gaps left for backend/rules (not fixable in these two files):
-server must enforce missing-vendor/unknown-price/changed-since-approval on
-purchase authorization and on `ordered`; designer edits to an awaiting-client
-item should ideally re-notify or version the packet; single-item "send for
-approval" still relies on status flip only (bulk creates the packet).
+Wave18 closed the audit gaps: purchase authorization is a server route
+(`POST .../selections/:id/authorize-purchase`, staff only) enforcing
+approved state, known vendor, known price (unknown is not $0; confirmed
+zero needs `pricingComplete`), and no change since the approval snapshot;
+firestore.rules deny direct writes that stamp `authorized`, move to
+`ordered` without authorization, or edit commercial fields while
+authorized. Single-item "Send for approval" uses the same guarded packet
+flow as bulk. Still open: designer edits to an awaiting-client item should
+ideally re-notify or version the packet (server 409s a stale packet at
+signing time, so it fails closed rather than signing changed items).
 
 ## E-sign API contract (aligned with backend route in this branch)
 
@@ -177,13 +182,12 @@ reject, double-submit guard, errors shown in-dialog with nothing signed.
 ### Remaining uncertainty
 - Backend route is uncommitted sibling work — if it changes, `buildSignPayload`
   and the two call sites are the only UI touch points.
-- Comment-only decision exists server-side; UI does not expose it yet
-  (request-changes covers the need, but a non-deciding comment may be worth
-  adding).
-- Two-signer (spouses) flow, packet expiry UX (14-day default), and revoke UI
-  are server-supported/partial but not surfaced in these two files.
-- Server must still enforce missing-vendor/unknown-price/changed-since-
-  approval on purchase authorization (UI guard only today).
+- Comment-only decision is in the client packet UI ("Comment / ask a
+  question"): packet stays pending, nothing approved/rejected.
+- Packet expiry UX (14-day default) is surfaced client + staff (days left,
+  expired state blocks signing/commenting, reissue wording); staff revoke
+  UI with optional audit reason is in the tracker packet list.
+- Two-signer (spouses) flow remains open.
 
 ## Still easier in Materio / next wins (not in this pass)
 
