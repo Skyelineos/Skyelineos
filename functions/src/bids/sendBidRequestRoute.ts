@@ -29,6 +29,7 @@ import { redactToken } from './bidTokenEndpoint';
 import { staffProjectAccess } from './pmAssignment';
 import { blacklistedVendorIndexes } from './blacklist';
 import { resolveOrgIdForWrite } from '../lib/tenantAuth';
+import { hashBearerToken } from '../lib/tokenHash';
 
 // SKY-003 round 11 (Fix 2): the trusted linkedVia values — the same set
 // submitBidRoute / awardBidRoute / the migration use. A contact's
@@ -871,12 +872,14 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
         });
 
       // Write root-level token lookup docs for O(1) public resolution.
-      // /bidInviteTokens/{token} → { projectId, bidRequestId, vendorIndex, expiresAt }
+      // Wave34 hash-at-rest: /bidInviteTokens/{sha256(token)} — the
+      // plaintext capability is never stored (doc id or field), so a
+      // Firestore leak yields no live magic links.
       // Used by GET /api/bid-requests/by-token/:token (public, no auth).
       const tokenWrites = augmentedVendors.map((v, i) =>
-        db.collection('bidInviteTokens').doc(v.inviteToken).set({
+        db.collection('bidInviteTokens').doc(hashBearerToken(v.inviteToken)).set({
           ...(tokenOrgId ? { orgId: tokenOrgId } : {}),
-          token: v.inviteToken,
+          tokenHash: hashBearerToken(v.inviteToken),
           projectId: data.projectId,
           bidRequestId: docRef.id,
           vendorIndex: i,

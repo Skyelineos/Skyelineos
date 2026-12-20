@@ -247,17 +247,28 @@ describe('invite tokens are never stored on bidRequest documents (SKY-003 round 
     expect(persisted.vendors[0].vendorName).toBe('Sub One');
     expect(persisted.vendors[1].email).toBe('two@test.local');
 
-    // The lookup docs DO exist — one per vendor, carrying the token.
+    // Wave34 hash-at-rest: lookup docs exist, keyed by sha256(token),
+    // carrying NO plaintext token (doc id or field).
+    const { createHash } = require('crypto');
     const tokenDocs = [...db.store.entries()].filter(([k]) => k.startsWith('bidInviteTokens/'));
     expect(tokenDocs).toHaveLength(2);
-    for (const [, doc] of tokenDocs) {
-      expect(typeof doc.token).toBe('string');
-      expect(doc.token.length).toBeGreaterThanOrEqual(16);
+    for (const [key, doc] of tokenDocs) {
+      expect(doc.token).toBeUndefined();
+      expect(doc.tokenHash).toMatch(/^[0-9a-f]{64}$/);
+      expect(key).toBe(`bidInviteTokens/${doc.tokenHash}`);
       expect(doc.projectId).toBe('proj-1');
       expect(doc.bidRequestId).toBe(bidRequestId);
       expect(doc.expiresAt).toBeDefined();
     }
-    expect(new Set(tokenDocs.map(([, d]) => (d as any).token)).size).toBe(2);
+    expect(new Set(tokenDocs.map(([, d]) => (d as any).tokenHash)).size).toBe(2);
+    // Each response token hashes to exactly one stored lookup doc, and
+    // no plaintext token appears in any stored doc.
+    const storedJson = JSON.stringify([...db.store.values()]);
+    for (const link of out.payload.vendorLinks) {
+      const h = createHash('sha256').update(link.inviteToken).digest('hex');
+      expect(db.store.has(`bidInviteTokens/${h}`)).toBe(true);
+      expect(storedJson).not.toContain(link.inviteToken);
+    }
 
     // The GC response still carries the tokens + magic links (the GC
     // needs them to display/share; the response goes to staff only).
@@ -372,7 +383,10 @@ describe('invite tokens are never stored on bidRequest documents (SKY-003 round 
     // But the lookup docs exist, so the emailed links resolve.
     const tokenDocs = [...db.store.entries()].filter(([k]) => k.startsWith('bidInviteTokens/'));
     expect(tokenDocs).toHaveLength(2);
-    for (const [, doc] of tokenDocs) {
+    for (const [key, doc] of tokenDocs) {
+      expect(doc.token).toBeUndefined();
+      expect(doc.tokenHash).toMatch(/^[0-9a-f]{64}$/);
+      expect(key).toBe(`bidInviteTokens/${doc.tokenHash}`);
       expect(doc.projectId).toBe('proj-1');
       expect(doc.bidRequestId).toBe('br-1');
     }
