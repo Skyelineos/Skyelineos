@@ -271,6 +271,14 @@ service firebase.storage {
             && request.auth.uid in commThread(threadId).get('memberUids', [])));
     }
 
+    // ── Subcontractor documents (W-9 / insurance / agreement) ───────────────
+    // contact-documents/{org}/{contactId}/{type}-... written and read ONLY
+    // by Cloud Functions (Admin SDK bypasses rules; GET mints a 5-minute
+    // signed URL). No client access at all — a W-9 carries a tax ID.
+    match /contact-documents/{allPaths=**} {
+      allow read, write: if false;
+    }
+
     // ── Global assets — public read, staff-only write ─────────────────────────
     // Style Quiz / Discovery renderings, sales-pitch one-pagers, company branding,
     // and the generic /public bucket are READ-OPEN by design (linked from the

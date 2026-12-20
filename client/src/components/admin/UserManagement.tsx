@@ -44,7 +44,8 @@ import { authFetch } from '@/lib/authFetch';
 
 // User type definition
 interface User {
-  id: number;
+  // Firebase Auth uid string (users/{uid} doc id), not a numeric id.
+  id: string;
   email: string;
   fullName: string | null;
   username: string | null;
@@ -80,14 +81,23 @@ export function UserManagement() {
   const queryClient = useQueryClient();
 
   // Fetch users
-  const { data: users = [], isLoading, refetch } = useQuery<any>({
+  const { data: users = [], isLoading, refetch } = useQuery<User[]>({
     queryKey: ['/api/admin/users'],
-    queryFn: () => apiRequest('/api/admin/users'),
+    queryFn: async () => {
+      const rows = await apiRequest('/api/admin/users');
+      // Legacy profiles may omit isActive; the server derives it, and
+      // anything not explicitly false counts as active here too.
+      return (Array.isArray(rows) ? rows : []).map((u: any) => ({
+        ...u,
+        id: String(u.id),
+        isActive: u.isActive !== false,
+      }));
+    },
   });
 
   // Delete user mutation
   const deleteUserMutation = useMutation({
-    mutationFn: (userId: number) => apiRequest(`/api/admin/users/${userId}`, { method: 'DELETE' }),
+    mutationFn: (userId: string) => apiRequest(`/api/admin/users/${userId}`, { method: 'DELETE' }),
     onSuccess: () => {
       toast({
         title: 'Success',
@@ -152,7 +162,7 @@ export function UserManagement() {
 
   // Toggle user status mutation
   const toggleStatusMutation = useMutation({
-    mutationFn: ({ userId, isActive }: { userId: number; isActive: boolean }) => 
+    mutationFn: ({ userId, isActive }: { userId: string; isActive: boolean }) => 
       apiRequest(`/api/admin/users/${userId}/status`, {
         method: 'PATCH',
         body: JSON.stringify({ isActive }),
@@ -205,7 +215,7 @@ export function UserManagement() {
     setEditModalOpen(true);
   };
 
-  const handleDeleteUser = async (userId: number) => {
+  const handleDeleteUser = async (userId: string) => {
     deleteUserMutation.mutate(userId);
   };
 
@@ -466,7 +476,7 @@ export function UserManagement() {
                                 variant="outline"
                                 size="sm"
                                 className="text-green-700 border-green-300 hover:bg-green-50"
-                                onClick={() => approveUserMutation.mutate(user.id as unknown as string)}
+                                onClick={() => approveUserMutation.mutate(user.id)}
                                 disabled={approveUserMutation.isPending}
                               >
                                 <UserCheck className="w-4 h-4 mr-1" />
