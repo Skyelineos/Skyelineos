@@ -324,7 +324,10 @@ service cloud.firestore {
           && get(/databases/$(database)/documents/orgMemberships/$(data.orgId + '_' + request.auth.uid)).data.userId == request.auth.uid);
     }
     function orgIdImmutable() {
-      return !('orgId' in request.resource.data.diff(resource.data).affectedKeys());
+      // No move/removal; stamping a legacy doc with own org allowed
+      // (upsert writers), forged stamp denied by orgIdCreateOk.
+      return !('orgId' in request.resource.data.diff(resource.data).affectedKeys())
+        || (!('orgId' in resource.data) && orgIdCreateOk(request.resource.data));
     }
     // Wave 13 parent join: explicit child stamp must match explicit parent
     // stamp; absent either side = legacy dual-read, still passes.
@@ -333,8 +336,11 @@ service cloud.firestore {
         || data.orgId == parentData.orgId;
     }
     function projectOrgParentOk(projectId) {
-      return orgIdParentOk(request.resource.data,
-        get(/databases/$(database)/documents/projects/$(projectId)).data);
+      // exists() guard: batched parent+child creates see pre-batch state.
+      return !('orgId' in request.resource.data)
+        || !exists(/databases/$(database)/documents/projects/$(projectId))
+        || orgIdParentOk(request.resource.data,
+             get(/databases/$(database)/documents/projects/$(projectId)).data);
     }
 
     // Users — field-level profile ownership (SKY-003 round 4, ChatGPT
@@ -785,8 +791,10 @@ service cloud.firestore {
         allow read: if isGCOnly()
           || (isClient() && get(/databases/$(database)/documents/estimates/$(estimateId)).data.clientId == request.auth.uid);
         allow create: if isGCOnly() && orgIdCreateOk(request.resource.data)
-          && orgIdParentOk(request.resource.data,
-               get(/databases/$(database)/documents/estimates/$(estimateId)).data);
+          && (!('orgId' in request.resource.data)
+              || !exists(/databases/$(database)/documents/estimates/$(estimateId))
+              || orgIdParentOk(request.resource.data,
+                   get(/databases/$(database)/documents/estimates/$(estimateId)).data));
         allow update: if isGCOnly() && orgIdImmutable();
         allow delete: if isAdmin();
       }

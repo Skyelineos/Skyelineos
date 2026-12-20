@@ -167,7 +167,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const q = query(collection(db, 'orgMemberships'), where('userId', '==', uid));
     return onSnapshot(q, (snap) => {
       const docs = snap.docs.map(d => ({ id: d.id, ...(d.data() as any) })) as MembershipDoc[];
-      const requested = localStorage.getItem('activeOrgId') || undefined;
+      let requested = localStorage.getItem('activeOrgId') || undefined;
+      if (requested && !docs.some(d => d.orgId === requested && d.status === 'active')) {
+        localStorage.removeItem('activeOrgId'); requested = undefined;
+      }
       const res = resolveClientOrg(docs, uid, { requestedOrgId: requested, legacyMode: true });
       setMemberships(res.memberships);
       setActiveOrgId(res.activeOrgId);

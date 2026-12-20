@@ -64,6 +64,7 @@ interface ProjectLite {
   name: string;
   assignedUserIds: string[];
   assignedDesignerId?: string | null;
+  designerId?: string | null;
 }
 
 // Payload returned by EditUserDialog when the admin saves.
@@ -204,7 +205,7 @@ function EditUserDialog({
     setName(user.name ?? '');
     setRole(user.role);
     setActive(user.active);
-    setJobs(new Set(projects.filter(p => p.assignedUserIds.includes(user.id) || p.assignedDesignerId === user.id).map(p => p.id)));
+    setJobs(new Set(projects.filter(p => p.assignedUserIds.includes(user.id) || p.assignedDesignerId === user.id || p.designerId === user.id).map(p => p.id)));
   }, [user.id, open]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const toggleJob = (id: string) => {
@@ -525,6 +526,7 @@ export default function UserManagement() {
           name: data.name || data.address || d.id,
           assignedUserIds: Array.isArray(data.assignedUserIds) ? data.assignedUserIds : [],
           assignedDesignerId: data.assignedDesignerId || null,
+          designerId: data.designerId || null,
         };
       }));
     });
@@ -630,7 +632,7 @@ export default function UserManagement() {
     let changed = 0;
     projects.forEach(p => {
       const has = p.assignedUserIds.includes(uid);
-      const isDesignerOfRecord = p.assignedDesignerId === uid;
+      const isDesignerOfRecord = p.assignedDesignerId === uid || p.designerId === uid;
       if (want.has(p.id) && !has) {
         batch.update(doc(db, 'projects', p.id), { assignedUserIds: arrayUnion(uid), updatedAt: serverTimestamp() });
         changed++;

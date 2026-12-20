@@ -7,14 +7,18 @@ export function designerClearingFields(project: any): Record<string, unknown> {
     designerId: null,
   };
 }
-export function designerUidToRemove(project: any): string | null {
-  const uid = project?.assignedDesignerId || project?.designerId;
-  return typeof uid === 'string' && uid ? uid : null;
+export function designerUidsToRemove(project: any): string[] {
+  return [...new Set([project?.assignedDesignerId, project?.designerId]
+    .filter((u): u is string => typeof u === 'string' && !!u))];
 }
 export function shouldClearDesignerAuth(
   choice: string,
+  previousChoice: string,
   previousContactId: string,
   nextContactId: string,
 ): boolean {
+  // Only an actual change clears — a GC name edit on a project whose
+  // designer was assigned elsewhere must not strip access.
+  if (choice === previousChoice && previousContactId === nextContactId) return false;
   return choice !== 'select' || previousContactId !== nextContactId;
 }

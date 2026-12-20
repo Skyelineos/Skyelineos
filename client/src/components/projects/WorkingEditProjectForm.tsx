@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { loadContacts } from '@/lib/contacts/loadContacts';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { arrayRemove, collection, doc, getDoc, getDocs, onSnapshot, query, serverTimestamp, updateDoc } from 'firebase/firestore';
-import { designerClearingFields, designerUidToRemove, shouldClearDesignerAuth } from '@/lib/designerRemoval';
+import { designerClearingFields, designerUidsToRemove, shouldClearDesignerAuth } from '@/lib/designerRemoval';
 import { db } from '@/lib/firebase';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
@@ -134,15 +134,16 @@ export function WorkingEditProjectForm({ project, open, onOpenChange }: EditProj
       // (assignedDesignerId/assignedUserIds), GC/admin only so a PM edit
       // does not trip the PM field allowlist.
       const clearAuth = shouldClearDesignerAuth(
-        designerChoice, String(project.designerContactId || ''), designerContactId)
+        designerChoice, String(project.designerChoice || ''),
+        String(project.designerContactId || ''), designerContactId)
         && ['admin', 'gc'].includes(String(me?.role || '').toLowerCase());
       let clearing: Record<string, unknown> = {};
       if (clearAuth) {
         const fresh = await getDoc(doc(db, 'projects', project.id));
         const cur = fresh.exists() ? fresh.data() : project;
         clearing = { ...designerClearingFields(cur) };
-        const oldUid = designerUidToRemove(cur);
-        if (oldUid) clearing.assignedUserIds = arrayRemove(oldUid);
+        const oldUids = designerUidsToRemove(cur);
+        if (oldUids.length) clearing.assignedUserIds = arrayRemove(...oldUids);
       }
       await updateDoc(doc(db, 'projects', project.id), {
         ...clearing,

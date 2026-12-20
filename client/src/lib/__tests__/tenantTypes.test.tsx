@@ -40,7 +40,7 @@ describe('dual-read + query plan prep', () => {
 });
 
 import { resolveClientOrg, mergeDualRead, LEGACY_ORG_ID } from '../../../../shared/tenant-types';
-import { designerClearingFields, designerUidToRemove, shouldClearDesignerAuth } from '../designerRemoval';
+import { designerClearingFields, designerUidsToRemove, shouldClearDesignerAuth } from '../designerRemoval';
 describe('wave13 client membership resolver', () => {
   const m = (orgId: string, over: any = {}) => ({ id: `${orgId}_u1`, orgId, userId: 'u1', role: 'gc', status: 'active', ...over });
   test('0 legacy only explicit, 1 active, many needs-selection, forged deny', () => {
@@ -69,9 +69,10 @@ describe('wave13 client membership resolver', () => {
   });
   test('designer removal clears auth representations', () => {
     expect(designerClearingFields({})).toEqual({ assignedDesignerId: null, assignedDesignerName: '', designerId: null });
-    expect(designerUidToRemove({ assignedDesignerId: 'd1', designerId: 'd2' })).toBe('d1');
-    expect(shouldClearDesignerAuth('none', 'c1', '')).toBe(true);
-    expect(shouldClearDesignerAuth('select', 'c1', 'c2')).toBe(true);
-    expect(shouldClearDesignerAuth('select', 'c1', 'c1')).toBe(false);
+    expect(designerUidsToRemove({ assignedDesignerId: 'd1', designerId: 'd2' })).toEqual(['d1', 'd2']);
+    expect(shouldClearDesignerAuth('none', 'select', 'c1', '')).toBe(true);
+    expect(shouldClearDesignerAuth('select', 'select', 'c1', 'c2')).toBe(true);
+    expect(shouldClearDesignerAuth('select', 'select', 'c1', 'c1')).toBe(false);
+    expect(shouldClearDesignerAuth('', '', '', '')).toBe(false);
   });
 });
