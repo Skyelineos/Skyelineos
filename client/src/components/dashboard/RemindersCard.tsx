@@ -72,7 +72,7 @@ export function RemindersCard() {
 
   useEffect(() => {
     if (!user) return;
-    const ownerUid = user.id?.toString() || user.email || '';
+    const ownerUid = (user as any).firebaseUid || user.id?.toString() || '';
     if (!ownerUid) return;
     const q = query(
       collection(db, 'reminders'),

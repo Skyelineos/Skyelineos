@@ -358,7 +358,7 @@ export function NewProjectForm({ isOpen, onClose, onProjectCreated }: NewProject
             kind: 'select_designer',
             projectId: newProjectId,
             projectName: data.projectName,
-            ownerUid: user.id?.toString() || user.email || 'unknown',
+            ownerUid: (user as any).firebaseUid || user.id?.toString() || '',
             ownerName: user.name || '',
             dueAt: due.toISOString(),
             status: 'pending',

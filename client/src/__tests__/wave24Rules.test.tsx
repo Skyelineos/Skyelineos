@@ -26,6 +26,8 @@ beforeAll(async () => {
     await setDoc(doc(db, 'users/gc1'), { role: 'gc' });
     await setDoc(doc(db, 'users/client1'), { role: 'client', linkedContactId: 'c1' });
     await setDoc(doc(db, 'users/sub1'), { role: 'sub' });
+    await setDoc(doc(db, 'users/pm1'), { role: 'projectManager' });
+    await setDoc(doc(db, 'projects/p1/draws/d1'), { amount: 100 });
     await setDoc(doc(db, 'projects/p1'), { name: 'P1', clientContactId: 'c1', clientIds: ['c1'], assignedUserIds: [] });
     await setDoc(doc(db, 'projects/p1/stylePreferences/answers'), { answers: {} });
     await setDoc(doc(db, 'projects/p1/selectionProposals/prop1'), { status: 'pending', signerUid: 'client1' });
@@ -91,5 +93,26 @@ describe('wave24 batch atomicity', () => {
     await assertFails(batch.commit());
     const snap = await assertSucceeds(getDoc(doc(as('gc1'), 'templates/tplA')));
     expect(snap.data()?.name).toBe('A');
+  });
+});
+
+describe('wave24 spoof pins + PM financial write', () => {
+  test('reminder owner pin', async () => {
+    await assertSucceeds(setDoc(doc(as('gc1'), 'reminders/r1'), { ownerUid: 'gc1', kind: 'x', status: 'pending' }));
+    await assertFails(setDoc(doc(as('client1'), 'reminders/r2'), { ownerUid: 'gc1', kind: 'x', status: 'pending' }));
+  });
+  test('review must start pending/unshared', async () => {
+    await assertSucceeds(setDoc(doc(as('client1'), 'projectReviews/rev1'), { clientUid: 'client1', projectId: 'p1', status: 'pending', shared: false }));
+    await assertFails(setDoc(doc(as('client1'), 'projectReviews/rev2'), { clientUid: 'client1', projectId: 'p1', status: 'approved', shared: true }));
+  });
+  test('pendingTrade uid/status pin', async () => {
+    await assertSucceeds(setDoc(doc(as('sub1'), 'pendingTrades/pt1'), { tradeName: 'X', requestedByUid: 'sub1', status: 'pending' }));
+    await assertFails(setDoc(doc(as('sub1'), 'pendingTrades/pt2'), { tradeName: 'X', requestedByUid: 'gc1', status: 'approved' }));
+  });
+  test('PM cannot write/delete draws or budgetItems blind', async () => {
+    await assertFails(updateDoc(doc(as('pm1'), 'projects/p1/draws/d1'), { amount: 1 }));
+    await assertFails(deleteDoc(doc(as('pm1'), 'projects/p1/draws/d1')));
+    await assertFails(setDoc(doc(as('pm1'), 'projects/p1/budgetItems/b1'), { amount: 1 }));
+    await assertSucceeds(updateDoc(doc(as('gc1'), 'projects/p1/draws/d1'), { amount: 200 }));
   });
 });

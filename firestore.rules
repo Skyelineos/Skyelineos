@@ -715,7 +715,11 @@ service cloud.firestore {
     // Pending trade requests (submitted during sub registration)
     match /pendingTrades/{tradeId} {
       allow read: if isAdmin();
-      allow create: if isSignedIn() && orgIdCreateOk(request.resource.data);
+      allow create: if isActiveSignedIn()
+        && request.resource.data.get('requestedByUid', '') == request.auth.uid
+        && request.resource.data.get('status', '') == 'pending'
+        && request.resource.data.keys().hasOnly(['tradeName','requestedBy','requestedByEmail','requestedByUid','status','createdAt','orgId'])
+        && orgIdCreateOk(request.resource.data);
       allow update: if isAdmin() && orgIdImmutable();
       allow delete: if isAdmin();
     }
@@ -2215,9 +2219,10 @@ service cloud.firestore {
     match /projects/{projectId}/draws/{drawId} {
       allow read: if isGCOnly() || isAssignedDesigner(projectId)
         || (isClient() && clientOwnsProject(projectId));
-      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
-      allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
-      allow delete: if isProjectScopedStaff(projectId);
+      // Wave24: PM cannot read draws (D-001) — no blind write/delete either.
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Budget vs Actual items per project — financial. Read-blocked for PM.
@@ -2225,9 +2230,9 @@ service cloud.firestore {
     match /projects/{projectId}/budgetItems/{itemId} {
       allow read: if isGCOnly()
         || (isClient() && clientOwnsProject(projectId));
-      allow create: if isProjectScopedStaff(projectId) && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
-      allow update: if isProjectScopedStaff(projectId) && orgIdImmutable();
-      allow delete: if isProjectScopedStaff(projectId);
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
+      allow update: if isGCOnly() && orgIdImmutable();
+      allow delete: if isGCOnly();
     }
 
     // Internal Budget Baseline slots — staff-only placeholder numbers
@@ -2455,10 +2460,12 @@ service cloud.firestore {
     // Dashboard reminders (e.g., "select a designer in 7 days"). Each is
     // scoped to a single GC user via ownerUid.
     match /reminders/{reminderId} {
-      allow read: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
-      allow create: if isSignedIn()
+      allow read: if isActiveSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isActiveSignedIn()
+        && request.resource.data.get('ownerUid', '') == request.auth.uid
         && orgIdCreateOk(request.resource.data);
-      allow update, delete: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow update, delete: if isActiveSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin())
+        && (request.method == 'delete' || request.resource.data.get('ownerUid', '') == resource.data.ownerUid);
     }
 
     // Project reviews — clients submit; GC reads + approves + can mark shared.
@@ -2469,8 +2476,10 @@ service cloud.firestore {
       // reading their own review.
       allow read: if isProjectScopedStaff(resource.data.get('projectId', ''))
         || (isSignedIn() && resource.data.clientUid == request.auth.uid);
-      allow create: if isSignedIn()
+      allow create: if isActiveSignedIn()
         && request.resource.data.clientUid == request.auth.uid
+        && request.resource.data.get('status', '') == 'pending'
+        && request.resource.data.get('shared', false) == false
         && orgIdCreateOk(request.resource.data);
       // approve/share by a PM only on assigned projects (staffWriteScoped).
       allow update: if staffWriteScoped(resource.data.get('projectId', ''))
@@ -2569,7 +2578,8 @@ service cloud.firestore {
     // carry no projectId today, so in practice this is GC/admin only.
     match /clientActivity/{eventId} {
       allow read: if isProjectScopedStaff(resource.data.get('projectId', ''));
-      allow create: if isSignedIn() && request.resource.data.uid == request.auth.uid
+      allow create: if isActiveSignedIn() && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['uid','contactId','projectId','role','type','label','refType','refId','createdAt','orgId'])
         && orgIdCreateOk(request.resource.data);
       allow update, delete: if isAdmin();
     }
