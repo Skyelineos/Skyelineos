@@ -238,7 +238,8 @@ export async function financialOrgScope(db: any, uid: string): Promise<{
   projectOrgById: Map<string, string | null>;
 }> {
   const orgId = await resolveCallerOrgId(db, uid);
-  if (!orgId) return { orgId: null, projectOrgById: new Map() };
+  // Wave15: map populated even in legacy-null so inherited other-org
+  // financial rows are dropped, not leaked.
   const snap = await db.collection('projects').select('orgId').get();
   const projectOrgById = new Map<string, string | null>(
     snap.docs.map((d: any) => [d.id, typeof d.data()?.orgId === 'string' ? d.data().orgId : null]),
@@ -251,7 +252,6 @@ export function financialRowInOrg(
   row: any, orgId: string | null,
   projectOrgById: ReadonlyMap<string, string | null | undefined> = new Map(),
 ): boolean {
-  if (!orgId) return true;
   const flat = {
     orgId: row?.orgId ?? row?.data?.orgId,
     projectId: row?.projectId ?? row?.data?.projectId,

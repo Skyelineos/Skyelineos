@@ -287,7 +287,6 @@ async function orgFilterRows<T extends { orgId?: unknown }>(uid: string, rows: T
 // financial rows; legacy mode (no memberships) unchanged, no extra read.
 async function orgFilterFinancial<T extends { orgId?: unknown; projectId?: unknown }>(uid: string, rows: T[]): Promise<T[]> {
   const orgId = await resolveCallerOrgId(db as any, uid);
-  if (!orgId) return rows;
   const projSnap = await db.collection('projects').select('orgId').get();
   const map = new Map<string, string | null>(projSnap.docs.map((d: any) => [d.id, typeof d.data()?.orgId === 'string' ? d.data().orgId : null]));
   return filterFinancialRowsForOrg(rows, orgId, map);

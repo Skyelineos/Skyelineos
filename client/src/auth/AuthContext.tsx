@@ -164,7 +164,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // it against active memberships; forged/stale selection = deny.
   // Legacy mode ON (single-tenant today); Builder 2 gate turns it off.
   useEffect(() => {
-    if (!firebaseUser) { setMemberships([]); setActiveOrgId(null); setOrgStatus('unknown'); return; }
+    if (!firebaseUser) { setMemberships([]); setActiveOrgId(null); setOrgStatus('unknown'); localStorage.removeItem('activeOrgId'); return; }
     const uid = firebaseUser.uid;
     const q = query(collection(db, 'orgMemberships'), where('userId', '==', uid));
     return onSnapshot(q, (snap) => {
@@ -177,6 +177,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setMemberships(res.memberships);
       setActiveOrgId(res.activeOrgId);
       setOrgStatus(res.status);
+      if (res.activeOrgId) localStorage.setItem('activeOrgId', res.activeOrgId);
+      else localStorage.removeItem('activeOrgId');
     }, () => { setMemberships([]); setActiveOrgId(null); setOrgStatus('deny'); });
   }, [firebaseUser]);
 
