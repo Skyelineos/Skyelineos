@@ -209,7 +209,7 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
           delete body.tradeCategory;
         }
         delete body.trade;
-        const coOrgId = await resolveOrgIdForWrite(db as any, { projectId, uid: req.user.uid });
+        const coOrgId = await resolveOrgIdForWrite(db as any, { projectId });
         const ref = await db.collection('changeOrders').add({
           ...body,
           ...(coOrgId ? { orgId: coOrgId } : {}),

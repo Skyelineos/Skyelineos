@@ -374,7 +374,7 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
       // award flow may set it (SKY-006b).
       delete bidPayload.visibleToClient;
       delete bidPayload.orgId; // tenancy: body orgId never trusted
-      const bidOrgId = await resolveOrgIdForWrite(db as any, { projectId: body.projectId });
+      const bidOrgId = await resolveOrgIdForWrite(db as any, { projectId: requestProjectId });
       if (bidOrgId) bidPayload.orgId = bidOrgId;
 
       // Sanitize sub-attached takeoff measurements: cap count, enum type,
