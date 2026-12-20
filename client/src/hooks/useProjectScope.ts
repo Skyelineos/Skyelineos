@@ -30,13 +30,16 @@ import { LEGACY_ORG_ID } from '@shared/tenant-types';
  */
 export function useScopedProjectList(): { id: string; name: string; status?: string }[] {
   const scope = useProjectScope();
-  const { user, activeOrgId } = useAuth();
+  const { user, activeOrgId, orgStatus } = useAuth();
   const uid = user?.firebaseUid || (user?.id != null ? String(user.id) : '');
   const isPm = canonicalRole(user?.role) === 'projectManager';
   const [list, setList] = useState<{ id: string; name: string; status?: string }[]>([]);
   useEffect(() => {
     if (scope.kind === 'loading') return;
     if (scope.kind === 'none') { setList([]); return; }
+    // Wave15: null org is NOT legacy. needs-selection/deny => no rows
+    // until switchOrg picks a membership (unknown = still resolving).
+    if (orgStatus === 'needs-selection' || orgStatus === 'deny') { setList([]); return; }
     let cancelled = false;
     if (isPm) {
       // P0 round 3: PMs cannot read projects/{id} directly — use the
@@ -72,7 +75,7 @@ export function useScopedProjectList(): { id: string; name: string; status?: str
       })
       .catch(() => { if (!cancelled) setList([]); });
     return () => { cancelled = true; };
-  }, [scope, uid, isPm, activeOrgId]);
+  }, [scope, uid, isPm, activeOrgId, orgStatus]);
   return list;
 }
 

@@ -9,6 +9,7 @@
 // end-to-end test send through the same engine production uses.
 
 import type { Express } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { TRIGGER_CATALOG, AUDIENCES, defaultFlow, getTrigger, Audience } from './triggerCatalog';
@@ -33,7 +34,7 @@ async function requireAdmin(req: any, res: any): Promise<string | null> {
       return null;
     }
     const snap = await admin.firestore().collection('users').doc(decoded.uid).get();
-    const role = snap.exists ? (snap.data() as any)?.role : null;
+    const role = snap.exists ? effectiveRole(snap.data()) : null;
     if (role !== 'admin' && role !== 'gc') {
       res.status(403).json({ error: 'Admin only' });
       return null;

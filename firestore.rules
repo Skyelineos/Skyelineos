@@ -11,7 +11,8 @@ service cloud.firestore {
       let u = get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
       return (u.get('active', true) == false
         || u.get('isActive', true) == false
-        || u.get('status', '') in ['deactivated','disabled','inactive','suspended']) ? 'deactivated' : u.role;
+        || u.get('archived', false) == true
+        || (u.get('status', '') is string && u.get('status', '').lower() in ['deactivated','disabled','inactive','suspended'])) ? 'deactivated' : u.role;
     }
 
     // EMERGENCY SESSION CUTOFF — Dec 6, 2026. Only sessions that started

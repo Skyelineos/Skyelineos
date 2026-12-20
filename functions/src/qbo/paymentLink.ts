@@ -20,6 +20,7 @@
 // here on demand using the rotating refresh token.
 
 import type { Express, Request, Response } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import type { firestore as adminFirestore } from 'firebase-admin';
 import * as admin from 'firebase-admin';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
@@ -162,7 +163,7 @@ async function callerMayPay(
 ): Promise<boolean> {
   const userSnap = await db.collection('users').doc(uid).get();
   const user = userSnap.data() as any || {};
-  const role = String(user.role || '').toLowerCase().replace(/_/g, '');
+  const role = String(effectiveRole(user) || '').toLowerCase().replace(/_/g, '');
   if (['admin', 'gc', 'projectmanager', 'pm'].includes(role)) return true;
   const linkedContactId = user.linkedContactId;
   const ids = [uid, linkedContactId].filter(Boolean);

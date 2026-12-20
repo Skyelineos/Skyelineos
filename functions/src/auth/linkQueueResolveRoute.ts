@@ -15,6 +15,7 @@
 // Authorized: gc / projectManager / admin (validated via users/{uid}.role).
 
 import type { Express } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { roleFromContactRole } from './postSignupLinkRoute';
@@ -61,7 +62,7 @@ export function registerLinkQueueResolveRoute(
 
       // Authz: caller must be staff
       const reviewerSnap = await db.collection('users').doc(reviewerUid).get();
-      const reviewerRole = reviewerSnap.exists ? (reviewerSnap.data() as any).role : null;
+      const reviewerRole = reviewerSnap.exists ? effectiveRole(reviewerSnap.data()) : null;
       if (!reviewerRole || !STAFF_ROLES.has(String(reviewerRole))) {
         return res.status(403).json({ error: 'Not authorized to resolve link queue entries' });
       }
@@ -98,7 +99,7 @@ export function registerLinkQueueResolveRoute(
       // The upgrade applies ONLY from 'client' — an existing sub,
       // designer, GC, or admin role is never changed here.
       const userSnap = await db.collection('users').doc(subUid).get();
-      const currentRole = userSnap.exists ? (userSnap.data() as any)?.role : null;
+      const currentRole = userSnap.exists ? effectiveRole(userSnap.data()) : null;
       let appliedRole: string | null = typeof currentRole === 'string' ? currentRole : null;
       const maybeUpgradeRole = (contactRole: string | undefined) => {
         const newRole = roleFromContactRole(contactRole);

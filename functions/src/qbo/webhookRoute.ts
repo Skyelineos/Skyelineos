@@ -24,6 +24,7 @@
 // there is `https://<your-domain>/api/qbo/webhook`.
 
 import type { Express, Response } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import express from 'express';
 import * as admin from 'firebase-admin';
 import type { firestore as adminFirestore } from 'firebase-admin';
@@ -84,7 +85,7 @@ async function callerIsStaff(
   try {
     const snap = await db.collection('users').doc(uid).get();
     const data = (snap.data() as any) || {};
-    const role = String(data.role || '')
+    const role = String(effectiveRole(data) || '')
       .toLowerCase()
       .replace(/_/g, '');
     return STAFF_ROLES.has(role);

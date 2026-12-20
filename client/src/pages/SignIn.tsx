@@ -304,22 +304,10 @@ export default function SignIn() {
         });
       }
 
-      // For homeowners, try to find a matching client record by address
+      // Wave15 signup: no whole-collection clients scan (rules deny it
+      // for a new user and address-matching is unproven). Server
+      // post-signup link / staff resolve the client record.
       let linkedClientId: string | null = null;
-      if (accountType === 'client' && regProjectAddress.trim()) {
-        const clientsSnap = await getDocs(query(collection(db, 'clients')));
-        const normInput = regProjectAddress.trim().toLowerCase();
-        const match = clientsSnap.docs.find(d => {
-          const data = d.data();
-          const clientAddr = [data.jobAddress, data.city].filter(Boolean).join(' ').toLowerCase();
-          return clientAddr.includes(normInput.split(' ')[0]) && normInput.split(' ')[0].length > 2;
-        });
-        if (match) {
-          linkedClientId = match.id;
-          // Link the user UID to the client record
-          await setDoc(doc(db, 'clients', match.id), { linkedUserId: uid }, { merge: true });
-        }
-      }
 
       // Contact linking: match an existing contact by email OR phone OR full
       // name (any one matches). If none match, create a new contact tagged
@@ -341,7 +329,9 @@ export default function SignIn() {
         const emailLower = regEmail.trim().toLowerCase();
         const phoneDigits = normalizePhone(regPhone);
         const nameLower = regName.trim().toLowerCase();
-        const contactsSnap = await getDocs(collection(db, 'contacts'));
+        // Wave15: email-constrained query only (whole directory is
+        // rules-denied for a new user; phone/name matching is server-side).
+        const contactsSnap = await getDocs(query(collection(db, 'contacts'), where('email', '==', emailLower)));
         const matchingContact = contactsSnap.docs.find(d => {
           const data = d.data() as any;
           const e = String(data.email || '').trim().toLowerCase();

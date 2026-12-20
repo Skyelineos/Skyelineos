@@ -1,4 +1,5 @@
 import type { Express } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { Resend } from 'resend';
@@ -60,7 +61,7 @@ export function registerSendPortalInviteRoute(
         return res.status(401).json({ error: 'Session expired — please sign in again' });
       }
       const profile = await db.collection('users').doc(decoded.uid).get();
-      const role = profile.exists ? (profile.data() || {}).role : null;
+      const role = profile.exists ? effectiveRole(profile.data()) : null;
       if (!ALLOWED_ROLES.has(role)) {
         return res.status(403).json({ error: 'Not authorized to send invites' });
       }
@@ -171,7 +172,7 @@ export function registerSendPortalInviteRoute(
         return res.status(401).json({ error: 'Session expired — please sign in again' });
       }
       const profile = await db.collection('users').doc(decoded.uid).get();
-      const role = profile.exists ? (profile.data() || {}).role : null;
+      const role = profile.exists ? effectiveRole(profile.data()) : null;
       if (!ALLOWED_ROLES.has(role)) {
         return res.status(403).json({ error: 'Not authorized to send invites' });
       }

@@ -11,6 +11,7 @@
 // the award flow and the bid-submission flow use the same check instead
 // of two copies that can drift.
 import * as admin from 'firebase-admin';
+import { effectiveRole } from '../middleware/authMiddleware';
 
 export async function isPmAssignedToProject(
   db: admin.firestore.Firestore,
@@ -60,7 +61,7 @@ export async function staffProjectAccess(
   let role = '';
   try {
     const snap = await db.collection('users').doc(uid).get();
-    role = snap.exists ? String((snap.data() as any).role || '') : '';
+    role = snap.exists ? String(effectiveRole(snap.data()) || '') : '';
   } catch {
     return { allowed: false, role: '' };
   }

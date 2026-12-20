@@ -170,14 +170,31 @@ export async function resolveCallerOrgId(
   db: TenantDb, uid: string, requestedOrgId?: unknown,
 ): Promise<string | null> {
   if (!uid) return null;
+  // Wave15: validate a forged/non-string request even with zero
+  // memberships — legacy-null must never swallow a bad selection.
+  if (requestedOrgId != null && (typeof requestedOrgId !== 'string' || !requestedOrgId)) {
+    throw new TenantAuthError('orgId must be a non-empty string');
+  }
   const memberships = await activeMemberships(db, uid);
-  if (memberships.length === 0) return null;
+  if (memberships.length === 0) {
+    if (requestedOrgId) throw new TenantAuthError('not a member of requested organization');
+    return null;
+  }
   return (await requireOrgAccess(db, uid, requestedOrgId)).orgId;
+}
+/** Wave15 switcher plumbing: header-only org selection (never body). */
+export function requestedOrgIdFromReq(req: any): string | undefined {
+  const h = req?.headers?.['x-org-id'];
+  if (h == null) return undefined;
+  if (typeof h !== 'string' || !h) throw new TenantAuthError('X-Org-Id must be a non-empty string');
+  return h;
 }
 export function filterDocsForOrg<T extends { orgId?: unknown }>(
   rows: T[], orgId: string | null,
 ): T[] {
-  if (!orgId) return rows;
+  // Wave15: legacy-null keeps unstamped + legacy-stamped rows only;
+  // another org's stamped rows never leak to a no-membership caller.
+  if (!orgId) return rows.filter((r) => r.orgId == null || r.orgId === '' || r.orgId === LEGACY_ORG_ID);
   return filterRowsToOrg(rows, orgId, { legacyOrgId: LEGACY_ORG_ID });
 }
 
@@ -192,7 +209,7 @@ export function filterFinancialRowsForOrg<T extends { orgId?: unknown; projectId
   rows: T[], orgId: string | null,
   projectOrgById: ReadonlyMap<string, string | null | undefined> = new Map(),
 ): T[] {
-  if (!orgId) return rows;
+  if (!orgId) return rows.filter((r) => r.orgId == null || r.orgId === '' || r.orgId === LEGACY_ORG_ID);
   return rows.filter((r) => {
     const own = typeof r.orgId === 'string' && r.orgId ? r.orgId : null;
     const pid = typeof r.projectId === 'string' && r.projectId ? r.projectId : null;

@@ -22,6 +22,7 @@
 // staff-only access for the reconcile route.
 
 import type { Express, Request, Response } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import type { firestore as adminFirestore } from 'firebase-admin';
 import * as admin from 'firebase-admin';
 import { qboRequest, getQboConnection } from './qboClient';
@@ -45,7 +46,7 @@ async function callerIsStaff(
   try {
     const snap = await db.collection('users').doc(uid).get();
     const data = (snap.data() as any) || {};
-    const role = String(data.role || '')
+    const role = String(effectiveRole(data) || '')
       .toLowerCase()
       .replace(/_/g, '');
     return STAFF_ROLES.has(role);

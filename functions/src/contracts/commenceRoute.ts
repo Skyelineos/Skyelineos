@@ -16,6 +16,7 @@
 // Authorized: gc / projectManager / admin.
 
 import type { Express } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { fireTrigger } from '../notifications/fireTrigger';
@@ -82,7 +83,7 @@ export function registerCommenceRoute(
 
       const reviewerSnap = await db.collection('users').doc(reviewerUid).get();
       const reviewer = reviewerSnap.exists ? (reviewerSnap.data() as any) : null;
-      if (!reviewer || !STAFF_ROLES.has(String(reviewer.role))) {
+      if (!reviewer || !STAFF_ROLES.has(effectiveRole(reviewer))) {
         return res.status(403).json({ error: 'Only Skyeline staff can commence a project' });
       }
 

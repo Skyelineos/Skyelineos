@@ -12,6 +12,7 @@
 // turn a channel OFF, but can never override an individual's STOP.
 
 import * as admin from 'firebase-admin';
+import { effectiveRole } from '../middleware/authMiddleware';
 import {
   Audience, Channel, Flow, FlowStep, FlowCondition,
   roleToAudience, defaultFlow, getTrigger,
@@ -165,7 +166,7 @@ export async function fireTrigger(input: FireTriggerInput): Promise<void> {
   if (!input.audience) {
     try {
       const u = await db.collection('users').doc(recipientUserId).get();
-      const role = u.exists ? (u.data() as any)?.role : undefined;
+      const role = u.exists ? effectiveRole(u.data()) : undefined;
       audience = roleToAudience(role);
     } catch { /* default team */ }
   }

@@ -18,6 +18,7 @@
 // Authorized: gc / projectManager / admin.
 
 import type { Express } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
 import { Resend } from 'resend';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
@@ -292,7 +293,7 @@ async function resolveAwardVendor(
     try {
       const s = await reader.get(db.collection('users').doc(submittedBy));
       if (s.exists) {
-        const role = (s.data() as any)?.role;
+        const role = effectiveRole(s.data());
         if (role === 'sub' || role === 'subcontractor') submitterUid = submittedBy;
       }
     } catch {
@@ -1160,7 +1161,7 @@ export function registerAwardBidRoute(
 
       const reviewerSnap = await db.collection('users').doc(reviewerUid).get();
       const reviewerData = reviewerSnap.exists ? (reviewerSnap.data() as any) : null;
-      const reviewerRole = reviewerData?.role;
+      const reviewerRole = reviewerData ? effectiveRole(reviewerData) : null;
       if (!reviewerRole || !STAFF_ROLES.has(String(reviewerRole))) {
         return res.status(403).json({ error: 'Only Skyeline staff can award bids' });
       }
@@ -1266,7 +1267,7 @@ export function registerAwardBidRoute(
       }
       const approverUid = decoded.uid;
       const approverSnap = await db.collection('users').doc(approverUid).get();
-      const approverRole = approverSnap.exists ? (approverSnap.data() as any).role : null;
+      const approverRole = approverSnap.exists ? effectiveRole(approverSnap.data()) : null;
       if (!approverRole || !APPROVER_ROLES.has(String(approverRole))) {
         return res.status(403).json({ error: 'Only an admin can approve sub assignments' });
       }
@@ -1325,7 +1326,7 @@ export function registerAwardBidRoute(
       }
       const approverUid = decoded.uid;
       const approverSnap = await db.collection('users').doc(approverUid).get();
-      const approverRole = approverSnap.exists ? (approverSnap.data() as any).role : null;
+      const approverRole = approverSnap.exists ? effectiveRole(approverSnap.data()) : null;
       if (!approverRole || !APPROVER_ROLES.has(String(approverRole))) {
         return res.status(403).json({ error: 'Only an admin can deny sub assignments' });
       }

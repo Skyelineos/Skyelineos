@@ -43,6 +43,7 @@
  * is never read — the server computes the stamp.
  */
 import type { Express } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { isPmAssignedToProject } from './pmAssignment';
@@ -57,7 +58,7 @@ async function getCallerRole(db: admin.firestore.Firestore, uid: string): Promis
   try {
     const snap = await db.collection('users').doc(uid).get();
     if (!snap.exists) return '';
-    return String((snap.data() as any)?.role ?? '');
+    return String(effectiveRole(snap.data()) ?? '');
   } catch {
     return '';
   }

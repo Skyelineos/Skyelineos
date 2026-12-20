@@ -34,8 +34,12 @@ export function isSessionAfterCutoff(decodedToken: any): boolean {
 /** Wave 11 revocation: explicit deactivation strips the role everywhere.
  * Legacy docs missing active/status stay active (no mass lockout). */
 export function isDeactivatedProfile(data: any): boolean {
-  return data?.active === false || data?.isActive === false
+  return data?.active === false || data?.isActive === false || data?.archived === true
     || ['deactivated','disabled','inactive','suspended'].includes(String(data?.status || '').toLowerCase());
+}
+/** Wave15: the ONLY raw-profile role read. Archived/deactivated => 'deactivated'. */
+export function effectiveRole(data: any): string {
+  return isDeactivatedProfile(data) ? 'deactivated' : String(data?.role || 'client');
 }
 
 // Shared helper: resolve user profile from Firestore, fallback to token

@@ -118,7 +118,7 @@ describe('wave6 dual-read org', () => {
   test('no membership null, filter legacy', async () => {
     expect(await resolveCallerOrgId(mockDb([]), 'u1')).toBeNull();
     const rows=[{orgId:'skyeline'},{orgId:'b'},{}];
-    expect(filterDocsForOrg(rows,null)).toHaveLength(3);
+    expect(filterDocsForOrg(rows,null)).toEqual([{orgId:'skyeline'},{}]); // wave15: other-org stamped dropped in legacy-null
     expect(filterDocsForOrg(rows,'skyeline')).toHaveLength(2);
     // orgB member must NOT receive legacy (no-orgId) Skyeline docs
     expect(filterDocsForOrg(rows,'b')).toEqual([{orgId:'b'}]);
@@ -138,8 +138,9 @@ describe('wave9 financial shadow filter', () => {
     { id: 'unknownProj', projectId: 'nope' },
     { id: 'ownB', orgId: 'orgB' },
   ];
-  test('legacy mode unchanged', () => {
-    expect(filterFinancialRowsForOrg(rows, null, map)).toHaveLength(rows.length);
+  test('legacy mode drops other-org stamped rows (wave15)', () => {
+    expect(filterFinancialRowsForOrg(rows, null, map).map(r => r.id))
+      .toEqual(['inheritA', 'legacyProj', 'unassigned', 'unknownProj']);
   });
   test('orgA sees own+inherited only', () => {
     expect(filterFinancialRowsForOrg(rows, 'orgA', map).map(r => r.id)).toEqual(['ownA', 'inheritA']);
