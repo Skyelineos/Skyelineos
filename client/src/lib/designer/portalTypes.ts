@@ -310,7 +310,13 @@ export type PortalRole =
   | 'projectManager'
   | 'designer'
   | 'client'
-  | 'subcontractor';
+  | 'subcontractor'
+  // Wave25 inert states: never edit/review/access (helpers below are
+  // allowlists, so these fail every check). Previously normalizeRole's
+  // unknown→'client' default silently promoted a deactivated/pending
+  // account to client review access in the Designer Portal.
+  | 'pending'
+  | 'deactivated';
 
 export function normalizeRole(raw?: string): PortalRole {
   const r = (raw || '').toLowerCase().replace(/_/g, '');
@@ -320,6 +326,8 @@ export function normalizeRole(raw?: string): PortalRole {
   if (r === 'designer') return 'designer';
   if (r === 'sub' || r === 'subcontractor') return 'subcontractor';
   if (r === 'client' || r === 'homeowner') return 'client';
+  if (r === 'pendinggc' || r === 'pendingteam') return 'pending';
+  if (r === 'deactivated') return 'deactivated';
   return 'client';
 }
 
