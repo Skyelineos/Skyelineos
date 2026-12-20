@@ -38,6 +38,9 @@ interface Template {
   description?: string;
   content?: string;
   isDefault?: boolean;
+  status?: string;
+  isDraft?: boolean;
+  orgId?: string;
   createdByName?: string;
   createdAt?: { toDate: () => Date } | null;
   // Schedule-template specific: number of tasks shown on the card.
@@ -193,9 +196,14 @@ function DetailView({
   category: TemplateCategory;
   onBack: () => void;
 }) {
-  const { user } = useAuth();
+  const { user, activeOrgId, orgStatus } = useAuth();
   const { toast } = useToast();
   const meta = CATEGORIES[category];
+  // Wave23: stamp new templates with the active org (legacy org / no
+  // membership = unstamped legacy shape, dual-read). New templates start
+  // as drafts — invisible to designer/client until published.
+  const orgStamp = orgStatus === 'active' && activeOrgId && activeOrgId !== 'skyeline'
+    ? { orgId: activeOrgId } : {};
   const Icon = meta.icon;
 
   const [templates, setTemplates] = useState<Template[]>([]);
@@ -213,7 +221,9 @@ function DetailView({
     // share the unified `templates` collection.
     if (category === 'schedule') {
       const unsub = onSnapshot(
-        query(collection(db, 'scheduleTemplates'), orderBy('createdAt', 'desc')),
+        orgStamp.orgId
+          ? query(collection(db, 'scheduleTemplates'), where('orgId', '==', orgStamp.orgId), orderBy('createdAt', 'desc'))
+          : query(collection(db, 'scheduleTemplates'), orderBy('createdAt', 'desc')),
         snap => {
           setTemplates(snap.docs.map(d => {
             const data = d.data() as any;
@@ -223,6 +233,10 @@ function DetailView({
               category: 'schedule',
               description: data.description,
               createdAt: data.createdAt,
+              status: data.status,
+              isDraft: data.isDraft,
+              orgId: data.orgId,
+              isDefault: data.isDefault,
               taskCount: Array.isArray(data.tasks) ? data.tasks.length : 0,
             } as Template;
           }));
@@ -233,11 +247,11 @@ function DetailView({
       return () => unsub();
     }
     const unsub = onSnapshot(
-      query(
-        collection(db, 'templates'),
-        where('category', '==', category),
-        orderBy('createdAt', 'desc'),
-      ),
+      orgStamp.orgId
+        ? query(collection(db, 'templates'), where('category', '==', category),
+            where('orgId', '==', orgStamp.orgId), orderBy('createdAt', 'desc'))
+        : query(collection(db, 'templates'), where('category', '==', category),
+            orderBy('createdAt', 'desc')),
       snap => {
         setTemplates(snap.docs.map(d => ({ id: d.id, ...d.data() } as Template)));
         setLoading(false);
@@ -245,7 +259,7 @@ function DetailView({
       () => setLoading(false),
     );
     return () => unsub();
-  }, [category]);
+  }, [category, orgStamp.orgId]);
 
   async function openCreate() {
     if (category === 'document') {
@@ -257,6 +271,8 @@ function DetailView({
           content: '',
           description: '',
           isDefault: false,
+          status: 'draft',
+          ...orgStamp,
           createdBy: user?.id,
           createdByName: user?.name,
           createdAt: serverTimestamp(),
@@ -278,6 +294,8 @@ function DetailView({
           links: [],
           taskCount: 0,
           isStarter: false,
+          status: 'draft',
+          ...orgStamp,
           createdBy: user?.id,
           createdByName: user?.name,
           createdAt: serverTimestamp(),
@@ -299,6 +317,8 @@ function DetailView({
           ...seed,
           description: '',
           isDefault: false,
+          status: 'draft',
+          ...orgStamp,
           createdBy: user?.id,
           createdByName: user?.name,
           createdAt: serverTimestamp(),
@@ -343,6 +363,8 @@ function DetailView({
           description: form.description.trim(),
           content: form.content.trim(),
           isDefault: false,
+          status: 'draft',
+          ...orgStamp,
           createdBy: user?.id,
           createdByName: user?.name,
           createdAt: serverTimestamp(),
@@ -374,11 +396,34 @@ function DetailView({
     try {
       const collectionName = category === 'schedule' ? 'scheduleTemplates' : 'templates';
       await Promise.all(templates.map(t =>
-        updateDoc(doc(db, collectionName, t.id), { isDefault: t.id === id, updatedAt: serverTimestamp() })
+        updateDoc(doc(db, collectionName, t.id), {
+          isDefault: t.id === id,
+          // Publishing as default also publishes the template (drafts are
+          // staff-only); clearing default does not unpublish others.
+          ...(t.id === id ? { status: 'published', isDraft: false } : {}),
+          updatedAt: serverTimestamp(),
+        })
       ));
       toast({ title: 'Set as default', description: 'New projects will seed from this template.' });
     } catch (e: any) {
       toast({ title: 'Could not set default', description: e?.message || '', variant: 'destructive' });
+    }
+  }
+
+  async function togglePublish(t: Template) {
+    const draft = t.status === 'draft' || t.isDraft === true;
+    try {
+      const collectionName = category === 'schedule' ? 'scheduleTemplates' : 'templates';
+      await updateDoc(doc(db, collectionName, t.id), {
+        status: draft ? 'published' : 'draft',
+        isDraft: !draft,
+        // A draft can never stay the project default.
+        ...(draft ? {} : { isDefault: false }),
+        updatedAt: serverTimestamp(),
+      });
+      toast({ title: draft ? 'Template published' : 'Template moved to draft' });
+    } catch (e: any) {
+      toast({ title: 'Could not update visibility', description: e?.message || '', variant: 'destructive' });
     }
   }
 
@@ -606,6 +651,9 @@ function DetailView({
                       <Star className="w-3 h-3 fill-amber-500 stroke-amber-500" /> Default
                     </Badge>
                   )}
+                  {(tmpl.status === 'draft' || tmpl.isDraft) && (
+                    <Badge variant="outline" className="text-xs shrink-0">Draft</Badge>
+                  )}
                 </div>
                 {tmpl.description && (
                   <p className="text-sm text-gray-500 line-clamp-2">{tmpl.description}</p>
@@ -651,6 +699,15 @@ function DetailView({
                     }}
                   >
                     <Pencil className="w-3.5 h-3.5" />
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="px-2.5 text-xs"
+                    title={(tmpl.status === 'draft' || tmpl.isDraft) ? 'Publish (designer/client visible)' : 'Move to draft (staff only)'}
+                    onClick={() => togglePublish(tmpl)}
+                  >
+                    {(tmpl.status === 'draft' || tmpl.isDraft) ? 'Publish' : 'Draft'}
                   </Button>
                   <Button
                     size="sm"

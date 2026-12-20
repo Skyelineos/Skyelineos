@@ -18,6 +18,33 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { activeMemberships, requestedOrgIdFromReq, TenantAuthError } from '../lib/tenantAuth';
+
+/** Wave23 signoff org enforcement. Effective org = task orgId, else the
+ *  parent project's. A task/project org MISMATCH is corrupt tenancy data
+ *  and blocks the transition (409) rather than signing across orgs.
+ *  Caller gate: a forged/mismatched X-Org-Id denies; when the caller has
+ *  active memberships, one must match the effective org. Legacy
+ *  zero-membership callers keep dual-read access (backfill Tyler-gated). */
+export function signoffOrgGate(taskOrg: unknown, projectOrg: unknown): string | null {
+  const t = typeof taskOrg === 'string' && taskOrg ? taskOrg : null;
+  const pr = typeof projectOrg === 'string' && projectOrg ? projectOrg : null;
+  if (t && pr && t !== pr) throw new Error('Task organization mismatch');
+  return t || pr;
+}
+async function assertCallerOrg(
+  db: admin.firestore.Firestore, req: any, uid: string, effectiveOrg: string | null,
+): Promise<void> {
+  const requested = requestedOrgIdFromReq(req);
+  if (requested && effectiveOrg && requested !== effectiveOrg) {
+    throw new TenantAuthError('Organization mismatch');
+  }
+  if (!effectiveOrg) return;
+  const memberships = await activeMemberships(db as any, uid);
+  if (memberships.length > 0 && !memberships.some((m) => m.orgId === effectiveOrg)) {
+    throw new TenantAuthError('Not a member of this task organization');
+  }
+}
 
 // (Dispatch 6 will own the notification trigger catalog. For now we leave
 // // TODO-Dispatch-6 markers at the call sites pointing at the kinds:
@@ -80,8 +107,12 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
         if (!snap.exists) throw new Error('Task not found');
         const data = snap.data() as any;
         if (String(data.assignedSubId || '') !== uid) throw new Error('Not your task');
+        const projSnap = data.projectId
+          ? await tx.get(db.collection('projects').doc(String(data.projectId))) : null;
+        const effectiveOrg = signoffOrgGate(data.orgId, projSnap?.data()?.orgId);
+        await assertCallerOrg(db, req, uid, effectiveOrg);
         if (data.status === 'awaiting_signoff' && data.submittedForSignoffBy === uid) {
-          return { alreadySubmitted: true, projectId: data.projectId || null, title: data.title || data.name || taskId };
+          return { alreadySubmitted: true, projectId: data.projectId || null, title: data.title || data.name || taskId, orgId: effectiveOrg };
         }
         if (data.status !== 'todo' && data.status !== 'in_progress') {
           throw new Error(`Task cannot be submitted from status ${data.status || 'unknown'}`);
@@ -90,14 +121,16 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
         tx.update(taskRef, {
           status: 'awaiting_signoff', submittedForSignoffAt: now,
           submittedForSignoffBy: uid, updatedAt: now,
+          // Stamp the project org onto a legacy task at submit time.
+          ...(effectiveOrg && !data.orgId ? { orgId: effectiveOrg } : {}),
         });
         tx.set(taskRef.collection('signoffEvents').doc(), {
           action: 'submit', by: uid, byName, byRole: 'sub', at: now, note: null,
           projectId: data.projectId || null,
-          orgId: typeof data.orgId === 'string' ? data.orgId : null,
+          orgId: effectiveOrg,
           previousStatus: data.status,
         });
-        return { alreadySubmitted: false, projectId: data.projectId || null, title: data.title || data.name || taskId };
+        return { alreadySubmitted: false, projectId: data.projectId || null, title: data.title || data.name || taskId, orgId: effectiveOrg };
       });
       try {
       if (!result.alreadySubmitted && result.projectId) {
@@ -116,6 +149,7 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
           body: `${byName} submitted "${result.title}" for your review.`,
           link: `/projects/${result.projectId}/tasks`, projectId: result.projectId,
           refType: 'task', refId: taskId, fromUserId: uid, fromUserName: byName,
+          ...(result.orgId ? { orgId: result.orgId } : {}),
         });
       }
       } catch (e) { console.warn('[task-signoff] submit notify failed', (e as any)?.message); }
@@ -123,7 +157,8 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
     } catch (e: any) {
       const msg = e?.message || 'Submit failed';
       const status = msg === 'Task not found' || msg === 'Not your task' ? 404
-        : msg.startsWith('Task cannot') ? 409 : 400;
+        : e instanceof TenantAuthError ? 403
+        : msg.startsWith('Task cannot') || msg === 'Task organization mismatch' ? 409 : 400;
       return res.status(status).json({ error: status === 400 ? 'Submit failed' : msg });
     }
   });
@@ -184,14 +219,17 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
         const projectId = data.projectId ? String(data.projectId) : '';
 
         // PM membership FIRST (no existence/status oracle for unassigned PMs).
+        const projSnap = projectId
+          ? await tx.get(db.collection('projects').doc(projectId)) : null;
         if (role === 'projectManager') {
           if (!projectId) throw new Error('Task not found');
-          const projSnap = await tx.get(db.collection('projects').doc(projectId));
-          const assigned = projSnap.exists ? (projSnap.data()?.assignedUserIds || []) : [];
+          const assigned = projSnap?.exists ? (projSnap.data()?.assignedUserIds || []) : [];
           if (!Array.isArray(assigned) || !assigned.includes(uid)) {
             throw new Error('Task not found');
           }
         }
+        const effectiveOrg = signoffOrgGate(data.orgId, projSnap?.data()?.orgId);
+        await assertCallerOrg(db, req, uid, effectiveOrg);
         if (currentStatus !== 'awaiting_signoff') {
           throw new Error(`Task is not awaiting sign-off (current: ${currentStatus})`);
         }
@@ -213,7 +251,7 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
           at: now,
           note: note || null,
           projectId: projectId || null,
-          orgId: typeof data.orgId === 'string' ? data.orgId : null,
+          orgId: effectiveOrg,
           submittedForSignoffBy: data.submittedForSignoffBy || data.assignedSubId || null,
           previousStatus: currentStatus,
         };
@@ -264,6 +302,7 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
           projectId: projectId || null,
           projectName: data.projectName || null,
           title: data.title || data.name || taskId,
+          orgId: effectiveOrg,
         };
       });
 
@@ -284,12 +323,15 @@ export function registerTaskSignoffRoute(app: Express, db: admin.firestore.Fires
           link: '/subcontractor-portal/schedule',
           projectId: result.projectId, refType: 'task', refId: taskId,
           fromUserId: uid, fromUserName: byName,
+          ...(result.orgId ? { orgId: result.orgId } : {}),
         });
       }
       res.json({ ok: true, ...result });
     } catch (e: any) {
       const msg = e?.message || 'Sign-off failed';
       const status =
+        e instanceof TenantAuthError ? 403 :
+        msg === 'Task organization mismatch' ? 409 :
         msg.startsWith('Task not found') ? 404 :
         msg.startsWith('Task is not awaiting') ? 409 :
         msg.startsWith('You are not assigned') ? 403 :

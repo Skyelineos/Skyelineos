@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useLocation } from 'wouter';
-import { limit, where } from 'firebase/firestore';
+import { limit, orderBy, where } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { listenScoped } from '@/lib/projectScope';
 import { useProjectScope } from '@/hooks/useProjectScope';
@@ -74,7 +74,15 @@ export function SignoffQueueCard() {
       db,
       collectionName: 'tasks',
       scope,
-      filters: [where('status', '==', 'awaiting_signoff'), limit(100)],
+      // Wave23 queue ordering: oldest submission first IN THE QUERY, so
+      // limit(100) keeps the 100 oldest instead of an arbitrary 100 that
+      // client-side sort could never recover. Composite indexes:
+      // tasks(status, submittedForSignoffAt) for GC/admin and
+      // tasks(projectId, status, submittedForSignoffAt) for PM per-project.
+      // Submit stamps submittedForSignoffAt server-side (wave22); a legacy
+      // awaiting task without it is excluded by orderBy — resubmit stamps it.
+      filters: [where('status', '==', 'awaiting_signoff'),
+        orderBy('submittedForSignoffAt', 'asc'), limit(100)],
       onData: docs => {
         const next: QueueRow[] = docs.map(d => {
           const data = d.data as any;
