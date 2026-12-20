@@ -53,12 +53,15 @@ export async function logCall(
     updatedAt: now,
   };
   if (aiSummary) (base as any).aiSummary = aiSummary;
-  if (!snap.exists) {
-    (base as any).createdAt = now;
-    (base as any).turns = [];
-    (base as any).actionItems = [];
-    (base as any).postProcessed = false;
+  if (snap.exists) {
+    // Wave38 create-only: an inbound replay must never reset
+    // disposition/contact/project on a call already in flight.
+    return ref.id;
   }
+  (base as any).createdAt = now;
+  (base as any).turns = [];
+  (base as any).actionItems = [];
+  (base as any).postProcessed = false;
   await ref.set(base, { merge: true });
   return ref.id;
 }
@@ -128,9 +131,10 @@ export async function notifyTyler(
   body: string,
   link?: string,
   meta?: Record<string, any>,
+  deterministicId?: string,
 ): Promise<void> {
   try {
-    await db.collection('notifications').add({
+    const payload = {
       source: 'voice',
       title,
       body,
@@ -141,7 +145,13 @@ export async function notifyTyler(
       audienceRole: 'admin',
       createdAt: FieldValue.serverTimestamp(),
       read: false,
-    });
+    };
+    if (deterministicId) {
+      const ref = db.collection('notifications').doc(deterministicId);
+      if (!(await ref.get()).exists) await ref.set(payload);
+    } else {
+      await db.collection('notifications').add(payload);
+    }
   } catch (err: any) {
     console.warn('[voice/callLogger] notifyTyler failed:', err?.message);
   }

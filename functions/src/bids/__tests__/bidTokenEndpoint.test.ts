@@ -112,6 +112,7 @@ function makeDb(seedDocs: Record<string, any> = {}) {
     runTransaction: async (fn: any) => fn({
       get: (ref: any) => ref.get(),
       set: (ref: any, data: any) => { store.set(ref.path, data); },
+      update: (ref: any, data: any) => { store.set(ref.path, { ...store.get(ref.path), ...data }); },
       delete: (ref: any) => { store.delete(ref.path); },
     }),
   };

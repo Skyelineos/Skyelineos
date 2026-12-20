@@ -31,7 +31,7 @@
 import * as admin from 'firebase-admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import multer from 'multer';
-import { requireGcOnly } from '../middleware/rbac';
+import { requireGcOnly, requireRole } from '../middleware/rbac';
 import {
   resolveCallerOrgId,
   requestedOrgIdFromReq,
@@ -199,7 +199,9 @@ export function registerCompanySettingsRoutes(
     }
   });
 
-  app.get(`/api/system-settings/${DEFAULT_AGREEMENT_KEY}`, async (req: any, res: any) => {
+  // Wave38: signed-URL minting is staff + sub only (the agreement's
+  // actual readers); client/designer/no-profile accounts get 403.
+  app.get(`/api/system-settings/${DEFAULT_AGREEMENT_KEY}`, requireRole('admin', 'gc', 'projectManager', 'sub'), async (req: any, res: any) => {
     try {
       const scope = await scopeFor(db, req);
       const settings = await readSettings(db, scope);

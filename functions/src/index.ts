@@ -90,7 +90,12 @@ app.use(cors({ origin: true }));
 // unauthenticated flood must be rejected before we parse/retain up
 // to 30MB of JSON per request.
 import { rateLimitMiddleware } from './middleware/rateLimit';
-import { hashBearerToken } from './lib/tokenHash';
+import { hashBearerToken, timingSafeStringEqual } from './lib/tokenHash';
+import {
+  validateQboCallback, isSingleString,
+  oauthBindCookie, oauthBindClearCookie, readOauthBindCookie,
+} from './lib/oauthValidation';
+import { effectiveRole } from './middleware/authMiddleware';
 app.use(rateLimitMiddleware);
 // ── Auth middleware helper ────────────────────────────────────────────────────
 // Verifies the caller's Firebase ID token and populates req.user + req.userProfile.
@@ -331,6 +336,22 @@ async function orgFilterRows<T extends { orgId?: unknown }>(uid: string, rows: T
 // Wave17: X-Org-Id selection threaded from the request (header only).
 async function orgFilterRowsForReq<T extends { orgId?: unknown }>(req: any, rows: T[]): Promise<T[]> {
   return orgFilterRows(req.user.uid, rows, requestedOrgIdFromReq(req));
+}
+// Wave38: in-memory createdAt sort (Timestamp | Date | ISO | epoch);
+// missing/malformed sorts last, never throws.
+function createdAtMs(row: any): number {
+  const v = row?.createdAt;
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (v && typeof v.toMillis === 'function') {
+    const ms = v.toMillis();
+    return typeof ms === 'number' && Number.isFinite(ms) ? ms : 0;
+  }
+  if (v instanceof Date) return v.getTime();
+  if (typeof v === 'string') {
+    const ms = Date.parse(v);
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  return 0;
 }
 async function orgFilterFinancialForReq<T extends { orgId?: unknown; projectId?: unknown }>(req: any, rows: T[]): Promise<T[]> {
   return orgFilterFinancial(req.user.uid, rows, requestedOrgIdFromReq(req));
@@ -1052,8 +1073,9 @@ app.get('/api/documents', authMiddleware, async (req: any, res: any) => {
         ? (await db.collection('documents').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
         : await docsForProjects(db, 'documents', scope);
 
-    console.log(`📄 Retrieved ${documents.length} documents from Firestore`);
-    res.json(documents);
+    const orgDocuments = await orgFilterRowsForReq(req, documents);
+    console.log(`📄 Retrieved ${orgDocuments.length} documents from Firestore`);
+    res.json(orgDocuments);
   } catch (error) {
     if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get documents error:', error);
@@ -2149,12 +2171,26 @@ app.get('/qbo/oauth/start', (_req: any, res: any) => {
 });
 app.post('/api/qbo/oauth/start', requireAdmin, async (req: any, res: any) => {
   try {
+    // Wave38: validate config + env allowlist at start; bind env,
+    // org, and the browser nonce into the state so the callback
+    // cannot be relabeled or completed from another browser.
+    const env = (process.env.QBO_ENV || 'sandbox').trim();
+    if (!(process.env.QBO_CLIENT_ID || '').trim()
+      || !(process.env.QBO_CLIENT_SECRET || '').trim()
+      || !['sandbox', 'production'].includes(env)) {
+      return res.status(503).json({ error: 'QuickBooks connection is not configured' });
+    }
     const state = require('crypto').randomBytes(32).toString('hex');
+    const bindNonce = require('crypto').randomBytes(32).toString('hex');
     await db.collection('qboOAuthStates').doc(hashBearerToken(state)).set({ stateHash: hashBearerToken(state),
+      bindHash: hashBearerToken(bindNonce),
       adminUid: req.user.uid,
+      orgId: typeof req.userProfile?.orgId === 'string' ? req.userProfile.orgId : null,
+      env,
       createdAt: FieldValue.serverTimestamp(),
       expiresAtMs: Date.now() + 10 * 60 * 1000,
     });
+    res.set('Set-Cookie', oauthBindCookie(bindNonce));
     const params = new URLSearchParams({
       client_id: (process.env.QBO_CLIENT_ID || '').trim(),
       response_type: 'code',
@@ -2172,16 +2208,20 @@ app.post('/api/qbo/oauth/start', requireAdmin, async (req: any, res: any) => {
 app.get('/qbo/oauth/callback', async (req: any, res: any) => {
   const { code, state, realmId, error: oauthError, error_description } = req.query;
   const escHtml = (v: any) => String(v ?? '').replace(/[<>&"']/g, (c: string) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[c] as string));
+  res.set('Set-Cookie', oauthBindClearCookie());
   if (oauthError) {
+    if (isSingleString(state)) {
+      await db.collection('qboOAuthStates').doc(hashBearerToken(state)).delete().catch(() => undefined);
+    }
     return res.status(400).send(`<h2>Connection cancelled</h2><p>${escHtml(oauthError)}: ${escHtml(error_description || '')}</p><p><a href="${QBO_APP_BASE}/financials">Back to Skyeline OS</a></p>`);
   }
-  if (!code || !state || !realmId) {
+  if (!isSingleString(code) || !isSingleString(state) || !isSingleString(realmId)) {
     return res.status(400).send('Missing code / state / realmId');
   }
   try {
     // Wave35: consume state atomically — get-then-delete let two
     // concurrent callbacks with the same state both pass.
-    const stateRef = db.collection('qboOAuthStates').doc(hashBearerToken(String(state)));
+    const stateRef = db.collection('qboOAuthStates').doc(hashBearerToken(state));
     const stateData: any = await db.runTransaction(async (tx: any) => {
       const snap = await tx.get(stateRef);
       if (!snap.exists) return null;
@@ -2193,6 +2233,15 @@ app.get('/qbo/oauth/callback', async (req: any, res: any) => {
     }
     if (!stateData.adminUid || typeof stateData.expiresAtMs !== 'number' || stateData.expiresAtMs < Date.now()) {
       return res.status(400).send('Expired state token. Restart the connection from Skyeline OS.');
+    }
+    const bindNonce = readOauthBindCookie(req.headers?.cookie);
+    if (!bindNonce || !stateData.bindHash
+      || !timingSafeStringEqual(hashBearerToken(bindNonce), stateData.bindHash)) {
+      return res.status(400).send('Connection must be completed in the browser that started it. Restart the connection from Skyeline OS.');
+    }
+    const adminProfile = await db.collection('users').doc(stateData.adminUid).get();
+    if (!adminProfile.exists || effectiveRole(adminProfile.data()) !== 'admin') {
+      return res.status(403).send('Admin access required. Restart the connection from Skyeline OS.');
     }
 
     const rawCid = process.env.QBO_CLIENT_ID || '';
@@ -2208,7 +2257,7 @@ app.get('/qbo/oauth/callback', async (req: any, res: any) => {
     const basic = Buffer.from(`${qboClientId}:${qboClientSecret}`).toString('base64');
     const body = new URLSearchParams({
       grant_type: 'authorization_code',
-      code: String(code),
+      code,
       redirect_uri: QBO_REDIRECT_URI,
     });
     const tokenRes = await fetch('https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer', {
@@ -2226,15 +2275,24 @@ app.get('/qbo/oauth/callback', async (req: any, res: any) => {
       return res.status(500).send(`Token exchange failed: ${tokenRes.status}`);
     }
     const tokens: any = await tokenRes.json();
+    // Wave38: validate BEFORE overwriting the connection — a
+    // malformed token response or crafted realmId must never
+    // replace a good connection.
+    const validated = validateQboCallback(req.query, tokens);
+    if (validated.ok === false) {
+      return res.status(400).send(`${escHtml(validated.error)}. Restart the connection from Skyeline OS.`);
+    }
+    const env = ['sandbox', 'production'].includes(stateData.env) ? stateData.env : 'sandbox';
 
     await db.collection('qboConnections').doc('global').set({
-      realmId: String(realmId),
-      accessToken: tokens.access_token,
-      refreshToken: tokens.refresh_token,
-      accessTokenExpiresAt: Date.now() + (tokens.expires_in * 1000),
-      refreshTokenExpiresAt: Date.now() + (tokens.x_refresh_token_expires_in * 1000),
-      tokenType: tokens.token_type,
-      env: process.env.QBO_ENV || 'sandbox',
+      realmId: validated.realmId,
+      accessToken: validated.tokens.accessToken,
+      refreshToken: validated.tokens.refreshToken,
+      accessTokenExpiresAt: Date.now() + (validated.tokens.expiresIn * 1000),
+      refreshTokenExpiresAt: Date.now() + (validated.tokens.refreshExpiresIn * 1000),
+      tokenType: validated.tokens.tokenType,
+      env,
+      orgId: stateData.orgId ?? null,
       scope: 'com.intuit.quickbooks.accounting',
       connectedAt: FieldValue.serverTimestamp(),
       connectedByUid: stateData.adminUid,
@@ -2253,7 +2311,7 @@ app.get('/qbo/oauth/callback', async (req: any, res: any) => {
       </head><body>
         <div class="check">✓</div>
         <h2>QuickBooks connected</h2>
-        <p>Skyeline OS is linked to your QuickBooks <strong>${process.env.QBO_ENV || 'sandbox'}</strong> company (realm <code>${escHtml(realmId)}</code>).</p>
+        <p>Skyeline OS is linked to your QuickBooks <strong>${escHtml(env)}</strong> company (realm <code>${escHtml(validated.realmId)}</code>).</p>
         <a href="${QBO_APP_BASE}/financials">Back to Skyeline OS</a>
       </body></html>
     `);
@@ -2504,11 +2562,17 @@ app.get('/api/financial/cash-wip', requireFinance, async (req: any, res: any) =>
 
 app.get('/api/invoices', requireFinance, async (req: any, res: any) => {
   try {
+    // Wave38 documents-500: orderBy('createdAt') needed a composite
+    // index that was never declared — on any project without a
+    // console-created index this threw FAILED_PRECONDITION → 500
+    // (Documents tab invoices, Budget, PaymentDashboard). Indexes
+    // are now declared, but sort in memory so the route can never
+    // 500 again during an index build.
     const snap = await db.collection('financials')
       .where('type', '==', 'invoice')
-      .orderBy('createdAt', 'desc')
       .get();
     const invoices = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    invoices.sort((a: any, b: any) => createdAtMs(b) - createdAtMs(a));
     res.json(await orgFilterFinancialForReq(req, invoices));
   } catch (e) { console.error('[money list] error:', e); res.status(500).json({ error: 'Failed to load records' }); }
 });
@@ -2523,9 +2587,10 @@ app.get('/api/invoices/project/:projectId', requireProjectAccess, async (req: an
     const snap = await db.collection('financials')
       .where('projectId', '==', req.params.projectId)
       .where('type', '==', 'invoice')
-      .orderBy('createdAt', 'desc')
       .get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    const rows = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    rows.sort((a: any, b: any) => createdAtMs(b) - createdAtMs(a));
+    res.json(rows);
   } catch (e) { console.error('[money list] error:', e); res.status(500).json({ error: 'Failed to load records' }); }
 });
 

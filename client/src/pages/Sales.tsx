@@ -2587,7 +2587,7 @@ export default function Sales() {
   };
 
   const handleSaveStages = async (newStages: StageConfig[]) => {
-    await setDoc(doc(db, 'settings', 'pipeline'), { stages: newStages });
+    await setDoc(doc(db, 'settings', 'pipeline'), { stages: newStages }, { merge: true });
     setStages(newStages);
   };
 

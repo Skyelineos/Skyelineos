@@ -112,8 +112,10 @@ export async function processCallTranscript(
   // Side effect 1: create project_tasks for each action item when we know the
   // project. We tag them as voice-sourced so Tyler can filter.
   if (resolvedProjectId && extraction.actionItems?.length) {
-    await Promise.all(extraction.actionItems.slice(0, 10).map((item) =>
-      db.collection('project_tasks').add({
+    await Promise.all(extraction.actionItems.slice(0, 10).map(async (item, idx) => {
+      const taskRef = db.collection('project_tasks').doc(`voice-${callSid}-${idx}`);
+      if ((await taskRef.get()).exists) return;
+      await taskRef.set({
         projectId: resolvedProjectId,
         projectName: resolvedProjectName || null,
         title: item.slice(0, 200),
@@ -123,8 +125,8 @@ export async function processCallTranscript(
         sourceCallSid: callSid,
         createdAt: FieldValue.serverTimestamp(),
         createdBy: 'voice-agent',
-      }).catch((err: any) => console.warn('[voice/postCall] task create failed:', err?.message)),
-    ));
+      }).catch((err: any) => console.warn('[voice/postCall] task create failed:', err?.message));
+    }));
   }
 
   // Side effect 2: notify Tyler when something needs eyes.
@@ -135,6 +137,7 @@ export async function processCallTranscript(
       `${log.contactName || log.from}: ${extraction.summary}`,
       `/voice/calls/${callSid}`,
       { callSid, sentiment: extraction.sentiment, intent: extraction.callerIntent },
+      `voice-transcript-${callSid}`,
     );
   }
 
@@ -143,10 +146,11 @@ export async function processCallTranscript(
   // existing communications collection.
   if (resolvedProjectId) {
     try {
-      await db.collection('communications')
+      const eventRef = db.collection('communications')
         .doc(resolvedProjectId)
         .collection('events')
-        .add({
+        .doc(`voice-${callSid}`);
+      if (!(await eventRef.get()).exists) await eventRef.set({
           type: 'voice_call',
           callSid,
           from: log.from,

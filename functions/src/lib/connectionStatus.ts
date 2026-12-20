@@ -30,11 +30,18 @@ export interface QboAdminStatus {
   disconnectedAt: number | null;
 }
 
-export function qboAdminStatus(data: Record<string, unknown> | null | undefined): QboAdminStatus {
+export function qboAdminStatus(
+  data: Record<string, unknown> | null | undefined,
+  nowMs: number = Date.now(),
+): QboAdminStatus {
   const d = data ?? {};
   const disconnectedAt = toMillis(d.disconnectedAt);
+  const refreshExpires = toMillis(d.refreshTokenExpiresAt);
   return {
-    connected: !!(str(d.accessToken) && str(d.refreshToken) && !disconnectedAt),
+    // Wave38: an expired refresh token is a dead connection —
+    // Settings must not show "connected" on it.
+    connected: !!(str(d.accessToken) && str(d.refreshToken) && !disconnectedAt
+      && (refreshExpires === null || refreshExpires > nowMs)),
     realmId: str(d.realmId),
     env: str(d.env) ?? 'sandbox',
     scope: str(d.scope),
@@ -55,7 +62,11 @@ export function providerConnectionStatus(
 ): ProviderConnectionStatus {
   const r = record ?? {};
   return {
-    connected: !!(str(r.refreshToken) && str(r.accessToken)),
+    // Access-token expiry alone does not disconnect (refresh renews
+    // it); require both tokens + a recorded scope + account email so
+    // a partial/narrow grant never reads as connected.
+    connected: !!(str(r.refreshToken) && str(r.accessToken)
+      && str(r.scope) && str(r.email) && r.email !== 'unknown'),
     email: str(r.email),
     expiresAt: toMillis(r.expiresAt),
     connectedAt: toMillis(r.connectedAt),

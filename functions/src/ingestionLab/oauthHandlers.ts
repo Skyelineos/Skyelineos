@@ -26,7 +26,12 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import type { Express } from 'express';
 import { adminOnly } from './adminAuth';
 import { providerConnectionStatus } from '../lib/connectionStatus';
-import { hashBearerToken } from '../lib/tokenHash';
+import { hashBearerToken, timingSafeStringEqual } from '../lib/tokenHash';
+import {
+  validateGoogleTokens, isSingleString,
+  oauthBindCookie, oauthBindClearCookie, readOauthBindCookie,
+} from '../lib/oauthValidation';
+import { effectiveRole } from '../middleware/authMiddleware';
 
 const APP_BASE = 'https://skyelineos.web.app';
 
@@ -38,7 +43,7 @@ type Provider = 'gmail' | 'drive' | 'calendar';
 const SCOPES: Record<Provider, string> = {
   gmail: 'https://www.googleapis.com/auth/gmail.readonly openid email',
   drive: 'https://www.googleapis.com/auth/drive.readonly openid email',
-  calendar: 'https://www.googleapis.com/auth/calendar openid email',
+  calendar: 'https://www.googleapis.com/auth/calendar.events openid email',
 };
 
 function redirectUri(provider: Provider): string {
@@ -95,15 +100,27 @@ function registerProviderRoutes(
   // custom headers.
   app.post(`/api/ingestionLab/oauth/${provider}/start`, adminOnly, async (req: any, res: any) => {
     try {
+      // Wave38: never mint a state / broken authorize URL when the
+      // OAuth client is unconfigured.
+      if (!googleClientId() || !googleClientSecret()) {
+        return res.status(503).json({ error: 'Google connection is not configured' });
+      }
       const state = randomState();
+      const bindNonce = randomState();
+      const profile = await db.collection('users').doc(req.user.uid).get();
+      const orgId = typeof profile.data()?.orgId === 'string' ? profile.data().orgId : null;
       // Hash-at-rest: doc id is sha256(state), plaintext never stored
-      // (a Firestore leak must not yield a redeemable state).
+      // (a Firestore leak must not yield a redeemable state). The
+      // browser-bind nonce hash ties completion to this browser.
       await statesRef(db).doc(hashBearerToken(state)).set({
         stateHash: hashBearerToken(state),
+        bindHash: hashBearerToken(bindNonce),
         provider,
         adminUid: req.user.uid,
+        orgId,
         createdAt: FieldValue.serverTimestamp(),
         expiresAtMs: Date.now() + 10 * 60 * 1000,
+        expiresAt: Timestamp.fromMillis(Date.now() + 10 * 60 * 1000),
       });
       const params = new URLSearchParams({
         client_id: googleClientId(),
@@ -111,14 +128,16 @@ function registerProviderRoutes(
         scope: SCOPES[provider],
         redirect_uri: redirectUri(provider),
         access_type: 'offline',       // ask for a refresh token
-        include_granted_scopes: 'true',
+        // Wave38: no include_granted_scopes — each provider token
+        // carries only its own scope, not every prior grant.
         prompt: 'consent',            // force consent so we always get refresh_token
         state,
       });
+      res.set('Set-Cookie', oauthBindCookie(bindNonce));
       res.json({ url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}` });
     } catch (e: any) {
       console.error(`[ingestionLab/oauth/${provider}/start] failed:`, e);
-      res.status(500).json({ error: e?.message || 'unknown' });
+      res.status(500).json({ error: 'Failed to start Google connection' });
     }
   });
 
@@ -127,11 +146,17 @@ function registerProviderRoutes(
   // was minted by an admin-authed POST /start, is the gate.
   app.get(`/api/ingestionLab/oauth/${provider}/callback`, async (req: any, res: any) => {
     const { code, state, error: oauthError, error_description } = req.query;
+    res.set('Set-Cookie', oauthBindClearCookie());
     if (oauthError) {
+      // Wave38: consume the state on the error path too — a
+      // cancelled consent must not leave a redeemable state.
+      if (isSingleString(state)) {
+        await statesRef(db).doc(hashBearerToken(state)).delete().catch(() => undefined);
+      }
       res.status(400).send(errorPage(`${oauthError}: ${error_description || ''}`));
       return;
     }
-    if (!code || !state) {
+    if (!isSingleString(code) || !isSingleString(state)) {
       res.status(400).send(errorPage('Missing code or state'));
       return;
     }
@@ -156,10 +181,24 @@ function registerProviderRoutes(
         res.status(400).send(errorPage('Expired state. Restart the connection.'));
         return;
       }
+      // Wave38: browser binding + admin still admin at callback
+      // time (demotion inside the 10-minute window must not
+      // complete a global connection overwrite).
+      const bindNonce = readOauthBindCookie(req.headers?.cookie);
+      if (!bindNonce || !stateData.bindHash
+        || !timingSafeStringEqual(hashBearerToken(bindNonce), stateData.bindHash)) {
+        res.status(400).send(errorPage('Connection must be completed in the browser that started it. Restart the connection.'));
+        return;
+      }
+      const adminProfile = await db.collection('users').doc(stateData.adminUid).get();
+      if (!adminProfile.exists || effectiveRole(adminProfile.data()) !== 'admin') {
+        res.status(403).send(errorPage('Admin access required. Restart the connection.'));
+        return;
+      }
 
       // Exchange code for tokens.
       const tokenBody = new URLSearchParams({
-        code: String(code),
+        code,
         client_id: googleClientId(),
         client_secret: googleClientSecret(),
         redirect_uri: redirectUri(provider),
@@ -181,43 +220,47 @@ function registerProviderRoutes(
         return;
       }
       const tokens: any = await tokenRes.json();
-      // tokens shape: { access_token, refresh_token, scope, expires_in, token_type, id_token? }
 
       // Resolve the connected Google account email so the UI can show
-      // which inbox / drive the lab is now reading from.
-      let connectedEmail = 'unknown';
+      // which inbox / drive the lab is now reading from. Wave38:
+      // identity is REQUIRED — an unverified/unknown account must
+      // not overwrite the connection.
+      let connectedEmail: unknown = null;
+      let emailVerified: unknown = null;
       try {
         const ui = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
-          headers: { Authorization: `Bearer ${tokens.access_token}` },
+          headers: { Authorization: `Bearer ${tokens?.access_token}` },
         });
         if (ui.ok) {
           const profile: any = await ui.json();
-          if (profile && profile.email) connectedEmail = profile.email;
+          connectedEmail = profile?.email;
+          emailVerified = profile?.email_verified;
         }
       } catch (_) {
-        // Non-fatal — connection still works without an email label.
+        // Handled by validation below (fail closed, no write).
       }
 
-      const expiresAtMs = Date.now() + ((tokens.expires_in ?? 3600) * 1000);
-      let refreshToken: string | null = tokens.refresh_token ?? null;
-
-      // Preserve the existing refresh token if Google didn't return one
-      // (shouldn't happen given prompt=consent, but losing it would orphan
-      // background access). Mirror the qboConnections preservation logic.
-      if (!refreshToken) {
-        const existing = await configRef(db).get();
-        const prev = existing.data()?.[provider]?.refreshToken;
-        if (prev) refreshToken = prev;
+      const existingSnap = await configRef(db).get();
+      const existing = existingSnap.data()?.[provider] || null;
+      const requiredScope = SCOPES[provider].split(' ')[0];
+      const validated = validateGoogleTokens(
+        tokens, requiredScope, connectedEmail, emailVerified, existing,
+      );
+      if (validated.ok === false) {
+        res.status(400).send(errorPage(validated.error));
+        return;
       }
+      const expiresAtMs = Date.now() + (validated.tokens.expiresIn * 1000);
 
       await configRef(db).set(
         {
           [provider]: {
-            refreshToken,
-            accessToken: tokens.access_token,
+            refreshToken: validated.tokens.refreshToken,
+            accessToken: validated.tokens.accessToken,
             expiresAt: Timestamp.fromMillis(expiresAtMs),
             email: connectedEmail,
-            scope: tokens.scope || SCOPES[provider],
+            scope: validated.tokens.scope,
+            orgId: stateData.orgId ?? null,
             connectedAt: FieldValue.serverTimestamp(),
             connectedByUid: stateData.adminUid || null,
           },
@@ -225,10 +268,10 @@ function registerProviderRoutes(
         { merge: true },
       );
 
-      res.send(successPage(provider, connectedEmail));
+      res.send(successPage(provider, String(connectedEmail)));
     } catch (e: any) {
       console.error(`[ingestionLab/oauth/${provider}/callback] failed:`, e);
-      res.status(500).send(errorPage(e?.message || 'unknown'));
+      res.status(500).send(errorPage('Connection failed. Restart the connection.'));
     }
   });
 }

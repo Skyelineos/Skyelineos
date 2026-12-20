@@ -19,6 +19,7 @@
 // the fresh contact).
 
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 
 /** The three identity fields a vendors[] row carries. Two rows are the
  *  same invitation only when all three agree. */
@@ -83,4 +84,56 @@ export async function reResolveVendorRow(
     }
   }
   return { request: txBr, vendors: freshVendors, idx: txIdx };
+}
+
+/** Wave38: a bid request that is awarded/closed/cancelled accepts no
+ *  new submissions — resubmitting after award repointed the vendor
+ *  row and dropped a fresh 'received' bid into leveling. Checked on
+ *  the FRESH request inside the transaction. */
+export function assertBidRequestOpen(request: any): void {
+  const status = typeof request?.status === 'string'
+    ? request.status.toLowerCase() : '';
+  if (['awarded', 'closed', 'cancelled', 'canceled', 'complete', 'completed'].includes(status)) {
+    throw Object.assign(
+      new Error('This bid request is closed — submissions are no longer accepted.'),
+      { status: 409 },
+    );
+  }
+}
+
+/**
+ * Wave38: legitimate resubmission supersedes the vendor row's prior
+ * bid in the same transaction instead of orphaning it as a second
+ * live 'received' bid. Reads the prior bid (call before any tx
+ * write); returns a writer to invoke after reads complete, or null
+ * when there is nothing to supersede. An awarded/selected prior bid
+ * aborts — that state must never be silently replaced.
+ */
+export async function planSupersedePriorBid(
+  tx: admin.firestore.Transaction,
+  db: admin.firestore.Firestore,
+  priorBidId: unknown,
+  newBidId: string,
+): Promise<(() => void) | null> {
+  if (typeof priorBidId !== 'string' || !priorBidId || priorBidId === newBidId) {
+    return null;
+  }
+  const priorRef = db.collection('bids').doc(priorBidId);
+  const snap = await tx.get(priorRef);
+  if (!snap.exists) return null;
+  const status = String((snap.data() as any)?.status || '').toLowerCase();
+  if (['awarded', 'selected'].includes(status)) {
+    throw Object.assign(
+      new Error('This bid has already been awarded — it cannot be replaced.'),
+      { status: 409 },
+    );
+  }
+  if (status === 'superseded') return null;
+  return () => {
+    tx.update(priorRef, {
+      status: 'superseded',
+      supersededByBidId: newBidId,
+      supersededAt: FieldValue.serverTimestamp(),
+    });
+  };
 }

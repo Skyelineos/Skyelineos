@@ -48,7 +48,7 @@ import * as admin from 'firebase-admin';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { isPmAssignedToProject } from './pmAssignment';
-import { reResolveVendorRow } from './vendorTx';
+import { reResolveVendorRow, assertBidRequestOpen, planSupersedePriorBid } from './vendorTx';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
 
 const STAFF_ROLES = new Set(['admin', 'gc', 'projectManager']);
@@ -376,6 +376,10 @@ export function registerRecordManualBidRoute(app: Express, db: admin.firestore.F
             idx >= 0 ? vendors[idx] : null,
             (vs) => resolveManualRow(vs, rowInput),
           );
+          assertBidRequestOpen(txBr);
+          const supersedePrior = txIdx >= 0
+            ? await planSupersedePriorBid(tx, db, freshVendors[txIdx]?.bidResponseId, bidRef.id)
+            : null;
           // Ownership provenance (round 11, Fix 1), recomputed
           // inside the transaction from the FRESH contact doc.
           let ownerDisputed = txIdx < 0;
@@ -447,6 +451,7 @@ export function registerRecordManualBidRoute(app: Express, db: admin.firestore.F
           };
 
           tx.set(bidRef, bidPayload);
+          if (supersedePrior) supersedePrior();
 
           let allResponsesIn = false;
           if (txIdx >= 0) {

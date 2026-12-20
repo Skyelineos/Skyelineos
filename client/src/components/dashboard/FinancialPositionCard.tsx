@@ -76,7 +76,7 @@ export function FinancialPositionCard() {
         source: 'manual' as const,
         lastUpdated: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: '2-digit' }),
       };
-      await setDoc(doc(db, 'settings', 'financialPosition'), { ...data, updatedAt: serverTimestamp() });
+      await setDoc(doc(db, 'settings', 'financialPosition'), { ...data, updatedAt: serverTimestamp() }, { merge: true });
       setPosition(p => ({ ...p, ...data }));
       setEditing(false);
     } finally {

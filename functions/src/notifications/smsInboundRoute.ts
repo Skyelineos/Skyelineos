@@ -19,6 +19,7 @@ import type { Express } from 'express';
 import * as admin from 'firebase-admin';
 import { classifySmsKeyword, applySmsKeyword } from './sms';
 import { verifyTwilioSignature } from '../sms/smsService';
+import { claimTwilioEvent, completeTwilioEvent } from '../sms/twilioClaim';
 
 const HELP_REPLY =
   'Skyeline Homes alerts. Reply STOP to unsubscribe, START to resubscribe. Msg & data rates may apply. Questions: call your Skyeline contact.';
@@ -47,29 +48,42 @@ export function registerSmsInboundRoute(app: Express, db: admin.firestore.Firest
       console.warn('[sms-inbound] signature invalid — rejecting with 403');
       return res.status(403).type('text/plain').send('invalid signature');
     }
+    const messageSid = String(req.body?.MessageSid || req.body?.SmsMessageSid || '').trim();
+    res.set('Content-Type', 'text/xml');
+    if (!messageSid) {
+      console.warn('[sms-inbound] missing MessageSid, dropping');
+      return res.send(twiml());
+    }
+    // Wave38: shared sms:{sid} claim with /api/sms/webhook — replay
+    // (incl. cross-route and old-START-after-STOP) is a no-op that
+    // returns the stored TwiML.
+    const claimKey = `sms:${messageSid}`;
+    let claim;
+    try {
+      claim = await claimTwilioEvent(db, claimKey);
+    } catch (e: any) {
+      console.error('[sms-inbound] claim failed:', e?.message);
+      return res.status(503).type('text/plain').send('retry');
+    }
+    if (!claim.claimed) return res.send(claim.response ?? twiml());
+    let response = twiml();
     try {
       const from = String(req.body?.From || '').trim();
       const body = String(req.body?.Body || '');
       const keyword = classifySmsKeyword(body);
-
       if (from && (keyword === 'stop' || keyword === 'start')) {
         await applySmsKeyword(db, from, keyword);
         console.log(`[sms-inbound] ${keyword.toUpperCase()} from ${from}`);
       }
-
-      res.set('Content-Type', 'text/xml');
-      // STOP confirmation is injected by the carrier — reply empty to avoid a
-      // double message. HELP gets our help text. START gets the opt-in
-      // confirmation we registered with the campaign. Anything else: empty.
       let reply: string | undefined;
       if (keyword === 'help') reply = HELP_REPLY;
       else if (keyword === 'start') reply = START_REPLY;
-      return res.send(twiml(reply));
+      response = twiml(reply);
     } catch (e: any) {
       console.error('[sms-inbound] error:', e);
-      // Always 200 with valid TwiML so Twilio doesn't retry-storm.
-      res.set('Content-Type', 'text/xml');
-      return res.send(twiml());
+      response = twiml();
     }
+    await completeTwilioEvent(db, claimKey, response).catch(() => undefined);
+    return res.send(response);
   });
 }

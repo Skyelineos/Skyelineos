@@ -19,6 +19,7 @@ import { Timestamp } from 'firebase-admin/firestore';
 import { parseExpiryMs } from '../lib/expiry';
 import { isBidsWriteSuspended } from '../lib/maintenance';
 import { hashBearerToken } from '../lib/tokenHash';
+import { sameVendorIdentity } from './vendorTx';
 
 interface PublicBidPlan {
   name: string;
@@ -301,13 +302,27 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
       }
       const suspended = await isBidsWriteSuspended(db);
       if (vendor.bidStatus === 'pending' && !tokenExpired && !suspended) {
-        const vendorsArr = [...(br.vendors as any[])];
-        vendorsArr[vendorIndex] = {
-          ...vendor,
-          bidStatus: 'viewed',
-          viewedAt: Timestamp.now(),
-        };
-        await bidRequestRef.update({ vendors: vendorsArr });
+        // Wave38 bids-overwrite: this flip wrote the WHOLE vendors[]
+        // back from the stale read — a concurrent submit/manual
+        // recording between read and update was overwritten (row
+        // restored to pending, bidResponseId lost). Re-read inside
+        // a transaction, re-prove row identity + still-pending on
+        // the FRESH array, flip only that row.
+        await db.runTransaction(async (tx: any) => {
+          const freshSnap = await tx.get(bidRequestRef);
+          if (!freshSnap.exists) return;
+          const fresh = freshSnap.data() || {};
+          const vendorsArr = Array.isArray(fresh.vendors) ? [...fresh.vendors] : [];
+          const row = vendorsArr[vendorIndex];
+          if (!row || row.bidStatus !== 'pending'
+            || !sameVendorIdentity(row, vendor)) return;
+          vendorsArr[vendorIndex] = {
+            ...row,
+            bidStatus: 'viewed',
+            viewedAt: Timestamp.now(),
+          };
+          tx.update(bidRequestRef, { vendors: vendorsArr });
+        });
       }
 
       // Sanitize plans into a minimal public shape — drop storage-internal

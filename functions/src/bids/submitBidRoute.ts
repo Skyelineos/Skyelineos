@@ -31,7 +31,7 @@ import { computeBidPricing } from './bidPricing';
 import { isPmAssignedToProject } from './pmAssignment';
 import { vendorRowIdentifiesSub } from './vendorIdentity';
 import type { VendorIdentity } from './vendorIdentity';
-import { reResolveVendorRow } from './vendorTx';
+import { reResolveVendorRow, assertBidRequestOpen, planSupersedePriorBid } from './vendorTx';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
 import { resolveOrgIdForWrite } from '../lib/tenantAuth';
 
@@ -530,7 +530,7 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
       let txResult: { vendorIndex: number; allResponsesIn: boolean };
       try {
         txResult = await db.runTransaction(async (tx) => {
-          const { vendors: freshVendors, idx: txIdx } = await reResolveVendorRow(
+          const { request: txBr, vendors: freshVendors, idx: txIdx } = await reResolveVendorRow(
             tx,
             bidRequestRef,
             idx >= 0 ? vendors[idx] : null,
@@ -541,6 +541,10 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
               contactIds: callerContactIdList,
             }),
           );
+          assertBidRequestOpen(txBr);
+          const supersedePrior = txIdx >= 0
+            ? await planSupersedePriorBid(tx, db, freshVendors[txIdx]?.bidResponseId, bidRef.id)
+            : null;
           if (txIdx >= 0) {
             const freshRow = freshVendors[txIdx] || {};
             const rowLinkedUid = typeof freshRow.linkedUserId === 'string' ? freshRow.linkedUserId : '';
@@ -603,6 +607,7 @@ export function registerSubmitBidRoute(app: Express, db: admin.firestore.Firesto
             }
           }
           tx.set(bidRef, bidPayload);
+          if (supersedePrior) supersedePrior();
           const brUpdate: Record<string, any> = {
             updatedAt: FieldValue.serverTimestamp(),
           };

@@ -60,6 +60,7 @@ import {
   incrementUsage,
 } from './rateLimiter';
 import { handleEscalation } from './escalationEngine';
+import { claimTwilioEvent, completeTwilioEvent } from './twilioClaim';
 import { handleTaskCompletion, isCompletionKeyword } from '../tasks/taskNotifier';
 
 const OUTBOUND_TYPES_RUNTIME: OutboundType[] = [
@@ -84,104 +85,109 @@ function twiml(body?: string): string {
 
 export function registerSmsWebhookRoute(app: Express, db: adminFirestore.Firestore): void {
   app.post('/api/sms/webhook', async (req: Request, res: Response) => {
-    // Always respond with TwiML on a 200, even on failure paths, so Twilio
-    // doesn't retry-storm. We never throw past this handler.
     res.set('Content-Type', 'text/xml');
-    try {
-      const sigValid = verifyTwilioSignature(req);
-      if (!sigValid) {
-        // Hard reject on invalid signature. Twilio treats a 403 as a
-        // permanent failure (no retry storm) and we don't emit TwiML so we
-        // don't leak the presence of the endpoint to unauthenticated callers.
-        console.warn('[sms/webhook] signature invalid — rejecting with 403', {
-          host: req.get('host'),
-          xForwardedHost: req.headers['x-forwarded-host'],
-          xOriginalUrl: req.headers['x-original-url'],
-          originalUrl: req.originalUrl,
-          hasToken: Boolean(process.env.TWILIO_AUTH_TOKEN),
-          hasWebhookUrl: Boolean(process.env.TWILIO_WEBHOOK_URL),
-        });
-        res.status(403).type('text/plain').send('invalid signature');
-        return;
-      }
-
-      const inbound = parseInbound(req);
-      if (!inbound.from || !inbound.to) {
-        console.warn('[sms/webhook] missing From/To, dropping');
-        res.send(twiml());
-        return;
-      }
-
-      // ── Honor STOP / START / HELP first so we mirror the carrier state.
-      // The legacy /api/sms/inbound route already handles this for that URL;
-      // we duplicate here because /api/sms/webhook is the route from the build
-      // spec and may be the only one Twilio is pointed at.
-      const keyword = classifySmsKeyword(inbound.body);
-      if (keyword === 'stop' || keyword === 'start') {
-        await applySmsKeyword(db, inbound.from, keyword);
-        console.log(`[sms/webhook] keyword ${keyword.toUpperCase()} from ${inbound.from}`);
-        // STOP: carrier injects confirmation. START: send our opt-in.
-        const reply = keyword === 'start'
-          ? "Skyeline Homes: You're now subscribed to text alerts. Reply HELP for help, STOP to unsubscribe."
-          : undefined;
-        res.send(twiml(reply));
-        return;
-      }
-      if (keyword === 'help') {
-        res.send(twiml('Skyeline Homes alerts. Reply STOP to unsubscribe, START to resubscribe. Msg & data rates may apply.'));
-        return;
-      }
-
-      // ── Log the inbound message regardless of whether we have a contact match.
-      // Orphan inbounds (unknown number) still go in sms_messages so staff can
-      // claim them in the UI ("Add to roster").
-      const contact = await findContactByPhone(db, inbound.from);
-      const messageId = await logMessage(db, {
-        direction: 'inbound',
-        fromNumber: inbound.from,
-        toNumber: inbound.to,
-        body: inbound.body,
-        twilioSid: inbound.messageSid || null,
-        contactId: contact?.id ?? null,
-        projectId: null,
-        status: 'received',
+    if (!verifyTwilioSignature(req)) {
+      console.warn('[sms/webhook] signature invalid — rejecting with 403', {
+        originalUrl: req.originalUrl,
+        hasToken: Boolean(process.env.TWILIO_AUTH_TOKEN),
+        hasWebhookUrl: Boolean(process.env.TWILIO_WEBHOOK_URL),
       });
-
-      if (contact?.id) {
-        const threadId = await upsertThread(db, contact.id, null, inbound.body, 'inbound');
-        await db.collection(SMS_COLLECTIONS.messages).doc(messageId).update({ threadId })
-          .catch((err: any) => console.warn('[sms/webhook] threadId backfill failed:', err?.message));
-
-        // Run the Phase 2 intelligence pipeline. This is awaited so we don't
-        // double-respond, but each individual step has its own try/catch so a
-        // failure in one stage degrades gracefully rather than killing the
-        // whole webhook.
-        await runInboundPipeline(db, contact, inbound.from, inbound.body, threadId, messageId)
-          .catch((err: any) => console.error('[sms/webhook] pipeline error:', err?.message));
-      } else {
-        // Unknown number — send a friendly bilingual holding message.
-        console.info(`[sms/webhook] no contact match for ${inbound.from}; sending default reply`);
-        try {
-          await sendSms(db, {
-            to: inbound.from,
-            body: "Hey, this is the Skyeline Homes Assistant. To reach Tyler, please call directly. / Hola, soy el asistente de Skyeline Homes. Para comunicarse con Tyler, por favor llame directamente.",
-            contactId: null,
-            projectId: null,
-            generatedByAi: false,
-            outboundType: 'DEFAULT_REPLY',
-          });
-        } catch (e: any) {
-          console.error('[sms/webhook] default reply failed:', e?.message);
-        }
-      }
-
-      // Acknowledge receipt — actual reply is sent async above.
+      res.status(403).type('text/plain').send('invalid signature');
+      return;
+    }
+    const inbound = parseInbound(req);
+    // Wave38 replay defense: MessageSid is required and atomically
+    // claimed before ANY side effect (keyword flip included). Both
+    // SMS routes share the sms:{sid} namespace, so cross-route
+    // replay dedupes too. Duplicate → stored TwiML, no side effects.
+    if (!inbound.messageSid) {
+      console.warn('[sms/webhook] missing MessageSid, dropping');
       res.send(twiml());
+      return;
+    }
+    const claimKey = `sms:${inbound.messageSid}`;
+    let claim;
+    try {
+      claim = await claimTwilioEvent(db, claimKey);
+    } catch (e: any) {
+      // Claim store down: no side effects; 503 so Twilio retries
+      // into the dedupe instead of us processing unclaimed.
+      console.error('[sms/webhook] claim failed:', e?.message);
+      res.status(503).type('text/plain').send('retry');
+      return;
+    }
+    if (!claim.claimed) {
+      res.send(claim.response ?? twiml());
+      return;
+    }
+    let response = twiml();
+    try {
+      response = await processSmsWebhook(db, inbound);
     } catch (e: any) {
       console.error('[sms/webhook] error:', e?.message);
-      res.send(twiml());
+      response = twiml();
     }
+    // Complete even on process error: partial side effects may have
+    // landed; at-most-once beats duplicate expenses/replies.
+    await completeTwilioEvent(db, claimKey, response).catch((e: any) =>
+      console.error('[sms/webhook] claim complete failed:', e?.message));
+    res.send(response);
   });
+}
+
+async function processSmsWebhook(
+  db: adminFirestore.Firestore,
+  inbound: ReturnType<typeof parseInbound>,
+): Promise<string> {
+  if (!inbound.from || !inbound.to) {
+    console.warn('[sms/webhook] missing From/To, dropping');
+    return twiml();
+  }
+  const keyword = classifySmsKeyword(inbound.body);
+  if (keyword === 'stop' || keyword === 'start') {
+    await applySmsKeyword(db, inbound.from, keyword);
+    console.log(`[sms/webhook] keyword ${keyword.toUpperCase()} from ${inbound.from}`);
+    const reply = keyword === 'start'
+      ? "Skyeline Homes: You're now subscribed to text alerts. Reply HELP for help, STOP to unsubscribe."
+      : undefined;
+    return twiml(reply);
+  }
+  if (keyword === 'help') {
+    return twiml('Skyeline Homes alerts. Reply STOP to unsubscribe, START to resubscribe. Msg & data rates may apply.');
+  }
+  const contact = await findContactByPhone(db, inbound.from);
+  const messageId = await logMessage(db, {
+    direction: 'inbound',
+    fromNumber: inbound.from,
+    toNumber: inbound.to,
+    body: inbound.body,
+    twilioSid: inbound.messageSid || null,
+    contactId: contact?.id ?? null,
+    projectId: null,
+    status: 'received',
+  }, inbound.messageSid);
+  if (contact?.id) {
+    const threadId = await upsertThread(db, contact.id, null, inbound.body, 'inbound');
+    await db.collection(SMS_COLLECTIONS.messages).doc(messageId).update({ threadId })
+      .catch((err: any) => console.warn('[sms/webhook] threadId backfill failed:', err?.message));
+    await runInboundPipeline(db, contact, inbound.from, inbound.body, threadId, messageId, inbound.messageSid)
+      .catch((err: any) => console.error('[sms/webhook] pipeline error:', err?.message));
+  } else {
+    console.info(`[sms/webhook] no contact match for ${inbound.from}; sending default reply`);
+    try {
+      await sendSms(db, {
+        to: inbound.from,
+        body: "Hey, this is the Skyeline Homes Assistant. To reach Tyler, please call directly. / Hola, soy el asistente de Skyeline Homes. Para comunicarse con Tyler, por favor llame directamente.",
+        contactId: null,
+        projectId: null,
+        generatedByAi: false,
+        outboundType: 'DEFAULT_REPLY',
+      });
+    } catch (e: any) {
+      console.error('[sms/webhook] default reply failed:', e?.message);
+    }
+  }
+  return twiml();
 }
 
 // ── Inbound pipeline (Phase 2) ──────────────────────────────────────────────
@@ -203,6 +209,7 @@ async function runInboundPipeline(
   messageBody: string,
   threadId: string,
   messageId: string,
+  messageSid?: string,
 ): Promise<void> {
   // 1. Rate limit on sends FIRST. If we're over budget for replies to this
   //    contact today, bail silently — sending another "limit hit" text would
@@ -263,7 +270,7 @@ async function runInboundPipeline(
   //      expense rows.
   if (intent === 'EXPENSE_NOTE' && contact.role === 'INTERNAL') {
     try {
-      await handleExpenseNote(db, contact, fromNumber, messageBody);
+      await handleExpenseNote(db, contact, fromNumber, messageBody, messageSid);
     } catch (err: any) {
       console.error('[sms/pipeline] EXPENSE_NOTE failed:', err?.message);
       await sendAck(
@@ -423,6 +430,7 @@ async function handleExpenseNote(
   contact: SmsContact,
   fromNumber: string,
   messageBody: string,
+  messageSid?: string,
 ): Promise<void> {
   const { parsed } = await parseExpenseFromMessage(messageBody);
 
@@ -466,11 +474,9 @@ async function handleExpenseNote(
       originalMessage: messageBody,
     });
     try {
-      await db
-        .collection('projects')
-        .doc(unassignedId)
-        .collection('expenses')
-        .add(expenseData);
+      const unassignedCol = db.collection('projects').doc(unassignedId).collection('expenses');
+      const unassignedRef = messageSid ? unassignedCol.doc(`twilio-${messageSid}`) : unassignedCol.doc();
+      if (!(await unassignedRef.get()).exists) await unassignedRef.set(expenseData);
     } catch (err: any) {
       console.warn('[sms/expense] unassigned write failed:', err?.message);
     }
@@ -494,11 +500,11 @@ async function handleExpenseNote(
     originalMessage: messageBody,
   });
 
-  const ref = await db
-    .collection('projects')
-    .doc(projectId)
-    .collection('expenses')
-    .add(expenseData);
+  // Wave38: deterministic expense id from MessageSid — a claim
+  // reclaim can never double-create the expense.
+  const expensesCol = db.collection('projects').doc(projectId).collection('expenses');
+  const ref = messageSid ? expensesCol.doc(`twilio-${messageSid}`) : expensesCol.doc();
+  if (!(await ref.get()).exists) await ref.set(expenseData);
 
   let drawSuffix = '';
   try {
@@ -631,6 +637,11 @@ async function sendAck(
       generatedByAi: false,
       outboundType: 'INBOUND_REPLY',
     });
+    // Wave38: the send cap was checked but never incremented.
+    if (contact.id) {
+      incrementUsage(db, contact.id, 'send').catch((err: any) =>
+        console.warn('[sms/pipeline] send incrementUsage failed:', err?.message));
+    }
   } catch (err: any) {
     console.error('[sms/pipeline] sendAck failed:', err?.message);
   }
