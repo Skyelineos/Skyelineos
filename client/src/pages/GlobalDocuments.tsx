@@ -148,7 +148,7 @@ function UploadDialog({ open, onClose, projects, userId, userName }: UploadDialo
       const ext = file.name.split('.').pop() ?? '';
       const storagePath = `projects/${projectId}/documents/${Date.now()}_${file.name}`;
       const storageRef = ref(storage, storagePath);
-      const uploadTask = uploadBytesResumable(storageRef, file);
+      const uploadTask = uploadBytesResumable(storageRef, file, { customMetadata: { uploaderUid: userId } });
 
       await new Promise<void>((resolve, reject) => {
         uploadTask.on(

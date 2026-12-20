@@ -58,7 +58,7 @@ export async function contactsForCaller(
     const snap = await db.collection('contacts').get();
     const rows = snap.docs.map((d) => normalizeContactRow(d.id, d.data() || {}));
     // Wave 6 dual-read org filter: no memberships = legacy unchanged.
-    const orgId = await resolveCallerOrgId(db as any, uid).catch(() => null);
+    const orgId = await resolveCallerOrgId(db as any, uid); // fail closed on error/multi-org
     return { scope: 'all', contacts: filterDocsForOrg(rows, orgId) };
   }
   if (role !== 'projectManager') return { scope: 'none', contacts: [] };
