@@ -285,7 +285,6 @@ export function registerPostSignupLinkRoute(
           source,
           updatedAt: admin.firestore.FieldValue.serverTimestamp(),
         };
-        let resultId = ref.id;
         await db.runTransaction(async (tx: any) => {
           const cur = await tx.get(ref);
           if (!cur.exists) {
@@ -293,13 +292,18 @@ export function registerPostSignupLinkRoute(
           } else if ((cur.data() as any)?.status === 'pending') {
             tx.update(ref, data);
           } else {
-            // Resolved history is audit trail — never overwrite it.
-            const fresh = db.collection('linkReviewQueue').doc();
-            resultId = fresh.id;
-            tx.set(fresh, { ...data, createdAt: admin.firestore.FieldValue.serverTimestamp() });
+            // Resolved history is audit trail: archive it to a history
+            // doc in the same tx, reuse the live slot (dedupe holds).
+            const hist = db.collection('linkReviewQueue')
+              .doc(`signup_${uid}_h${Date.now()}`);
+            tx.set(hist, {
+              ...(cur.data() as any),
+              archivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            });
+            tx.set(ref, { ...data, createdAt: admin.firestore.FieldValue.serverTimestamp() });
           }
         });
-        return resultId;
+        return ref.id;
       };
 
       // ── 1. Email exact match (VERIFIED only) ───────────────────────

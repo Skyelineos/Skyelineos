@@ -144,6 +144,10 @@ export function registerLinkQueueResolveRoute(
         const ABORT = 'link-queue-tx-abort';
         try {
           await db.runTransaction(async (tx: any) => {
+            const queueNow = await tx.get(queueRef);
+            if (!queueNow.exists || (queueNow.data() as any)?.status !== 'pending') {
+              throw new Error(ABORT);
+            }
             const cur = await tx.get(contactRef);
             if (!cur.exists || !isUsableContact(cur.data())) throw new Error(ABORT);
             const linkNow = (cur.data() as any)?.linkedUserId;
