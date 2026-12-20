@@ -282,6 +282,8 @@ function fakeDb() {
   });
   return {
     collection: (name: string) => ({
+      where: () => ({ get: async () => docs([]) }),
+      select: () => ({ get: async () => docs([]) }),
       get: async () =>
         name === 'projects'
           ? docs([['projects/p1', { name: 'Gardanier' }]])
