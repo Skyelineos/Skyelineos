@@ -51,12 +51,14 @@ const ORDER_COLORS: Record<string, string> = {
 
 export interface ProposalItem {
   id: string; label: string; detail: string; amount: number | null;
+  imageUrl: string | null;
 }
 export interface SelectionProposal {
   id: string; title: string; status: string; items: ProposalItem[];
   totalAmount: number | null; createdAt: string | null;
   signedAt: string | null; decision: string | null; comment: string | null;
   consentVersion: string | null; consentText: string | null; expiresAt: string | null;
+  commentCount: number; lastCommentAt: string | null;
 }
 
 function asArray(v: any): any[] { return Array.isArray(v) ? v : []; }
@@ -85,9 +87,11 @@ export function normalizeProposals(payload: any): SelectionProposal[] {
             it?.manufacturer, it?.sku ? `SKU ${it.sku}` : null,
             it?.finish, it?.dimensions ?? it?.size].filter(Boolean).join(' · '),
           amount: numOrNull(it?.selectedAmount ?? it?.amount ?? it?.totalCost ?? it?.price),
+          imageUrl: typeof (it?.imageUrl ?? it?.imageUrls?.[0]) === 'string'
+            ? (it.imageUrl ?? it.imageUrls[0]) : null,
         }))
       : asArray(raw.selectionIds).map((sid: any, i: number) => ({
-          id: String(sid), label: `Selection ${i + 1}`, detail: '', amount: null,
+          id: String(sid), label: `Selection ${i + 1}`, detail: '', amount: null, imageUrl: null,
         }));
     const status = String(raw.status ?? (raw.signedAt || raw.decision ? 'signed' : 'pending'));
     return [{
@@ -105,12 +109,52 @@ export function normalizeProposals(payload: any): SelectionProposal[] {
       consentVersion: raw.consentVersion ? String(raw.consentVersion) : null,
       consentText: raw.consentText ? String(raw.consentText) : null,
       expiresAt: isoOrNull(raw.expiresAtIso ?? raw.expiresAt),
+      commentCount: Number(raw.commentCount) || 0,
+      lastCommentAt: isoOrNull(raw.lastCommentAtIso ?? raw.lastCommentAt),
     }];
   });
 }
 
-export function proposalIsOpen(pr: SelectionProposal): boolean {
-  return pr.status.toLowerCase() === 'pending' && !pr.signedAt && !pr.decision;
+export function proposalIsExpired(pr: SelectionProposal, nowMs: number = Date.now()): boolean {
+  if (pr.status.toLowerCase() === 'expired') return true;
+  if (!pr.expiresAt) return false;
+  const t = Date.parse(pr.expiresAt);
+  return Number.isFinite(t) && t < nowMs && !pr.signedAt && !pr.decision;
+}
+
+export function proposalIsOpen(pr: SelectionProposal, nowMs: number = Date.now()): boolean {
+  return pr.status.toLowerCase() === 'pending' && !pr.signedAt && !pr.decision
+    && !proposalIsExpired(pr, nowMs);
+}
+
+/** Plain expiry wording for list + packet. Null when no expiry is known. */
+export function proposalExpiryLabel(
+  pr: SelectionProposal, nowMs: number = Date.now(),
+): string | null {
+  if (!pr.expiresAt) return pr.status.toLowerCase() === 'expired' ? 'expired' : null;
+  const date = pr.expiresAt.slice(0, 10);
+  if (proposalIsExpired(pr, nowMs)) return `expired ${date} — ask your builder to reissue it`;
+  if (!proposalIsOpen(pr, nowMs)) return `expires ${date}`;
+  const days = Math.ceil((Date.parse(pr.expiresAt) - nowMs) / 86400000);
+  return days <= 1 ? `expires today (${date})` : `expires ${date} (${days} days left)`;
+}
+
+/** Comment-only decision: asks a question, approves/rejects nothing,
+ *  packet stays pending. No signature/consent — server accepts unsigned. */
+export function buildCommentPayload(input: {
+  comment: string; idempotencyKey?: string;
+}): { error: string } | { body: Record<string, unknown> } {
+  const comment = input.comment.trim();
+  if (!comment) return { error: 'Write a comment first.' };
+  if (comment.length > 2000) return { error: 'Comment is too long (2000 characters max).' };
+  return {
+    body: {
+      decision: 'comment',
+      comment,
+      idempotencyKey: input.idempotencyKey ||
+        `comment-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+    },
+  };
 }
 
 /** Guarded sign payload: returns an error string, or the exact body to POST
@@ -322,10 +366,13 @@ export default function SelectionsBoard({ projectId, clientId }: SelectionsBoard
                   {pr.totalAmount !== null ? ` · $${pr.totalAmount.toLocaleString()}` : ' · total price unknown'}
                   {pr.createdAt ? ` · sent ${pr.createdAt.slice(0, 10)}` : ''}
                   {pr.signedAt ? ` · signed ${pr.signedAt.slice(0, 10)}${pr.decision ? ` (${pr.decision})` : ''}` : ''}
+                  {proposalExpiryLabel(pr) ? ` · ${proposalExpiryLabel(pr)}` : ''}
+                  {pr.commentCount > 0 ? ` · ${pr.commentCount} comment${pr.commentCount === 1 ? '' : 's'}` : ''}
                 </p>
               </div>
               <Badge className={`text-xs ${proposalIsOpen(pr) ? 'bg-amber-100 text-amber-800' : 'bg-gray-100 text-gray-600'}`}>
-                {proposalIsOpen(pr) ? 'Awaiting your signature' : (pr.decision || pr.status)}
+                {proposalIsOpen(pr) ? 'Awaiting your signature'
+                  : proposalIsExpired(pr) ? 'Expired' : (pr.decision || pr.status)}
               </Badge>
               <Button size="sm" variant="outline" onClick={() => setOpenProposal(pr)}>
                 {proposalIsOpen(pr) ? 'Review & sign' : 'View'}
@@ -576,9 +623,13 @@ export default function SelectionsBoard({ projectId, clientId }: SelectionsBoard
 
       {openProposal && (
         <ProposalFullScreen
+          projectId={projectId}
           proposal={openProposal}
           onClose={() => setOpenProposal(null)}
           onSign={(decision) => { setSigning({ proposal: openProposal, decision }); }}
+          onCommented={() => {
+            queryClient.invalidateQueries({ queryKey: ['selectionProposals', projectId] });
+          }}
         />
       )}
       {signing && (
@@ -611,13 +662,18 @@ export default function SelectionsBoard({ projectId, clientId }: SelectionsBoard
 // One grouped packet, readable on a phone: every item, its price or
 // "price unknown" (never $0), then Approve & sign / Request changes.
 function ProposalFullScreen({
-  proposal, onClose, onSign,
+  projectId, proposal, onClose, onSign, onCommented,
 }: {
+  projectId: string;
   proposal: SelectionProposal;
   onClose: () => void;
   onSign: (decision: 'approved' | 'rejected') => void;
+  onCommented: () => void;
 }) {
   const open = proposalIsOpen(proposal);
+  const expired = proposalIsExpired(proposal);
+  const [lightbox, setLightbox] = useState<string | null>(null);
+  const [commenting, setCommenting] = useState(false);
   return (
     <Dialog open onOpenChange={(o) => { if (!o) onClose(); }}>
       <DialogContent className="flex h-[100dvh] max-h-[100dvh] w-screen max-w-none flex-col rounded-none p-0 sm:h-[92dvh] sm:max-w-3xl sm:rounded-xl">
@@ -627,9 +683,17 @@ function ProposalFullScreen({
             {proposal.items.length} item{proposal.items.length === 1 ? '' : 's'}
             {proposal.createdAt ? ` · sent ${proposal.createdAt.slice(0, 10)}` : ''}
             {proposal.signedAt ? ` · signed ${proposal.signedAt.slice(0, 10)}${proposal.decision ? ` (${proposal.decision})` : ''}` : ''}
+            {proposalExpiryLabel(proposal) ? ` · ${proposalExpiryLabel(proposal)}` : ''}
+            {proposal.commentCount > 0 ? ` · ${proposal.commentCount} comment${proposal.commentCount === 1 ? '' : 's'}` : ''}
           </p>
         </DialogHeader>
         <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-3 sm:px-6">
+          {expired && (
+            <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">
+              This approval request has expired and can no longer be signed.
+              Ask your builder to reissue it — nothing was approved by it expiring.
+            </p>
+          )}
           {proposal.items.length === 0 && (
             <p className="py-8 text-center text-sm text-gray-400">
               This packet lists no items. Ask your builder to re-send it before signing anything.
@@ -637,7 +701,16 @@ function ProposalFullScreen({
           )}
           {proposal.items.map((item) => (
             <div key={item.id} className="flex items-start justify-between gap-3 rounded-xl border border-gray-200 p-3">
-              <div className="min-w-0">
+              {item.imageUrl ? (
+                <img src={item.imageUrl} alt={item.label} loading="lazy"
+                  className="h-16 w-16 shrink-0 cursor-pointer rounded-lg object-cover"
+                  onClick={() => setLightbox(item.imageUrl)} />
+              ) : (
+                <span className="hidden h-16 w-16 shrink-0 items-center justify-center rounded-lg bg-gray-50 sm:flex" aria-hidden>
+                  <ImageIcon className="h-5 w-5 text-gray-300" />
+                </span>
+              )}
+              <div className="min-w-0 flex-1">
                 <p className="text-sm font-medium text-gray-900">{item.label}</p>
                 {item.detail && <p className="mt-0.5 text-xs text-gray-500">{item.detail}</p>}
               </div>
@@ -666,6 +739,9 @@ function ProposalFullScreen({
             <Button variant="outline" onClick={onClose}>Close</Button>
             {open && proposal.items.length > 0 && (
               <>
+                <Button variant="outline" onClick={() => setCommenting(true)}>
+                  Comment / ask a question
+                </Button>
                 <Button variant="outline" className="gap-1 border-red-200 text-red-600"
                   onClick={() => onSign('rejected')}>
                   <XCircle className="h-4 w-4" /> Request changes
@@ -678,6 +754,77 @@ function ProposalFullScreen({
             )}
           </span>
         </div>
+      </DialogContent>
+      {commenting && (
+        <CommentProposalDialog
+          projectId={projectId}
+          proposal={proposal}
+          onClose={() => setCommenting(false)}
+          onCommented={() => { setCommenting(false); onCommented(); }}
+        />
+      )}
+      <Dialog open={!!lightbox} onOpenChange={() => setLightbox(null)}>
+        <DialogContent className="max-w-3xl p-2">
+          {lightbox && <img src={lightbox} alt="Selection" className="w-full rounded-lg" />}
+        </DialogContent>
+      </Dialog>
+    </Dialog>
+  );
+}
+
+// Comment-only: question without deciding. Packet stays pending, nothing
+// is approved or rejected, no signature needed.
+function CommentProposalDialog({
+  projectId, proposal, onClose, onCommented,
+}: {
+  projectId: string;
+  proposal: SelectionProposal;
+  onClose: () => void;
+  onCommented: () => void;
+}) {
+  const { toast } = useToast();
+  const [comment, setComment] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const idempotencyKeyRef = useRef(
+    `comment-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`);
+  async function submit() {
+    if (submitting) return;
+    const built = buildCommentPayload({ comment, idempotencyKey: idempotencyKeyRef.current });
+    if ('error' in built) { setError(built.error); return; }
+    setSubmitting(true); setError(null);
+    try {
+      const res = await authFetch(
+        `/api/projects/${projectId}/selection-proposals/${proposal.id}/decision`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(built.body) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Could not send comment (${res.status})`);
+      toast({ title: 'Comment sent', description: 'Nothing was approved or rejected — this request is still waiting for your signature.' });
+      onCommented();
+    } catch (e: any) {
+      setError(e?.message || 'Could not send comment. Nothing was decided.');
+    } finally { setSubmitting(false); }
+  }
+  return (
+    <Dialog open onOpenChange={(o) => { if (!o && !submitting) onClose(); }}>
+      <DialogContent className="max-w-md">
+        <DialogHeader><DialogTitle>Comment on this request</DialogTitle></DialogHeader>
+        <div className="space-y-3 text-sm text-gray-600">
+          <p>Ask a question or note a concern. This does <strong>not</strong> approve
+            or reject anything — the request stays open for your signature.</p>
+          <Textarea value={comment} onChange={(e) => setComment(e.target.value)} rows={4}
+            maxLength={2000} aria-label="Comment"
+            placeholder="e.g. Can we see this tile in a warmer tone?" />
+          {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-red-700">{error}</p>}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" disabled={submitting} onClick={onClose}>Cancel</Button>
+          <Button disabled={submitting || !comment.trim()} onClick={submit}
+            style={{ backgroundColor: '#C9A96E', color: '#141414' }}>
+            {submitting ? 'Sending…' : 'Send comment'}
+          </Button>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );

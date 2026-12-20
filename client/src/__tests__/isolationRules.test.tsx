@@ -713,6 +713,17 @@ describe('P0 round 4', () => {
         bids: [{ vendorName: 'VendorCo', vendorEmail: 'v@example.com', amount: 4200 }],
         actualCost: 4200, costSignoff: { by: UID.gc },
       });
+      await db.doc('projects/projA/selections/selPurchase').set({
+        room: 'Kitchen', category: 'Tile', locked: false, vendor: 'TileCo',
+        selectedAmount: 1000, pipelineStatus: 'approved',
+        purchaseAuthorization: 'not_authorized',
+      });
+      await db.doc('projects/projA/selections/selAuthorized').set({
+        room: 'Kitchen', category: 'Paint', locked: false, vendor: 'PaintCo',
+        selectedAmount: 500, pipelineStatus: 'approved',
+        purchaseAuthorization: 'authorized', purchaseAuthorizedBy: 'server',
+        purchaseAuthorizedAt: '2026-12-20T00:00:00Z',
+      });
       await db.doc('projects/projA/selections/selLocked').set({
         room: 'Kitchen', category: 'Cabinets', locked: true,
       });
@@ -844,6 +855,41 @@ describe('P0 round 4', () => {
     expect(snap.exists).toBe(true);
     expect(snap.data()).not.toHaveProperty('bids');
     expect(snap.data()).not.toHaveProperty('actualCost');
+  });
+
+  test('selections purchase: staff cannot stamp authorized or order unauthenticated; authorized freeze holds', async () => {
+    const selP = () => fs('gc').doc('projects/projA/selections/selPurchase');
+    await assertFails(selP().update({ purchaseAuthorization: 'authorized' }));
+    await assertFails(selP().update({ purchaseAuthorizedBy: UID.gc }));
+    await assertFails(selP().update({ pipelineStatus: 'ordered' }));
+    await assertFails(fs('gc').collection('projects/projA/selections')
+      .add({ room: 'X', purchaseAuthorization: 'authorized' }));
+    // Normal staff edit + clearing still work.
+    await assertSucceeds(selP().update({ notes: 'waiting on vendor' }));
+    const selA = () => fs('gc').doc('projects/projA/selections/selAuthorized');
+    await assertFails(selA().update({ vendor: 'SneakyCo' }));
+    await assertFails(selA().update({ selectedAmount: 9999 }));
+    await assertSucceeds(selA().update({ pipelineStatus: 'ordered' }));
+    // Claude NO-GO: clear + reprice + order in ONE write must fail.
+    await assertFails(selA().update({
+      pipelineStatus: 'ordered', purchaseAuthorization: 'not_authorized',
+      purchaseAuthorizedBy: null, purchaseAuthorizedByName: null,
+      purchaseAuthorizedAt: null, vendor: 'SneakyCo', selectedAmount: 1,
+    }));
+    await assertFails(fs('gc').collection('projects/projA/selections')
+      .add({ room: 'X', pipelineStatus: 'ordered' }));
+    await assertFails(selP().update({ purchaseAuthorizedByName: 'Forged Name' }));
+    // Reopen clears authorization and lifts the freeze in one write.
+    await assertSucceeds(selA().update({
+      pipelineStatus: 'proposed', purchaseAuthorization: 'not_authorized',
+      purchaseAuthorizedBy: null, purchaseAuthorizedByName: null,
+      purchaseAuthorizedAt: null, vendor: 'NewCo',
+    }));
+    // Legacy doc with no purchaseAuthorization field: staff edits work.
+    await assertSucceeds(fs('gc').doc('projects/projA/selections/selInternal')
+      .update({ notes: 'legacy edit' }));
+    await assertSucceeds(fs('gc').collection('projects/projA/selections')
+      .add({ room: 'Legacy', category: 'Tile' }));
   });
 
   // commProjectId — projectId and subjectRef.id must agree
