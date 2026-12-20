@@ -101,7 +101,16 @@ export async function resolveOrgIdForWrite(
   opts: { parentOrgId?: unknown; projectId?: string | null; uid?: string | null },
 ): Promise<string | undefined> {
   try {
-    const memberships = opts.uid ? await activeMemberships(db, opts.uid) : [];
+    let memberships: Membership[] = [];
+    if (opts.uid) {
+      try { memberships = await activeMemberships(db, opts.uid); }
+      catch (e) {
+        // Lookup failure must not break legacy stamping (Claude wave9).
+        console.warn('[tenant] membership lookup failed, legacy stamp', (e as Error)?.message);
+        if (typeof opts.parentOrgId === 'string' && opts.parentOrgId) return opts.parentOrgId;
+        return undefined;
+      }
+    }
     const memberOf = (org: string) => memberships.some((m) => m.orgId === org);
     if (typeof opts.parentOrgId === 'string' && opts.parentOrgId) {
       // Wave 9: never stamp an org the caller isn't a member of (when uid
