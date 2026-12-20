@@ -179,11 +179,16 @@ export function BidDetailSlideOver({ open, projectId, bidRequestId, tradeLabel, 
     }
   }
 
-  function handleRequestRevision() {
-    toast({
-      title: 'Revision request sent',
-      description: `${bid?.subName} will be notified to update their bid.`,
-    });
+  async function handleRequestRevision() {
+    try {
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) throw new Error('Not signed in');
+      const res = await fetch('/api/bids/request-revision', { method:'POST', headers:{Authorization:`Bearer ${idToken}`,'Content-Type':'application/json'}, body:JSON.stringify({bidId:bid?.id,projectId}) });
+      const data = await res.json().catch(()=>({} as any));
+      if (!res.ok || !data.ok) throw new Error(data?.error || 'Revision request failed');
+      toast({ title:'Revision requested', description:`${bid?.subName}'s bid is marked revision requested.` });
+      onClose();
+    } catch(e:any){ toast({title:'Revision request failed',description:e?.message||String(e),variant:'destructive'}); }
   }
 
   return (

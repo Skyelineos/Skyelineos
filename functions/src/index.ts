@@ -548,16 +548,51 @@ app.get('/api/projects/:id/photos', requireProjectAccess, async (req: any, res: 
       .where('projectId', '==', projectId)
       .get();
     
-    const photos = photosSnapshot.docs.map(doc => ({
+    let photos = photosSnapshot.docs.map(doc => ({
       id: doc.id,
       ...doc.data()
-    }));
-    
+    })) as any[];
+    if (req.projectRole === 'client') photos = photos.filter((x:any)=>x.visibleToClient===true && x.approvedByAdmin!==false);
     res.json(photos);
   } catch (error) {
     console.error('❌ Get project photos error:', error);
-    res.json([]); // Graceful fallback
+    res.json([]);
   }
+});
+app.post('/api/projects/:id/photos', requireProjectAccess, async (req:any,res:any)=>{
+  try{
+    const {url,storagePath,caption,category,fileName,fileSize,visibleToClient}=req.body||{};
+    if(typeof url!=='string'||!url.includes('firebasestorage.googleapis.com')&&!url.includes('storage.googleapis.com')) return res.status(400).json({error:'Photo url must be Firebase Storage'});
+    if(typeof storagePath!=='string'||!storagePath.startsWith(`projects/${req.params.id}/photos/`)) return res.status(400).json({error:'Photo storagePath mismatch'});
+    const staff=['admin','gc','projectManager'].includes(req.projectRole);
+    const orgId=await resolveOrgIdForWrite(db as any,{uid:req.user?.uid,projectId:req.params.id});
+    const ref=await db.collection('photos').add({projectId:req.params.id,url,storagePath:typeof storagePath==='string'?storagePath:null,caption:String(caption||'').slice(0,500),category:String(category||'Progress').slice(0,80),fileName:String(fileName||'photo').slice(0,200),fileSize:Number(fileSize)||0,visibleToClient:staff?visibleToClient!==false:false,approvedByAdmin:staff,uploadedBy:req.user?.uid||null,role:req.projectRole||null,...(orgId?{orgId}:{}),createdAt:admin.firestore.FieldValue.serverTimestamp(),updatedAt:admin.firestore.FieldValue.serverTimestamp()});
+    res.status(201).json({id:ref.id});
+  }catch(e){res.status(500).json({error:'Failed to save photo'});}
+});
+async function photoStaffGate(req:any,res:any){
+  const snap=await db.collection('photos').doc(req.params.id).get();
+  if(!snap.exists){res.status(404).json({error:'Photo not found'});return null;}
+  const role=req.userProfile?.role;
+  if(!['admin','gc','projectManager'].includes(role)){res.status(403).json({error:'Staff only'});return null;}
+  if(role==='projectManager'){
+    const proj=await db.collection('projects').doc(String(snap.data()?.projectId||'')).get();
+    const assigned=proj.exists?(proj.data()?.assignedUserIds||[]):[];
+    if(!assigned.includes(req.user?.uid)){res.status(403).json({error:'Not assigned to this project'});return null;}
+  }
+  return snap;
+}
+app.patch('/api/photos/:id/visibility', async(req:any,res:any)=>{const s=await photoStaffGate(req,res);if(!s)return;await s.ref.update({visibleToClient:req.body?.visibleToClient===true,updatedAt:admin.firestore.FieldValue.serverTimestamp()});res.json({success:true});});
+app.patch('/api/photos/:id/approve', async(req:any,res:any)=>{const s=await photoStaffGate(req,res);if(!s)return;await s.ref.update({approvedByAdmin:true,approvedBy:req.user?.uid||null,updatedAt:admin.firestore.FieldValue.serverTimestamp()});res.json({success:true});});
+app.delete('/api/photos/:id', async(req:any,res:any)=>{const s=await photoStaffGate(req,res);if(!s)return;await s.ref.delete();res.json({success:true});});
+app.post('/api/bids/request-revision', requireGcOnly, async(req:any,res:any)=>{
+  const bidId=req.body?.bidId; if(!bidId) return res.status(400).json({error:'Missing bidId'});
+  const ref=db.collection('bids').doc(String(bidId)); const snap=await ref.get();
+  if(!snap.exists) return res.status(404).json({error:'Bid not found'});
+  if(req.body?.projectId && snap.data()?.projectId!==req.body.projectId) return res.status(400).json({error:'Project mismatch'});
+  if(['awarded','selected_pending_paperwork'].includes(snap.data()?.status)) return res.status(409).json({error:'Awarded bid cannot request revision; deselect first'});
+  await ref.update({status:'revision_requested',revisionRequestedAt:admin.firestore.FieldValue.serverTimestamp(),revisionRequestedBy:req.user?.uid||null,updatedAt:admin.firestore.FieldValue.serverTimestamp()});
+  res.json({ok:true});
 });
 
 // Real Firestore estimates endpoints
@@ -1043,8 +1078,11 @@ app.post('/api/estimates', requireGcOnly, async (req: any, res: any) => {
       return res.status(400).json({ error: 'Project ID and name are required' });
     }
     
+    const { orgId: _eOrg, ...safeEstimate } = estimateData || {};
+    const estimateOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user?.uid, projectId: estimateData.projectId });
     const docRef = await db.collection('estimates').add({
-      ...estimateData,
+      ...safeEstimate,
+      ...(estimateOrgId ? { orgId: estimateOrgId } : {}),
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
     });
@@ -1169,8 +1207,11 @@ app.post('/api/tasks', requireStaff, async (req: any, res: any) => {
       return res.status(denied.status).json({ error: denied.error });
     }
 
+    const { orgId: _tOrg, ...safeTask } = taskData;
+    const taskOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user.uid, projectId: taskData.projectId });
     const docRef = await db.collection('tasks').add({
-      ...taskData,
+      ...safeTask,
+      ...(taskOrgId ? { orgId: taskOrgId } : {}),
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
     });
@@ -1313,9 +1354,12 @@ app.post('/api/projects/:projectId/selections', requireStaff, requireProjectAcce
   try {
     const { projectId } = req.params;
     // Internal fields in the body go to internal/data, never the main doc.
-    const { main, internal } = splitSelectionInternal(req.body || {});
+    const { main: rawMain, internal } = splitSelectionInternal(req.body || {});
+    const { orgId: _sOrg, ...main } = rawMain as any;
+    const selectionOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user?.uid, projectId });
     const ref = await db.collection('projects').doc(projectId).collection('selections').add({
       ...main,
+      ...(selectionOrgId ? { orgId: selectionOrgId } : {}),
       options: req.body.options || [],
       selectedOptionId: null,
       approvedBy: null,
@@ -1819,8 +1863,11 @@ app.post('/api/catalog', authMiddleware, async (req: any, res: any) => {
   try {
     const { item } = req.body;
     if (!item) return res.status(400).json({ error: 'item required' });
+    const { orgId: _cOrg, ...safeItem } = item;
+    const catalogOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user.uid });
     const docRef = await db.collection('selectionsCatalog').add({
-      ...item,
+      ...safeItem,
+      ...(catalogOrgId ? { orgId: catalogOrgId } : {}),
       savedBy: req.user.uid,
       savedAt: admin.firestore.FieldValue.serverTimestamp(),
       usedCount: item.usedCount ?? 1,
@@ -2370,8 +2417,11 @@ app.get('/api/client-payments', requireFinance, async (_req: any, res: any) => {
 
 app.post('/api/client-payments', requireFinance, async (req: any, res: any) => {
   try {
+    const { orgId: _fOrg, ...safePayment } = req.body || {};
+    const paymentOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user?.uid, projectId: req.body?.projectId });
     const ref = await db.collection('financials').add({
-      ...req.body,
+      ...safePayment,
+      ...(paymentOrgId ? { orgId: paymentOrgId } : {}),
       type: 'client-payment',
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -2383,8 +2433,9 @@ app.post('/api/client-payments', requireFinance, async (req: any, res: any) => {
 
 app.put('/api/client-payments/:id', requireFinance, async (req: any, res: any) => {
   try {
+    const { orgId: _fpOrg, ...safePaymentUpdate } = req.body || {};
     await db.collection('financials').doc(req.params.id).update({
-      ...req.body,
+      ...safePaymentUpdate,
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     });
     res.json({ success: true });

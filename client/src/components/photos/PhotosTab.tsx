@@ -16,6 +16,8 @@ import { fireTrigger } from '@/lib/notifications';
 import { apiRequest } from '@/lib/queryClient';
 import { useAuth } from '@/hooks/use-auth';
 import { canonicalRole } from '@shared/roleNormalize';
+import { ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage';
+import { storage } from '@/lib/firebase';
 import { 
   Camera, 
   Upload, 
@@ -132,14 +134,16 @@ export default function PhotosTab({ projectId }: PhotosTabProps) {
   // Upload photo mutation
   const uploadPhotoMutation = useMutation({
     mutationFn: async (formData: FormData) => {
-      const response = await fetch(`/api/projects/${projectId}/photos`, {
-        method: 'POST',
-        body: formData,
+      const file = formData.get('photo') as File;
+      const safe = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const path = `projects/${projectId}/photos/${Date.now()}-${safe}`;
+      const snap = await uploadBytes(storageRef(storage, path), file);
+      const url = await getDownloadURL(snap.ref);
+      return apiRequest(`/api/projects/${projectId}/photos`, 'POST', {
+        url, storagePath: path, caption: formData.get('caption'), category: formData.get('category'),
+        fileName: file.name, fileSize: file.size,
+        visibleToClient: formData.get('visibleToClient') !== 'false',
       });
-      if (!response.ok) {
-        throw new Error('Failed to upload photo');
-      }
-      return response.json();
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: [`/api/projects/${projectId}/photos`] });

@@ -44,7 +44,12 @@ beforeAll(async () => {
     await setDoc(doc(db, 'orgMemberships/orgA_uShared'), { orgId: 'orgA', userId: 'uShared', role: 'sub', status: 'active' });
     await setDoc(doc(db, 'orgMemberships/orgB_uShared'), { orgId: 'orgB', userId: 'uShared', role: 'sub', status: 'active' });
     await setDoc(doc(db, 'orgMemberships/orgA_uRemoved'), { orgId: 'orgA', userId: 'uRemoved', role: 'sub', status: 'active' });
-    for (const uid of ['uA', 'uB', 'uShared', 'uRemoved', 'uNone']) {
+    await setDoc(doc(db, 'orgMemberships/orgA_uDisabled'), { orgId: 'orgA', userId: 'uDisabled', role: 'sub', status: 'disabled' });
+    await setDoc(doc(db, 'orgMemberships/orgA_uInvited'), { orgId: 'orgA', userId: 'uInvited', role: 'sub', status: 'invited' });
+    await setDoc(doc(db, 'orgMemberships/orgA_uGc'), { orgId: 'orgA', userId: 'uGc', role: 'gc', status: 'active' });
+    await setDoc(doc(db, 'users/uGc'), { role: 'gc' });
+    await setDoc(doc(db, 'projects/pOrgA'), { name: 'P', orgId: 'orgA', assignedUserIds: [] });
+    for (const uid of ['uA', 'uB', 'uShared', 'uRemoved', 'uNone', 'uDisabled', 'uInvited']) {
       await setDoc(doc(db, `users/${uid}`), { role: 'sub' });
     }
     await c.storage().ref('orgs/orgB/projects/p1/plan.pdf').put(new Uint8Array([37, 80, 68, 70])).then((s) => s);
@@ -110,5 +115,18 @@ describe('two-org wave 1: storage guessed org paths', () => {
     await assertFails(ctx('uB').storage().ref('orgs/orgB/projects/p1/plan.pdf').getMetadata());
     await assertFails(ctx('uA').storage().ref('orgs/orgA/projects/p1/x.pdf')
       .put(new Uint8Array([1])).then((s) => s));
+  });
+});
+
+describe('two-org wave 2: status + project orgId immutability', () => {
+  test('disabled/invited membership cannot read org', async () => {
+    await assertFails(getDoc(doc(as('uDisabled'), 'organizations/orgA')));
+    await assertFails(getDoc(doc(as('uInvited'), 'organizations/orgA')));
+  });
+  test('GC cannot move project orgId or forge another org on create', async () => {
+    await assertFails(updateDoc(doc(as('uGc'), 'projects/pOrgA'), { orgId: 'orgB' }));
+    await assertSucceeds(updateDoc(doc(as('uGc'), 'projects/pOrgA'), { name: 'P2' }));
+    await assertFails(setDoc(doc(as('uGc'), 'projects/pForge'), { name: 'X', orgId: 'orgB', assignedUserIds: [] }));
+    await assertSucceeds(setDoc(doc(as('uGc'), 'projects/pOwn'), { name: 'Y', orgId: 'orgA', assignedUserIds: [] }));
   });
 });

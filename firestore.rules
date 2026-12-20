@@ -392,9 +392,19 @@ service cloud.firestore {
         || (isDesigner() && request.auth.uid in resource.data.assignedUserIds)
         || (isSub() && request.auth.uid in resource.data.assignedUserIds);
       // Only admin/GC create new projects (D-001: PMs can't create/delete).
-      allow create: if isGCOnly();
-      // Admin/GC may edit any project field.
-      allow update: if isGCOnly();
+      // Tenancy prep: a client-written orgId must match an active own
+      // membership; absent orgId = legacy shape (dual-read).
+      allow create: if isGCOnly()
+        && (!('orgId' in request.resource.data)
+          || (request.resource.data.orgId is string
+            && exists(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid))
+            && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.status == 'active'
+            && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.orgId == request.resource.data.orgId
+            && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.userId == request.auth.uid));
+      // Admin/GC may edit any project field except orgId (immutable;
+      // backfill/reassignment is server-only).
+      allow update: if isGCOnly()
+        && (!('orgId' in request.resource.data.diff(resource.data).affectedKeys()));
       // P0-1 (isolation round 2 — PM privilege escalation): the old rule was
       // `isGCOnly() || pmInList(resource.data)` with NO field restriction, so
       // an assigned PM could add themselves/others to assignedUserIds on ANY
@@ -2524,7 +2534,11 @@ service cloud.firestore {
     // their own org/membership; only GC/admin writes (provisioning is a
     // server/admin act). No orgId enforcement elsewhere yet.
     match /organizations/{orgId} {
-      allow read: if isGCOnly() || (isSignedIn() && exists(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)));
+      allow read: if isGCOnly() || (isSignedIn()
+        && exists(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid))
+        && get(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)).data.status == 'active'
+        && get(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)).data.orgId == orgId
+        && get(/databases/$(database)/documents/orgMemberships/$(orgId + '_' + request.auth.uid)).data.userId == request.auth.uid);
       allow write: if isGCOnly();
     }
     match /orgMemberships/{membershipId} {
