@@ -71,6 +71,7 @@ import { registerContactDirectoryRoutes, registerContactCreateRoute } from './co
 import { registerSelectionApproveRoute } from './projects/selectionApproveRoute';
 import { registerSelectionEsignRoutes } from './projects/selectionEsignRoute';
 import { registerSelectionPurchaseRoute } from './projects/selectionPurchaseRoute';
+import { registerMoodBoardItemReviewRoute } from './projects/moodBoardItemReviewRoute';
 import { registerChangeOrderRoutes } from './projects/changeOrderRoutes';
 import { registerTradeBudgetRoutes } from './budget/tradeBudgetRoutes';
 import { registerPoBudgetRoutes } from './budget/poBudget';
@@ -1500,6 +1501,12 @@ registerSelectionEsignRoutes(app, db);
 // Purchase authorization (staff only, server-guarded vendor/price/
 // changed-since-approval; rules deny direct client stamps).
 registerSelectionPurchaseRoute(app, db);
+
+// Mood board item review (wave26): approvalStatus-only server path —
+// rules deny direct client items writes (array contents can't be
+// diffed in rules, so the wave25 same-size allowlist let a client
+// rewrite item title/price/vendor). See projects/moodBoardItemReviewRoute.ts.
+registerMoodBoardItemReviewRoute(app, db);
 
 // ── Change Orders ─────────────────────────────────────────────────────────────
 // P0 round 5: moved to projects/changeOrderRoutes.ts. Client decisions are

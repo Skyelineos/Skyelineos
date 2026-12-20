@@ -142,14 +142,23 @@ describe('wave25 moodBoards client allowlist', () => {
     await assertSucceeds(updateDoc(doc(as('gc1'), 'projects/p1/moodBoards/bForge'), { inSsot: true, title: 'Curated' }));
   });
 
-  test('client requests revision; item review is same-size and pre-SSOT only', async () => {
+  test('client requests revision; direct item writes denied (wave26 server review)', async () => {
     await assertSucceeds(updateDoc(doc(as('client1'), 'projects/p1/moodBoards/bRevision'), {
       status: 'Revision Requested', revisionNotes: 'warmer tile',
       updatedBy: 'client1', updatedAt: serverTimestamp(),
     }));
     const items = board('Client Review').items;
-    await assertSucceeds(updateDoc(doc(as('client1'), 'projects/p1/moodBoards/bItems'), {
+    // Wave26: items left the client allowlist entirely — rules cannot
+    // diff inside the array, so even an approvalStatus-only direct
+    // write is denied; item review goes through the server endpoint
+    // (functions moodBoardItemReviewRoute tests). Same-size content
+    // rewrite (the wave25 residual) is denied too.
+    await assertFails(updateDoc(doc(as('client1'), 'projects/p1/moodBoards/bItems'), {
       items: [{ ...items[0], approvalStatus: 'approved' }, items[1]],
+      updatedBy: 'client1', updatedAt: serverTimestamp(),
+    }));
+    await assertFails(updateDoc(doc(as('client1'), 'projects/p1/moodBoards/bItems'), {
+      items: [{ ...items[0], title: 'Swapped', price: 1, vendor: 'EvilCo', approvalStatus: 'approved' }, items[1]],
       updatedBy: 'client1', updatedAt: serverTimestamp(),
     }));
     await assertFails(updateDoc(doc(as('client1'), 'projects/p1/moodBoards/bItemsAdd'), {
@@ -165,6 +174,15 @@ describe('wave25 moodBoards client allowlist', () => {
     await assertFails(updateDoc(doc(as('client1'), 'projects/p1/moodBoards/bSsot'), {
       items: [{ ...items[0], title: 'Swapped after promotion' }, items[1]],
       updatedBy: 'client1', updatedAt: serverTimestamp(),
+    }));
+    // Positive controls: staff/designer item curation stays direct.
+    await assertSucceeds(updateDoc(doc(as('designer1'), 'projects/p1/moodBoards/bItems'), {
+      items: [{ ...items[0], title: 'Tile A2', price: 110 }, items[1]],
+      updatedBy: 'designer1', updatedAt: serverTimestamp(),
+    }));
+    await assertSucceeds(updateDoc(doc(as('gc1'), 'projects/p1/moodBoards/bItems'), {
+      items: [{ ...items[0], approvalStatus: 'approved' }, items[1]],
+      updatedBy: 'gc1', updatedAt: serverTimestamp(),
     }));
   });
 });

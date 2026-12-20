@@ -231,12 +231,51 @@ export async function addMoodBoardItem(
   });
 }
 
+/**
+ * Per-item review (approvalStatus only) via the server endpoint.
+ * Wave26: firestore.rules deny direct client items writes entirely
+ * (rules cannot diff inside the items array, so a same-size direct
+ * write could rewrite title/price/vendor while "reviewing"). The
+ * server preserves the stored item content transactionally and stamps
+ * reviewedBy/reviewedAt from auth. Staff/designer may also review
+ * through here; their content curation stays on the direct path below.
+ */
+export async function reviewMoodBoardItem(
+  pid: string,
+  boardId: string,
+  itemId: string,
+  approvalStatus: MoodBoardItem['approvalStatus']
+): Promise<void> {
+  const res = await authFetch(
+    `/api/projects/${encodeURIComponent(pid)}/mood-boards/${encodeURIComponent(boardId)}/items/${encodeURIComponent(itemId)}/review`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approvalStatus }),
+    }
+  );
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `Could not review item (${res.status})`);
+  }
+}
+
 export async function updateMoodBoardItem(
   pid: string,
   board: MoodBoard,
   itemId: string,
   patch: Partial<MoodBoardItem>
 ): Promise<void> {
+  // Approval-only patch = a review action (the MoodBoardPanel buttons,
+  // for client and staff/designer alike) → server endpoint, never a
+  // direct items-array rewrite from a possibly stale board copy.
+  const keys = Object.keys(patch);
+  if (keys.length === 1 && keys[0] === 'approvalStatus' && patch.approvalStatus) {
+    await reviewMoodBoardItem(pid, board.id, itemId, patch.approvalStatus);
+    return;
+  }
+  // Content edits are staff/designer curation; rules deny them for
+  // clients (items is not in the client allowlist).
   const items = (board.items || []).map((it) =>
     it.id === itemId ? { ...it, ...patch } : it
   );
