@@ -1015,15 +1015,27 @@ export default function AccountsPayable() {
                                   onClick={() => {
                                     try {
                                       if (!inv.amount || inv.amount <= 0) throw new Error('Invoice amount missing');
-                                      if (!inv.invoiceDate) throw new Error('Invoice date missing — set it before generating a waiver');
-                                      // Conditional only from AP: unconditional needs proof payment cleared, not an internal flag.
+                                      if (!inv.jobName) throw new Error('Job/property name missing — set it before generating a waiver');
+                                      if (!window.confirm(`This is the FINAL payment for ${inv.vendor} on ${inv.jobName}? The waiver releases lien rights upon final payment.`)) return;
+                                      // Utah conditional FINAL boilerplate (email template): fill-in, then sub signs.
+                                      const address = window.prompt('Property Location (address)', (inv as any).jobAddress || '') ?? '';
+                                      const disputed = window.prompt('Amount of Disputed Claims (0 if none)', '0');
+                                      if (disputed === null) return;
+                                      const signer = window.prompt('Signer name (By:)', '') ?? '';
+                                      const title = window.prompt("Signer title (It's:)", '') ?? '';
                                       LienWaiverPDFService.download({
-                                        type: 'conditional',
+                                        type: 'conditional-final',
                                         subName: inv.vendor,
-                                        projectName: inv.jobName || 'Project',
-                                        invoiceId: inv.id,
+                                        subCompany: inv.vendor,
+                                        customer: 'Skyeline Homes LLC',
+                                        projectName: inv.jobName,
+                                        projectAddress: address,
+                                        invoiceId: (inv as any).invoiceNumber || inv.id,
                                         amount: inv.amount,
-                                        throughDate: inv.invoiceDate,
+                                        disputedClaims: (() => { const n = Number(String(disputed).replace(/[$,\s]/g, '')); if (!Number.isFinite(n) || n < 0) throw new Error('Disputed Claims must be a number'); return n; })(),
+                                        signedName: signer,
+                                        signerTitle: title,
+                                        signedDate: '',
                                       });
                                     } catch (e: any) {
                                       toast({ title: 'Waiver not generated', description: e?.message || 'Missing invoice data', variant: 'destructive' });
