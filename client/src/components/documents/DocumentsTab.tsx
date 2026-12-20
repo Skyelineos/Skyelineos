@@ -1083,10 +1083,12 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
                                   <Download className="mr-2 h-4 w-4" />
                                   Download
                                 </DropdownMenuItem>
+                                {hasRole(['admin', 'gc', 'projectManager']) && (
                                 <DropdownMenuItem onClick={() => openUploadDialog('change_order', co.id.toString())}>
                                   <Edit className="mr-2 h-4 w-4" />
                                   Replace
                                 </DropdownMenuItem>
+                                )}
                                 {hasRole(['admin', 'gc', 'projectManager']) && (
                                   <DropdownMenuItem 
                                     onClick={() => {
@@ -1235,10 +1237,12 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
                                   <Download className="mr-2 h-4 w-4" />
                                   Download
                                 </DropdownMenuItem>
+                                {hasRole(['admin', 'gc', 'projectManager']) && (
                                 <DropdownMenuItem onClick={() => openUploadDialog('invoice', invoice.id.toString())}>
                                   <Edit className="mr-2 h-4 w-4" />
                                   Replace
                                 </DropdownMenuItem>
+                                )}
                                 {hasRole(['admin', 'gc', 'projectManager']) && (
                                   <DropdownMenuItem 
                                     onClick={() => {
@@ -1257,6 +1261,7 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
                                 )}
                               </DropdownMenuContent>
                             </DropdownMenu>
+                            {hasRole(['admin', 'gc', 'projectManager']) && (
                             <Button 
                               variant="outline" 
                               size="sm"
@@ -1265,6 +1270,7 @@ export default function DocumentsTab({ projectId }: DocumentsTabProps) {
                               <Paperclip className="mr-2 h-4 w-4" />
                               Attach Files
                             </Button>
+                            )}
                             {invoice.status === 'pending' && hasRole(['admin', 'gc', 'projectManager']) && (
                               <Button 
                                 variant="outline" 
