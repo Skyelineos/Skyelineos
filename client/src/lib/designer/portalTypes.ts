@@ -186,6 +186,12 @@ export interface DesignSelection {
   pipelineStatus?: SelectionPipelineStatus;
   /** Approval versioning: each approval appends an immutable snapshot. */
   approvalVersion?: number;
+  /** Designer-edit version: bumped on material edits; bound into e-sign
+   *  proposal snapshots so an edit stales an outstanding packet. */
+  selectionVersion?: number;
+  /** True when edited while awaiting client — packet needs reissue. */
+  needsReNotify?: boolean;
+  lastProposalVersion?: number;
   approvalHistory?: ApprovalRecord[];
   /** Approval != purchase authorization; separate staff action flips this. */
   purchaseAuthorization?: PurchaseAuthorization;

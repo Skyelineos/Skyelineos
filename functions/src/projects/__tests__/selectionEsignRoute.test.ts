@@ -71,16 +71,24 @@ function makeFakeDb(seed: Record<string, any>) {
   const runTransaction = (fn: (tx: any) => Promise<any>) => {
     const run = lock.then(async () => {
       const writes: Array<() => void> = [];
+      // Enforce real Firestore ordering: all reads before all writes.
+      let wrote = false;
       const tx = {
-        get: async (ref: any) => ref.get(),
+        get: async (ref: any) => {
+          if (wrote) throw new Error('Firestore transactions require all reads to be executed before all writes');
+          return ref.get();
+        },
         set: (ref: any, data: any, opts?: any) => {
+          wrote = true;
           writes.push(() => store.set(ref.path, opts?.merge ? { ...(store.get(ref.path) || {}), ...data } : { ...data }));
         },
         update: (ref: any, data: any) => {
+          wrote = true;
           if (!store.has(ref.path)) throw new Error(`fake db: tx.update on missing doc ${ref.path}`);
           writes.push(() => store.set(ref.path, { ...store.get(ref.path), ...data }));
         },
         create: (ref: any, data: any) => {
+          wrote = true;
           if (store.has(ref.path)) throw new Error('ALREADY_EXISTS');
           writes.push(() => store.set(ref.path, { ...data }));
         },
@@ -98,12 +106,12 @@ function makeFakeDb(seed: Record<string, any>) {
 // --- Identities / seed ------------------------------------------------------
 const UID = {
   gc: 'u-gc', pm: 'u-pm', designer: 'u-designer', designerB: 'u-designer-b',
-  client: 'u-client', clientB: 'u-client-b', sub: 'u-sub',
+  client: 'u-client', spouse: 'u-spouse', clientB: 'u-client-b', sub: 'u-sub',
 } as const;
 type Who = keyof typeof UID;
 const ROLE: Record<Who, string> = {
   gc: 'gc', pm: 'projectManager', designer: 'designer', designerB: 'designer',
-  client: 'client', clientB: 'client', sub: 'sub',
+  client: 'client', spouse: 'client', clientB: 'client', sub: 'sub',
 };
 
 function seed() {
@@ -112,13 +120,15 @@ function seed() {
     s[`users/${UID[who]}`] = { role: ROLE[who], name: `Name ${who}` };
   }
   s[`users/${UID.client}`].linkedContactId = 'contact-client';
+  s[`users/${UID.spouse}`].linkedContactId = 'contact-spouse';
   s[`users/${UID.clientB}`].linkedContactId = 'contact-client-b';
   s['projects/projA'] = {
     name: 'Gardanier', assignedUserIds: [UID.pm, UID.designer, UID.sub],
-    assignedDesignerId: UID.designer, clientIds: ['contact-client'],
+    assignedDesignerId: UID.designer, clientIds: ['contact-client', 'contact-spouse'],
   };
   s['projects/projB'] = { name: 'Other', assignedUserIds: [UID.designerB], clientIds: ['contact-client-b'] };
   s['contacts/contact-client'] = { linkedUserId: UID.client };
+  s['contacts/contact-spouse'] = { linkedUserId: UID.spouse };
   s['contacts/contact-client-b'] = { linkedUserId: UID.clientB };
   const itemsSel = (extra: Record<string, any>) => ({
     room: 'Kitchen', category: 'Tile', allowanceAmount: 5000,
@@ -213,6 +223,7 @@ const LIST = 'GET /api/projects/:projectId/selection-proposals';
 const GET = 'GET /api/projects/:projectId/selection-proposals/:proposalId';
 const DECIDE = 'POST /api/projects/:projectId/selection-proposals/:proposalId/decision';
 const REVOKE = 'POST /api/projects/:projectId/selection-proposals/:proposalId/revoke';
+const REISSUE = 'POST /api/projects/:projectId/selection-proposals/:proposalId/reissue';
 
 async function createProposal(app: any, items: any[], who: Who = 'designer', extra: any = {}) {
   return call(app, CREATE, makeReq(who, { body: { title: 'Kitchen selections', items, ...extra } }));
@@ -598,5 +609,228 @@ describe('decision: consent / signature / expiry / staleness', () => {
     }));
     expect(decide.status).toBe(409);
     expect(auditDocs(pid).map(([, v]) => v.action).sort()).toEqual(['created', 'revoked']);
+  });
+});
+
+describe('two-signer spouses (requiredSigners=2)', () => {
+  test('first signature partial: nothing transitions; same uid cannot sign twice; spouse completes', async () => {
+    const app = makeApp();
+    const created = await createProposal(app, [{ selectionId: 'sel1' }, { selectionId: 'sel2' }], 'designer', { requiredSigners: 2 });
+    expect(created.status).toBe(201);
+    expect(created.body.requiredSigners).toBe(2);
+    expect(created.body.signaturesReceived).toBe(0);
+    const pid = created.body.id;
+
+    const first = await call(app, DECIDE, makeReq('client', {
+      params: { proposalId: pid },
+      body: signedApprove({ exceptions: [{ selectionId: 'sel2', action: 'reject', comment: 'No' }] }),
+    }));
+    expect(first.status).toBe(200);
+    expect(first.body.status).toBe('awaiting_second_signature');
+    expect(first.body.awaitingSecondSignature).toBe(true);
+    expect(first.body.signaturesReceived).toBe(1);
+    expect(first.body.signatures).toEqual([{ signerName: 'Name client', signedAtIso: expect.any(String) }]);
+    expect(JSON.stringify(first.body)).not.toContain(UID.client);
+    // Nothing approved yet.
+    expect(sel('sel1').clientApprovalStatus).toBe('Checking w/ Client');
+    expect(sel('sel2').clientApprovalStatus).toBe('Checking w/ Client');
+    expect(auditDocs(pid).map(([, v]) => v.action).sort()).toEqual(['created', 'signed_partial']);
+
+    // Same signer again (new key) cannot supply both signatures.
+    const again = await call(app, DECIDE, makeReq('client', {
+      params: { proposalId: pid },
+      body: signedApprove({ idempotencyKey: 'dec-key-again1', exceptions: [{ selectionId: 'sel2', action: 'reject', comment: 'No' }] }),
+    }));
+    expect(again.status).toBe(409);
+    expect(again.body.code).toBe('ALREADY_SIGNED_AWAITING_SECOND');
+
+    // Spouse must approve the identical exceptions.
+    const mismatch = await call(app, DECIDE, makeReq('spouse', {
+      params: { proposalId: pid },
+      body: signedApprove({ idempotencyKey: 'dec-key-spouse1', signature: { type: 'typed', typedName: 'Name spouse' } }),
+    }));
+    expect(mismatch.status).toBe(409);
+    expect(mismatch.body.code).toBe('EXCEPTIONS_LOCKED_BY_FIRST_SIGNER');
+    expect(sel('sel1').clientApprovalStatus).toBe('Checking w/ Client');
+
+    const second = await call(app, DECIDE, makeReq('spouse', {
+      params: { proposalId: pid },
+      body: signedApprove({
+        idempotencyKey: 'dec-key-spouse2',
+        signature: { type: 'typed', typedName: 'Name spouse' },
+        exceptions: [{ selectionId: 'sel2', action: 'reject', comment: 'No' }],
+      }),
+    }));
+    expect(second.status).toBe(200);
+    expect(second.body.status).toBe('approved_with_exceptions');
+    expect(second.body.signaturesReceived).toBe(2);
+    expect(sel('sel1').clientApprovalStatus).toBe('Approved');
+    expect(sel('sel1').esignSignerNames).toEqual(['Name client', 'Name spouse']);
+    expect(sel('sel1').purchaseAuthorization).toBe('not_authorized');
+    expect(sel('sel2').clientApprovalStatus).toBe('Checking w/ Builder');
+    const internal = db.store.get('projects/projA/selections/sel1/internal/data');
+    expect(internal.esign.signatures.map((s: any) => s.signerUid)).toEqual([UID.client, UID.spouse]);
+    expect(auditDocs(pid).map(([, v]) => v.action).sort()).toEqual(['approved', 'created', 'signed_partial']);
+  });
+
+  test('spouse reject after first signature rejects whole proposal; invalid requiredSigners 400', async () => {
+    const app = makeApp();
+    expect((await createProposal(app, [{ selectionId: 'sel1' }], 'designer', { requiredSigners: 3 })).status).toBe(400);
+    const created = await createProposal(app, [{ selectionId: 'sel1' }], 'designer', { requiredSigners: 2 });
+    const pid = created.body.id;
+    await call(app, DECIDE, makeReq('client', { params: { proposalId: pid }, body: signedApprove() }));
+    const rejected = await call(app, DECIDE, makeReq('spouse', {
+      params: { proposalId: pid },
+      body: signedApprove({ decision: 'reject', idempotencyKey: 'dec-key-spouse3', signature: { type: 'typed', typedName: 'Name spouse' } }),
+    }));
+    expect(rejected.status).toBe(200);
+    expect(rejected.body.status).toBe('rejected');
+    expect(sel('sel1').clientApprovalStatus).toBe('Checking w/ Builder');
+    expect(sel('sel1').status).not.toBe('approved');
+  });
+
+  test('comment works while awaiting second signature and transitions nothing', async () => {
+    const app = makeApp();
+    const created = await createProposal(app, [{ selectionId: 'sel1' }], 'designer', { requiredSigners: 2 });
+    const pid = created.body.id;
+    await call(app, DECIDE, makeReq('client', { params: { proposalId: pid }, body: signedApprove() }));
+    const commented = await call(app, DECIDE, makeReq('spouse', {
+      params: { proposalId: pid },
+      body: { decision: 'comment', comment: 'Checking the finish', idempotencyKey: 'comment-key-2' },
+    }));
+    expect(commented.status).toBe(200);
+    expect(commented.body.status).toBe('awaiting_second_signature');
+    expect(sel('sel1').clientApprovalStatus).toBe('Checking w/ Client');
+  });
+});
+
+describe('reissue: designer edit while awaiting client', () => {
+  test('supersedes with version+1, fresh snapshot, re-notifies both spouses, clears needsReNotify', async () => {
+    const app = makeApp();
+    const created = await createProposal(app, [{ selectionId: 'sel1' }], 'designer', { requiredSigners: 2 });
+    const pid = created.body.id;
+    // First spouse signs, then designer edits price + bumps version.
+    await call(app, DECIDE, makeReq('client', { params: { proposalId: pid }, body: signedApprove() }));
+    db.store.set('projects/projA/selections/sel1', {
+      ...sel('sel1'), selectionVersion: 1, needsReNotify: true,
+      items: [{ id: 'i1', productName: 'Marble tile', status: 'proposed', totalCost: 3200 }],
+    });
+    // Old proposal is now stale for the second signer.
+    const stale = await call(app, DECIDE, makeReq('spouse', {
+      params: { proposalId: pid },
+      body: signedApprove({ idempotencyKey: 'dec-key-stale1', signature: { type: 'typed', typedName: 'Name spouse' } }),
+    }));
+    expect(stale.status).toBe(409);
+    expect(stale.body.code).toBe('PROPOSAL_STALE');
+
+    // Client cannot reissue; designer can.
+    expect((await call(app, REISSUE, makeReq('client', { params: { proposalId: pid }, body: {} }))).status).toBe(403);
+    const reissued = await call(app, REISSUE, makeReq('designer', {
+      params: { proposalId: pid }, body: { reason: 'Price updated' },
+    }));
+    expect(reissued.status).toBe(201);
+    expect(reissued.body.version).toBe(2);
+    expect(reissued.body.supersedesProposalId).toBe(pid);
+    expect(reissued.body.requiredSigners).toBe(2);
+    expect(reissued.body.signaturesReceived).toBe(0); // partial signature discarded
+    expect(reissued.body.totalSelectedAmount).toBe(3200);
+    expect(reissued.body.notifiedCount).toBe(2);
+    const old = await call(app, GET, makeReq('client', { params: { proposalId: pid } }));
+    expect(old.body.status).toBe('superseded');
+    expect(old.body.supersededByProposalId).toBe(reissued.body.id);
+    expect(sel('sel1').needsReNotify).toBe(false);
+    expect(sel('sel1').lastProposalVersion).toBe(2);
+    const notifs = [...db.store.entries()].filter(([k]) => k.startsWith('notifications/'));
+    expect(notifs.map(([, v]) => v.userId).sort()).toEqual([UID.client, UID.spouse].sort());
+    expect(notifs.every(([, v]) => v.kind === 'selection_proposal_reissued' && v.channels.sms === false)).toBe(true);
+    expect(auditDocs(pid).map(([, v]) => v.action)).toContain('superseded');
+    // Reissue replay returns the same new proposal, no duplicate notify.
+    const replay = await call(app, REISSUE, makeReq('designer', { params: { proposalId: pid }, body: {} }));
+    expect(replay.status).toBe(200);
+    expect(replay.body.id).toBe(reissued.body.id);
+    expect(replay.body.replay).toBe(true);
+    expect([...db.store.keys()].filter((k) => k.startsWith('notifications/'))).toHaveLength(2);
+    // Both spouses sign the new version fresh.
+    await call(app, DECIDE, makeReq('client', {
+      params: { proposalId: reissued.body.id }, body: signedApprove({ idempotencyKey: 'dec-key-v2a' }),
+    }));
+    const done = await call(app, DECIDE, makeReq('spouse', {
+      params: { proposalId: reissued.body.id },
+      body: signedApprove({ idempotencyKey: 'dec-key-v2b', signature: { type: 'typed', typedName: 'Name spouse' } }),
+    }));
+    expect(done.body.status).toBe('approved');
+    expect(sel('sel1').clientApprovalStatus).toBe('Approved');
+  });
+
+  test('approved proposal cannot be reissued; notify:false sends nothing', async () => {
+    const app = makeApp();
+    const created = await createProposal(app, [{ selectionId: 'sel1' }]);
+    await call(app, DECIDE, makeReq('client', { params: { proposalId: created.body.id }, body: signedApprove() }));
+    const out = await call(app, REISSUE, makeReq('designer', { params: { proposalId: created.body.id }, body: {} }));
+    expect(out.status).toBe(409);
+    expect(out.body.code).toBe('PROPOSAL_NOT_REISSUABLE');
+
+    const second = await createProposal(app, [{ selectionId: 'sel2' }]);
+    const reissued = await call(app, REISSUE, makeReq('designer', {
+      params: { proposalId: second.body.id }, body: { notify: false },
+    }));
+    expect(reissued.status).toBe(201);
+    expect(reissued.body.notifiedCount).toBe(0);
+    expect([...db.store.keys()].filter((k) => k.startsWith('notifications/'))).toHaveLength(0);
+  });
+});
+
+describe('wave19 Claude NO-GO fixes', () => {
+  test('decided proposal past expiry still cannot be reissued', async () => {
+    const app = makeApp();
+    const created = await createProposal(app, [{ selectionId: 'sel1' }]);
+    await call(app, DECIDE, makeReq('client', {
+      params: { proposalId: created.body.id },
+      body: signedApprove({ decision: 'reject', comment: 'No' }),
+    }));
+    const path = `projects/projA/selectionProposals/${created.body.id}`;
+    db.store.set(path, { ...db.store.get(path), expiresAtIso: new Date(Date.now() - 1000).toISOString() });
+    const out = await call(app, REISSUE, makeReq('designer', {
+      params: { proposalId: created.body.id }, body: {},
+    }));
+    expect(out.status).toBe(409);
+    expect(out.body.code).toBe('PROPOSAL_NOT_REISSUABLE');
+    expect(db.store.get(path).status).toBe('rejected');
+  });
+
+  test('legacy pre-wave19 proposal hash (no requiredSigners/selectionVersion) still verifies', async () => {
+    const app = makeApp();
+    const canonicalItem = {
+      selectionId: 'sel1', optionId: null, itemName: null, room: 'Kitchen',
+      area: null, category: 'Tile', subcategory: null, vendor: null,
+      manufacturer: null, sku: null, optionName: null, optionDescription: null,
+      imageUrl: null, allowanceAmount: 5000, selectedAmount: 3000,
+      overageAmount: 0,
+      items: [{ id: 'i1', productName: 'Marble tile', status: 'proposed', totalCost: 3000 }],
+      unitPrice: null, quantity: null, optionTotalCost: null,
+    };
+    const legacyHash = sha256Hex(canonicalJson({
+      projectId: 'projA', title: 'Legacy packet',
+      consentVersion: ESIGN_CONSENT_VERSION, items: [canonicalItem],
+    }));
+    db.store.set('projects/projA/selectionProposals/prop-legacy1', {
+      projectId: 'projA', title: 'Legacy packet', status: 'pending',
+      items: [{ ...canonicalItem, unitPrice: undefined }],
+      itemCount: 1, totalAllowanceAmount: 5000, totalSelectedAmount: 3000,
+      totalOverageAmount: 0, snapshotHash: legacyHash,
+      consentVersion: ESIGN_CONSENT_VERSION,
+      createdByUid: UID.designer, createdByName: 'Name designer',
+      createdAtIso: new Date().toISOString(),
+      expiresAtIso: new Date(Date.now() + 86400000).toISOString(),
+      decision: null, decidedAtIso: null, signerName: null, decisionHash: null,
+      exceptions: [], approvedSelectionIds: [], commentCount: 0,
+      // deliberately NO requiredSigners / signatures / version fields
+    });
+    const out = await call(app, DECIDE, makeReq('client', {
+      params: { proposalId: 'prop-legacy1' }, body: signedApprove(),
+    }));
+    expect(out.status).toBe(200);
+    expect(out.body.status).toBe('approved');
+    expect(sel('sel1').clientApprovalStatus).toBe('Approved');
   });
 });

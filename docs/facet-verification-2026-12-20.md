@@ -1,0 +1,173 @@
+# SkyelineOS facet verification — Dec 20, 2026 (wave19 prep)
+
+Base: `d7fa195` (PR #159 merged, wave18 residuals). Parent-reported live ~93%;
+this doc does **not** re-derive or raise that number. It records what was
+actually run/inspected on branch `feat/wave19-two-signer-2026-12-20` for facet
+proof + mobile-audit prep only.
+
+Scope held: no prod backfill/enforcement, no Builder 2, no public signup, no
+money/Stripe, no Nicole pilot, no legal, no backup, no password rotation.
+No prod sign-in, no real client contact, no authenticated audit against prod.
+
+Parent is concurrently editing the two-signer selection e-sign route, its test,
+and the client/designer selection panels. Those files were **not** edited or
+counted here; their suites are listed as excluded below, not as passing.
+
+## Test inventory (exact, this run)
+
+Direct binaries only (`./node_modules/.bin/jest`, symlinked from the main
+checkout for this run and removed after; never committed). `npx` not used.
+
+| Suite group | Files | Run | Result |
+| --- | ---: | --- | --- |
+| Functions jest (`functions/jest.config.cjs`) | 61 | 60 (excl. `selectionEsignRoute.test.ts`, parent-editing) | **60 suites / 917 tests passed, 0 failed** |
+| Client jest (root `jest.config.cjs`) | 32 | 25 non-emulator (excl. 6 emulator + `materioTrackerBoard.test.tsx`, parent-editing panel) | **25 suites / 249 tests passed, 0 failed** |
+| Scripts `node --test` (verify-indexes, migrate-bid-ownership, set-maintenance-flag) | 3 | 3 | **69 tests passed, 0 failed** (17 suites) |
+| Emulator rules suites (below) | 6 | 0 | **Not run — blocked, see below** |
+| E2E / smoke / tour (`test:e2e*`, `test:smoke*`, `test:tour`) | — | 0 | Not run: they sign in / hit a live URL; out of scope this round |
+
+Commands used:
+
+```bash
+./node_modules/.bin/jest --config functions/jest.config.cjs --runInBand \
+  --testPathIgnorePatterns=selectionEsignRoute
+./node_modules/.bin/jest --runInBand \
+  --testPathIgnorePatterns='isolationRules|onboardingRules|twoOrgRules|bidsRules|sessionCutoff|listenerLifecycle|materioTrackerBoard'
+node --test scripts/verify-firestore-indexes.test.mjs \
+  scripts/migrate-bid-ownership.test.mjs scripts/set-maintenance-flag.test.mjs
+```
+
+### Emulator suites — inventoried, not run (Java missing on this VM)
+
+`package.json` scripts: `test:listener-lifecycle`, `test:bids-rules`,
+`test:session-cutoff`, `test:isolation-rules`, `test:two-org-rules`
+(all `firebase emulators:exec --project demo-skyelineos-test ...`), plus
+`client/src/__tests__/onboardingRules.test.tsx` which is emulator-only by its
+own header but has **no** `package.json` script (gap worth fixing later).
+Also non-emulator scripts: `test:listener-identity`, `test:role-normalize`,
+`test:bids-security` (= functions jest), `test:verify-indexes`.
+
+Attempted `isolationRules` via the direct firebase binary; it failed before
+any test ran: `Could not spawn 'java -version'. Please make sure Java is
+installed and on your system PATH.` (exit 1). So rules-level proof for
+isolation / two-org / bids / session-cutoff / onboarding / listener-lifecycle
+is **unverified this round** — prior rounds' results are not re-claimed here.
+Gate: run all six on a Java-equipped runner (CI or Mac mini) before any
+enforcement/backfill decision.
+
+## Role × facet matrix (honest)
+
+Legend: **T** = covered by a suite that passed this run · **C** = code/router
+inspected this round, not live-proved · **U** = unverified (needs live TEST
+login) · **—** = no access by design · **X** = excluded/blocked this round.
+
+Router evidence: 100 `<Route path=...>` in `client/src/App.tsx`; RoleGuard
+shapes: 34× admin/gc/PM, 22× admin/gc, 5× admin, 3× admin/gc/PM/designer,
+3× admin/client, 2× admin/sub, 2× admin/designer. Canonical roles in
+`shared/roleNormalize.ts` (+ `client/src/lib/roleUi.ts`): admin, gc,
+projectManager, client, sub, designer, pending_gc (pending/unknown → client,
+least-privileged UI role; `roleNormalize` suite passed inside the 249).
+
+| Role | Projects | Money | Bids / POs | Selections / design | Schedule / tasks / docs | Messages | Admin / onboarding | Mobile |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| admin | T/C | T/C | T/C | T/C (esign X) | C | C | T/C | U |
+| gc | T/C | T/C | T/C | T/C (esign X) | C | C | T/C (onboarding rules X) | U |
+| PM (projectManager) | T/C | — by design (excluded from money) | T/C (staff authz suites) | C (designer routes incl. PM) | C | C | — | U |
+| client | C (own-only; isolation rules X) | T/C (clientInvoicePortal, clientInvoicesPanel) | — | C (portal tabs; esign X) | C | C | — | U |
+| designer | C (assigned-only; designer-rules suite T) | — | — (no purchase authorize) | T/C (selectionDesignerRules, DTO/audit; tracker board X) | C | C | — | U |
+| sub | C (invited-only; bids rules X) | T/C (invoices/PO ack suites) | T/C (submit/award/PO suites; Sam takeoff U) | — | C | C | — | U |
+| pending_gc | C (least-privileged UI; onboarding rules X) | — | — | — | — | — | C (pending until approved) | U |
+
+What "T" rests on (examples, all inside the counts above): functions
+`tenantAuth`, `isolationRoutes`, `staffProjectAuthorization`, `submitBidRoute`,
+`awardBidRoute`, `poAcknowledgeRoute`, `selectionDesignerRules`,
+`selectionApprovalAudit`, `selectionDto`, `selectionPurchaseRoute`,
+`clientInvoicePortal`, payments/AP/financial suites, wave11/14–17 residuals;
+client `roleNormalize`, `trustP0`, `qaPostLaunch`, `onboarding`,
+`listenerIdentity`, `geometry` (takeoff math), `clientInvoicesPanel`,
+`lienWaiver`, cash/WIP/forecast cards. Unit/route tests prove logic and
+authorization branches in-process; they do **not** prove a real login sees
+the right data under live Firestore rules.
+
+## Unverified gaps (do not count as done)
+
+1. **Live per-role login** — admin/gc/PM/client/designer/sub/pending TEST
+   accounts not signed in this round (no prod sign-in by instruction).
+   Admin view-as is not a substitute.
+2. **Sam takeoff end-to-end** — bid request → plans load → measure/count →
+   attach → submit → GC sees measurements: geometry unit tests pass, live
+   flow still unverified (carried from Dec 18 doc).
+3. **Authenticated mobile** — audit script prepared + dry-run verified only;
+   no authenticated 390/768/1024 run, no screenshots reviewed.
+4. **Emulator rules suites** — 6 suites blocked on Java (above); rules proof
+   is stale until rerun.
+5. **Two-signer selection e-sign** — parent in progress; route/test/panels
+   excluded here, no claim made.
+6. **Per-role portal coverage in mobile audit** — one sign-in = one role.
+   A GC smoke account will hit RoleGuard not-authorized on
+   `/client-portal/*`, `/designer-portal/*`, `/subcontractor-portal/*`
+   (admin/client, admin/designer, admin/sub only), so those routes need
+   their own TEST sign-ins to mean anything. The script's `--role` flag is
+   only a dry-run label; it does not switch accounts.
+
+## Mobile audit prep (`scripts/mobile-audit.mjs`)
+
+Change this round: added real tab routes that were missing (verified in
+`App.tsx` + portal tab definitions, not invented) —
+`/client-portal/selections`, `/client-portal/decisions`,
+`/client-portal/design`, `/client-portal/estimates`,
+`/designer-portal/selections`, `/subcontractor-portal/bid-requests`,
+`/subcontractor-portal/bids`, `/subcontractor-portal/purchase-orders`
+(project `/design` + `/designer` were already in the project list).
+Dry-run now also prints the full `routeList` so coverage is checkable
+without signing in. Route total: 74 → **82** (61 top-level + 21 project).
+
+Dry-run verified (exit 0 each, no sign-in):
+
+```bash
+node scripts/mobile-audit.mjs --dry-run --width 390  --height 844
+node scripts/mobile-audit.mjs --dry-run --width 768  --height 1024
+node scripts/mobile-audit.mjs --dry-run --width 1024 --height 768
+# each: {"mode":"dry-run", ..., "routes":82, "routeList":[...]}
+```
+
+Safety guards verified without touching prod: no flags → refused
+(`prod audit needs --allow-production + AUDIT_PID TEST project`, exit 2);
+`--allow-production` + `AUDIT_PID` but no password → `SMOKE_PASSWORD env
+required` (exit 1). Authenticated run was **not** executed.
+
+Exact authenticated commands for the approved run (TEST project + TEST
+accounts only; repeat per role with that role's `SMOKE_EMAIL`):
+
+```bash
+export SMOKE_PASSWORD='<TEST account password>'   # required, never commit
+export SMOKE_EMAIL='testgc@skyelineos.com'        # default; swap per role
+export AUDIT_PID='<TEST project id>'              # required vs prod; never a real project
+
+node scripts/mobile-audit.mjs --allow-production --width 390  --height 844  --out /tmp/mobile-audit-390
+node scripts/mobile-audit.mjs --allow-production --width 768  --height 1024 --out /tmp/mobile-audit-768
+node scripts/mobile-audit.mjs --allow-production --width 1024 --height 768  --out /tmp/mobile-audit-1024
+# Local alternative (no --allow-production / AUDIT_PID needed):
+node scripts/mobile-audit.mjs --url http://localhost:5173 --width 390 --height 844 --out /tmp/mobile-audit-390
+```
+
+Env/flags: `SMOKE_PASSWORD` (required), `SMOKE_EMAIL` (default
+`testgc@skyelineos.com`), `AUDIT_PID` (required for non-localhost),
+`--allow-production` (required for non-localhost), `--url` (default
+`https://skyelineos.web.app`), `--out`, `--width/--height`,
+`--offset/--limit` to shard, optional `CHROME_PATH`, `AUDIT_PROXY`.
+Output: per-route overflow/small-tap report + screenshots + `results.json`;
+exit 1 if any overflow/error route. Note: it screenshots every route and
+waits ~3.2s/route, so 82 routes ≈ several minutes per width/role.
+
+## Next gates (in order)
+
+1. Parent: Claude check + PR for wave19 (incl. two-signer); merge/deploy is
+   parent's call, not done here.
+2. Rerun the 6 emulator rules suites on a Java-equipped runner; add the
+   missing `test:onboarding-rules` script while there.
+3. Live TEST login per role (incl. pending_gc denied/held state) + Sam
+   takeoff end-to-end on a TEST bid.
+4. Authenticated mobile audit 390/768/1024 per role (commands above),
+   screenshots reviewed; fix overflow/small-tap findings.
+5. Only then revisit percent / enforcement / Builder 2 gates — all still held.

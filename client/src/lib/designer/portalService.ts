@@ -17,6 +17,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  increment,
   onSnapshot,
   orderBy,
   query,
@@ -444,6 +445,23 @@ export async function updateSelection(
   const internal: any = {};
   for (const f of ['linkedEstimateId', 'linkedEstimateLineId'] as const) {
     if (f in next) { internal[f] = next[f]; delete next[f]; }
+  }
+  // Material designer edit: bump selectionVersion (bound into e-sign
+  // snapshots, so the outstanding packet goes stale instead of silently
+  // signing changed content) and flag re-notify when the client is
+  // currently being asked to approve it. Status flips alone don't bump.
+  const MATERIAL_FIELDS = [
+    'itemName', 'item', 'category', 'subcategory', 'room', 'area', 'vendor', 'manufacturer', 'sku',
+    'unitPrice', 'quantity', 'allowanceAmount', 'selectedAmount', 'items',
+    'options', 'selectedOptionId', 'imageUrl', 'productUrl', 'finish',
+  ] as const;
+  if (MATERIAL_FIELDS.some((f) => f in patch)) {
+    next.selectionVersion = increment(1);
+    const existingSnap = await getDoc(doc(db, 'projects', pid, 'selections', selId));
+    const existing = existingSnap.exists() ? (existingSnap.data() as any) : {};
+    if (existing.clientApprovalStatus === 'Checking w/ Client') {
+      next.needsReNotify = true;
+    }
   }
   if ('selectedAmount' in patch || 'allowanceAmount' in patch) {
     // Variance needs BOTH amounts; a patch carrying only one (e.g. a Materio
