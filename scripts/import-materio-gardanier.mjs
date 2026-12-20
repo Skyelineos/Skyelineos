@@ -66,6 +66,9 @@ const arg = (name) => {
 const EXECUTE = argv.includes('--execute');
 const JSON_OUT = argv.includes('--json');
 const SKIP_IMAGES = argv.includes('--skip-images');
+const IMAGES_ONLY = argv.includes('--images-only');
+const IMAGE_OFFSET = Number(arg('--image-offset') || 0);
+const IMAGE_LIMIT = Number(arg('--image-limit') || 0);
 const CSV_PATH = arg('--csv');
 const XLSX_PATH = arg('--xlsx');
 const ROLLBACK_BATCH = arg('--rollback');
@@ -459,7 +462,7 @@ if (!EXECUTE) {
 // ── Execute: backup → upload images → batch writes ──────────────────────────
 mkdirSync(BACKUP_DIR, { recursive: true });
 const backup = [];
-for (const p of writable) {
+for (const p of IMAGES_ONLY ? [] : writable) {
   if (!existingById.has(p.selectionId)) continue;
   const internalSnap = await selectionsCol.doc(p.selectionId)
     .collection('internal').doc('data').get();
@@ -475,18 +478,30 @@ console.log(`Backup of ${backup.length} existing doc(s) written: ${backupPath} (
 report.backupPath = backupPath;
 
 let uploaded = 0;
-for (const img of imageUploads) {
-  await bucket.file(img.storagePath).save(img.buffer, {
-    contentType: 'image/png',
-    metadata: {
-      metadata: {
-        firebaseStorageDownloadTokens: img.token,
-        materioImportBatchId: batchId,
-        sha256: img.sha256,
-      },
-    },
-  });
-  uploaded++;
+const uploadOne = async (img) => {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await bucket.file(img.storagePath).save(img.buffer, {
+        resumable: false,
+        contentType: 'image/png',
+        metadata: { metadata: {
+          firebaseStorageDownloadTokens: img.token,
+          materioImportBatchId: batchId,
+          sha256: img.sha256,
+        } },
+      });
+      return;
+    } catch (e) {
+      if (attempt === 3) throw e;
+      await new Promise((r) => setTimeout(r, attempt * 2000));
+    }
+  }
+};
+const uploadsSlice = IMAGE_LIMIT ? imageUploads.slice(IMAGE_OFFSET, IMAGE_OFFSET + IMAGE_LIMIT) : imageUploads.slice(IMAGE_OFFSET);
+for (let i = 0; i < uploadsSlice.length; i += 2) {
+  await Promise.all(uploadsSlice.slice(i, i + 2).map(uploadOne));
+  uploaded += Math.min(2, uploadsSlice.length - i);
+  console.log(`  images ${uploaded}/${uploadsSlice.length} (offset ${IMAGE_OFFSET})`);
 }
 report.imagesUploaded = uploaded;
 console.log(`Uploaded ${uploaded} image(s) to Storage.`);
@@ -496,11 +511,22 @@ let batch = db.batch();
 let ops = 0;
 let written = 0;
 const flush = async () => { if (ops) { await batch.commit(); batch = db.batch(); ops = 0; } };
-for (const p of writable) {
+const writeList = IMAGES_ONLY ? writable.filter((p) => uploadsSlice.some((img) => img.storagePath.includes(`/${p.selectionId}/`))) : writable;
+for (const p of writeList) {
   const existing = existingById.get(p.selectionId);
   const mainRef = selectionsCol.doc(p.selectionId);
-  batch.set(mainRef, {
+  // Images-only chunk: keep existing imageUrls for options outside this
+  // chunk (their tokens were minted by an earlier chunk run).
+  const mainWrite = IMAGES_ONLY && existing?.options ? {
     ...p.main,
+    options: (p.main.options || []).map((o) => {
+      const uploadedHere = uploadsSlice.some((img) => img.storagePath.endsWith(`/${o.id}.png`));
+      const prior = existing.options.find((e) => e.id === o.id);
+      return uploadedHere || !prior?.imageUrl ? o : { ...o, imageUrl: prior.imageUrl };
+    }),
+  } : p.main;
+  batch.set(mainRef, {
+    ...mainWrite,
     ...(existing?.createdAt ? {} : { createdAt: now }),
     updatedAt: now,
   });
