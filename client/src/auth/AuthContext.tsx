@@ -3,8 +3,9 @@ import { auth, db } from "@/lib/firebase";
 import { onAuthStateChanged, User as FirebaseUser, signOut } from "firebase/auth";
 import {
   doc, getDoc, setDoc, updateDoc, serverTimestamp,
-  collection, query, where, getDocs,
+  collection, query, where, getDocs, onSnapshot,
 } from "firebase/firestore";
+import { resolveClientOrg, type MembershipDoc } from "../../../shared/tenant-types";
 import { logClientActivity } from "@/lib/clientActivity";
 
 // Portal (non-staff) roles whose engagement we log for the GC's activity view.
@@ -79,6 +80,10 @@ interface AuthContextType {
   hasRole: (role: string | string[]) => boolean;
   // Auth state
   isAuthenticated: boolean;
+  // Wave 13 org membership (prep; legacy mode until Builder 2 gate)
+  memberships: MembershipDoc[];
+  activeOrgId: string | null;
+  orgStatus: string;
   // Token refresh handling
   refreshTokens: () => Promise<boolean>;
 }
@@ -97,6 +102,9 @@ const AuthCtx = createContext<AuthContextType>({
   hasPermission: () => false,
   hasRole: () => false,
   isAuthenticated: false,
+  memberships: [],
+  activeOrgId: null,
+  orgStatus: 'unknown',
   refreshTokens: async () => false,
 });
 
@@ -145,6 +153,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(!initialState.isTestMode);
   const [authLoading, setAuthLoading] = useState(!initialState.isTestMode);
   const [isTestMode, setIsTestMode] = useState(initialState.isTestMode);
+  const [memberships, setMemberships] = useState<MembershipDoc[]>([]);
+  const [activeOrgId, setActiveOrgId] = useState<string | null>(null);
+  const [orgStatus, setOrgStatus] = useState('unknown');
+
+  // Wave 13: live membership listener so revocation is visible without
+  // re-login. Persisted selection is only a request — resolver validates
+  // it against active memberships; forged/stale selection = deny.
+  // Legacy mode ON (single-tenant today); Builder 2 gate turns it off.
+  useEffect(() => {
+    if (!firebaseUser) { setMemberships([]); setActiveOrgId(null); setOrgStatus('unknown'); return; }
+    const uid = firebaseUser.uid;
+    const q = query(collection(db, 'orgMemberships'), where('userId', '==', uid));
+    return onSnapshot(q, (snap) => {
+      const docs = snap.docs.map(d => ({ id: d.id, ...(d.data() as any) })) as MembershipDoc[];
+      let requested = localStorage.getItem('activeOrgId') || undefined;
+      if (requested && !docs.some(d => d.orgId === requested && d.status === 'active')) {
+        localStorage.removeItem('activeOrgId'); requested = undefined;
+      }
+      const res = resolveClientOrg(docs, uid, { requestedOrgId: requested, legacyMode: true });
+      setMemberships(res.memberships);
+      setActiveOrgId(res.activeOrgId);
+      setOrgStatus(res.status);
+    }, () => { setMemberships([]); setActiveOrgId(null); setOrgStatus('deny'); });
+  }, [firebaseUser]);
 
   // SKY-003 round 5 (Finding 10): the verified-later link recovery
   // (below) runs once per browser session per uid — a Set of uids
@@ -625,6 +657,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     hasPermission,
     hasRole,
     isAuthenticated,
+    memberships,
+    activeOrgId,
+    orgStatus,
     refreshTokens,
   };
 
