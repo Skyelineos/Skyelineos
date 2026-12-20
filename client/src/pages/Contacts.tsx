@@ -16,6 +16,7 @@ import {
 import { db } from '@/lib/firebase';
 import { authFetch } from '@/lib/authFetch';
 import { canonicalRole } from '@shared/roleNormalize';
+import { isArchivedContact } from '@shared/contactArchive';
 import {
   findDuplicateContacts,
   computeMergeUpdates,
@@ -168,6 +169,7 @@ export default function Contacts() {
   const [companyFilter, setCompanyFilter] = useState<string>('all');
   const [tradeFilter, setTradeFilter] = useState<string>('all');
   const [blacklistFilter, setBlacklistFilter] = useState<BlacklistFilter>('all');
+  const [archivedFilter, setArchivedFilter] = useState<'hide' | 'all' | 'only'>('hide');
   const [sortBy, setSortBy] = useState<ContactSort>('name');
   const [selectedContact, setSelectedContact] = useState<Contact | null>(null);
   const [showContactDetail, setShowContactDetail] = useState(false);
@@ -761,12 +763,14 @@ export default function Contacts() {
             matchesRole &&
             matchesCompany &&
             matchesTrade &&
-            matchesBlacklistFilter(contact, blacklistFilter)
+            matchesBlacklistFilter(contact, blacklistFilter) &&
+            (archivedFilter === 'all'
+              || (archivedFilter === 'only' ? isArchivedContact(contact) : !isArchivedContact(contact)))
           );
         }),
         sortBy
       ),
-    [contacts, searchTerm, roleFilter, companyFilter, tradeFilter, blacklistFilter, sortBy]
+    [contacts, searchTerm, roleFilter, companyFilter, tradeFilter, blacklistFilter, archivedFilter, sortBy]
   );
 
   // Trade group sizes for the grouped (sort-by-trade) section headers.
@@ -1113,6 +1117,19 @@ export default function Contacts() {
                   <SelectItem value="all">All (incl. blacklisted)</SelectItem>
                   <SelectItem value="hide">Hide blacklisted</SelectItem>
                   <SelectItem value="only">Blacklisted only</SelectItem>
+                </SelectContent>
+              </Select>
+              <Select
+                value={archivedFilter}
+                onValueChange={(value) => setArchivedFilter(value as 'hide' | 'all' | 'only')}
+              >
+                <SelectTrigger className="w-44">
+                  <SelectValue placeholder="Archived" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="hide">Hide archived</SelectItem>
+                  <SelectItem value="all">All (incl. archived)</SelectItem>
+                  <SelectItem value="only">Archived only</SelectItem>
                 </SelectContent>
               </Select>
               <Select

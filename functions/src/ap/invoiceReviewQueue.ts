@@ -30,7 +30,7 @@ import type { Express } from 'express';
 import * as admin from 'firebase-admin';
 import { createHash } from 'crypto';
 import { attributeByJobName, type ProjectRef } from './projectAttribution';
-import { resolveOrgIdForWrite, financialOrgScope, financialRowInOrg } from '../lib/tenantAuth';
+import { resolveOrgIdForWrite, financialOrgScope, financialRowInOrg, requestedOrgIdFromReq, TenantAuthError } from '../lib/tenantAuth';
 
 export const REVIEW_QUEUE_COLLECTION = 'invoice_review_queue';
 
@@ -467,6 +467,7 @@ function requireReviewStaff(req: any, res: any, next: any): void {
 }
 
 function sendError(res: any, e: any): any {
+  if (e instanceof TenantAuthError) return res.status(403).json({ error: e.message });
   if (e?.code === 'bad_request') return res.status(400).json({ error: e.message });
   if (e?.code === 'not_found') return res.status(404).json({ error: e.message });
   if (e?.code === 'conflict' || e?.code === 6) {
@@ -502,7 +503,7 @@ export function registerInvoiceReviewRoutes(app: Express, db: admin.firestore.Fi
         .orderBy('createdAt', 'desc')
         .limit(limit)
         .get();
-      const scope = await financialOrgScope(db as any, req.user?.uid || '');
+      const scope = await financialOrgScope(db as any, req.user?.uid || '', requestedOrgIdFromReq(req));
       const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
         .filter((row: any) => financialRowInOrg(row, scope.orgId, scope.projectOrgById));
       return res.json({ ok: true, items });

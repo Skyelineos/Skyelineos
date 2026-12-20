@@ -2,6 +2,7 @@ import { collection, doc, getDoc, getDocs, FieldValue } from 'firebase/firestore
 import { canonicalRole } from '@shared/roleNormalize';
 import { auth, db } from '@/lib/firebase';
 import { authFetch } from '@/lib/authFetch';
+import { isArchivedContact } from '@shared/contactArchive';
 
 /**
  * Wave 11 PM contacts migration: a project manager must never direct-read
@@ -19,14 +20,15 @@ export async function loadContacts(): Promise<any[]> {
         const res = await authFetch('/api/contacts');
         if (!res.ok) return [];
         const rows = await res.json().catch(() => []);
-        return Array.isArray(rows) ? rows : [];
+        return Array.isArray(rows) ? rows.filter((r: any) => !isArchivedContact(r)) : [];
       }
     } catch {
       // fall through to direct read for GC/admin; PM rules deny it anyway
     }
   }
   const snap = await getDocs(collection(db, 'contacts'));
-  return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  // Wave17: pickers/directory helpers never offer archived contacts.
+  return snap.docs.map((d) => ({ id: d.id, ...d.data() })).filter((c: any) => !isArchivedContact(c));
 }
 
 async function callerIsPm(): Promise<boolean> {

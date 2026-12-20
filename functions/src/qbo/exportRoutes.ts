@@ -34,12 +34,13 @@ import {
   type QbExportInput,
   type QbExportResult,
 } from './oneWayExport';
-import { financialOrgScope, financialRowInOrg, filterDocsForOrg, resolveCallerOrgId } from '../lib/tenantAuth';
+import { financialOrgScope, financialRowInOrg, filterDocsForOrg, resolveCallerOrgId, requestedOrgIdFromReq, TenantAuthError } from '../lib/tenantAuth';
 
 async function loadExportInput(
   db: admin.firestore.Firestore,
   includeAlreadyExported: boolean,
   uid: string,
+  requestedOrgId?: unknown,
 ): Promise<QbExportInput> {
   const [projectsSnap, apSnap, expensesSnap, invoicesSnap, paymentsSnap] =
     await Promise.all([
@@ -52,7 +53,7 @@ async function loadExportInput(
   // Only projects/{id}/… paths belong in the export — a same-named
   // subcollection elsewhere must not leak money into the books.
   const segs = (path: string) => path.split('/');
-  const scope = await financialOrgScope(db as any, uid);
+  const scope = await financialOrgScope(db as any, uid, requestedOrgId);
   const inOrg = (r: any) => financialRowInOrg(r, scope.orgId, scope.projectOrgById);
   const projectRows = projectsSnap.docs.map((d) => ({ id: d.id, name: d.data()?.name, orgId: d.data()?.orgId }));
   return {
@@ -143,10 +144,11 @@ export function registerQbExportRoutes(
   app.get('/api/financial/qb-export/preview', requireFinance, async (req: any, res: any) => {
     try {
       const include = String(req.query?.includeAlreadyExported || '') === '1';
-      const result = buildQbExport(await loadExportInput(db, include, req.user.uid));
+      const result = buildQbExport(await loadExportInput(db, include, req.user.uid, requestedOrgIdFromReq(req)));
       res.json({ includeAlreadyExported: include, ...summarize(result) });
     } catch (err: any) {
       console.error('[qb-export/preview] error:', err);
+      if (err instanceof TenantAuthError) { res.status(403).json({ error: err.message }); return; }
       res.status(500).json({ error: 'Failed to build QuickBooks export preview' });
     }
   });
@@ -168,8 +170,8 @@ export function registerQbExportRoutes(
         });
         return;
       }
-      const result = buildQbExport(await loadExportInput(db, include, uid));
-      const batchOrgId = await resolveCallerOrgId(db as any, uid);
+      const result = buildQbExport(await loadExportInput(db, include, uid, requestedOrgIdFromReq(req)));
+      const batchOrgId = await resolveCallerOrgId(db as any, uid, requestedOrgIdFromReq(req));
       const batchId = `qbexp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
       const exportedAt = admin.firestore.FieldValue.serverTimestamp();
       const body = format === 'csv' ? renderQbCsv(result.rows) : renderQbIif(result.rows);
@@ -238,6 +240,7 @@ export function registerQbExportRoutes(
     } catch (err: any) {
       console.error('[qb-export] error:', err);
       if (!res.headersSent) {
+        if (err instanceof TenantAuthError) { res.status(403).json({ error: err.message }); return; }
         res.status(500).json({ error: 'Failed to build QuickBooks export' });
       }
     } finally {

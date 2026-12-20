@@ -9,6 +9,7 @@
  * Fail-closed: if the load throws, every vendor is blocked.
  */
 import * as admin from 'firebase-admin';
+import { isArchivedContact } from '../contacts/archivedContact';
 
 export interface BlacklistCheckVendor {
   contactId?: string;
@@ -40,16 +41,24 @@ export async function blacklistedVendorIndexes(
   let emails: Set<string>;
   let phones: Set<string>;
   try {
-    const snap = await db
-      .collection('contacts')
-      .where('blacklisted', '==', true)
-      .get();
-    ids = new Set(snap.docs.map((d) => d.id));
+    // Wave17: archived contacts are do-not-use too — same gate as
+    // blacklisted. Load every do-not-use shape (sets are tiny).
+    const queries = [
+      db.collection('contacts').where('blacklisted', '==', true).get(),
+      db.collection('contacts').where('isActive', '==', false).get(),
+      db.collection('contacts').where('archived', '==', true).get(),
+      db.collection('contacts').where('status', 'in',
+        ['archived', 'deactivated', 'disabled', 'inactive', 'suspended', 'deleted']).get(),
+    ];
+    const snaps = await Promise.all(queries);
+    const docs = snaps.flatMap((s) => s.docs)
+      .filter((d) => d.data()?.blacklisted === true || isArchivedContact(d.data()));
+    ids = new Set(docs.map((d) => d.id));
     emails = new Set(
-      snap.docs.map((d) => normalizeEmail(d.data()?.email)).filter(Boolean),
+      docs.map((d) => normalizeEmail(d.data()?.email)).filter(Boolean),
     );
     phones = new Set(
-      snap.docs.map((d) => normalizePhone(d.data()?.phone)).filter(Boolean),
+      docs.map((d) => normalizePhone(d.data()?.phone)).filter(Boolean),
     );
   } catch (e) {
     console.error('[blacklist] load failed — blocking all vendors:', e);

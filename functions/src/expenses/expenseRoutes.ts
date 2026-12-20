@@ -29,7 +29,7 @@ import {
   requireExpenseProjectAccess,
 } from '../middleware/requireProjectAccess';
 import { requireAuthorizedStoragePath } from '../middleware/projectScope';
-import { resolveOrgIdForWrite } from '../lib/tenantAuth';
+import { resolveOrgIdForWrite, requestedOrgIdFromReq } from '../lib/tenantAuth';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -399,7 +399,7 @@ export function registerExpenseRoutes(
           ? extraction.lineItems
           : [];
 
-      const expenseOrgId = await resolveOrgIdForWrite(db as any, { uid, projectId });
+      const expenseOrgId = await resolveOrgIdForWrite(db as any, { uid, projectId, requestedOrgId: requestedOrgIdFromReq(req) });
       const docData: Omit<ExpenseRecord, 'id'> = {
         ...(expenseOrgId ? { orgId: expenseOrgId } : {}),
         projectId,

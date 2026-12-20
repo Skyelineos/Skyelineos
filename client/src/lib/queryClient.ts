@@ -1,5 +1,6 @@
 import { QueryClient } from '@tanstack/react-query';
 import { auth } from '@/lib/firebase';
+import { orgHeaders } from '@/lib/orgHeader';
 
 // ── Auth-ready gate ──────────────────────────────────────────────────────────
 // Firebase Auth restores the persisted user from IndexedDB/localStorage
@@ -44,6 +45,7 @@ const defaultFetcher = async (url: string) => {
     // Set up headers with Firebase authentication
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
+      ...orgHeaders(),
     };
 
     // Wait for Firebase Auth to hydrate from persistence before deciding
@@ -240,7 +242,9 @@ export const apiRequest = async (
       'Content-Type': 'application/json',
       'Cache-Control': 'no-cache', // Force refresh
       ...(options.headers as Record<string, string> || {}),
+      ...orgHeaders(),
     };
+    if (!orgHeaders()['X-Org-Id']) delete headers['X-Org-Id'];
 
     // Wait for Firebase Auth to hydrate before reading currentUser.
     await waitForAuth();

@@ -8,6 +8,7 @@
 
 import * as admin from 'firebase-admin';
 import { isDeactivatedProfile } from '../middleware/authMiddleware';
+import { isUsableContact } from '../contacts/archivedContact';
 
 export type AudienceKind =
   | 'staff_on_project'
@@ -82,6 +83,8 @@ export async function resolveClientOfProject(
       try {
         const c = await db.collection('contacts').doc(cid).get();
         if (!c.exists) continue;
+        // Wave17: archived/blacklisted contact is do-not-use — no notify.
+        if (!isUsableContact(c.data())) continue;
         const linkedUid = (c.data() as any)?.linkedUserId;
         if (linkedUid) out.add(String(linkedUid));
       } catch { /* skip */ }
@@ -120,7 +123,33 @@ export function resolveSingleUid(uid: string | undefined): string[] {
   return uid ? [uid] : [];
 }
 
+/** Wave17: drop deactivated users from any resolved audience. */
+async function dropDeactivated(db: admin.firestore.Firestore, uids: string[]): Promise<string[]> {
+  const out: string[] = [];
+  for (const uid of [...new Set(uids.filter(Boolean))]) {
+    try {
+      const snap = await db.collection('users').doc(uid).get();
+      if (snap.exists && isDeactivatedProfile(snap.data())) continue;
+      const linkedContactId = snap.exists ? (snap.data() as any)?.linkedContactId : null;
+      if (typeof linkedContactId === 'string' && linkedContactId) {
+        const c = await db.collection('contacts').doc(linkedContactId).get();
+        if (c.exists && !isUsableContact(c.data())) continue;
+      }
+    } catch { /* lookup failure: keep recipient (legacy behavior) */ }
+    out.push(uid);
+  }
+  return out;
+}
+
 export async function resolveAudience(
+  db: admin.firestore.Firestore,
+  audience: AudienceKind,
+  ctx: { projectId?: string; singleUid?: string },
+): Promise<string[]> {
+  return dropDeactivated(db, await resolveAudienceRaw(db, audience, ctx));
+}
+
+async function resolveAudienceRaw(
   db: admin.firestore.Firestore,
   audience: AudienceKind,
   ctx: { projectId?: string; singleUid?: string },

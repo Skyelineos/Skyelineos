@@ -59,7 +59,8 @@ import { callerCanAccessProject as callerCanAccessProjectP0 } from './middleware
 import { loadProjectContacts } from './contacts/projectContacts';
 // P0 round 3 — PM project DTO, contact scoping, social publish routes.
 import { sanitizeProjectForRole } from './projects/projectDto';
-import { resolveOrgIdForWrite, resolveCallerOrgId, filterDocsForOrg, filterFinancialRowsForOrg } from './lib/tenantAuth';
+import { resolveOrgIdForWrite, resolveCallerOrgId, filterDocsForOrg, filterFinancialRowsForOrg, requestedOrgIdFromReq, TenantAuthError } from './lib/tenantAuth';
+import { isUsableContact } from './contacts/archivedContact';
 import { sanitizeSelectionForRole } from './projects/selectionDto';
 import {
   splitSelectionInternal, mergeSelectionInternal, selectionInternalRef,
@@ -187,6 +188,7 @@ app.get('/api/health', async (_req: any, res: any) => {
       services: { firestore: 'connected', functions: 'operational', api: 'all_endpoints_active' },
     });
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Health check error:', error);
     res.status(500).json({ status: 'ERROR', timestamp: new Date().toISOString(), error: 'Firestore connection failed' });
   }
@@ -280,14 +282,21 @@ registerQbExportRoutes(app, db);  // GET /api/financial/qb-export/preview + POST
 // + legacy (no-orgId) docs; any other org = only its own docs, legacy
 // excluded (filterDocsForOrg legacyOrgId='skyeline'); multi-org without
 // selection throws (fail closed 500).
-async function orgFilterRows<T extends { orgId?: unknown }>(uid: string, rows: T[]): Promise<T[]> {
-  const orgId = await resolveCallerOrgId(db as any, uid);
+async function orgFilterRows<T extends { orgId?: unknown }>(uid: string, rows: T[], requestedOrgId?: unknown): Promise<T[]> {
+  const orgId = await resolveCallerOrgId(db as any, uid, requestedOrgId);
   return filterDocsForOrg(rows, orgId);
+}
+// Wave17: X-Org-Id selection threaded from the request (header only).
+async function orgFilterRowsForReq<T extends { orgId?: unknown }>(req: any, rows: T[]): Promise<T[]> {
+  return orgFilterRows(req.user.uid, rows, requestedOrgIdFromReq(req));
+}
+async function orgFilterFinancialForReq<T extends { orgId?: unknown; projectId?: unknown }>(req: any, rows: T[]): Promise<T[]> {
+  return orgFilterFinancial(req.user.uid, rows, requestedOrgIdFromReq(req));
 }
 // Wave 9/15 financial shadow filter: project-org inheritance; legacy-null
 // keeps unstamped/legacy rows, drops other-org stamped/inherited rows.
-async function orgFilterFinancial<T extends { orgId?: unknown; projectId?: unknown }>(uid: string, rows: T[]): Promise<T[]> {
-  const orgId = await resolveCallerOrgId(db as any, uid);
+async function orgFilterFinancial<T extends { orgId?: unknown; projectId?: unknown }>(uid: string, rows: T[], requestedOrgId?: unknown): Promise<T[]> {
+  const orgId = await resolveCallerOrgId(db as any, uid, requestedOrgId);
   const projSnap = await db.collection('projects').select('orgId').get();
   const map = new Map<string, string | null>(projSnap.docs.map((d: any) => [d.id, typeof d.data()?.orgId === 'string' ? d.data().orgId : null]));
   return filterFinancialRowsForOrg(rows, orgId, map);
@@ -299,13 +308,14 @@ app.get('/api/projects', requireStaff, async (req: any, res: any) => {
     const rawRows = scope === 'all'
       ? (await db.collection('projects').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
       : await projectsByIds(db, scope);
-    const rows = await orgFilterRows(req.user.uid, rawRows);
+    const rows = await orgFilterRowsForReq(req, rawRows);
     // P0 round 3 (Blocker 1): a PM gets the operational allowlist only.
     const projects = rows.map((p: any) => sanitizeProjectForRole(req.userProfile?.role, p));
 
     console.log(`📊 Firebase Functions: Retrieved ${projects.length} projects from Firestore`);
     res.json(projects);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Firebase Functions get projects error:', error);
     res.status(500).json({ error: 'Failed to fetch projects' });
   }
@@ -331,6 +341,7 @@ app.get('/api/contacts/project/:projectId', requireProjectAccess, async (req: an
     const contacts = await loadProjectContacts(db, projectId, projectData);
     res.json(contacts);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Firebase Functions get project contacts error:', error);
     res.status(500).json({ error: 'Failed to fetch project contacts' });
   }
@@ -366,6 +377,7 @@ app.get('/api/projects/:projectId/client-summary', requireStaff, requireProjectA
       phone: gcView && typeof d.phone === 'string' ? d.phone : '',
     });
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('[client-summary] error:', error);
     res.status(500).json({ error: 'Failed to load client summary' });
   }
@@ -401,6 +413,7 @@ app.get('/api/projects/:id', requireProjectAccess, async (req: any, res: any) =>
     console.log(`✅ Successfully retrieved project ${projectId} from Firestore`);
     res.json(project);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Firebase Functions get project error:', error);
     res.status(500).json({ error: 'Failed to fetch project' });
   }
@@ -476,6 +489,7 @@ app.delete('/api/projects/:id', requireGcOnly, requireProjectAccess, async (req:
       deletedId: parseInt(projectId)
     });
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Firebase Functions delete error:', error);
     res.status(500).json({ 
       success: false, 
@@ -507,6 +521,7 @@ app.get('/api/projects/:id/tasks', requireProjectAccess, async (req: any, res: a
     console.log(`📋 Retrieved ${tasks.length} tasks for project ${projectId}`);
     res.json(tasks);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get project tasks error:', error);
     res.status(500).json({ error: 'Failed to fetch project tasks' });
   }
@@ -532,6 +547,7 @@ app.get('/api/projects/:id/schedule', requireProjectAccess, async (req: any, res
       dependencies: []
     });
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get project schedule error:', error);
     res.status(500).json({ error: 'Failed to fetch project schedule' });
   }
@@ -556,6 +572,7 @@ app.get('/api/projects/:id/dependencies', requireProjectAccess, async (req: any,
     
     res.json(dependencies);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get project dependencies error:', error);
     res.json([]); // Graceful fallback
   }
@@ -575,6 +592,7 @@ app.get('/api/projects/:id/photos', requireProjectAccess, async (req: any, res: 
     if (req.projectRole === 'client') photos = photos.filter((x:any)=>x.visibleToClient===true && x.approvedByAdmin!==false);
     res.json(photos);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get project photos error:', error);
     res.json([]);
   }
@@ -626,7 +644,7 @@ app.post('/api/bids/request-revision', requireGcOnly, async(req:any,res:any)=>{
 app.get('/api/estimates', requireGcOnly, async (req: any, res: any) => {
   try {
     const estimatesSnapshot = await db.collection('estimates').get();
-    const estimates = await orgFilterFinancial(req.user.uid, estimatesSnapshot.docs.map(doc => ({
+    const estimates = await orgFilterFinancialForReq(req, estimatesSnapshot.docs.map(doc => ({
       id: doc.id,
       ...doc.data()
     })));
@@ -634,6 +652,7 @@ app.get('/api/estimates', requireGcOnly, async (req: any, res: any) => {
     console.log(`📊 Retrieved ${estimates.length} estimates from Firestore`);
     res.json(estimates);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get estimates error:', error);
     res.status(500).json({ error: 'Failed to fetch estimates' });
   }
@@ -669,6 +688,7 @@ app.get('/api/projects/:id/estimates/approved', requireProjectAccess, async (req
     
     res.json(estimates);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get approved estimates error:', error);
     res.json([]);
   }
@@ -693,6 +713,7 @@ app.get('/api/estimates/approved/:projectId', requireProjectAccess, async (req: 
     
     res.json(estimates);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get approved estimates error:', error);
     res.json([]);
   }
@@ -714,6 +735,7 @@ app.get('/api/bids/:projectId', requireBidsStaff, requireProjectAccess, async (r
     
     res.json(bids);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get bids error:', error);
     res.json([]);
   }
@@ -757,6 +779,7 @@ app.get('/api/trades', requireRole('admin','gc','projectManager','designer'), as
     console.log(`🔧 Retrieved ${trades.length} trades from Firestore`);
     res.json(trades);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get trades error:', error);
     res.status(500).json({ error: 'Failed to fetch trades' });
   }
@@ -787,6 +810,7 @@ app.post('/api/trades', requireStaff, async (req: any, res: any) => {
     console.log(`✅ Created trade: ${trade.name}`);
     res.status(201).json(trade);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Create trade error:', error);
     res.status(500).json({ error: 'Failed to create trade' });
   }
@@ -805,6 +829,7 @@ app.patch('/api/trades/:id', requireStaff, async (req: any, res: any) => {
     console.log(`✅ Updated trade: ${tradeId}`);
     res.json({ success: true, message: 'Trade updated successfully' });
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Update trade error:', error);
     res.status(500).json({ error: 'Failed to update trade' });
   }
@@ -820,6 +845,7 @@ app.delete('/api/trades/:id', requireGcOnly, async (req: any, res: any) => {
     console.log(`✅ Deleted trade: ${tradeId}`);
     res.json({ success: true, message: 'Trade deleted successfully' });
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Delete trade error:', error);
     res.status(500).json({ error: 'Failed to delete trade' });
   }
@@ -846,7 +872,7 @@ app.patch('/api/contacts/:id', requireStaff, async (req: any, res: any) => {
     const snap = await ref.get();
     if (!snap.exists) return res.status(404).json({ error: 'Contact not found' });
     // Wave 5: PM may patch only contacts on assigned projects.
-    if (!(await callerCanAccessContact(db, req.user.uid, req.userProfile?.role, contactId, snap.data() || {}))) {
+    if (!(await callerCanAccessContact(db, req.user.uid, req.userProfile?.role, contactId, snap.data() || {}, requestedOrgIdFromReq(req)))) {
       return res.status(403).json({ error: 'Contact is not on an assigned project' });
     }
     if (!isGcOrAdmin(req.userProfile?.role)) {
@@ -871,6 +897,7 @@ app.patch('/api/contacts/:id', requireStaff, async (req: any, res: any) => {
     console.log(`✅ Updated contact: ${contactId}`);
     res.json({ success: true, message: 'Contact updated successfully' });
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Update contact error:', error);
     res.status(500).json({ error: 'Failed to update contact' });
   }
@@ -886,6 +913,7 @@ app.delete('/api/contacts/:id', requireAdmin, async (req: any, res: any) => {
     console.log(`✅ Deleted contact: ${contactId}`);
     res.json({ success: true, message: 'Contact deleted successfully' });
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Delete contact error:', error);
     res.status(500).json({ error: 'Failed to delete contact' });
   }
@@ -916,6 +944,7 @@ app.get('/api/documents', authMiddleware, async (req: any, res: any) => {
     console.log(`📄 Retrieved ${documents.length} documents from Firestore`);
     res.json(documents);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get documents error:', error);
     res.json([]);
   }
@@ -934,6 +963,7 @@ app.get('/api/tasks', requireStaff, async (req: any, res: any) => {
     console.log(`✅ Retrieved ${tasks.length} tasks from Firestore`);
     res.json(tasks);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get tasks error:', error);
     res.json([]);
   }
@@ -952,6 +982,7 @@ app.get('/api/tasks/all-active', requireStaff, async (req: any, res: any) => {
     console.log(`✅ Retrieved ${tasks.length} active tasks from Firestore`);
     res.json(tasks);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get active tasks error:', error);
     res.json([]);
   }
@@ -975,7 +1006,7 @@ app.get('/api/search', requireStaff, async (req: any, res: any) => {
     const searchResults: any[] = [];
 
     // Search projects
-    const projectRows: any[] = await orgFilterRows(req.user.uid, scope === 'all'
+    const projectRows: any[] = await orgFilterRowsForReq(req, scope === 'all'
       ? (await db.collection('projects').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
       : await projectsByIds(db, scope));
     // P0 round 3 (Blocker 1): PM project hits carry the operational allowlist only.
@@ -989,10 +1020,10 @@ app.get('/api/search', requireStaff, async (req: any, res: any) => {
 
     // Search contacts — P0 round 3 (Blocker 5): GC/admin search the whole
     // directory; a PM only contacts on assigned projects (directory DTO).
-    const contacts = await searchContactsForCaller(db, req.user.uid, req.userProfile?.role, query);
+    const contacts = await searchContactsForCaller(db, req.user.uid, req.userProfile?.role, query, requestedOrgIdFromReq(req));
     
     // Search tasks
-    const taskRows: any[] = await orgFilterRows(req.user.uid, scope === 'all'
+    const taskRows: any[] = await orgFilterRowsForReq(req, scope === 'all'
       ? (await db.collection('tasks').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
       : await docsForProjects(db, 'tasks', scope));
     const tasks = taskRows.map((t: any) => ({
@@ -1008,6 +1039,7 @@ app.get('/api/search', requireStaff, async (req: any, res: any) => {
     console.log(`🔍 Search for "${query}" returned ${searchResults.length} results`);
     res.json(searchResults.slice(0, 20)); // Limit to 20 results
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Search error:', error);
     res.json([]);
   }
@@ -1043,7 +1075,7 @@ app.post('/api/projects', requireGcOnly, async (req: any, res: any) => {
     // Tenancy prep: body orgId is never trusted (forge hole); stamp only
     // the caller's provable org, else omit (legacy dual-read shape).
     const { orgId: _forgedOrgId, ...safeProjectData } = projectData || {};
-    const projectOrgId = await resolveOrgIdForWrite(db as any, { uid: (req as any).user?.uid });
+    const projectOrgId = await resolveOrgIdForWrite(db as any, { uid: (req as any).user?.uid , requestedOrgId: requestedOrgIdFromReq(req) });
     const docRef = await db.collection('projects').add({
       ...safeProjectData,
       ...(projectOrgId ? { orgId: projectOrgId } : {}),
@@ -1060,6 +1092,7 @@ app.post('/api/projects', requireGcOnly, async (req: any, res: any) => {
     console.log(`✅ Created project: ${project.name}`);
     res.status(201).json(project);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Create project error:', error);
     res.status(500).json({ error: 'Failed to create project' });
   }
@@ -1093,6 +1126,7 @@ app.patch('/api/projects/:id', requireStaff, requireProjectAccess, async (req: a
     console.log(`✅ Updated project: ${projectId}`);
     res.json({ success: true, message: 'Project updated successfully' });
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Update project error:', error);
     res.status(500).json({ error: 'Failed to update project' });
   }
@@ -1131,6 +1165,7 @@ app.post('/api/estimates', requireGcOnly, async (req: any, res: any) => {
     console.log(`✅ Created estimate: ${estimate.name}`);
     res.status(201).json(estimate);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Create estimate error:', error);
     res.status(500).json({ error: 'Failed to create estimate' });
   }
@@ -1161,6 +1196,7 @@ app.delete('/api/estimates/:id', requireGcOnly, async (req: any, res: any) => {
     console.log(`✅ Successfully deleted estimate ${estimateId}`);
     res.json({ message: 'Estimate deleted successfully' });
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Delete estimate error:', error);
     res.status(500).json({ error: 'Failed to delete estimate' });
   }
@@ -1260,6 +1296,7 @@ app.post('/api/tasks', requireStaff, async (req: any, res: any) => {
     console.log(`✅ Created task: ${task.title}`);
     res.status(201).json(task);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Create task error:', error);
     res.status(500).json({ error: 'Failed to create task' });
   }
@@ -1284,7 +1321,7 @@ app.get('/api/dashboard', async (req: any, res: any) => {
     const isGc = scope === 'all';
 
     // Get project statistics
-    const projects: any[] = await orgFilterRows(uid, isGc
+    const projects: any[] = await orgFilterRowsForReq(req, isGc
       ? (await db.collection('projects').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
       : await projectsByIds(db, scope));
 
@@ -1299,7 +1336,7 @@ app.get('/api/dashboard', async (req: any, res: any) => {
       : null;
 
     // Get task statistics
-    const rawTasks: any[] = await orgFilterRows(uid, isGc
+    const rawTasks: any[] = await orgFilterRowsForReq(req, isGc
       ? (await db.collection('tasks').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
       : await docsForProjects(db, 'tasks', scope));
     const tasks = filterTasksForRole(role, uid, rawTasks);
@@ -1323,6 +1360,7 @@ app.get('/api/dashboard', async (req: any, res: any) => {
     console.log(`📊 Dashboard data compiled: ${projects.length} projects, ${tasks.length} tasks`);
     res.json(dashboardData);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Dashboard error:', error);
     res.status(500).json({ error: 'Failed to fetch dashboard data' });
   }
@@ -1561,6 +1599,10 @@ app.post('/api/contacts/claim', authMiddleware, async (req: any, res: any) => {
     if (!snap.exists) return res.status(404).json({ error: 'Contact not found' });
     const data: any = snap.data();
 
+    // Wave17: archived/blacklisted contacts are do-not-use — never claimable.
+    if (!isUsableContact(data)) {
+      return res.status(409).json({ error: 'This contact is archived or blacklisted and cannot be claimed.' });
+    }
     if (data.linkedUserId && data.linkedUserId !== uid) {
       return res.status(409).json({
         error: 'This contact is already linked to another user. Ask the GC to reset it if this is a mistake.',
@@ -1926,7 +1968,7 @@ app.post('/api/catalog', authMiddleware, requireRole('admin','gc','projectManage
     const { item } = req.body;
     if (!item) return res.status(400).json({ error: 'item required' });
     const { orgId: _cOrg, ...safeItem } = item;
-    const catalogOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user.uid });
+    const catalogOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user.uid , requestedOrgId: requestedOrgIdFromReq(req) });
     const docRef = await db.collection('selectionsCatalog').add({
       ...safeItem,
       ...(catalogOrgId ? { orgId: catalogOrgId } : {}),
@@ -2258,9 +2300,9 @@ app.get('/api/financial/enhanced-summary', requireFinance, async (req: any, res:
       db.collectionGroup('expenses').get(),
       db.collection('purchaseOrders').get(),
     ]);
-    const projects = await orgFilterRows(req.user.uid, projectsSnap.docs.map(d => ({ id: d.id, ...d.data() })));
-    const expenses = await orgFilterFinancial(req.user.uid, expensesSnap.docs.filter(d => d.ref.path.startsWith('projects/')).map(d => ({ ...d.data(), projectId: d.ref.parent.parent?.id || '' })));
-    const pos = await orgFilterFinancial(req.user.uid, purchaseOrdersSnap.docs.map(d => d.data()));
+    const projects = await orgFilterRowsForReq(req, projectsSnap.docs.map(d => ({ id: d.id, ...d.data() })));
+    const expenses = await orgFilterFinancialForReq(req, expensesSnap.docs.filter(d => d.ref.path.startsWith('projects/')).map(d => ({ ...d.data(), projectId: d.ref.parent.parent?.id || '' })));
+    const pos = await orgFilterFinancialForReq(req, purchaseOrdersSnap.docs.map(d => d.data()));
     res.json(computeEnhancedSummary(projects, expenses, pos));
   } catch (e) { res.status(500).json({ error: 'Failed to load financial summary' }); }
 });
@@ -2295,10 +2337,10 @@ app.get('/api/financial/cash-wip', requireFinance, async (req: any, res: any) =>
     });
     const underProjects = (d: any) => d.ref.path.startsWith('projects/');
     res.json(computeCashWip(
-      await orgFilterRows(req.user.uid, projectsSnap.docs.map(d => ({ ...d.data(), id: d.id }))),
-      await orgFilterFinancial(req.user.uid, invoicesSnap.docs.filter(underProjects).map(withProjectId)),
-      await orgFilterFinancial(req.user.uid, drawsSnap.docs.filter(underProjects).map(withProjectId)),
-      await orgFilterFinancial(req.user.uid, apSnap.docs.map(d => ({ ...d.data(), id: d.id }))),
+      await orgFilterRowsForReq(req, projectsSnap.docs.map(d => ({ ...d.data(), id: d.id }))),
+      await orgFilterFinancialForReq(req, invoicesSnap.docs.filter(underProjects).map(withProjectId)),
+      await orgFilterFinancialForReq(req, drawsSnap.docs.filter(underProjects).map(withProjectId)),
+      await orgFilterFinancialForReq(req, apSnap.docs.map(d => ({ ...d.data(), id: d.id }))),
       todayYmd(),
     ));
   } catch (e) {
@@ -2318,7 +2360,7 @@ app.get('/api/invoices', requireFinance, async (req: any, res: any) => {
       .orderBy('createdAt', 'desc')
       .get();
     const invoices = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    res.json(await orgFilterFinancial(req.user.uid, invoices));
+    res.json(await orgFilterFinancialForReq(req, invoices));
   } catch (e) { res.json([]); }
 });
 
@@ -2372,7 +2414,7 @@ app.get('/api/purchase-orders', requireStaff, async (req: any, res: any) => {
     const rows = scope === 'all'
       ? (await db.collection('purchaseOrders').orderBy('createdAt', 'desc').get()).docs.map(d => ({ id: d.id, ...d.data() }))
       : await docsForProjects(db, 'purchaseOrders', scope);
-    res.json(await orgFilterFinancial(req.user.uid, rows));
+    res.json(await orgFilterFinancialForReq(req, rows));
   } catch (e) { res.json([]); }
 });
 
@@ -2420,7 +2462,7 @@ app.get('/api/purchase-orders/subcontractor/:subId', requireStaff, async (req: a
       .where('subId', '==', req.params.subId)
       .orderBy('createdAt', 'desc')
       .get();
-    res.json(await orgFilterFinancial(req.user.uid, snap.docs.map(d => ({ id: d.id, ...d.data() }))));
+    res.json(await orgFilterFinancialForReq(req, snap.docs.map(d => ({ id: d.id, ...d.data() }))));
   } catch (e) { res.json([]); }
 });
 
@@ -2483,7 +2525,7 @@ app.get('/api/client-payments', requireFinance, async (req: any, res: any) => {
       .where('type', '==', 'client-payment')
       .orderBy('createdAt', 'desc')
       .get();
-    res.json(await orgFilterFinancial(req.user.uid, snap.docs.map(d => ({ id: d.id, ...d.data() }))));
+    res.json(await orgFilterFinancialForReq(req, snap.docs.map(d => ({ id: d.id, ...d.data() }))));
   } catch (e) { res.json([]); }
 });
 
@@ -2529,7 +2571,7 @@ app.get('/api/estimates/approved', requireStaff, async (req: any, res: any) => {
       .where('status', '==', 'approved')
       .orderBy('updatedAt', 'desc')
       .get();
-    res.json(await orgFilterFinancial(req.user.uid, snap.docs.map(d => ({ id: d.id, ...d.data() }))));
+    res.json(await orgFilterFinancialForReq(req, snap.docs.map(d => ({ id: d.id, ...d.data() }))));
   } catch (e) { res.json([]); }
 });
 

@@ -60,6 +60,8 @@ import {
 // Use shared Contact type from shared/types.ts
 import { Contact } from '@shared/types';
 import { CommunicationDrawer } from '@/components/communications/CommunicationDrawer';
+import { authFetch } from '@/lib/authFetch';
+import { isArchivedContact } from '@shared/contactArchive';
 
 interface ContactDetailViewProps {
   contact: Contact;
@@ -86,10 +88,10 @@ export default function ContactDetailView({
 
   const archiveContactMutation = useMutation({
     mutationFn: async (id: string) => {
-      const response = await fetch(`/api/contacts/${id}`, {
+      const response = await authFetch(`/api/contacts/${id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ isActive: false }),
+        body: JSON.stringify({ isActive: false, archived: true }),
       });
       if (!response.ok) throw new Error('Failed to archive contact');
       return response.json();
@@ -104,9 +106,32 @@ export default function ContactDetailView({
     },
   });
 
+  const restoreContactMutation = useMutation({
+    mutationFn: async (id: string) => {
+      const body: Record<string, unknown> = { isActive: true, archived: false };
+      if (['archived','deactivated','disabled','inactive','suspended','deleted']
+        .includes(String((contact as any)?.status || '').toLowerCase())) body.status = 'active';
+      const response = await authFetch(`/api/contacts/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) throw new Error('Failed to restore contact');
+      return response.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['/api/contacts'] });
+      toast({ title: "Contact restored", description: "Contact is active again." });
+      onOpenChange(false);
+    },
+    onError: () => {
+      toast({ title: "Error", description: "Failed to restore contact.", variant: "destructive" });
+    },
+  });
+
   const deleteContactMutation = useMutation({
     mutationFn: async (id: string) => {
-      const response = await fetch(`/api/contacts/${id}`, {
+      const response = await authFetch(`/api/contacts/${id}`, {
         method: 'DELETE',
       });
       if (!response.ok) throw new Error('Failed to delete contact');
@@ -622,15 +647,27 @@ export default function ContactDetailView({
                           <Edit3 className="h-4 w-4 mr-2" />
                           Edit
                         </Button>
-                        <Button 
-                          variant="outline" 
-                          size="sm"
-                          onClick={() => archiveContactMutation.mutate(contact.id)}
-                          disabled={archiveContactMutation.isPending}
-                        >
-                          <Archive className="h-4 w-4 mr-2" />
-                          Archive
-                        </Button>
+                        {isArchivedContact(contact) ? (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => restoreContactMutation.mutate(contact.id)}
+                            disabled={restoreContactMutation.isPending}
+                          >
+                            <RotateCcw className="h-4 w-4 mr-2" />
+                            Restore
+                          </Button>
+                        ) : (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => archiveContactMutation.mutate(contact.id)}
+                            disabled={archiveContactMutation.isPending}
+                          >
+                            <Archive className="h-4 w-4 mr-2" />
+                            Archive
+                          </Button>
+                        )}
                         <Button 
                           variant="outline" 
                           size="sm"

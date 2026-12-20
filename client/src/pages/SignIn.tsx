@@ -1,3 +1,4 @@
+import { isUsableContact } from '@shared/contactArchive';
 import { useState, useEffect } from "react";
 import { auth, db } from "@/lib/firebase";
 import {
@@ -332,7 +333,9 @@ export default function SignIn() {
         // Wave15: email-constrained query only (whole directory is
         // rules-denied for a new user; phone/name matching is server-side).
         const contactsSnap = await getDocs(query(collection(db, 'contacts'), where('email', '==', emailLower)));
-        const matchingContact = contactsSnap.docs.find(d => {
+        // Wave17: archived/blacklisted never link; duplicate email = ambiguous.
+        const usableDocs = contactsSnap.docs.filter((d) => isUsableContact(d.data()));
+        const matchingContact = usableDocs.length === 1 ? usableDocs.find(d => {
           const data = d.data() as any;
           const e = String(data.email || '').trim().toLowerCase();
           if (e && e === emailLower) return true;
@@ -341,7 +344,7 @@ export default function SignIn() {
           const n = String(data.name || '').trim().toLowerCase();
           if (n && nameLower && n === nameLower) return true;
           return false;
-        });
+        }) : undefined;
         if (matchingContact) {
           // SKY-003 round 5 (Finding 2): only an EMAIL match may touch
           // the contact. A phone-or-name-only match is an unproven

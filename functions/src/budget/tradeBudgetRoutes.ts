@@ -64,7 +64,7 @@
 import * as admin from 'firebase-admin';
 import { requireRole, requireGcOnly } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
-import { resolveOrgIdForWrite } from '../lib/tenantAuth';
+import { resolveOrgIdForWrite, requestedOrgIdFromReq } from '../lib/tenantAuth';
 
 /** Marsden pilot rough-estimate total: $2,515,570.21 in integer cents. */
 export const MARSDEN_PILOT_TOTAL_CENTS = 251557021;
@@ -345,7 +345,7 @@ export function registerTradeBudgetRoutes(
         }
         const fields = validation.fields as any;
         const ref = slotsCol(projectId).doc();
-        const slotOrgId = await resolveOrgIdForWrite(db as any, { projectId, uid: req.user.uid });
+        const slotOrgId = await resolveOrgIdForWrite(db as any, { projectId, uid: req.user.uid, requestedOrgId: requestedOrgIdFromReq(req) });
         const doc = {
           ...(slotOrgId ? { orgId: slotOrgId } : {}),
           projectId,

@@ -26,7 +26,7 @@ import { effectiveRole } from '../middleware/authMiddleware';
 import type { firestore as adminFirestore } from 'firebase-admin';
 import * as admin from 'firebase-admin';
 import { qboRequest, getQboConnection } from './qboClient';
-import { financialOrgScope, financialRowInOrg } from '../lib/tenantAuth';
+import { financialOrgScope, financialRowInOrg, requestedOrgIdFromReq, TenantAuthError } from '../lib/tenantAuth';
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -286,7 +286,7 @@ export function registerQboSyncRoutes(
         }
       }
 
-      const recScope = await financialOrgScope(db as any, uid || '');
+      const recScope = await financialOrgScope(db as any, uid || '', requestedOrgIdFromReq(req));
       const scopedCandidates = candidates.filter((c) => {
         const parts = c.ref.path.split('/');
         const projectId = parts[0] === 'projects' ? parts[1] : c.data.projectId;
@@ -401,6 +401,7 @@ export function registerQboSyncRoutes(
         unmatchedPurchases: unmatched,
       });
     } catch (err: any) {
+      if (err instanceof TenantAuthError) { res.status(403).json({ error: err.message }); return; }
       console.error('[qbo/reconcile] error:', err);
       res
         .status(500)
