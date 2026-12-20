@@ -1598,10 +1598,17 @@ service cloud.firestore {
         || (resource.data.get('inSsot', false) == true
             && isAssignedSub(resource.data.get('projectId', '')))
         || isAssignedDesigner(resource.data.get('projectId', ''));
+      // Wave21 (Claude check): create-time flags must not bypass the
+      // update gates below — inSsot promotion is a GC update, never a
+      // create (a PM could otherwise inject straight into SSOT), and
+      // visibleToClient at create is GC-only (PM/designer upload hidden,
+      // GC publishes). uploadedBy is pinned to the caller ('' tolerated
+      // for the setup-wizard legacy writer).
       allow create: if (isProjectScopedStaff(request.resource.data.get('projectId', ''))
-        || (isAssignedDesigner(request.resource.data.get('projectId', ''))
-            && request.resource.data.get('visibleToClient', false) != true
-            && request.resource.data.get('inSsot', false) != true))
+            || isAssignedDesigner(request.resource.data.get('projectId', '')))
+        && request.resource.data.get('inSsot', false) != true
+        && (request.resource.data.get('visibleToClient', false) != true || isGCOnly())
+        && request.resource.data.get('uploadedBy', '') in ['', request.auth.uid]
         && orgIdCreateOk(request.resource.data);
       allow update: if (((isGCOnly()
             || (isProjectScopedStaff(resource.data.get('projectId', ''))

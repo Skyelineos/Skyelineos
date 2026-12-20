@@ -950,6 +950,14 @@ describe('P0 round 4', () => {
     await assertSucceeds(fs('designerA').doc(`documents/${d.id}`).get());
     await assertFails(fs('designerA').collection('documents').add({projectId:'projB',name:'x'}));
     await assertFails(fs('pmA').doc(`documents/${d.id}`).update({visibleToClient:true}));
+    // Wave21: create-time flags cannot bypass GC promotion/publish gates.
+    await assertFails(fs('pmA').collection('documents').add({projectId:'projA',name:'ssot inject',inSsot:true}));
+    await assertFails(fs('gc').collection('documents').add({projectId:'projA',name:'ssot inject',inSsot:true}));
+    await assertFails(fs('pmA').collection('documents').add({projectId:'projA',name:'client inject',visibleToClient:true}));
+    await assertFails(fs('designerA').collection('documents').add({projectId:'projA',name:'client inject',visibleToClient:true}));
+    await assertFails(fs('pmA').collection('documents').add({projectId:'projA',name:'spoof',uploadedBy:UID.gc}));
+    await assertSucceeds(fs('gc').collection('documents').add({projectId:'projA',name:'gc publish',visibleToClient:true,uploadedBy:UID.gc}));
+    await assertSucceeds(fs('pmA').collection('documents').add({projectId:'projA',name:'pm hidden',visibleToClient:false,inSsot:false,uploadedBy:UID.pmA}));
     const c=await fs('gc').collection('contacts').add({name:'W4',email:'w4@test',role:'sub'});
     await assertFails(fs('pmA').doc(`contacts/${c.id}`).update({email:'evil@test'}));
     await assertFails(fs('pmA').doc(`contacts/${c.id}`).update({linkedUserId:UID.pmA}));

@@ -161,7 +161,8 @@ export default function DocumentsTab({ projectId }: { projectId: string }) {
         });
         await new Promise<void>((resolve, reject) => task.on('state_changed', undefined, reject, resolve));
         const fileUrl = await getDownloadURL(task.snapshot.ref);
-        await addDoc(collection(db, 'documents'), {
+        try {
+          await addDoc(collection(db, 'documents'), {
           projectId,
           name: file.name.replace(/\.[^.]+$/, ''),
           originalFileName: file.name,
@@ -177,9 +178,14 @@ export default function DocumentsTab({ projectId }: { projectId: string }) {
           uploadedByName: user?.name || user?.email || '',
           visibleToClient: false,
           inSsot: false,
-          createdAt: Timestamp.now(),
-          updatedAt: Timestamp.now(),
-        });
+            createdAt: Timestamp.now(),
+            updatedAt: Timestamp.now(),
+          });
+        } catch (e) {
+          // No orphaned storage file when the doc write fails.
+          await deleteObject(storageRef(storage, storagePath)).catch(() => {});
+          throw e;
+        }
       }
     },
     onSuccess: () => {
