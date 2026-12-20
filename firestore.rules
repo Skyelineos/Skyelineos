@@ -69,12 +69,6 @@ service cloud.firestore {
       return isSignedIn() && (r == 'admin' || r == 'gc' || r == 'projectManager');
     }
 
-    // Convenience alias — same as isGC(). Kept for clarity in newer rules
-    // that want explicit "staff" semantics (selections-design.md uses this).
-    function isStaff() {
-      return isGC();
-    }
-
     // ── Project Manager scoping ──────────────────────────────────────────────
     // A PM is limited to the jobs they're assigned to (projects.assignedUserIds).
     // pmInList() checks a project doc already in hand (e.g. resource.data on the
@@ -2623,7 +2617,8 @@ service cloud.firestore {
         && request.resource.data.get('fromUserName', '') is string
         && request.resource.data.get('fromUserName', '').size() <= 120
         && (!('link' in request.resource.data) || (request.resource.data.link is string
-            && request.resource.data.link.matches('^/([^/@\\].*)?$')))
+            && (request.resource.data.link == '/' || request.resource.data.link.matches('^/[^/@].*'))
+            && !request.resource.data.link.matches('.*\\.*')))
         && request.resource.data.get('read', false) == false
         && request.resource.data.get('fromUserId','') == request.auth.uid
         && request.resource.data.get('createdAt', request.time) == request.time
