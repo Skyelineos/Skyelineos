@@ -9,9 +9,11 @@ service cloud.firestore {
       // predicate below. Legacy docs missing active/status stay active.
       // Single get via let — repeated gets blow the 1000-expression cap.
       let u = get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+      let s = u.get('status', '');
       return (u.get('active', true) == false
         || u.get('isActive', true) == false
-        || u.get('status', '') in ['deactivated','disabled','inactive','suspended']) ? 'deactivated' : u.role;
+        || u.get('archived', false) == true
+        || s in ['deactivated','disabled','inactive','suspended','archived']) ? 'deactivated' : u.role;
     }
 
     // EMERGENCY SESSION CUTOFF — Dec 6, 2026. Only sessions that started
@@ -51,17 +53,15 @@ service cloud.firestore {
     // isGCOnly() — true GC carve-out. Use for: billing writes, settings,
     // admin operations, selection-lock-break. PMs explicitly fail this.
     function isGCOnly() {
-      return isSignedIn() && (getUserRole() == 'admin' || getUserRole() == 'gc');
+      let r = getUserRole();
+      return isSignedIn() && (r == 'admin' || r == 'gc');
     }
 
     // isGC() — includes admin + gc + projectManager. The default predicate
     // for project-operational rules. Most rules in this file use this.
     function isGC() {
-      return isSignedIn() && (
-        getUserRole() == 'admin'
-        || getUserRole() == 'gc'
-        || getUserRole() == 'projectManager'
-      );
+      let r = getUserRole();
+      return isSignedIn() && (r == 'admin' || r == 'gc' || r == 'projectManager');
     }
 
     // Convenience alias — same as isGC(). Kept for clarity in newer rules
@@ -110,11 +110,13 @@ service cloud.firestore {
     // below. Project-owned rules additionally scope real designers/subs to
     // projects they are assigned to (isAssignedDesigner / isAssignedSub).
     function isDesigner() {
-      return isSignedIn() && (getUserRole() == 'designer' || isGCOnly());
+      let r = getUserRole();
+      return isSignedIn() && (r == 'designer' || r == 'admin' || r == 'gc');
     }
 
     function isSub() {
-      return isSignedIn() && (getUserRole() == 'sub' || isGCOnly());
+      let r = getUserRole();
+      return isSignedIn() && (r == 'sub' || r == 'admin' || r == 'gc');
     }
 
     // Strict designer role — no staff fallback.
@@ -1367,41 +1369,35 @@ service cloud.firestore {
     // treated as UNSCOPED ('') — fail closed: GC/admin only, never a PM
     // assigned to either project. A present-but-non-string projectId is
     // likewise unscoped (it can't be trusted to identify a project).
-    function commPidField(t) {
-      return t.get('projectId', '') is string ? t.get('projectId', '') : '';
-    }
-    function commRefPid(t) {
-      return t.get('subjectRef', {}).get('type', '') == 'project'
-          && t.get('subjectRef', {}).get('id', '') is string
-        ? t.get('subjectRef', {}).get('id', '')
-        : '';
-    }
     function commProjectId(t) {
-      return (t.get('projectId', null) != null && !(t.get('projectId', null) is string))
-        ? ''
-        : (commPidField(t) == ''
-            ? commRefPid(t)
-            : ((commRefPid(t) == '' || commRefPid(t) == commPidField(t))
-                ? commPidField(t)
-                : ''));
+      let rawPid = t.get('projectId', null);
+      let pid = rawPid is string ? rawPid : '';
+      let ref = t.get('subjectRef', {});
+      let refPid = (ref.get('type', '') == 'project' && ref.get('id', '') is string) ? ref.get('id', '') : '';
+      return (rawPid != null && !(rawPid is string)) ? ''
+        : (pid == '' ? refPid : ((refPid == '' || refPid == pid) ? pid : ''));
     }
-    // Staff access to a thread: admin/GC any thread; a PM only a thread of
-    // an assigned project. Unscoped (lead/client) threads are GC/admin only.
-    // (Was isGC() — every PM read/wrote every thread company-wide.)
     function commStaff(t) {
       return isGCOnly() || pmAssignedTo(commProjectId(t));
     }
-    // Explicit thread membership (portal users: client/designer/sub). A PM
-    // never gets in through membership — PM access is project-scoped only,
-    // so an unscoped thread stays GC/admin-only even if a PM is listed.
     function commMember(t) {
-      return isSignedIn() && !isProjectManager() && getUserRole() != 'deactivated' && request.auth.uid in t.get('memberUids', []);
+      let r = getUserRole();
+      return isSignedIn() && r != 'projectManager' && r != 'deactivated' && request.auth.uid in t.get('memberUids', []);
     }
     function commCanRead(t) {
+      let pid = commProjectId(t);
       return commStaff(t)
         || (commMember(t)
             && (t.visibility == 'client' || t.visibility == 'trade' || t.visibility == 'restricted')
-            && (commProjectId(t) == '' || portalProjectMember(commProjectId(t))));
+            && (pid == '' || portalProjectMember(pid)));
+    }
+    function commPortalCreate(d) {
+      let pid = commProjectId(d);
+      let r = getUserRole();
+      return isSignedIn() && r != 'projectManager' && r != 'deactivated'
+        && d.memberUids == [request.auth.uid] && pid != ''
+        && (clientOwnsProjectId(pid) || isAssignedDesigner(pid) || isAssignedSub(pid))
+        && (d.visibility == 'client' || d.visibility == 'trade');
     }
 
     match /communications/{threadId} {
@@ -1413,18 +1409,7 @@ service cloud.firestore {
       // never create internal/restricted threads.
       allow create: if request.resource.data.createdBy == request.auth.uid
         && (
-          commStaff(request.resource.data)
-          || (
-            isSignedIn()
-            && !isProjectManager()
-            && request.resource.data.memberUids == [request.auth.uid]
-            && commProjectId(request.resource.data) != ''
-            && (clientOwnsProjectId(commProjectId(request.resource.data))
-                || isAssignedDesigner(commProjectId(request.resource.data))
-                || isAssignedSub(commProjectId(request.resource.data)))
-            && (request.resource.data.visibility == 'client'
-                || request.resource.data.visibility == 'trade')
-          )
+          commStaff(request.resource.data) || commPortalCreate(request.resource.data)
         )
         && orgIdCreateOk(request.resource.data);
       // Staff edit freely (PM: assigned-project threads, and cannot move a

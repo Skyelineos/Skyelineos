@@ -8,6 +8,7 @@
 // On success, sets req.user = decoded token and calls next().
 
 import * as admin from 'firebase-admin';
+import { effectiveRole } from '../middleware/authMiddleware';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 
 export async function adminOnly(req: any, res: any, next: any): Promise<void> {
@@ -27,7 +28,7 @@ export async function adminOnly(req: any, res: any, next: any): Promise<void> {
       return;
     }
     const profile = await admin.firestore().collection('users').doc(decoded.uid).get();
-    const role = profile.exists ? (profile.data() || {}).role : null;
+    const role = profile.exists ? effectiveRole(profile.data()) : null;
     if (role !== 'admin') {
       res.status(403).json({ error: 'Admin only' });
       return;

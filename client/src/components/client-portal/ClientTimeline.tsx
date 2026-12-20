@@ -261,7 +261,7 @@ export default function ClientTimeline({ projectId }: ClientTimelineProps) {
   useEffect(() => {
     if (!projectId) return;
     const unsub = onSnapshot(
-      query(collection(db, 'tasks'), where('projectId', '==', projectId)),
+      query(collection(db, 'tasks'), where('projectId', '==', projectId), where('visibleToClient', '==', true)),
       snap => setTasks(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }))),
       () => {}
     );

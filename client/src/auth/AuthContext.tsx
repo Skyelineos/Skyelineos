@@ -5,7 +5,7 @@ import {
   doc, getDoc, setDoc, updateDoc, serverTimestamp,
   collection, query, where, getDocs, onSnapshot,
 } from "firebase/firestore";
-import { resolveClientOrg, type MembershipDoc } from "../../../shared/tenant-types";
+import { resolveClientOrg, LEGACY_MODE, type MembershipDoc } from "../../../shared/tenant-types";
 import { logClientActivity } from "@/lib/clientActivity";
 
 // Portal (non-staff) roles whose engagement we log for the GC's activity view.
@@ -84,6 +84,7 @@ interface AuthContextType {
   memberships: MembershipDoc[];
   activeOrgId: string | null;
   orgStatus: string;
+  switchOrg: (orgId: string) => boolean;
   // Token refresh handling
   refreshTokens: () => Promise<boolean>;
 }
@@ -105,6 +106,7 @@ const AuthCtx = createContext<AuthContextType>({
   memberships: [],
   activeOrgId: null,
   orgStatus: 'unknown',
+  switchOrg: () => false,
   refreshTokens: async () => false,
 });
 
@@ -162,20 +164,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // it against active memberships; forged/stale selection = deny.
   // Legacy mode ON (single-tenant today); Builder 2 gate turns it off.
   useEffect(() => {
-    if (!firebaseUser) { setMemberships([]); setActiveOrgId(null); setOrgStatus('unknown'); return; }
+    if (!firebaseUser) { setMemberships([]); setActiveOrgId(null); setOrgStatus('unknown'); localStorage.removeItem('activeOrgId'); return; }
     const uid = firebaseUser.uid;
     const q = query(collection(db, 'orgMemberships'), where('userId', '==', uid));
     return onSnapshot(q, (snap) => {
       const docs = snap.docs.map(d => ({ id: d.id, ...(d.data() as any) })) as MembershipDoc[];
-      let requested = localStorage.getItem('activeOrgId') || undefined;
+      let requested = localStorage.getItem(`activeOrgId:${uid}`) || localStorage.getItem('activeOrgId') || undefined;
       if (requested && !docs.some(d => d.orgId === requested && d.status === 'active')) {
-        localStorage.removeItem('activeOrgId'); requested = undefined;
+        localStorage.removeItem(`activeOrgId:${uid}`); localStorage.removeItem('activeOrgId'); requested = undefined;
       }
-      const res = resolveClientOrg(docs, uid, { requestedOrgId: requested, legacyMode: true });
+      const res = resolveClientOrg(docs, uid, { requestedOrgId: requested, legacyMode: LEGACY_MODE });
       setMemberships(res.memberships);
       setActiveOrgId(res.activeOrgId);
       setOrgStatus(res.status);
-    }, () => { setMemberships([]); setActiveOrgId(null); setOrgStatus('deny'); });
+      if (res.activeOrgId) localStorage.setItem('activeOrgId', res.activeOrgId);
+      else localStorage.removeItem('activeOrgId');
+    }, () => { setMemberships([]); setActiveOrgId(null); setOrgStatus('deny'); localStorage.removeItem('activeOrgId'); });
   }, [firebaseUser]);
 
   // SKY-003 round 5 (Finding 10): the verified-later link recovery
@@ -210,7 +214,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       if (userDoc.exists()) {
         const data = userDoc.data();
-        const deactivated = data.active === false || data.isActive === false || ['deactivated','disabled','inactive','suspended'].includes(String(data.status || '').toLowerCase());
+        const deactivated = data.active === false || data.isActive === false || data.archived === true || ['deactivated','disabled','inactive','suspended','archived'].includes(String(data.status || '').toLowerCase());
         const role = deactivated ? 'deactivated' : (data.role || 'client');
         setUser({
           id: 0,
@@ -643,6 +647,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // It called the deleted /api/auth/refresh route on every 401,
   // which always failed and triggered signOut — logging everyone out.
 
+  // Wave15 org switcher: selection is only a request; resolver validates
+  // against active memberships on next snapshot. Forged id = no-op.
+  const switchOrg = (orgId: string): boolean => {
+    if (!firebaseUser || !memberships.some((m) => m.orgId === orgId && m.status === 'active')) return false;
+    localStorage.setItem(`activeOrgId:${firebaseUser.uid}`, orgId);
+    localStorage.setItem('activeOrgId', orgId);
+    setActiveOrgId(orgId); setOrgStatus('active');
+    return true;
+  };
+
   const value: AuthContextType = {
     firebaseUser,
     user,
@@ -660,6 +674,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     memberships,
     activeOrgId,
     orgStatus,
+    switchOrg,
     refreshTokens,
   };
 

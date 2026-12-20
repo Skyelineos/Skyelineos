@@ -20,7 +20,17 @@ import type * as admin from 'firebase-admin';
 import { normalizeRole } from '../middleware/rbac';
 import { accessibleProjectIds, GC_ROLES } from '../middleware/projectScope';
 import { loadProjectContacts, isProjectContact, projectMemberKeys } from './projectContacts';
-import { resolveCallerOrgId, filterDocsForOrg } from '../lib/tenantAuth';
+import { resolveCallerOrgId, filterDocsForOrg, LEGACY_ORG_ID, TenantAuthError } from '../lib/tenantAuth';
+async function safeCallerOrg(db:any, uid:string): Promise<string|null|'deny'> {
+  try { return await resolveCallerOrgId(db, uid); }
+  catch (e) { if (e instanceof TenantAuthError) return 'deny'; throw e; }
+}
+/** Wave15: stamped other-org contact is never accessible in legacy mode. */
+function contactOrgOk(contact: Record<string,any>, orgId: string|null): boolean {
+  const o = contact?.orgId;
+  if (o == null || o === '') return !orgId || orgId === LEGACY_ORG_ID;
+  return orgId ? o === orgId : o === LEGACY_ORG_ID;
+}
 
 /** The legacy GC-facing normalization of a full contact doc (unchanged). */
 export function normalizeContactRow(id: string, data: Record<string, any>): Record<string, any> {
@@ -58,7 +68,8 @@ export async function contactsForCaller(
     const snap = await db.collection('contacts').get();
     const rows = snap.docs.map((d) => normalizeContactRow(d.id, d.data() || {}));
     // Wave 6 dual-read org filter: no memberships = legacy unchanged.
-    const orgId = await resolveCallerOrgId(db as any, uid); // fail closed on error/multi-org
+    const orgId = await safeCallerOrg(db, uid);
+    if (orgId === 'deny') return { scope: 'none', contacts: [] };
     return { scope: 'all', contacts: filterDocsForOrg(rows, orgId) };
   }
   if (role !== 'projectManager') return { scope: 'none', contacts: [] };
@@ -72,7 +83,9 @@ export async function contactsForCaller(
     const rows = await loadProjectContacts(db, pid, snap.data() || {});
     rows.forEach((r) => merged.set(String(r.id), r));
   }
-  return { scope: 'projects', contacts: Array.from(merged.values()) };
+  const orgId = await safeCallerOrg(db, uid);
+  if (orgId === 'deny') return { scope: 'projects', contacts: [] };
+  return { scope: 'projects', contacts: filterDocsForOrg(Array.from(merged.values()) as any, orgId) };
 }
 
 /** Wave 5: may caller touch this one contact? GC/admin yes; PM only if
@@ -82,8 +95,11 @@ export async function callerCanAccessContact(
   contactId: string, contact: Record<string, any>,
 ): Promise<boolean> {
   const role = normalizeRole(rawRole);
+  if (!uid) return false;
+  const orgId = await safeCallerOrg(db, uid);
+  if (orgId === 'deny' || !contactOrgOk(contact, orgId)) return false;
   if (GC_ROLES.has(role)) return true;
-  if (role !== 'projectManager' || !uid) return false;
+  if (role !== 'projectManager') return false;
   const scope = await accessibleProjectIds(db, uid, role);
   if (scope === 'all') return false;
   for (const pid of scope) {
@@ -163,12 +179,14 @@ export async function listUnclaimedSubsForCaller(
 ): Promise<UnclaimedResult> {
   if (GC_ROLES.has(normalizeRole(caller.role))) {
     const snap = await db.collection('contacts').limit(2000).get();
+    const orgId = await safeCallerOrg(db, caller.uid);
+    if (orgId === 'deny') return { ok: false, status: 403, error: 'Select an organization' };
     const out: Record<string, any>[] = [];
     snap.docs.forEach((d) => {
       const data = d.data() || {};
       if (isUnlinkedSub(data)) out.push({ id: d.id, ...data });
     });
-    return { ok: true, contacts: out };
+    return { ok: true, contacts: filterDocsForOrg(out, orgId) };
   }
 
   const tokenEmail = typeof caller.email === 'string' ? caller.email.trim().toLowerCase() : '';
@@ -266,7 +284,8 @@ export async function preferredVendorsForCaller(
   const snap = await db.collection('contacts')
     .where('preferredCategories', 'array-contains', cat).limit(200).get();
   let rows = snap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) })) as Record<string, any>[];
-  const orgId = await resolveCallerOrgId(db as any, uid);
+  const orgId = await safeCallerOrg(db, uid);
+  if (orgId === 'deny') return { ok: false, status: 403, error: 'Select an organization' };
   rows = filterDocsForOrg(rows, orgId);
   const vendors = rows
     .filter((r) => r.blacklisted !== true && isSubOrVendorContact(r))

@@ -37,7 +37,7 @@ interface TopNavbarProps {
 
 export function TopNavbar({ onMenuToggle, currentProject }: TopNavbarProps) {
   const [location] = useLocation();
-  const { user, logout } = useAuth();
+  const { user, logout, memberships, activeOrgId, orgStatus, switchOrg } = useAuth();
   const { logoUrl } = useBranding();
   const { darkMode, toggleDarkMode } = useTheme();
   const [searchOpen, setSearchOpen] = useState(false);
@@ -128,6 +128,21 @@ export function TopNavbar({ onMenuToggle, currentProject }: TopNavbarProps) {
           >
             {darkMode ? <Sun className="h-5 w-5 text-amber-400" /> : <Moon className="h-5 w-5 text-slate-600" />}
           </Button>
+
+          {/* Wave15 org switcher: only when >1 membership or selection needed */}
+          {(memberships.length > 1 || orgStatus === 'needs-selection') && (
+            <select
+              aria-label="Active organization"
+              className="h-9 max-w-[140px] rounded-md border bg-transparent px-2 text-xs"
+              value={activeOrgId || ''}
+              onChange={(e) => { if (switchOrg(e.target.value)) window.location.reload(); }}
+            >
+              <option value="" disabled>Select org</option>
+              {memberships.filter((m) => m.status === 'active').map((m) => (
+                <option key={m.orgId} value={m.orgId}>{m.orgId}</option>
+              ))}
+            </select>
+          )}
 
           {/* Notifications */}
           <NotificationCenter />

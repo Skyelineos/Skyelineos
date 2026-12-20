@@ -30,6 +30,8 @@ interface AuthContextType {
   hasRole: (role: string | string[]) => boolean;
   activeOrgId: string | null;
   orgStatus: string;
+  memberships: { orgId: string; status: string; role: string }[];
+  switchOrg: (orgId: string) => boolean;
 }
 
 // Direct login is not supported — Firebase handles authentication.
@@ -107,7 +109,9 @@ export function useAuth(): AuthContextType {
     hasRole: auth.hasRole,
     activeOrgId: auth.activeOrgId,
     orgStatus: auth.orgStatus,
-  }), [legacyUser, auth.logout, auth.isAuthenticated, auth.loading, auth.authLoading, auth.hasPermission, auth.hasRole, auth.activeOrgId, auth.orgStatus]);
+    memberships: auth.memberships,
+    switchOrg: auth.switchOrg,
+  }), [legacyUser, auth.logout, auth.isAuthenticated, auth.loading, auth.authLoading, auth.hasPermission, auth.hasRole, auth.activeOrgId, auth.orgStatus, auth.memberships, auth.switchOrg]);
 }
 
 /**
@@ -119,8 +123,8 @@ export function useAuthProvider(): AuthContextType {
 }
 
 export async function authenticatedFetch(url: string, options: RequestInit = {}): Promise<Response> {
-  return fetch(url, {
-    ...options,
-    credentials: 'include'
-  });
+  const orgId = typeof localStorage !== 'undefined' ? localStorage.getItem('activeOrgId') : null;
+  const headers = new Headers(options.headers);
+  if (orgId) headers.set('X-Org-Id', orgId);
+  return fetch(url, { ...options, credentials: 'include', headers });
 }

@@ -22,6 +22,7 @@
 // (rare; lets us paper-trail an offline phone bid).
 
 import type { Express } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { fireTrigger } from '../notifications/fireTrigger';
@@ -128,7 +129,7 @@ async function getCallerRole(db: admin.firestore.Firestore, uid: string): Promis
   try {
     const snap = await db.collection('users').doc(uid).get();
     if (!snap.exists) return '';
-    return String((snap.data() as any)?.role ?? '');
+    return String(effectiveRole(snap.data()) ?? '');
   } catch {
     return '';
   }

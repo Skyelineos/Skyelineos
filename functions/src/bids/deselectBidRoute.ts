@@ -37,6 +37,7 @@
 // production write-suspension gate.
 
 import type { Express } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
@@ -67,7 +68,7 @@ export function registerDeselectBidRoute(
       const reviewerUid = decoded.uid;
 
       const reviewerSnap = await db.collection('users').doc(reviewerUid).get();
-      const reviewerRole = reviewerSnap.exists ? (reviewerSnap.data() as any)?.role : null;
+      const reviewerRole = reviewerSnap.exists ? effectiveRole(reviewerSnap.data()) : null;
       if (!reviewerRole || !DESELECT_ROLES.has(String(reviewerRole))) {
         return res.status(403).json({ error: 'Only an admin or GC can deselect a bid' });
       }

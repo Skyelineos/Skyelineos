@@ -196,6 +196,10 @@ export function tenantQueryPlan(
 }
 
 export const LEGACY_ORG_ID = 'skyeline';
+/** Wave15 single flip point. Prod stays legacy until Builder-2 gates
+ * (memberships seeded, switcher, backfill, Tyler gate). Non-prod may
+ * override via caller; never flip here alone. */
+export const LEGACY_MODE = true;
 
 export interface MembershipDoc extends OrgMembership { id: string }
 export type ClientOrgResolution =

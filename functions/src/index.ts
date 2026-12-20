@@ -283,11 +283,10 @@ async function orgFilterRows<T extends { orgId?: unknown }>(uid: string, rows: T
   const orgId = await resolveCallerOrgId(db as any, uid);
   return filterDocsForOrg(rows, orgId);
 }
-// Wave 9 financial shadow filter: project-org inheritance for unstamped
-// financial rows; legacy mode (no memberships) unchanged, no extra read.
+// Wave 9/15 financial shadow filter: project-org inheritance; legacy-null
+// keeps unstamped/legacy rows, drops other-org stamped/inherited rows.
 async function orgFilterFinancial<T extends { orgId?: unknown; projectId?: unknown }>(uid: string, rows: T[]): Promise<T[]> {
   const orgId = await resolveCallerOrgId(db as any, uid);
-  if (!orgId) return rows;
   const projSnap = await db.collection('projects').select('orgId').get();
   const map = new Map<string, string | null>(projSnap.docs.map((d: any) => [d.id, typeof d.data()?.orgId === 'string' ? d.data().orgId : null]));
   return filterFinancialRowsForOrg(rows, orgId, map);
@@ -1782,8 +1781,14 @@ Rules:
 
 app.post('/api/designer/request-access', authMiddleware, async (req: any, res: any) => {
   try {
-    const { projectId, projectName, clientName, designerId, designerName, designerEmail } = req.body;
+    const { projectId, projectName, clientName, designerName } = req.body;
     if (!projectId) return res.status(400).json({ error: 'projectId required' });
+    // Wave15 B6: identity from token/profile only, designer role required.
+    if (normalizeRoleP0(req.userProfile?.role) !== 'designer') {
+      return res.status(403).json({ error: 'Only designers can request designer access' });
+    }
+    const designerId = req.user.uid;
+    const designerEmail = req.user.email || req.userProfile?.email || '';
 
     // Prevent duplicate pending requests
     const existing = await db.collection('accessRequests')
@@ -1815,7 +1820,7 @@ app.post('/api/designer/request-access', authMiddleware, async (req: any, res: a
 app.get('/api/designer/access-requests', authMiddleware, async (req: any, res: any) => {
   try {
     // Admin/gc can see all; designer sees only their own
-    const role = req.user.role;
+    const role = normalizeRoleP0(req.userProfile?.role);
     let q;
     if (role === 'admin' || role === 'gc') {
       q = db.collection('accessRequests').orderBy('requestedAt', 'desc');
@@ -1870,11 +1875,25 @@ app.patch('/api/designer/access-requests/:reqId', authMiddleware, async (req: an
       resolvedAt: admin.firestore.FieldValue.serverTimestamp(),
     });
 
-    // If approved, assign designer to the project
+    // Wave15 B4: approve replaces previous designer (strip membership);
+    // deny of a previously-approved request revokes designer-of-record.
+    const proj = projSnap.data() || {};
+    const prevDesigner = proj.assignedDesignerId;
     if (status === 'approved') {
-      await db.collection('projects').doc(targetProjectId).update({
+      const upd: any = {
         assignedDesignerId: data.designerId,
         assignedDesignerName: data.designerName,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      };
+      if (prevDesigner && prevDesigner !== data.designerId) {
+        upd.assignedUserIds = admin.firestore.FieldValue.arrayRemove(prevDesigner);
+      }
+      await db.collection('projects').doc(targetProjectId).update(upd);
+    } else if (status === 'denied' && data.status === 'approved' && prevDesigner === data.designerId) {
+      await db.collection('projects').doc(targetProjectId).update({
+        assignedDesignerId: null,
+        assignedDesignerName: null,
+        assignedUserIds: admin.firestore.FieldValue.arrayRemove(data.designerId),
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
     }

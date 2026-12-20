@@ -125,6 +125,7 @@ function makeDb(seed: Record<string, any> = {}) {
       where: (field: string, op: string, value: any) =>
         query([[field, op === 'in' ? value : value]], null),
       orderBy: () => query([], null),
+      select: () => query([], null),
       get: () => query([], null).get(),
     };
   };

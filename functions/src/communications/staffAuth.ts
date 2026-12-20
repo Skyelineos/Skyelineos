@@ -8,6 +8,7 @@
 // On success, sets req.user = decoded token and calls next().
 
 import * as admin from 'firebase-admin';
+import { effectiveRole } from '../middleware/authMiddleware';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 
 const STAFF_ROLES = new Set(['admin', 'gc', 'projectManager']);
@@ -29,7 +30,7 @@ export async function staffOnly(req: any, res: any, next: any): Promise<void> {
       return;
     }
     const profile = await admin.firestore().collection('users').doc(decoded.uid).get();
-    const role = profile.exists ? (profile.data() || {}).role : null;
+    const role = profile.exists ? effectiveRole(profile.data()) : null;
     if (!STAFF_ROLES.has(role)) {
       res.status(403).json({ error: 'Staff only' });
       return;

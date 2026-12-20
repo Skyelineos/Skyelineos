@@ -58,6 +58,7 @@ function makeDb(seed: Record<string, any> = {}) {
       doc: (id?: string) => docRef(`${path}/${id || `auto-${++auto}`}`),
       where: (f: string, op: string, v: any) => query([[f, v]], null),
       orderBy: () => query([], null),
+      select: () => query([], null),
       get: () => query([], null).get(),
     };
   };
