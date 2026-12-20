@@ -961,4 +961,33 @@ describe('P0 round 4', () => {
     await assertFails(fs('designerA').doc(`projects/projB/channels/${ch.id}`).get());
     await assertFails(fs('designerA').collection(`projects/projB/channels/${ch.id}/messages`).add({ authorUid: UID.designerA, text: 'x' }));
   });
+  test('wave10 PM direct reads: settings financials/playbook/inspiration/social/email denied', async () => {
+    await fs('gc').doc('settings/financialPosition').set({ cashOnHand: 1 });
+    await fs('gc').doc('settings/overhead').set({ total: 1 });
+    await fs('gc').doc('settings/google').set({ placeId: 'x' });
+    const pb = await fs('gc').collection('playbookEntries').add({ title: 'private' });
+    const ins = await fs('gc').collection('inspiration').add({ clientUid: UID.gc });
+    const sp = await fs('gc').collection('socialPosts').add({ title: 'x' });
+    const et = await fs('gc').collection('emailTemplates').add({ title: 'x' });
+    for (const who of ['pmA','clientA','subA'] as Who[]) {
+      await assertFails(fs(who).doc('settings/financialPosition').get());
+      await assertFails(fs(who).doc('settings/overhead').get());
+    }
+    await assertSucceeds(fs('pmA').doc('settings/google').get());
+    await assertFails(fs('pmA').doc(`playbookEntries/${pb.id}`).get());
+    await assertFails(fs('pmA').doc(`inspiration/${ins.id}`).get());
+    await assertFails(fs('pmA').doc(`socialPosts/${sp.id}`).get());
+    await assertFails(fs('pmA').doc(`emailTemplates/${et.id}`).get());
+    await assertSucceeds(fs('gc').doc('settings/financialPosition').get());
+  });
+  test('wave10 forged author/member: staff cannot impersonate, portal channel solo', async () => {
+    const ch = await fs('gc').collection('projects/projA/channels').add({ name:'w10', memberUids:[UID.clientA], createdBy:UID.gc });
+    await assertFails(fs('gc').collection(`projects/projA/channels/${ch.id}/messages`).add({ authorUid: UID.clientA, text:'forged' }));
+    const m = await fs('gc').collection(`projects/projA/channels/${ch.id}/messages`).add({ authorUid: UID.gc, text:'real' });
+    await assertFails(fs('gc').doc(`projects/projA/channels/${ch.id}/messages/${m.id}`).update({ authorUid: UID.clientA }));
+    await assertFails(fs('clientA').collection('projects/projA/channels').add({ name:'x', memberUids:[UID.clientA, UID.clientB], createdBy:UID.clientA }));
+    await assertFails(fs('gc').collection('projects/projA/channels').add({ name:'x', memberUids:[UID.gc], createdBy:UID.clientA }));
+    const t = await fs('gc').collection('communications').add({ subjectRef:{type:'project',id:'projB'}, visibility:'trade', memberUids:[UID.designerA], createdBy:UID.gc });
+    await assertFails(fs('designerA').doc(`communications/${t.id}`).update({ lastMessageText:'revoked' }));
+  });
 });

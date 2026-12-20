@@ -812,12 +812,14 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
         ({ inviteToken: _inviteToken, inviteTokenExpiresAt: _inviteTokenExpiresAt, ...rest }) => rest,
       );
 
+      const tokenOrgId = await resolveOrgIdForWrite(db as any, { projectId: data.projectId, uid });
       // Persist the bid request with token-free vendor entries
       const docRef = await db
         .collection('projects')
         .doc(data.projectId)
         .collection('bidRequests')
         .add({
+          ...(tokenOrgId ? { orgId: tokenOrgId } : {}),
           // New magic-link flow fields
           type,
           // SKY-003 round 13 (Fix 3): normalize the trade before
@@ -870,7 +872,6 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
       // Write root-level token lookup docs for O(1) public resolution.
       // /bidInviteTokens/{token} → { projectId, bidRequestId, vendorIndex, expiresAt }
       // Used by GET /api/bid-requests/by-token/:token (public, no auth).
-      const tokenOrgId = await resolveOrgIdForWrite(db as any, { projectId: data.projectId, uid });
       const tokenWrites = augmentedVendors.map((v, i) =>
         db.collection('bidInviteTokens').doc(v.inviteToken).set({
           ...(tokenOrgId ? { orgId: tokenOrgId } : {}),

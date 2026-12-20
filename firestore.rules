@@ -757,13 +757,13 @@ service cloud.firestore {
     // own (by uid or linked contact id); GC + designers read all. The homeowner
     // creates their own items; owner or GC can remove.
     match /inspiration/{itemId} {
-      allow read: if isGC() || isDesigner()
+      allow read: if isGCOnly() || isDesigner()
         || (isClient() && (
               resource.data.clientUid == request.auth.uid
               || (clientLinkedContactId() != null && resource.data.clientContactId == clientLinkedContactId())
             ));
       allow create: if isSignedIn() && request.resource.data.clientUid == request.auth.uid;
-      allow update, delete: if isGC()
+      allow update, delete: if isGCOnly()
         || (isSignedIn() && resource.data.clientUid == request.auth.uid);
     }
 
@@ -779,13 +779,13 @@ service cloud.firestore {
     // Per-contact like/pass reactions. Contact-scoped so leads can run Design
     // Discovery before a project exists. Mirrors /inspiration ownership.
     match /styleReactions/{reactionId} {
-      allow read: if isGC() || isDesigner()
+      allow read: if isGCOnly() || isDesigner()
         || (isClient() && resource != null && (
               resource.data.clientUid == request.auth.uid
               || (clientLinkedContactId() != null && resource.data.clientContactId == clientLinkedContactId())
             ));
       allow create, update: if isSignedIn() && request.resource.data.clientUid == request.auth.uid;
-      allow delete: if isGC() || (isSignedIn() && resource.data.clientUid == request.auth.uid);
+      allow delete: if isGCOnly() || (isSignedIn() && resource.data.clientUid == request.auth.uid);
     }
 
     // Computed style profile per contact (top styles + per-room lean). The
@@ -793,7 +793,7 @@ service cloud.firestore {
     // Path-based ownership clause first so reading a not-yet-created profile
     // doesn't touch a null `resource`.
     match /styleProfiles/{contactId} {
-      allow read: if isGC() || isDesigner()
+      allow read: if isGCOnly() || isDesigner()
         || (isClient() && clientLinkedContactId() != null && contactId == clientLinkedContactId())
         || (isClient() && resource != null && resource.data.clientUid == request.auth.uid);
       allow create, update: if isSignedIn() && request.resource.data.clientUid == request.auth.uid;
@@ -1359,7 +1359,7 @@ service cloud.firestore {
       // denormalization) or be added via @mention — never change title /
       // category / visibility.
       allow update: if (commStaff(resource.data) && commStaff(request.resource.data))
-        || (commMember(resource.data)
+        || (commCanRead(resource.data)
             && request.resource.data.diff(resource.data).affectedKeys()
                  .hasOnly(['lastMessageAt', 'lastMessageText', 'memberUids'])
             && request.resource.data.memberUids.hasAll(resource.data.memberUids)
@@ -1373,7 +1373,7 @@ service cloud.firestore {
         allow create: if request.resource.data.authorUid == request.auth.uid
           && request.resource.data.source != 'ai'
           && commCanRead(commThread(threadId));
-        allow update: if commStaff(commThread(threadId))
+        allow update: if (commStaff(commThread(threadId)) && request.resource.data.authorUid == resource.data.authorUid)
           || (commCanRead(commThread(threadId)) && resource.data.authorUid == request.auth.uid
               && request.resource.data.diff(resource.data).affectedKeys()
                    .hasOnly(['text', 'attachments', 'editedAt']));
@@ -1840,11 +1840,11 @@ service cloud.firestore {
     // centralized and subs limited to channels they're in.
     match /projects/{projectId}/channels/{channelId} {
       allow read:   if isProjectScopedStaff(projectId) || (portalProjectMember(projectId) && request.auth.uid in resource.data.memberUids);
-      allow create: if isProjectScopedStaff(projectId)
+      allow create: if request.resource.data.get('createdBy', request.auth.uid) == request.auth.uid
+        && (isProjectScopedStaff(projectId)
         || ((isAssignedDesigner(projectId) || isAssignedSub(projectId)
              || clientOwnsProjectId(projectId))
-            && request.auth.uid in request.resource.data.memberUids
-            && request.resource.data.get('createdBy', request.auth.uid) == request.auth.uid);
+            && request.resource.data.memberUids == [request.auth.uid]));
       allow update: if isProjectScopedStaff(projectId)
         || (portalProjectMember(projectId) && request.auth.uid in resource.data.memberUids
             && request.resource.data.diff(resource.data).affectedKeys()
@@ -1859,10 +1859,11 @@ service cloud.firestore {
           return get(/databases/$(database)/documents/projects/$(projectId)/channels/$(channelId)).data.memberUids;
         }
         allow read:   if isProjectScopedStaff(projectId) || (portalProjectMember(projectId) && request.auth.uid in channelMembers());
-        allow create: if isProjectScopedStaff(projectId) || (portalProjectMember(projectId)
-                          && request.auth.uid == request.resource.data.authorUid
-                          && request.auth.uid in channelMembers());
-        allow update: if isProjectScopedStaff(projectId)
+        allow create: if request.resource.data.authorUid == request.auth.uid
+                          && request.resource.data.get('source','') != 'ai'
+                          && (isProjectScopedStaff(projectId) || (portalProjectMember(projectId)
+                          && request.auth.uid in channelMembers()));
+        allow update: if (isProjectScopedStaff(projectId) && request.resource.data.authorUid == resource.data.authorUid)
           || (portalProjectMember(projectId) && resource.data.authorUid == request.auth.uid
               && request.auth.uid in channelMembers()
               && request.resource.data.diff(resource.data).affectedKeys()
@@ -2168,7 +2169,7 @@ service cloud.firestore {
 
     // Single-doc settings (e.g., settings/google with placeId). GC manages.
     match /settings/{settingId} {
-      allow read: if isSignedIn();
+      allow read: if isGCOnly() || (isSignedIn() && !(settingId in ['financialPosition','overhead','migrations']));
       allow write: if isGCOnly();
     }
 
@@ -2177,7 +2178,7 @@ service cloud.firestore {
     // or clients happens later by reading specific entries explicitly in
     // designer/client views, not by widening these rules.
     match /playbookEntries/{entryId} {
-      allow read, write: if isGC();
+      allow read, write: if isGCOnly();
     }
 
     // Top-level project schedule docs (Gantt module persistence). Each doc id
@@ -2223,10 +2224,10 @@ service cloud.firestore {
     // templates (built-in seeds + GC uploads). Read/write is GC-only; the
     // backend send route reads them with admin privileges.
     match /emailTemplates/{templateId} {
-      allow read, write: if isGC();
+      allow read, write: if isGCOnly();
     }
     match /emailTemplates_meta/{docId} {
-      allow read, write: if isGC();
+      allow read, write: if isGCOnly();
     }
 
     // Client portal engagement log — append-only. Any signed-in portal user
@@ -2315,7 +2316,7 @@ service cloud.firestore {
 
     // App-wide settings (pipeline stages, etc.)
     match /settings/{docId} {
-      allow read: if isSignedIn();
+      allow read: if isGCOnly() || (isSignedIn() && !(docId in ['financialPosition','overhead','migrations']));
       allow write: if isGCOnly();
     }
 
@@ -2420,9 +2421,9 @@ service cloud.firestore {
 
     // Social media posts
     match /socialPosts/{postId} {
-      allow read: if isGC();
-      allow create, update: if isGC();
-      allow delete: if isAdmin() || isGC();
+      allow read: if isGCOnly();
+      allow create, update: if isGCOnly();
+      allow delete: if isGCOnly();
     }
 
     // Purchase orders
