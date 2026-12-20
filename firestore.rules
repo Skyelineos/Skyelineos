@@ -2951,7 +2951,9 @@ service cloud.firestore {
           && templateVisible(get(/databases/$(database)/documents/templates/$(templateId)).data)
           && orgIdParentOk(request.resource.data,
                get(/databases/$(database)/documents/templates/$(templateId)).data);
-        allow delete: if isGC() && orgReadOk(resource.data)
+        // Wave33: GC-only — {sub=**} also matches the parent doc
+        // itself, so isGC here let PM delete templates.
+        allow delete: if isGCOnly() && orgReadOk(resource.data)
           && exists(/databases/$(database)/documents/templates/$(templateId))
           && templateVisible(get(/databases/$(database)/documents/templates/$(templateId)).data);
       }
