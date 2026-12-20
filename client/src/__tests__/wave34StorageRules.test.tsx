@@ -50,6 +50,8 @@ describe('wave34 storage caps', () => {
     await assertFails(uploadBytes(ref(st('gc1'), 'projects/p1/documents/evil.html'), PDF, { contentType: 'text/html' }));
     await assertFails(uploadBytes(ref(st('sub1'), 'bids/p1/sub1/evil.exe'), PDF, { contentType: 'application/x-msdownload' }));
     await assertFails(uploadBytes(ref(st('client1'), 'users/client1/x.html'), PDF, { contentType: 'text/html' }));
+    await assertFails(uploadBytes(ref(st('gc1'), 'public/evil2.html'), PDF, { contentType: 'text/html; charset=utf-8' }));
+    await assertFails(uploadBytes(ref(st('gc1'), 'public/evil2.svg'), PDF, { contentType: 'image/svg+xml; charset=utf-8' }));
     expect(true).toBe(true);
   });
 

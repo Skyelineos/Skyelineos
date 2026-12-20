@@ -10,7 +10,7 @@ function req(method: string, path: string, ip = '1.2.3.4', auth?: string) {
     method,
     path,
     headers: {
-      'x-forwarded-for': `${ip}, 10.0.0.1`,
+      'x-forwarded-for': `10.0.0.1, ${ip}`,
       ...(auth ? { authorization: auth } : {}),
     },
   };
@@ -45,12 +45,14 @@ describe('rate limiter buckets', () => {
 
   test('paid AI keyed by caller, not IP; places has its own generous bucket', () => {
     const rl = createRateLimiter(() => 3_000_000);
+    const jwt = (sub: string, sig: string) => `Bearer ${Buffer.from('{}').toString('base64url')}.${Buffer.from(JSON.stringify({ sub })).toString('base64url')}.${sig}`;
     for (let i = 0; i < 120; i++) {
-      expect(rl.check(req('POST', '/api/ai/render', '1.1.1.1', 'Bearer aaa')).allowed).toBe(true);
+      expect(rl.check(req('POST', '/api/ai/render', '1.1.1.1', jwt('user-a','sig1'))).allowed).toBe(true);
     }
-    expect(rl.check(req('POST', '/api/analyze-bill', '2.2.2.2', 'Bearer aaa')).allowed).toBe(false);
-    expect(rl.check(req('POST', '/api/ai/render', '1.1.1.1', 'Bearer bbb')).allowed).toBe(true);
-    expect(rl.check(req('GET', '/api/places/autocomplete', '1.1.1.1', 'Bearer aaa')).allowed).toBe(true);
+    // Token refresh (new signature, same sub) does NOT reset bucket.
+    expect(rl.check(req('POST', '/api/analyze-bill', '2.2.2.2', jwt('user-a','sig2'))).allowed).toBe(false);
+    expect(rl.check(req('POST', '/api/ai/render', '1.1.1.1', jwt('user-b','sig1'))).allowed).toBe(true);
+    expect(rl.check(req('GET', '/api/places/autocomplete', '1.1.1.1', jwt('user-a','sig1'))).allowed).toBe(true);
   });
 
   test('ordinary authenticated routes are not limited', () => {
@@ -60,8 +62,10 @@ describe('rate limiter buckets', () => {
     }
   });
 
-  test('clientIp takes first x-forwarded-for entry', () => {
+  test('clientIp takes LAST x-forwarded-for entry (Google-appended, unspoofable)', () => {
     expect(clientIp(req('GET', '/x', '9.9.9.9'))).toBe('9.9.9.9');
+    // Spoofed prefix entries cannot change the bucket key.
+    expect(clientIp({ headers: { 'x-forwarded-for': '1.1.1.1, 2.2.2.2, 9.9.9.9' } })).toBe('9.9.9.9');
     expect(clientIp({ headers: {}, ip: '8.8.8.8' })).toBe('8.8.8.8');
   });
 });
@@ -81,5 +85,10 @@ describe('token hash + constant-time compare', () => {
     expect(timingSafeStringEqual(undefined, 'secret-value')).toBe(false);
     expect(timingSafeStringEqual('', '')).toBe(false);
     expect(timingSafeStringEqual(null, null)).toBe(false);
+    // Length differences of every size fail (hash-then-compare).
+    for (const n of [1, 8, 32, 64, 256]) {
+      expect(timingSafeStringEqual('x'.repeat(n), 'x'.repeat(n + 1))).toBe(false);
+      expect(timingSafeStringEqual('x'.repeat(n), 'x'.repeat(n))).toBe(true);
+    }
   });
 });

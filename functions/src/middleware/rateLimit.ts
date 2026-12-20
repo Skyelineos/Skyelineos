@@ -119,16 +119,41 @@ interface WindowEntry {
 }
 
 export function clientIp(req: any): string {
+  // Google's front end APPENDS the real client IP to X-Forwarded-For;
+  // entries before it are client-supplied and spoofable. Keying on the
+  // first entry (the old code) let an attacker rotate a fake prefix to
+  // get a fresh bucket per request. The LAST entry is the one Google
+  // appended and cannot be forged through the Hosting/Functions edge.
   const xff = req?.headers?.['x-forwarded-for'];
-  const first = Array.isArray(xff) ? xff[0] : typeof xff === 'string' ? xff.split(',')[0] : '';
-  const ip = String(first || req?.ip || req?.socket?.remoteAddress || 'unknown').trim();
+  const raw = Array.isArray(xff) ? xff.join(',') : typeof xff === 'string' ? xff : '';
+  const parts = raw.split(',').map((x) => x.trim()).filter(Boolean);
+  const ip = String(parts[parts.length - 1] || req?.ip || req?.socket?.remoteAddress || 'unknown').trim();
   return ip || 'unknown';
+}
+
+/**
+ * Stable per-user key for paid routes: the JWT `sub` claim. Keying on
+ * the raw Authorization header let a caller reset their bucket by
+ * refreshing their ID token (new header, same user). The sub is read
+ * unverified ONLY for bucketing — paid routes still verify the token
+ * downstream, and a forged sub cannot carry a valid signature, so it
+ * can never reach a paid handler; it only buckets its own rejections.
+ */
+export function authSubject(req: any): string | null {
+  const auth = String(req?.headers?.authorization || '');
+  const m = auth.match(/^Bearer\s+([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\./);
+  if (!m) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(m[2], 'base64url').toString('utf8'));
+    const sub = payload?.sub || payload?.user_id;
+    return typeof sub === 'string' && sub ? `uid:${sub}` : null;
+  } catch { return null; }
 }
 
 function bucketKey(bucket: RateLimitBucket, req: any): string {
   const identity =
     bucket.keyBy === 'auth'
-      ? String(req?.headers?.authorization || `ip:${clientIp(req)}`)
+      ? (authSubject(req) || `ip:${clientIp(req)}`)
       : clientIp(req);
   return createHash('sha256').update(`${bucket.name}:${identity}`).digest('hex');
 }

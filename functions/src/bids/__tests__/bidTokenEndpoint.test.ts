@@ -109,6 +109,11 @@ function makeDb(seedDocs: Record<string, any> = {}) {
   return {
     store,
     collection: (name: string) => collectionRef(name),
+    runTransaction: async (fn: any) => fn({
+      get: (ref: any) => ref.get(),
+      set: (ref: any, data: any) => { store.set(ref.path, data); },
+      delete: (ref: any) => { store.delete(ref.path); },
+    }),
   };
 }
 
@@ -247,6 +252,21 @@ describe('GET /api/bid-requests/by-token/:token', () => {
     const r3 = makeReqRes({ token: 'legacy-token-123456789' });
     await handler(r3.req, r3.res);
     expect(r3.res._get().statusCode).toBe(200);
+  });
+
+  test('expired/no-expiry/revoked legacy tokens are NOT migrated', async () => {
+    const { createHash } = require('crypto');
+    const seed = { ...defaultSeedDocs,
+      'bidInviteTokens/revoked-token-12345678': { ...tokenDoc({ toMillis: () => Date.parse('2027-06-01T00:00:00Z') }), status: 'revoked' } };
+    const { db, handler } = setup(seed);
+    for (const t of ['token-expired-123456789','token-no-expiry-12345678','revoked-token-12345678']) {
+      const r = makeReqRes({ token: t }); await handler(r.req, r.res);
+      const h = createHash('sha256').update(t).digest('hex');
+      expect(db.store.has(`bidInviteTokens/${h}`)).toBe(false);
+      expect(db.store.has(`bidInviteTokens/${t}`)).toBe(true);
+    }
+    const r = makeReqRes({ token: 'revoked-token-12345678' }); await handler(r.req, r.res);
+    expect(r.res._get().statusCode).toBe(404);
   });
 
   test('malformed (short) token is 400', async () => {

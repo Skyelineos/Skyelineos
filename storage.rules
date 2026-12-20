@@ -156,9 +156,9 @@ service firebase.storage {
       return request.resource.size < mb * 1024 * 1024;
     }
     function notActiveContent() {
-      return request.resource.contentType != 'text/html'
-        && request.resource.contentType != 'image/svg+xml'
-        && request.resource.contentType != 'application/xhtml+xml';
+      // Prefix match: 'text/html; charset=utf-8' must not slip past
+      // an exact-equality check and be served as active content.
+      return !request.resource.contentType.matches('text/html.*|image/svg\\+xml.*|application/xhtml\\+xml.*');
     }
     // application/octet-stream is allowed alongside the typed forms:
     // it is the SDK default when no type is set (compat put(), some

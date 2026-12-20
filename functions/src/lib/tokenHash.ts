@@ -19,10 +19,13 @@ export function hashBearerToken(token: string): string {
  * Missing/non-string input is never equal (fail closed).
  */
 export function timingSafeStringEqual(a: unknown, b: unknown): boolean {
-  if (typeof a !== 'string' || typeof b !== 'string' || a.length === 0 || b.length === 0) {
-    return false;
-  }
-  const ha = createHash('sha256').update(a).digest();
-  const hb = createHash('sha256').update(b).digest();
-  return timingSafeEqual(ha, hb);
+  // Hash unconditionally (even empty/missing) so neither length nor
+  // emptiness short-circuits before the fixed-size compare; the
+  // non-empty requirement is applied to the RESULT, not as an early
+  // return that would leak which side was missing.
+  const sa = typeof a === 'string' ? a : '';
+  const sb = typeof b === 'string' ? b : '';
+  const ha = createHash('sha256').update(sa).digest();
+  const hb = createHash('sha256').update(sb).digest();
+  return timingSafeEqual(ha, hb) && sa.length > 0 && sb.length > 0;
 }

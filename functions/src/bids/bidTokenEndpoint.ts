@@ -129,18 +129,11 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
       // a migration failure never blocks the sub's view.
       const tokenHash = hashBearerToken(token);
       let tokenSnap = await db.collection('bidInviteTokens').doc(tokenHash).get();
+      let legacyRef: any = null;
       if (!tokenSnap.exists && tokenHash !== token) {
-        const legacySnap = await db.collection('bidInviteTokens').doc(token).get();
-        if (legacySnap.exists) {
-          tokenSnap = legacySnap;
-          try {
-            const { token: _plaintext, ...rest } = (legacySnap.data() || {}) as any;
-            await db.collection('bidInviteTokens').doc(tokenHash).set({ ...rest, tokenHash });
-            await db.collection('bidInviteTokens').doc(token).delete();
-          } catch (e: any) {
-            console.warn('[bidToken] legacy token migration failed:', e?.message || e);
-          }
-        }
+        legacyRef = db.collection('bidInviteTokens').doc(token);
+        const legacySnap = await legacyRef.get();
+        if (legacySnap.exists) tokenSnap = legacySnap;
       }
       if (!tokenSnap.exists) {
         console.warn('[bidToken] No bidInviteTokens entry for token=' + redactToken(token));
@@ -174,6 +167,34 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
       }
       const now = Timestamp.now();
       const tokenExpired = expiryMs < now.toMillis();
+      // Revoked tokens (status stamped, or doc deleted by the delete
+      // route) never resolve and are never migrated back to life.
+      if ((tokenData as any).status === 'revoked') {
+        return res.status(404).json({ error: 'This bid invitation is no longer valid.' });
+      }
+      // Migrate legacy plaintext -> hashed ONLY for a live token, and
+      // atomically: the transaction re-reads the legacy doc, so a
+      // revoke/delete landing between the first read and now cannot
+      // be resurrected by the migration write. Expired/no-expiry
+      // tokens are left untouched (410/expired card above/below).
+      // ROLLBACK: pre-Wave34 code reads plaintext doc ids only, so
+      // rolling back past this change breaks hashed-only links
+      // (new + already-migrated); unmigrated legacy links keep
+      // working. A rollback must keep this dual-read or reissue.
+      if (legacyRef && !tokenExpired) {
+        try {
+          await db.runTransaction(async (tx: any) => {
+            const fresh = await tx.get(legacyRef);
+            if (!fresh.exists) return;
+            const { token: _plaintext, ...rest } = (fresh.data() || {}) as any;
+            if (rest.status === 'revoked') return;
+            tx.set(db.collection('bidInviteTokens').doc(tokenHash), { ...rest, tokenHash });
+            tx.delete(legacyRef);
+          });
+        } catch (e: any) {
+          console.warn('[bidToken] legacy token migration failed:', e?.message || e);
+        }
+      }
 
       // Load the bid request
       const bidRequestRef = db
