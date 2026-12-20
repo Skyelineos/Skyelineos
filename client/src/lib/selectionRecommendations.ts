@@ -7,7 +7,7 @@
 // client upload task, completes it on photo, notifies the designer).
 
 import {
-  collection, doc, getDocs, setDoc, updateDoc, serverTimestamp,
+  collection, doc, getDocs, setDoc, updateDoc, serverTimestamp, writeBatch,
 } from 'firebase/firestore';
 import { ref as storageRef, uploadBytesResumable, getDownloadURL } from 'firebase/storage';
 import { db, storage } from '@/lib/firebase';
@@ -46,6 +46,7 @@ export async function generateFromQuiz(
   let created = 0;
   let updated = 0;
   let order = 0;
+  const batch = writeBatch(db);
 
   for (const q of questions) {
     if (SKIP_QUESTION_IDS.has(q.id)) continue;
@@ -68,11 +69,17 @@ export async function generateFromQuiz(
     };
 
     if (existing.has(id)) {
-      // Refresh the recommended content only — never touch the client's response.
-      await updateDoc(REC(projectId, id), content);
+      const prev = existing.get(id);
+      // If the answer changed under a responded card, the old love/photo
+      // was for a different product — reset the response explicitly.
+      const changed = prev.styleOptionId && prev.styleOptionId !== option.id;
+      const responded = ['loved', 'removed', 'photo_added'].includes(prev.status);
+      batch.update(REC(projectId, id), changed && responded
+        ? { ...content, status: 'pending', clientPhotoUrl: null, clientPhotoPath: null, clientNote: null, clientRespondedAt: null }
+        : content);
       updated++;
     } else {
-      await setDoc(REC(projectId, id), {
+      batch.set(REC(projectId, id), {
         projectId,
         source,
         room: null,
@@ -89,6 +96,7 @@ export async function generateFromQuiz(
       created++;
     }
   }
+  await batch.commit();
 
   return { created, updated, total: created + updated };
 }

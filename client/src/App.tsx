@@ -43,7 +43,6 @@ const ProjectDocuments = lazy(() => import('@/pages/ProjectDocuments'));
 const ProjectPhotos = lazy(() => import('@/pages/ProjectPhotos'));
 const Schedule = lazy(() => import('@/pages/Schedule'));
 const GlobalSchedule = lazy(() => import('@/pages/GlobalSchedule'));
-const FullscreenTimeline = lazy(() => import('@/pages/FullscreenTimeline'));
 const Financials = lazy(() => import('@/pages/Financials'));
 const Messages = lazy(() => import('@/pages/Messages'));
 const CommunicationCenter = lazy(() => import('@/pages/CommunicationCenter'));
@@ -752,17 +751,10 @@ function Router() {
         </ProtectedRoute>
       </Route>
 
+      {/* Retired wave22: legacy timeline was fake (NaN project, dead
+          endpoints). Canonical schedule is /schedule + project gantt. */}
       <Route path="/timeline">
-        <ProtectedRoute>
-          <RoleGuard
-            allowedRoles={['admin', 'gc', 'projectManager']}
-            showNotAuthorized
-          >
-            <Suspense fallback={<MinimalSpinner title="Loading Timeline" />}>
-              <FullscreenTimeline />
-            </Suspense>
-          </RoleGuard>
-        </ProtectedRoute>
+        <Redirect to="/schedule" />
       </Route>
 
       <Route path="/financials/:tab?">

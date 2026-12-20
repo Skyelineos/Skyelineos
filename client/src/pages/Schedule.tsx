@@ -165,7 +165,6 @@ export default function Schedule() {
         <div className="flex flex-wrap gap-2">
           {[
             { label: 'Global calendar', href: '/global-schedule' },
-            { label: 'Timeline', href: '/timeline' },
             { label: 'Tasks', href: '/tasks' },
           ].map((shortcut) => (
             <button

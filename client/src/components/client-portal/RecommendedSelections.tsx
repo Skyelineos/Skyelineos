@@ -10,7 +10,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   collection, onSnapshot, orderBy, query as fsQuery,
-  getDoc, getDocs, doc, query, where,
+  getDocs, doc, query, where,
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { Button } from '@/components/ui/button';
@@ -56,18 +56,23 @@ export default function RecommendedSelections({ projectId, clientContactId, clie
     return unsub;
   }, [projectId]);
 
-  // Load quiz answers + the standard quiz template (for generation).
+  // Live quiz answers (completing the quiz above generates cards in-session,
+  // no reload) + the standard quiz template (for generation).
   useEffect(() => {
     if (!projectId) return;
+    const unsub = onSnapshot(
+      doc(db, 'projects', projectId, 'stylePreferences', 'quiz'),
+      snap => setAnswers(snap.exists() ? ((snap.data() as any).answers || {}) : {}),
+      () => {},
+    );
     (async () => {
       try {
-        const ans = await getDoc(doc(db, 'projects', projectId, 'stylePreferences', 'quiz'));
-        if (ans.exists()) setAnswers((ans.data() as any).answers || {});
         const tpl = await getDocs(query(collection(db, 'templates'), where('category', '==', 'styleQuiz')));
-        const def = tpl.docs.find(d => (d.data() as any).isDefault === true) || tpl.docs[0];
+        const def = tpl.docs.find(d => (d.data() as any).isDefault === true);
         if (def) setQuestions(Array.isArray((def.data() as any).questions) ? (def.data() as any).questions : []);
       } catch { /* best-effort */ }
     })();
+    return unsub;
   }, [projectId]);
 
   const answeredCount = useMemo(
@@ -75,16 +80,18 @@ export default function RecommendedSelections({ projectId, clientContactId, clie
     [questions, answers],
   );
 
-  const runGenerate = async (silent = false) => {
-    if (!questions.length) return;
+  const runGenerate = async (silent = false): Promise<boolean> => {
+    if (!questions.length) return false;
     setGenerating(true);
     try {
       const res = await generateFromQuiz(projectId, answers, questions);
       if (!silent && res.total > 0) {
         toast({ title: 'Recommendations ready ✨', description: `${res.total} look${res.total > 1 ? 's' : ''} picked from your style profile.` });
       }
+      return true;
     } catch (e: any) {
       if (!silent) toast({ title: 'Could not build recommendations', description: e?.message || '', variant: 'destructive' });
+      return false;
     } finally {
       setGenerating(false);
     }
@@ -95,7 +102,8 @@ export default function RecommendedSelections({ projectId, clientContactId, clie
     if (loading || triedAutoGen.done) return;
     if (recs.length === 0 && answeredCount > 0 && questions.length > 0) {
       triedAutoGen.done = true;
-      runGenerate(true);
+      // Latch only on success — a failed generate retries on next change.
+      runGenerate(true).then(ok => { if (!ok) triedAutoGen.done = false; });
     }
   }, [loading, recs.length, answeredCount, questions.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
