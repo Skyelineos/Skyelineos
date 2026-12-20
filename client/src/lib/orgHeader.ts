@@ -69,6 +69,8 @@ export function withOrgHeader(
       ? (input as Request).headers : undefined),
   );
   if (!headers.has('Authorization')) return [input, init];
+  // An explicitly-set X-Org-Id (org switch / invite accept) wins.
+  if (headers.has('X-Org-Id')) return [input, init];
   applyOrgHeader(headers);
   if (typeof input !== 'string' && !(input instanceof URL) && !init) {
     return [new Request(input as Request, { headers }), undefined];

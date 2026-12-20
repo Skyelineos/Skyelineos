@@ -870,11 +870,26 @@ describe('P0 round 4', () => {
     await assertFails(selA().update({ vendor: 'SneakyCo' }));
     await assertFails(selA().update({ selectedAmount: 9999 }));
     await assertSucceeds(selA().update({ pipelineStatus: 'ordered' }));
+    // Claude NO-GO: clear + reprice + order in ONE write must fail.
+    await assertFails(selA().update({
+      pipelineStatus: 'ordered', purchaseAuthorization: 'not_authorized',
+      purchaseAuthorizedBy: null, purchaseAuthorizedByName: null,
+      purchaseAuthorizedAt: null, vendor: 'SneakyCo', selectedAmount: 1,
+    }));
+    await assertFails(fs('gc').collection('projects/projA/selections')
+      .add({ room: 'X', pipelineStatus: 'ordered' }));
+    await assertFails(selP().update({ purchaseAuthorizedByName: 'Forged Name' }));
     // Reopen clears authorization and lifts the freeze in one write.
     await assertSucceeds(selA().update({
       pipelineStatus: 'proposed', purchaseAuthorization: 'not_authorized',
-      purchaseAuthorizedBy: null, purchaseAuthorizedAt: null, vendor: 'NewCo',
+      purchaseAuthorizedBy: null, purchaseAuthorizedByName: null,
+      purchaseAuthorizedAt: null, vendor: 'NewCo',
     }));
+    // Legacy doc with no purchaseAuthorization field: staff edits work.
+    await assertSucceeds(fs('gc').doc('projects/projA/selections/selInternal')
+      .update({ notes: 'legacy edit' }));
+    await assertSucceeds(fs('gc').collection('projects/projA/selections')
+      .add({ room: 'Legacy', category: 'Tile' }));
   });
 
   // commProjectId — projectId and subjectRef.id must agree

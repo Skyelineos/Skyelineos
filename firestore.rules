@@ -1822,29 +1822,45 @@ service cloud.firestore {
       // 'authorized' or the authorized-by fields, after its vendor /
       // known-price / changed-since-approval guards. Direct staff writes
       // may keep an existing authorization or clear it (reopen), never set
-      // it. Moving to 'ordered' directly likewise requires the stored doc
-      // to already be authorized with a vendor and a known (non-zero or
-      // pricingComplete-confirmed) price.
+      // it. Moving to 'ordered' directly likewise requires authorization
+      // before and after the write.
       allow create: if isProjectScopedStaff(projectId)
         && request.resource.data.get('purchaseAuthorization', 'not_authorized') != 'authorized'
+        && !(request.resource.data.get('pipelineStatus', 'proposed')
+             in ['ordered', 'delivered', 'installed'])
+        && !(request.resource.data.get('designStatus', 'inReview')
+             in ['ordered', 'installed'])
+        && request.resource.data.get('purchaseAuthorizedBy', null) == null
+        && request.resource.data.get('purchaseAuthorizedByName', null) == null
+        && request.resource.data.get('purchaseAuthorizedAt', null) == null
         && orgIdCreateOk(request.resource.data) && projectOrgParentOk(projectId);
       allow update: if isProjectScopedStaff(projectId) && orgIdImmutable()
         && (request.resource.data.get('purchaseAuthorization', 'not_authorized')
               == resource.data.get('purchaseAuthorization', 'not_authorized')
             || request.resource.data.get('purchaseAuthorization', 'not_authorized') == 'not_authorized')
+        // Stamps are server-written; direct writes may only null ALL of
+        // them together with the not_authorized transition (reopen).
         && (!request.resource.data.diff(resource.data).affectedKeys().hasAny([
               'purchaseAuthorizedBy', 'purchaseAuthorizedByName', 'purchaseAuthorizedAt'])
-            || (request.resource.data.get('purchaseAuthorizedBy', null) == null
+            || (request.resource.data.get('purchaseAuthorization', 'not_authorized') == 'not_authorized'
+                && request.resource.data.get('purchaseAuthorizedBy', null) == null
+                && request.resource.data.get('purchaseAuthorizedByName', null) == null
                 && request.resource.data.get('purchaseAuthorizedAt', null) == null))
+        // Ordered requires authorization before AND after the write —
+        // clearing authorization in the same write cannot launder an order.
         && (!('pipelineStatus' in request.resource.data.diff(resource.data).affectedKeys())
             || request.resource.data.get('pipelineStatus', 'proposed') != 'ordered'
-            || resource.data.get('purchaseAuthorization', 'not_authorized') == 'authorized')
-        // Once authorized, commercial fields freeze for direct writes too
-        // (the server checked vendor/price at authorization; editing them
-        // after would re-price an authorized buy). Clearing authorization
-        // in the same write (reopen) lifts the freeze.
-        && (resource.data.get('purchaseAuthorization', 'not_authorized') != 'authorized'
-            || request.resource.data.get('purchaseAuthorization', 'not_authorized') == 'not_authorized'
+            || (resource.data.get('purchaseAuthorization', 'not_authorized') == 'authorized'
+                && request.resource.data.get('purchaseAuthorization', 'not_authorized') == 'authorized'))
+        // Once authorized (or in fulfillment), commercial fields freeze
+        // for direct writes too (the server checked vendor/price at
+        // authorization; editing them after would re-price an authorized
+        // buy). Reopening to proposed + clearing authorization lifts it.
+        && (((resource.data.get('purchaseAuthorization', 'not_authorized') != 'authorized'
+              && !(resource.data.get('pipelineStatus', 'proposed')
+                   in ['ordered', 'delivered', 'installed']))
+             || (request.resource.data.get('purchaseAuthorization', 'not_authorized') == 'not_authorized'
+                 && request.resource.data.get('pipelineStatus', 'proposed') == 'proposed'))
             || !request.resource.data.diff(resource.data).affectedKeys().hasAny([
                  'unitPrice', 'selectedAmount', 'allowanceAmount', 'varianceAmount',
                  'vendor', 'sku', 'manufacturer', 'quantity', 'orderQuantity',

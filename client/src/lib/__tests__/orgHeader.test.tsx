@@ -15,12 +15,16 @@ describe('withOrgHeader (raw fetch closure)', () => {
     expect(h.get('X-Org-Id')).toBe('orgA');
     expect(h.get('Authorization')).toBe('Bearer token');
   });
-  test('stale X-Org-Id is deleted when no active selection', () => {
-    setActiveOrgSelection('u1', null, 'legacy');
-    const [, init] = withOrgHeader('/api/projects', {
-      headers: { ...auth, 'X-Org-Id': 'orgStale' },
-    }, ORIGIN);
-    expect(new Headers(init?.headers).has('X-Org-Id')).toBe(false);
+  test('explicit caller X-Org-Id wins over the active selection', () => {
+    setActiveOrgSelection('u1', 'orgA', 'active');
+    const init0 = { headers: { ...auth, 'X-Org-Id': 'orgExplicit' } };
+    expect(withOrgHeader('/api/projects', init0, ORIGIN)[1]).toBe(init0);
+  });
+  test('Request-object input gains the header', () => {
+    setActiveOrgSelection('u1', 'orgA', 'active');
+    const req = new Request(`${ORIGIN}/api/projects`, { headers: auth });
+    const [out] = withOrgHeader(req, undefined, ORIGIN);
+    expect((out as Request).headers.get('X-Org-Id')).toBe('orgA');
   });
   test('public/token, cross-origin, and non-api requests pass through untouched', () => {
     setActiveOrgSelection('u1', 'orgA', 'active');

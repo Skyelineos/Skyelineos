@@ -137,6 +137,7 @@ export interface SelectionTransitionPatch {
   approvalHistory?: ApprovalRecord[];
   purchaseAuthorization?: PurchaseAuthorization;
   purchaseAuthorizedBy?: string | null;
+  purchaseAuthorizedByName?: string | null;
   purchaseAuthorizedAt?: string | null;
   approvedBy?: string;
   approvedByName?: string;
@@ -200,6 +201,7 @@ export function transitionSelection(
     patch.clientApprovalStatus = 'Checking w/ Client';
     patch.purchaseAuthorization = 'not_authorized';
     patch.purchaseAuthorizedBy = null;
+    patch.purchaseAuthorizedByName = null;
     patch.purchaseAuthorizedAt = null;
     return patch;
   }
@@ -230,6 +232,7 @@ export function transitionSelection(
     // Approval is NOT purchase authorization — say so in the data.
     patch.purchaseAuthorization = 'not_authorized';
     patch.purchaseAuthorizedBy = null;
+    patch.purchaseAuthorizedByName = null;
     patch.purchaseAuthorizedAt = null;
   }
 

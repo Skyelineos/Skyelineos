@@ -495,6 +495,7 @@ export async function setSelectionPipelineStatus(
     delete patch.approvalHistory;
     delete patch.approvalVersion;
     delete patch.purchaseAuthorizedBy;
+    delete patch.purchaseAuthorizedByName;
     delete patch.purchaseAuthorizedAt;
   }
   await updateDoc(doc(db, 'projects', pid, 'selections', sel.id), {
