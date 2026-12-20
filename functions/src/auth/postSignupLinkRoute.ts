@@ -274,23 +274,32 @@ export function registerPostSignupLinkRoute(
       // re-calls refresh candidates instead of piling up duplicates.
       const queueForReview = async (candidates: FuzzyCandidate[], source: string): Promise<string> => {
         const ref = db.collection('linkReviewQueue').doc(`signup_${uid}`);
+        const data = {
+          userId: uid,
+          userEmail: email || null,
+          userVendorName: vendorName || null,
+          userPhone: payload.phone || null,
+          userCompany: company || null,
+          candidates,
+          status: 'pending',
+          source,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        };
+        let resultId = ref.id;
         await db.runTransaction(async (tx: any) => {
           const cur = await tx.get(ref);
-          const data = {
-            userId: uid,
-            userEmail: email || null,
-            userVendorName: vendorName || null,
-            userPhone: payload.phone || null,
-            userCompany: company || null,
-            candidates,
-            status: 'pending',
-            source,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-          };
-          if (cur.exists && (cur.data() as any)?.status === 'pending') tx.update(ref, data);
-          else tx.set(ref, { ...data, createdAt: admin.firestore.FieldValue.serverTimestamp() });
+          if (!cur.exists) {
+            tx.set(ref, { ...data, createdAt: admin.firestore.FieldValue.serverTimestamp() });
+          } else if ((cur.data() as any)?.status === 'pending') {
+            tx.update(ref, data);
+          } else {
+            // Resolved history is audit trail — never overwrite it.
+            const fresh = db.collection('linkReviewQueue').doc();
+            resultId = fresh.id;
+            tx.set(fresh, { ...data, createdAt: admin.firestore.FieldValue.serverTimestamp() });
+          }
         });
-        return ref.id;
+        return resultId;
       };
 
       // ── 1. Email exact match (VERIFIED only) ───────────────────────
@@ -305,15 +314,17 @@ export function registerPostSignupLinkRoute(
         // resolve by contactId; otherwise queue + 409).
         const variants = [...new Set([rawEmail, email].filter(Boolean))];
         const byId = new Map<string, admin.firestore.DocumentSnapshot>();
+        let saturated = false;
         for (const v of variants) {
           const snap = await db.collection('contacts')
             .where('email', '==', v)
-            .limit(2)
+            .limit(10)
             .get();
+          if (snap.docs.length >= 10) saturated = true;
           snap.docs.forEach((d: any) => byId.set(d.id, d));
         }
         const usable = [...byId.values()].filter((d) => isUsableContact(d.data()));
-        if (usable.length > 1 && !inviteToken) {
+        if ((usable.length > 1 || (saturated && usable.length >= 1)) && !inviteToken) {
           const queueId = await queueForReview(usable.slice(0, 5).map((d) => {
             const c = d.data() as any;
             return {
@@ -393,15 +404,17 @@ export function registerPostSignupLinkRoute(
             if (!contactId && email) {
               const variants = [...new Set([rawEmail, email].filter(Boolean))];
               const byId = new Map<string, any>();
+              let saturated = false;
               for (const v of variants) {
                 const byEmail = await db.collection('contacts')
                   .where('email', '==', v)
-                  .limit(2)
+                  .limit(10)
                   .get();
+                if (byEmail.docs.length >= 10) saturated = true;
                 byEmail.docs.forEach((d: any) => byId.set(d.id, d));
               }
               const usable = [...byId.values()].filter((d) => isUsableContact(d.data()));
-              if (usable.length === 1) contactId = usable[0].id;
+              if (usable.length === 1 && !saturated) contactId = usable[0].id;
             }
             if (contactId) {
               // SKY-003 round 10 (F1): ATOMIC redemption. The old

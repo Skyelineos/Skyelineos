@@ -134,31 +134,44 @@ export function registerLinkQueueResolveRoute(
           return res.status(409).json({ error: 'Contact is archived or blacklisted — restore it before linking' });
         }
         const existingLink = (contactSnap.data() as any)?.linkedUserId;
-        if (existingLink && existingLink !== subUid && reviewerRole === 'projectManager') {
+        if (existingLink && existingLink !== subUid && !['gc', 'admin'].includes(String(reviewerRole))) {
           return res.status(403).json({ error: 'Only GC/admin can override an existing contact link' });
         }
-        // Bidirectional link (override any existing linkedUserId — audit captured below)
+        // Bidirectional link, transactional with rechecks (wave17
+        // TOCTOU): usable + override gate re-evaluated inside the tx.
         // SKY-003 round 5 (Finding 3): staff approval is a trusted
-        // provenance — stamp linkedVia 'staff_approved' so /api/bids/submit
-        // trusts this link when resolving a vendor row through it.
-        await contactRef.set(
-          {
-            linkedUserId: subUid,
-            linkedVia: 'staff_approved',
-            hasPortalAccess: true,
-            updatedAt: now,
-            linkUpdatedBy: reviewerUid,
-          },
-          { merge: true },
-        );
-        const userUpdate: Record<string, any> = {
-          linkedContactId: payload.contactId,
-          updatedAt: now,
-          linkUpdatedBy: reviewerUid,
-        };
-        const upgraded = maybeUpgradeRole((contactSnap.data() as any)?.role);
-        if (upgraded) userUpdate.role = upgraded;
-        await db.collection('users').doc(subUid).set(userUpdate, { merge: true });
+        // provenance — stamp linkedVia 'staff_approved'.
+        const ABORT = 'link-queue-tx-abort';
+        try {
+          await db.runTransaction(async (tx: any) => {
+            const cur = await tx.get(contactRef);
+            if (!cur.exists || !isUsableContact(cur.data())) throw new Error(ABORT);
+            const linkNow = (cur.data() as any)?.linkedUserId;
+            if (linkNow && linkNow !== subUid && !['gc', 'admin'].includes(String(reviewerRole))) {
+              throw new Error(ABORT);
+            }
+            tx.set(contactRef, {
+              linkedUserId: subUid,
+              linkedVia: 'staff_approved',
+              hasPortalAccess: true,
+              updatedAt: now,
+              linkUpdatedBy: reviewerUid,
+            }, { merge: true });
+            const userUpdate: Record<string, any> = {
+              linkedContactId: payload.contactId,
+              updatedAt: now,
+              linkUpdatedBy: reviewerUid,
+            };
+            const upgraded = maybeUpgradeRole((cur.data() as any)?.role);
+            if (upgraded) userUpdate.role = upgraded;
+            tx.set(db.collection('users').doc(subUid), userUpdate, { merge: true });
+          });
+        } catch (e: any) {
+          if (e?.message === ABORT) {
+            return res.status(409).json({ error: 'Contact changed during review — reload and retry' });
+          }
+          throw e;
+        }
         resolvedContactId = payload.contactId;
       } else if (payload.action === 'new_contact') {
         // Use the queue's stored user info as the seed; staff can pass overrides.

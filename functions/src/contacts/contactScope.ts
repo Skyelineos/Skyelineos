@@ -100,7 +100,8 @@ export async function callerCanAccessContact(
   if (!uid) return false;
   const orgId = await safeCallerOrg(db, uid, requestedOrgId);
   if (orgId === 'deny' || !contactOrgOk(contact, orgId)) return false;
-  if (GC_ROLES.has(role)) return true;
+  if (GC_ROLES.has(role)) return true; // GC keeps archived access for restore
+  if (isArchivedContact(contact)) return false;
   if (role !== 'projectManager') return false;
   const scope = await accessibleProjectIds(db, uid, role);
   if (scope === 'all') return false;

@@ -145,7 +145,8 @@ describe('wave17 signup + rules static gates', () => {
     const t = read('functions/src/auth/postSignupLinkRoute.ts');
     expect(t).toContain('isDeactivatedProfile(existingUser)');
     expect(t).toContain("outcome: 'ambiguous_email_match'");
-    expect(t).toContain('.limit(2)');
+    expect(t).toContain('.limit(10)');
+    expect(t).toContain('saturated');
     expect(t).toContain('signup_${uid}');
     expect(t).toContain('const stampRole = roleFromContactRole(invNow.role)');
     expect(t).not.toContain('contactUpdate.role = invNow.role');

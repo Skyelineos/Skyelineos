@@ -180,7 +180,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setActiveOrgId(res.activeOrgId);
       setOrgStatus(res.status);
       // Wave17: AuthContext owns selection; fetchers read orgHeader.
-      // Deny/needs-selection clears the per-uid key so a stale/forged
+      // Deny clears the per-uid key so a stale/forged
       // selection cannot wedge every later sign-in.
       if (res.status === 'deny') localStorage.removeItem(`activeOrgId:${uid}`);
       setActiveOrgSelection(uid, res.activeOrgId, res.status);
@@ -256,7 +256,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                   .docs.forEach((d) => found.set(d.id, d));
               }
               const usable = [...found.values()].filter((d) => isUsableContact(d.data()));
-              if (usable.length !== 1) return; // none or ambiguous: no auto-link
+              if (usable.length === 0) return; // ambiguous (>1): server queues for review
               const idToken = await firebaseUser.getIdToken();
               const resp = await fetch('/api/sub/post-signup-link', {
                 method: 'POST',

@@ -95,6 +95,11 @@ function makeDb(seedDocs: Record<string, any> = {}) {
   });
   return {
     store,
+    runTransaction: async (fn: (tx: any) => Promise<any>) => fn({
+      get: async (ref: any) => ref.get(),
+      set: async (ref: any, data: any, opts?: any) => ref.set(data, opts),
+      update: async (ref: any, data: any) => ref.set(data),
+    }),
     collection: (name: string) => ({
       doc: (id: string) => docRef(`${name}/${id}`),
       add: async (data: any) => {
