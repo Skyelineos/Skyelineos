@@ -11,7 +11,7 @@
 import * as admin from 'firebase-admin';
 import { requireStaff } from '../middleware/rbac';
 import { resolveOrgIdForWrite } from '../lib/tenantAuth';
-import { contactsForCaller, listUnclaimedSubsForCaller, listMineForCaller, pmContactCreateAllowed } from './contactScope';
+import { contactsForCaller, listUnclaimedSubsForCaller, listMineForCaller, pmContactCreateAllowed, preferredVendorsForCaller } from './contactScope';
 import { normalizeRole } from '../middleware/rbac';
 import { CONTACT_PROTECTED_FIELDS } from '../middleware/projectScope';
 
@@ -68,6 +68,18 @@ export function registerContactDirectoryRoutes(
   // Sub-portal claim candidates. Non-GC callers get ONLY the unlinked
   // sub contact(s) whose email exactly matches their verified sign-in
   // email (body.email must equal it). GC/admin keep the bulk list.
+  // Preferred vendors for a selection category (designer bid picker).
+  app.get('/api/contacts/preferred-vendors', authMiddleware, async (req: any, res: any) => {
+    try {
+      const result = await preferredVendorsForCaller(db, req.user?.uid, req.userProfile?.role, req.query?.category);
+      if (!result.ok) { res.status(result.status).json({ error: result.error }); return; }
+      res.json(result.vendors);
+    } catch (error) {
+      console.error('preferred-vendors error:', error);
+      res.status(500).json({ error: 'Failed to fetch preferred vendors' });
+    }
+  });
+
   app.post('/api/contacts/list-unclaimed-subs', authMiddleware, async (req: any, res: any) => {
     try {
       const result = await listUnclaimedSubsForCaller(

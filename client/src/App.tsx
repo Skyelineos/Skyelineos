@@ -209,7 +209,7 @@ function Router() {
       <Route path="/admin/link-queue">
         <ProtectedRoute>
           <RoleGuard
-            allowedRoles={['admin', 'gc', 'projectManager']}
+            allowedRoles={['admin', 'gc']}
             showNotAuthorized
           >
             <Suspense fallback={<MinimalSpinner title="Loading link queue" />}>
@@ -251,7 +251,7 @@ function Router() {
       <Route path="/projects/setup">
         <ProtectedRoute>
           <RoleGuard
-            allowedRoles={['admin', 'gc', 'projectManager']}
+            allowedRoles={['admin', 'gc']}
             showNotAuthorized
           >
             <Suspense
@@ -265,7 +265,7 @@ function Router() {
       <Route path="/projects/setup/:draftId">
         <ProtectedRoute>
           <RoleGuard
-            allowedRoles={['admin', 'gc', 'projectManager']}
+            allowedRoles={['admin', 'gc']}
             showNotAuthorized
           >
             <Suspense
@@ -501,7 +501,7 @@ function Router() {
       <Route path="/expenses">
         <ProtectedRoute>
           <RoleGuard
-            allowedRoles={['admin', 'gc', 'projectManager']}
+            allowedRoles={['admin', 'gc']}
             showNotAuthorized
           >
             <Suspense fallback={<MinimalSpinner title="Loading Expenses" />}>
@@ -866,7 +866,7 @@ function Router() {
       <Route path="/contracts">
         <ProtectedRoute>
           <RoleGuard
-            allowedRoles={['admin', 'gc', 'projectManager']}
+            allowedRoles={['admin', 'gc']}
             showNotAuthorized
           >
             <Suspense fallback={<MinimalSpinner title="Loading Contracts" />}>
@@ -1018,7 +1018,7 @@ function Router() {
       <Route path="/sales">
         <ProtectedRoute>
           <RoleGuard
-            allowedRoles={['admin', 'gc', 'projectManager']}
+            allowedRoles={['admin', 'gc']}
             showNotAuthorized
           >
             <Suspense fallback={<MinimalSpinner title="Loading Sales" />}>

@@ -13,6 +13,8 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { authFetch } from '@/lib/authFetch';
+import { canonicalRole } from '@shared/roleNormalize';
 import {
   findDuplicateContacts,
   computeMergeUpdates,
@@ -242,8 +244,20 @@ export default function Contacts() {
     resolve: (r: DuplicateResolution) => void;
   } | null>(null);
 
-  // Subscribe to contacts
+  // Subscribe to contacts. PM: assigned-project directory DTO via API
+  // (direct read would expose the whole directory + compliance fields).
+  const isPmContacts = canonicalRole(user?.role) === 'projectManager';
   useEffect(() => {
+    if (isPmContacts) {
+      let cancelled = false;
+      const load = () => authFetch('/api/contacts')
+        .then(async (res) => { if (!res.ok) throw new Error(String(res.status)); return res.json(); })
+        .then((rows) => { if (!cancelled) { setContacts(Array.isArray(rows) ? rows : []); setIsLoading(false); } })
+        .catch(() => { if (!cancelled) setIsLoading(false); });
+      load();
+      const t = setInterval(load, 60_000);
+      return () => { cancelled = true; clearInterval(t); };
+    }
     const q = query(collection(db, 'contacts'), orderBy('createdAt', 'desc'));
     const unsub = onSnapshot(
       q,
@@ -258,7 +272,7 @@ export default function Contacts() {
       }
     );
     return unsub;
-  }, []);
+  }, [isPmContacts]);
 
   // Subscribe to trades
   useEffect(() => {

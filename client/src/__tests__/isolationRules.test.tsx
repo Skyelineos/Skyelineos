@@ -133,6 +133,11 @@ beforeAll(async () => {
     await db.doc('permits/permitA').set({ projectId: 'projA', type: 'building' });
     await db.doc('projectTasks/ptA').set({ projectId: 'projA', clientVisible: true, subcontractorVisible: true, designerVisible: true });
     await db.doc('communications/thread1').set({ memberUids: [UID.clientA], visibility: 'client' });
+    await db.doc('linkReviewQueue/lrq1').set({ subUid: UID.subA, contactId: 'c1', status: 'pending' });
+    // Designer-of-record ONLY (not in assignedUserIds)
+    await db.doc('projects/projC').set({ name: 'Project C', assignedUserIds: [UID.pmA], assignedDesignerId: UID.designerA });
+    await db.doc('tasks/taskC').set({ projectId: 'projC', title: 'C task', status: 'todo', assigneeRole: 'designer' });
+    await db.doc('documents/docC').set({ projectId: 'projC', name: 'C doc', category: 'design' });
 
     const bucket = ctx.storage();
     for (const path of [
@@ -904,5 +909,19 @@ describe('P0 round 4', () => {
     await assertFails(fs('pmA').doc(`contacts/${c.id}`).update({linkedUserId:UID.pmA}));
     await assertFails(fs('pmA').collection('salesPitchSections').add({title:'x'}));
     await assertFails(fs('pmA').collection('public_content').add({title:'x'}));
+  });
+  test('wave7 linkReviewQueue: PM/designer/client/sub denied, GC/admin ok', async () => {
+    for (const who of ['pmA','pmB','designerA','clientA','subA'] as Who[]) {
+      await assertFails(fs(who).doc('linkReviewQueue/lrq1').get());
+      await assertFails(fs(who).doc('linkReviewQueue/lrq1').update({status:'resolved'}));
+    }
+    await assertSucceeds(fs('gc').doc('linkReviewQueue/lrq1').get());
+    await assertSucceeds(fs('admin').doc('linkReviewQueue/lrq1').update({status:'resolved'}));
+  });
+  test('wave7 designer-of-record only: project/task/document read, other designer project denied', async () => {
+    await assertSucceeds(fs('designerA').doc('projects/projC').get());
+    await assertSucceeds(fs('designerA').doc('tasks/taskC').get());
+    await assertSucceeds(fs('designerA').doc('documents/docC').get());
+    await assertFails(fs('designerA').doc('projects/projB').get());
   });
 });

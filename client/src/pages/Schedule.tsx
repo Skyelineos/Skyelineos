@@ -18,7 +18,8 @@ import { CalendarDays, User, Building2, Wrench, Users, TrendingUp, Clock, AlertT
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { collection, getDocs, query as fsQuery, where } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
-import { getScopedDocs, scopeKey } from '@/lib/projectScope';
+import { fetchPmProjectsViaApi, getScopedDocs, scopeKey } from '@/lib/projectScope';
+import { canonicalRole } from '@shared/roleNormalize';
 import { useProjectScope } from '@/hooks/useProjectScope';
 
 
@@ -30,20 +31,28 @@ export default function Schedule() {
   const [tradesOpen, setTradesOpen] = useState(false);
   const isMobile = useIsMobile();
 
-  // Fetch active projects directly from Firestore (org IAM blocks /api/projects)
-  // Isolation round (Dec 14 2026): PMs read only assigned projects + their
-  // tasks (rules reject an unfiltered PM list); admin/gc are unchanged.
+  // Active projects: PM via sanitized API (no direct projects read),
+  // designer assignment-scoped, admin/gc company-wide.
   const scope = useProjectScope();
   const { data: activeProjects = [], error: projectsError } = useQuery<any>({
     queryKey: ['/api/projects', scopeKey(scope)],
     enabled: scope.kind !== 'loading',
     queryFn: async () => {
       if (scope.kind === 'none') return [];
-      const snap = await getDocs(
-        scope.kind === 'projects'
-          ? fsQuery(collection(db, 'projects'), where('assignedUserIds', 'array-contains', String(user?.id ?? '')))
-          : collection(db, 'projects'),
-      );
+      // PMs cannot read projects/{id} directly — sanitized API list.
+      if (canonicalRole(user?.role) === 'projectManager') return fetchPmProjectsViaApi();
+      if (scope.kind === 'projects') {
+        // Designer: assignedUserIds + designer-of-record, scope-filtered.
+        const uid = String(user?.id ?? '');
+        const snaps = await Promise.all([
+          getDocs(fsQuery(collection(db, 'projects'), where('assignedUserIds', 'array-contains', uid))),
+          getDocs(fsQuery(collection(db, 'projects'), where('assignedDesignerId', '==', uid))),
+        ]);
+        const byId = new Map<string, any>();
+        snaps.forEach((snap) => snap.docs.forEach((d) => byId.set(d.id, { id: d.id, ...d.data() })));
+        return [...byId.values()].filter((r) => scope.projectIds.includes(r.id));
+      }
+      const snap = await getDocs(collection(db, 'projects'));
       return snap.docs.map(d => ({ id: d.id, ...d.data() } as any));
     },
     select: (data: any[]) => data.filter(project => project.status === 'active'),

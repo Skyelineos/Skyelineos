@@ -1613,9 +1613,11 @@ service cloud.firestore {
     // record couldn't be auto-linked. Per docs/decisions.md D-012-h.
     // Cloud Function writes entries; staff reads + resolves.
     match /linkReviewQueue/{entryId} {
-      allow read: if isGC() || isAdmin();
+      // Wave 7: link resolution is GC/admin only — PM read/update leaked
+      // sub-to-contact linkage internals (route guard narrowed to match).
+      allow read: if isGCOnly();
       allow create: if false;          // Cloud Function only (admin SDK)
-      allow update: if isGC() || isAdmin();   // staff marks resolved
+      allow update: if isGCOnly();     // GC/admin marks resolved
       allow delete: if isAdmin();
     }
 
