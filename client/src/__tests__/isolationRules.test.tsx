@@ -923,5 +923,9 @@ describe('P0 round 4', () => {
     await assertSucceeds(fs('designerA').doc('tasks/taskC').get());
     await assertSucceeds(fs('designerA').doc('documents/docC').get());
     await assertFails(fs('designerA').doc('projects/projB').get());
+    // List-query shape the scoped screens use must be provable by rules.
+    const snap = await fs('designerA').collection('projects')
+      .where('assignedDesignerId', '==', UID.designerA).get();
+    expect(snap.docs.map((d: any) => d.id)).toContain('projC');
   });
 });

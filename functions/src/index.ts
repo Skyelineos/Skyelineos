@@ -275,8 +275,10 @@ registerQbExportRoutes(app, db);  // GET /api/financial/qb-export/preview + POST
 // still get every project; a PM gets ONLY assigned projects (projects read
 // rule: isGCOnly() || pmInList()).
 // Wave 7 tenant scan filter: dual-read org filter for whole-collection
-// server scans. No memberships = legacy unchanged; one org = that org +
-// legacy docs; multi-org without selection throws (fail closed 500).
+// server scans. No memberships = legacy unchanged; skyeline org = skyeline
+// + legacy (no-orgId) docs; any other org = only its own docs, legacy
+// excluded (filterDocsForOrg legacyOrgId='skyeline'); multi-org without
+// selection throws (fail closed 500).
 async function orgFilterRows<T extends { orgId?: unknown }>(uid: string, rows: T[]): Promise<T[]> {
   const orgId = await resolveCallerOrgId(db as any, uid);
   return filterDocsForOrg(rows, orgId);

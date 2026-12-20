@@ -52,7 +52,7 @@ export function useScopedProjectList(): { id: string; name: string; status?: str
          ...(canonicalRole(user?.role) === 'designer'
            ? [query(collection(db, 'projects'), where('assignedDesignerId', '==', uid))] : [])]
       : [collection(db, 'projects')];
-    Promise.all(queries.map((q) => getDocs(q as any)))
+    Promise.allSettled(queries.map((q) => getDocs(q as any))).then((rs) => rs.filter((r): r is PromiseFulfilledResult<any> => r.status === 'fulfilled').map((r) => r.value))
       .then((snaps) => {
         if (cancelled) return;
         const byId = new Map<string, { id: string; name: string; status?: string }>();

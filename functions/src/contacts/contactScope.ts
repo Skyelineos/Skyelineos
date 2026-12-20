@@ -258,7 +258,7 @@ export async function preferredVendorsForCaller(
   db: admin.firestore.Firestore, uid: string, rawRole: unknown, category: unknown,
 ): Promise<{ ok: true; vendors: Record<string, any>[] } | { ok: false; status: number; error: string }> {
   const role = normalizeRole(rawRole);
-  if (!GC_ROLES.has(role) && role !== 'projectManager' && role !== 'designer') {
+  if (!GC_ROLES.has(role) && role !== 'designer') {
     return { ok: false, status: 403, error: 'Insufficient permissions' };
   }
   const cat = typeof category === 'string' ? category.trim() : '';
@@ -269,7 +269,7 @@ export async function preferredVendorsForCaller(
   const orgId = await resolveCallerOrgId(db as any, uid);
   rows = filterDocsForOrg(rows, orgId);
   const vendors = rows
-    .filter((r) => r.blacklisted !== true && isUnlinkedSubOrVendor(r))
+    .filter((r) => r.blacklisted !== true && isSubOrVendorContact(r))
     .map((r) => ({
       id: r.id,
       name: r.name || [r.firstName, r.lastName].filter(Boolean).join(' ') || r.company || 'Unnamed',
@@ -280,7 +280,7 @@ export async function preferredVendorsForCaller(
     }));
   return { ok: true, vendors };
 }
-function isUnlinkedSubOrVendor(data: Record<string, any>): boolean {
+function isSubOrVendorContact(data: Record<string, any>): boolean {
   const role = String(data.role || '').toLowerCase().trim();
   const type = String(data.type || '').toLowerCase().trim();
   return SUB_ROLES.has(role) || SUB_ROLES.has(type);

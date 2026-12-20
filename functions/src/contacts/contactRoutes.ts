@@ -72,7 +72,7 @@ export function registerContactDirectoryRoutes(
   app.get('/api/contacts/preferred-vendors', authMiddleware, async (req: any, res: any) => {
     try {
       const result = await preferredVendorsForCaller(db, req.user?.uid, req.userProfile?.role, req.query?.category);
-      if (!result.ok) { res.status(result.status).json({ error: result.error }); return; }
+      if (result.ok === false) { res.status(result.status).json({ error: result.error }); return; }
       res.json(result.vendors);
     } catch (error) {
       console.error('preferred-vendors error:', error);

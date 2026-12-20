@@ -43,11 +43,12 @@ export default function Schedule() {
       if (canonicalRole(user?.role) === 'projectManager') return fetchPmProjectsViaApi();
       if (scope.kind === 'projects') {
         // Designer: assignedUserIds + designer-of-record, scope-filtered.
-        const uid = String(user?.id ?? '');
-        const snaps = await Promise.all([
+        const uid = (user as any)?.firebaseUid || String(user?.id ?? '');
+        const settled = await Promise.allSettled([
           getDocs(fsQuery(collection(db, 'projects'), where('assignedUserIds', 'array-contains', uid))),
           getDocs(fsQuery(collection(db, 'projects'), where('assignedDesignerId', '==', uid))),
         ]);
+        const snaps = settled.filter((r): r is PromiseFulfilledResult<any> => r.status === 'fulfilled').map((r) => r.value);
         const byId = new Map<string, any>();
         snaps.forEach((snap) => snap.docs.forEach((d) => byId.set(d.id, { id: d.id, ...d.data() })));
         return [...byId.values()].filter((r) => scope.projectIds.includes(r.id));
