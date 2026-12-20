@@ -4,6 +4,7 @@ import { PageHeader } from '@/components/common/PageHeader';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { collection, onSnapshot, orderBy, query } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { knownProgress } from '@/lib/projectProgress';
 import {
   BarChart2, TrendingUp, TrendingDown, Briefcase,
   Target, FileSpreadsheet, ArrowUpRight,
@@ -322,14 +323,16 @@ function WipReport({ projects, contracts }: { projects: any[]; contracts: Contra
       .map(p => {
         const client = contracts.find(c => c.projectId === p.id && c.type === 'client_build');
         const total = client ? contractTotal(client) : 0;
-        const pct = (p.completePct ?? p.progress ?? 0) / 100;
-        const earned = total * pct;
+        // Unknown completion is not 0%: earned/WIP cannot be computed,
+        // so they render not-set instead of a fabricated number.
+        const known = knownProgress(p.completePct ?? p.progress);
         const billed = client ? contractPaid(client) : 0;
-        const wip = earned - billed;
-        return { id: p.id, name: p.name, total, pct: pct * 100, earned, billed, wip };
+        const earned = known === null ? null : total * (known / 100);
+        const wip = earned === null ? null : earned - billed;
+        return { id: p.id, name: p.name, total, pct: known, earned, billed, wip };
       })
       .filter(r => r.total > 0)
-      .sort((a, b) => b.wip - a.wip);
+      .sort((a, b) => (b.wip ?? -Infinity) - (a.wip ?? -Infinity));
   }, [projects, contracts]);
 
   return (
@@ -359,10 +362,10 @@ function WipReport({ projects, contracts }: { projects: any[]; contracts: Contra
                   <tr key={r.id}>
                     <td className="py-2 px-2 font-medium">{r.name}</td>
                     <td className="py-2 px-2 text-right tabular-nums">{fmt(r.total)}</td>
-                    <td className="py-2 px-2 text-right tabular-nums">{fmtPct(r.pct)}</td>
-                    <td className="py-2 px-2 text-right tabular-nums">{fmt(r.earned)}</td>
+                    <td className="py-2 px-2 text-right tabular-nums">{r.pct === null ? 'Not set' : fmtPct(r.pct)}</td>
+                    <td className="py-2 px-2 text-right tabular-nums">{r.earned === null ? 'Not set' : fmt(r.earned)}</td>
                     <td className="py-2 px-2 text-right tabular-nums">{fmt(r.billed)}</td>
-                    <td className={`py-2 px-2 text-right tabular-nums font-semibold ${r.wip > 0 ? 'text-amber-700' : r.wip < 0 ? 'text-green-700' : 'text-gray-500'}`}>{fmt(r.wip)}</td>
+                    <td className={`py-2 px-2 text-right tabular-nums font-semibold ${r.wip !== null && r.wip > 0 ? 'text-amber-700' : r.wip !== null && r.wip < 0 ? 'text-green-700' : 'text-gray-500'}`}>{r.wip === null ? 'Not set' : fmt(r.wip)}</td>
                   </tr>
                 ))}
               </tbody>

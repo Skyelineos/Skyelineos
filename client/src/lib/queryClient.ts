@@ -226,7 +226,7 @@ export const apiRequest = async (
     options = {
       method,
       ...(arg3 !== undefined && method !== 'GET'
-        ? { body: typeof arg3 === 'string' ? arg3 : JSON.stringify(arg3) }
+        ? { body: (typeof arg3 === 'string' || arg3 instanceof FormData) ? arg3 : JSON.stringify(arg3) }
         : {}),
     };
   } else {
@@ -239,11 +239,19 @@ export const apiRequest = async (
     
     // Build headers with Firebase authentication
     const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
       'Cache-Control': 'no-cache', // Force refresh
       ...(options.headers as Record<string, string> || {}),
       ...orgHeaders(),
     };
+    // Wave 25-B: FormData must NOT carry a manual Content-Type — the
+    // browser sets multipart/form-data with its boundary. Forcing
+    // application/json (the old default) made every multipart upload
+    // through apiRequest unreadable by the server.
+    if (options.body instanceof FormData) {
+      delete headers['Content-Type'];
+    } else if (!headers['Content-Type']) {
+      headers['Content-Type'] = 'application/json';
+    }
     if (!orgHeaders()['X-Org-Id']) delete headers['X-Org-Id'];
 
     // Wait for Firebase Auth to hydrate before reading currentUser.
