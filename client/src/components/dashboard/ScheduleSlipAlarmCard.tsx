@@ -56,15 +56,16 @@ export function ScheduleSlipAlarmCard() {
       }
 
       // Fetch live progress in parallel — each call is one-shot.
-      // If it throws we fall back to 0 (still surfaces overdue/due-soon).
+      // Unknown progress stays null (overdue/due-soon still surface;
+      // the progress-based at-risk flag does not fire on a fake 0%).
       const results = await Promise.all(
         projects.map(async p => {
-          let pct = 0;
+          let pct: number | null = null;
           try {
             const live = await calculateLiveProgress(p.id);
-            pct = live.completionPercentage || 0;
+            pct = live.completionPercentage;
           } catch {
-            // ignore — default 0
+            // ignore — progress unknown
           }
           const target = p.targetCompletion || p.targetCompletionDate || null;
           const slip = computeScheduleSlip(target, p.status || 'active', pct);

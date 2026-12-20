@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useEstimates } from '@/hooks/useEstimates';
 import { calculateLiveProgress } from '@/lib/progressUtils';
+import { formatProgress, progressBarValue } from '@/lib/projectProgress';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -31,8 +32,8 @@ interface ProjectFinancials {
   profitToDate: number;
   burnRate: number;
   profitMargin: number;
-  completionPercentage: number;
-  budgetUtilization: number;
+  completionPercentage: number | null;
+  budgetUtilization: number | null;
   cashFlowHealth: 'good' | 'warning' | 'critical';
   lastPaymentDate?: string;
   nextMilestone?: string;
@@ -97,24 +98,21 @@ export function PerProjectAccountingTab() {
       const monthsActive = Math.max(1, (Date.now() - projectStartDate.getTime()) / (1000 * 60 * 60 * 24 * 30));
       const burnRate = totalCosts / monthsActive;
 
-      // Use live progress data when available, fallback to simplified calculation
-      const completionPercentage = liveProgress?.completionPercentage ?? (
-        project.status === 'completed' ? 100 : 
-        project.status === 'in_progress' ? Math.min(90, (clientPaid / (project.estimatedBudget || 1)) * 100) :
-        project.status === 'active' ? Math.min(75, (clientPaid / (project.estimatedBudget || 1)) * 100) : 0
-      );
-
-      // Use live budget utilization when available, fallback to simplified calculation
+      // Live progress only. The old fallback invented a completion %
+      // from dollars paid and status caps — unknown now stays null
+      // and renders "Not set".
+      const completionPercentage = liveProgress?.completionPercentage ?? null;
       const budgetUtilization = liveProgress?.budgetUtilization ?? (
-        (project.estimatedBudget || estimateTotal) > 0 ? 
-        (totalCosts / (project.estimatedBudget || estimateTotal)) * 100 : 0
+        (project.estimatedBudget || estimateTotal) > 0
+          ? (totalCosts / (project.estimatedBudget || estimateTotal)) * 100
+          : null
       );
 
       // Cash flow health assessment
       let cashFlowHealth: 'good' | 'warning' | 'critical' = 'good';
       if (clientBalance < 0 || remainingToPay > clientBalance * 1.5) {
         cashFlowHealth = 'critical';
-      } else if (remainingToPay > clientBalance || budgetUtilization > 85) {
+      } else if (remainingToPay > clientBalance || (budgetUtilization ?? 0) > 85) {
         cashFlowHealth = 'warning';
       }
 
@@ -458,19 +456,19 @@ export function PerProjectAccountingTab() {
                     <div>
                       <div className="flex justify-between text-sm mb-1">
                         <span>Project Completion</span>
-                        <span>{project.completionPercentage.toFixed(0)}%</span>
+                        <span>{formatProgress(project.completionPercentage)}</span>
                       </div>
-                      <Progress value={project.completionPercentage} className="h-2" />
+                      <Progress value={progressBarValue(project.completionPercentage)} className="h-2" />
                     </div>
                     
                     <div>
                       <div className="flex justify-between text-sm mb-1">
                         <span>Budget Utilization</span>
-                        <span>{project.budgetUtilization.toFixed(0)}%</span>
+                        <span>{formatProgress(project.budgetUtilization)}</span>
                       </div>
-                      <Progress 
-                        value={Math.min(100, project.budgetUtilization)} 
-                        className={`h-2 ${project.budgetUtilization > 100 ? '[&>div]:bg-red-500' : project.budgetUtilization > 85 ? '[&>div]:bg-yellow-500' : ''}`}
+                      <Progress
+                        value={Math.min(100, progressBarValue(project.budgetUtilization))}
+                        className={`h-2 ${(project.budgetUtilization ?? 0) > 100 ? '[&>div]:bg-red-500' : (project.budgetUtilization ?? 0) > 85 ? '[&>div]:bg-yellow-500' : ''}`}
                       />
                     </div>
                   </div>

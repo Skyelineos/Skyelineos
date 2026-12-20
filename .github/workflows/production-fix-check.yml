@@ -90,6 +90,11 @@ jobs:
         run: node --test scripts/set-maintenance-flag.test.mjs
       - name: Client unit tests (non-emulator)
         run: npm run test:client-unit
+      - name: Unreachable client files (dead-code guard)
+        # Wave25-C: import graph from main.tsx + tests; a client file
+        # nothing reachable imports must be deleted or allowlisted with
+        # a reason in scripts/check-unreachable-client.mjs.
+        run: npm run check:unreachable-client
       - name: Script + staging guard tests
         run: node --test scripts/mobile-audit.test.mjs scripts/verify-firestore-indexes.test.mjs scripts/staging-guards.test.mjs
       - name: Tenant inventory strict (gate-2 completeness)

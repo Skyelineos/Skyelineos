@@ -12,6 +12,7 @@ import ClientInvoicesPanel from './ClientInvoicesPanel';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
+import { knownProgress, formatProgress, progressBarValue } from '@/lib/projectProgress';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -394,7 +395,7 @@ export default function ClientFinancials({ projectId, userRole }: ClientFinancia
     .reduce((sum, d) => sum + (d.paidAmount ?? d.amount), 0);
   const remaining = currentContract - totalPaid;
   const overUnder = contractAmount > 0 ? approvedCOs : 0;
-  const progress = project.progress ?? 0;
+  const progress = knownProgress(project.progress); // null = not set, never fake 0%
   const phaseIndex = PHASES.indexOf(project.currentPhase || '');
   const days = daysRemaining(project.estimatedCompletion);
 
@@ -625,8 +626,8 @@ export default function ClientFinancials({ projectId, userRole }: ClientFinancia
           <div>
             <div className="flex items-center justify-between mb-2">
               <div>
-                <span className="text-3xl font-bold" style={{ color: '#C9A96E' }}>{progress}%</span>
-                <span className="text-gray-500 text-sm ml-2">complete</span>
+                <span className="text-3xl font-bold" style={{ color: '#C9A96E' }}>{formatProgress(progress)}</span>
+                <span className="text-gray-500 text-sm ml-2">{progress === null ? '' : 'complete'}</span>
               </div>
               {project.currentPhase && (
                 <span className="text-sm font-medium px-3 py-1 rounded-full"
@@ -638,7 +639,7 @@ export default function ClientFinancials({ projectId, userRole }: ClientFinancia
             <div className="h-3 bg-gray-100 rounded-full overflow-hidden">
               <div
                 className="h-full rounded-full transition-all"
-                style={{ width: `${progress}%`, backgroundColor: '#C9A96E' }}
+                style={{ width: `${progressBarValue(progress)}%`, backgroundColor: '#C9A96E' }}
               />
             </div>
           </div>
