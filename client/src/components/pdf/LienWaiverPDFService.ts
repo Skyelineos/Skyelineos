@@ -156,12 +156,12 @@ export function buildLienWaiverText(d: LienWaiverData): string[] {
     ...effectiveness,
     scope,
     '',
-    `The undersigned warrants that the undersigned either has already paid or will use the money the undersigned receives from the ${s.progress ? 'progress' : 'final'} payment promptly to pay in full all the undersigned's laborers, subcontractors, materialmen, and suppliers for all work, materials, equipment, or combination of work, materials, and equipment that are the subject of this waiver and release.`,
+    `The undersigned warrants that the undersigned either has already paid or will use the money the undersigned receives from this ${s.progress ? 'progress' : 'final'} payment promptly to pay in full all the undersigned's laborers, subcontractors, materialmen, and suppliers for all work, materials, equipment, or combination of work, materials, and equipment that are the subject of this waiver and release.`,
     '',
     `Dated: ${d.signedDate || '________________________'}`,
     `(${d.subCompany || d.subName || 'Company Name'})`,
     `By: ${d.signedName || '________________________'}`,
-    `It's: ${d.signerTitle || '________________________'}`,
+    `${legacyFinal ? "It's" : 'Its'}: ${d.signerTitle || '________________________'}`,
   ];
 }
 

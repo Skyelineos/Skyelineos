@@ -1033,7 +1033,11 @@ export default function AccountsPayable() {
                                       const methodNorm = methodRaw.trim().toLowerCase();
                                       if (methodNorm !== 'ach' && methodNorm !== 'check') throw new Error('Payment method must be check or ACH');
                                       const method = methodNorm === 'ach' ? 'ach' as const : 'check' as const;
-                                      const unconditional = !window.confirm('Conditional waiver (normal: takes effect when paid)? OK = conditional. Cancel ONLY if the sub has ALREADY received cleared funds and you want an unconditional DRAFT (attorney review required).');
+                                      const condRaw = window.prompt('Waiver type: conditional (normal, takes effect when paid) or unconditional (DRAFT, only if sub already received cleared funds)', 'conditional');
+                                      if (condRaw === null) return;
+                                      const condNorm = condRaw.trim().toLowerCase();
+                                      if (condNorm !== 'conditional' && condNorm !== 'unconditional') throw new Error('Waiver type must be conditional or unconditional');
+                                      const unconditional = condNorm === 'unconditional';
                                       const waiverType = lienWaiverTypeFor({ cumulativeInvoiced: cumulative, poTotal, method, unconditional });
                                       if (waiverType==='unknown') throw new Error('PO total unknown');
                                       const kind = waiverType.replace(/-/g, ' ').toUpperCase();
