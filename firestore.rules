@@ -2327,6 +2327,26 @@ service cloud.firestore {
       allow read: if isGCOnly();
     }
 
+    // Collection-group reads for the dashboard Action Center / AR-AP
+    // cards (collectionGroup bidRequests, selections, draws). Without
+    // a recursive-wildcard match these queries were denied wholesale
+    // and the cards reported "couldn't load" (Dec 20 dashboard).
+    // GC/admin only: a PM's unfiltered collectionGroup query cannot
+    // prove per-project assignment, so PMs keep the per-project
+    // direct reads above and the card shows that source as
+    // unavailable rather than leaking cross-project rows. Draws are
+    // financial (D-001: PM no read) — same GC/admin gate. Read-only;
+    // writes still match only the project-scoped rules.
+    match /{path=**}/bidRequests/{requestId} {
+      allow read: if isGCOnly();
+    }
+    match /{path=**}/selections/{selectionId} {
+      allow read: if isGCOnly();
+    }
+    match /{path=**}/draws/{drawId} {
+      allow read: if isGCOnly();
+    }
+
     // Draws (payment milestones) — clients can read their project's draws; GC manages.
     // Draws — financial. Read-blocked for PM (isGCOnly). Designer + the
     // project's client keep read access.
@@ -2723,7 +2743,12 @@ service cloud.firestore {
           || (settingBase() == 'notificationRules' && keys.hasOnly(['flows','updatedAt','updatedBy','orgId']))
           || (settingBase() == 'migrations' && keys.hasOnly(['pipelineV2_migrated','ranAt','mappedCount','deletedCount','pendingDeletes','orgId']));
       }
-      allow read: if settingOrgOk() && orgReadOk(resource.data) && (isGCOnly()
+      // Missing-doc get must return not-exists, not permission-denied:
+      // orgReadOk(resource.data) errors when resource is null, which
+      // denied every dashboard settings read before any settings doc
+      // was created (Dec 20 E2E dashboard PAGEERR). Role/allowlist
+      // checks below still gate who may probe existence.
+      allow read: if settingOrgOk() && (resource == null || orgReadOk(resource.data)) && (isGCOnly()
         || (isProjectManager() && settingBase() in ['companyInfo','pipeline','projectDefaults'])
         || (isSubOnly() && settingBase() == 'companyInfo'));
       allow create: if isGCOnly() && settingKnown() && settingOrgOk()

@@ -30,7 +30,7 @@ export function TeamAccessRequestsCard() {
     const q = query(collection(db, 'users'), where('role', '==', 'pending_team'));
     const unsub = onSnapshot(q, snap => {
       setPending(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) })));
-    });
+    }, () => {});
     return () => unsub();
   }, []);
 
