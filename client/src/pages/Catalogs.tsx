@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { filterRowsForActiveOrg, orgStamp } from '@/lib/settingsDoc';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -155,7 +156,7 @@ function ItemDialog({ open, onClose, editItem }: ItemDialogProps) {
         await updateDoc(doc(db, 'catalogs', editItem.id), payload);
         toast({ title: 'Item updated' });
       } else {
-        await addDoc(collection(db, 'catalogs'), payload);
+        await addDoc(collection(db, 'catalogs'), { ...payload, ...orgStamp() });
         toast({ title: 'Item added' });
       }
       onClose();
@@ -347,7 +348,7 @@ export default function Catalogs() {
   useEffect(() => {
     const q = query(collection(db, 'catalogs'), orderBy('name'));
     const unsub = onSnapshot(q, snap => {
-      setItems(snap.docs.map(d => ({ id: d.id, ...d.data() } as CatalogItem)));
+      setItems(filterRowsForActiveOrg(snap.docs.map(d => ({ id: d.id, ...d.data() } as CatalogItem))));
     }, console.error);
     return () => unsub();
   }, []);

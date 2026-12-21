@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { filterRowsForActiveOrg, orgStamp } from '@/lib/settingsDoc';
 import { loadContacts } from '@/lib/contacts/loadContacts';
 import {
   collection, doc, onSnapshot, query, serverTimestamp, updateDoc, where,
@@ -29,10 +30,8 @@ export function MissingTradeScopesCard() {
   // Trades from Firestore
   useEffect(() => {
     const unsub = onSnapshot(collection(db, 'trades'), snap => {
-      setTrades(snap.docs.map(d => {
-        const data = d.data() as any;
-        return { id: d.id, name: String(data.name || ''), defaultScope: String(data.defaultScope || '') };
-      }));
+      setTrades(filterRowsForActiveOrg(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) })))
+        .map((data: any) => ({ id: data.id, name: String(data.name || ''), defaultScope: String(data.defaultScope || '') })));
     }, () => {});
     return () => unsub();
   }, []);

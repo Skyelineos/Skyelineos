@@ -19,16 +19,28 @@ import {
   roleToAudience, defaultFlow, getTrigger,
 } from './triggerCatalog';
 
-const RULES_DOC = 'settings/notificationRules';
+// Builder2 singleton: legacy org keeps settings/notificationRules;
+// any other org's flows live at settings/notificationRules__{orgId}.
+export function notificationRulesDoc(scope?: string | null): string {
+  return scope && scope !== 'skyeline' ? `settings/notificationRules__${scope}` : 'settings/notificationRules';
+}
+async function scopeForProject(db: admin.firestore.Firestore, projectId?: string): Promise<string | null> {
+  if (!projectId) return null;
+  try {
+    const snap = await db.collection('projects').doc(projectId).get();
+    const orgId = snap.exists ? (snap.data() as any)?.orgId : null;
+    return typeof orgId === 'string' && orgId && orgId !== 'skyeline' ? orgId : null;
+  } catch { return null; }
+}
 
 interface RulesShape {
   flows?: Record<string, Partial<Record<Audience, Flow>>>;
 }
 
 /** Load the admin-saved flows doc (best-effort; falls back to defaults). */
-export async function loadRules(db: admin.firestore.Firestore): Promise<RulesShape> {
+export async function loadRules(db: admin.firestore.Firestore, scope?: string | null): Promise<RulesShape> {
   try {
-    const snap = await db.doc(RULES_DOC).get();
+    const snap = await db.doc(notificationRulesDoc(scope)).get();
     return snap.exists ? (snap.data() as RulesShape) : {};
   } catch (e) {
     console.warn('[fireTrigger] failed to load rules, using defaults', e);
@@ -50,8 +62,9 @@ export async function loadFlowFor(
   db: admin.firestore.Firestore,
   triggerKey: string,
   audience: Audience,
+  projectId?: string,
 ): Promise<Flow> {
-  const rules = await loadRules(db);
+  const rules = await loadRules(db, await scopeForProject(db, projectId));
   return resolveFlow(rules, triggerKey, audience);
 }
 
@@ -171,7 +184,7 @@ export async function fireTrigger(input: FireTriggerInput): Promise<void> {
     if (!input.audience) audience = roleToAudience(role);
   } catch { /* default team */ }
 
-  const rules = await loadRules(db);
+  const rules = await loadRules(db, await scopeForProject(db, projectId));
   const flow = resolveFlow(rules, triggerKey, audience);
   if (!flow.enabled) return;
 

@@ -27,7 +27,7 @@ import type { firestore as adminFirestore } from 'firebase-admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 import { qboRequest, getQboConnection } from './qboClient';
-import { financialOrgScope, financialRowInOrg, requestedOrgIdFromReq, TenantAuthError } from '../lib/tenantAuth';
+import { financialOrgScope, financialRowInOrg, requestedOrgIdFromReq, TenantAuthError, singletonScope } from '../lib/tenantAuth';
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -143,7 +143,8 @@ export function registerQboSyncRoutes(
       return;
     }
     try {
-      const conn = await getQboConnection(db);
+      const connScope = await singletonScope(db as any, req.user.uid, requestedOrgIdFromReq(req));
+      const conn = await getQboConnection(db, connScope);
       if (!conn) {
         res.json({
           connected: false,
@@ -241,6 +242,8 @@ export function registerQboSyncRoutes(
           db,
           'GET',
           `query?query=${encodeURIComponent(queryStr)}`,
+          undefined,
+          await singletonScope(db as any, uid, requestedOrgIdFromReq(req)),
         );
         qboPurchases = Array.isArray(resp?.QueryResponse?.Purchase)
           ? resp.QueryResponse.Purchase

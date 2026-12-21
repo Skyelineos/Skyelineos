@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { filterRowsForActiveOrg, orgStamp } from '@/lib/settingsDoc';
 import {
   addDoc,
   collection,
@@ -135,24 +136,24 @@ export default function Marketing() {
     const u1 = onSnapshot(
       collection(db, 'marketingCampaigns'),
       (s) =>
-        setCampaigns(
+        setCampaigns(filterRowsForActiveOrg(
           s.docs.map((d) => ({ id: d.id, ...(d.data() as object) }) as MarketingCampaign),
-        ),
+        )),
       onErr('campaigns'),
     );
     const u2 = onSnapshot(
       collection(db, 'marketingContent'),
       (s) =>
-        setContent(
+        setContent(filterRowsForActiveOrg(
           s.docs.map((d) => ({ id: d.id, ...(d.data() as object) }) as MarketingContent),
-        ),
+        )),
       onErr('content'),
     );
     // Reuse Sales leads — read-only here.
     const u3 = onSnapshot(
       collection(db, 'clients'),
       (s) =>
-        setLeads(
+        setLeads(filterRowsForActiveOrg(
           s.docs.map((d) => {
             const data = d.data() as Record<string, unknown>;
             return {
@@ -161,9 +162,10 @@ export default function Marketing() {
               sourceDetail: (data.sourceDetail as string) ?? null,
               stage: (data.stage as string) ?? null,
               budget: typeof data.budget === 'number' ? data.budget : null,
+              orgId: (data.orgId as string) ?? null,
             };
           }),
-        ),
+        )),
       onErr('leads'),
     );
     return () => {
@@ -208,6 +210,7 @@ export default function Marketing() {
       } else {
         await addDoc(collection(db, 'marketingCampaigns'), {
           ...payload,
+          ...orgStamp(),
           createdAt: serverTimestamp(),
           createdBy: user?.firebaseUid ?? null,
         });
@@ -249,6 +252,7 @@ export default function Marketing() {
       } else {
         await addDoc(collection(db, 'marketingContent'), {
           ...payload,
+          ...orgStamp(),
           createdAt: serverTimestamp(),
           createdBy: user?.firebaseUid ?? null,
         });

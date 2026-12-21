@@ -6,6 +6,7 @@
 // approval surfaces land in later phases. Publishing is gated on quorumMet().
 
 import { useEffect, useState } from 'react';
+import { filterRowsForActiveOrg, orgStamp } from '@/lib/settingsDoc';
 import { collection, getDocs, query, orderBy } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { useAuth } from '@/hooks/use-auth';
@@ -64,7 +65,7 @@ export function AddendaManager({ projectId, designerAssigned = false }: Props) {
     (async () => {
       try {
         const snap = await getDocs(query(collection(db, 'trades'), orderBy('name')));
-        setTrades(snap.docs.map(d => (d.data() as any).name).filter(Boolean));
+        setTrades(filterRowsForActiveOrg(snap.docs.map(d => d.data() as any)).map((d: any) => d.name).filter(Boolean));
       } catch { /* trade list is optional */ }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps

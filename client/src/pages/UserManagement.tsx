@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { filterRowsForActiveOrg, orgStamp } from '@/lib/settingsDoc';
 import { collection, onSnapshot, doc, updateDoc, serverTimestamp, query, orderBy, addDoc, writeBatch, arrayUnion, arrayRemove, where } from 'firebase/firestore';
 import { db, auth } from '@/lib/firebase';
 import { AppLayout } from '@/components/layout/AppLayout';
@@ -535,7 +536,7 @@ export default function UserManagement() {
   useEffect(() => {
     const q = query(collection(db, 'pendingTrades'), orderBy('createdAt', 'desc'));
     return onSnapshot(q, snap => {
-      setPendingTrades(snap.docs.map(d => ({ id: d.id, ...d.data() } as PendingTrade)).filter(t => t.status === 'pending'));
+      setPendingTrades(filterRowsForActiveOrg(snap.docs.map(d => ({ id: d.id, ...d.data() } as PendingTrade))).filter(t => t.status === 'pending'));
     });
   }, []);
 
@@ -543,7 +544,7 @@ export default function UserManagement() {
   useEffect(() => {
     const q = query(collection(db, 'pendingSubAssignments'), where('status', '==', 'pending'));
     return onSnapshot(q, snap => {
-      setPendingSubs(snap.docs.map(d => ({ id: d.id, ...d.data() } as PendingSubAssignment)));
+      setPendingSubs(filterRowsForActiveOrg(snap.docs.map(d => ({ id: d.id, ...d.data() } as PendingSubAssignment))));
     });
   }, []);
 
@@ -579,6 +580,7 @@ export default function UserManagement() {
   const approveTrade = async (trade: PendingTrade) => {
     // Add to the global trades collection
     await addDoc(collection(db, 'trades'), {
+      ...orgStamp(),
       name: trade.tradeName,
       active: true,
       createdAt: serverTimestamp(),

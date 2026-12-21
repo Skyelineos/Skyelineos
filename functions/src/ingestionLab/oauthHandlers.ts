@@ -32,6 +32,7 @@ import {
   oauthBindCookie, oauthBindClearCookie, readOauthBindCookie,
 } from '../lib/oauthValidation';
 import { effectiveRole } from '../middleware/authMiddleware';
+import { singletonScope, requestedOrgIdFromReq } from '../lib/tenantAuth';
 
 const APP_BASE = 'https://skyelineos.web.app';
 
@@ -63,8 +64,10 @@ function googleClientSecret(): string {
 function statesRef(db: FirebaseFirestore.Firestore) {
   return db.collection('ingestion_lab').doc('data').collection('oauth_states');
 }
-function configRef(db: FirebaseFirestore.Firestore) {
-  return db.collection('ingestion_lab').doc('config');
+function configRef(db: FirebaseFirestore.Firestore, scope?: string | null) {
+  // Builder2 singleton: legacy keeps 'config' (workers read it); any
+  // other org's Google tokens land in its own doc, never overwriting.
+  return db.collection('ingestion_lab').doc(scope ? `config__${scope}` : 'config');
 }
 
 // Public registration entry — called from index.ts after the Express app is
@@ -83,9 +86,10 @@ function registerProviderRoutes(
   // GET /api/ingestionLab/oauth/{provider}/status — admin-only, token-safe.
   // Wave32: the Calendar card used to read ingestion_lab/config directly,
   // shipping Google tokens to the admin browser. Status fields only here.
-  app.get(`/api/ingestionLab/oauth/${provider}/status`, adminOnly, async (_req: any, res: any) => {
+  app.get(`/api/ingestionLab/oauth/${provider}/status`, adminOnly, async (req: any, res: any) => {
     try {
-      const snap = await configRef(db).get();
+      const scope = await singletonScope(db as any, req.user.uid, requestedOrgIdFromReq(req));
+      const snap = await configRef(db, scope).get();
       res.json(providerConnectionStatus(snap.exists ? snap.data()?.[provider] : null));
     } catch (e: any) {
       console.error(`[ingestionLab/oauth/${provider}/status] failed:`, e);
@@ -107,8 +111,8 @@ function registerProviderRoutes(
       }
       const state = randomState();
       const bindNonce = randomState();
-      const profile = await db.collection('users').doc(req.user.uid).get();
-      const orgId = typeof profile.data()?.orgId === 'string' ? profile.data().orgId : null;
+      // Builder2: scope from memberships, never the profile orgId field.
+      const orgId = await singletonScope(db as any, req.user.uid, requestedOrgIdFromReq(req));
       // Hash-at-rest: doc id is sha256(state), plaintext never stored
       // (a Firestore leak must not yield a redeemable state). The
       // browser-bind nonce hash ties completion to this browser.
@@ -240,7 +244,7 @@ function registerProviderRoutes(
         // Handled by validation below (fail closed, no write).
       }
 
-      const existingSnap = await configRef(db).get();
+      const existingSnap = await configRef(db, stateData.orgId ?? null).get();
       const existing = existingSnap.data()?.[provider] || null;
       const requiredScope = SCOPES[provider].split(' ')[0];
       const validated = validateGoogleTokens(
@@ -252,7 +256,7 @@ function registerProviderRoutes(
       }
       const expiresAtMs = Date.now() + (validated.tokens.expiresIn * 1000);
 
-      await configRef(db).set(
+      await configRef(db, stateData.orgId ?? null).set(
         {
           [provider]: {
             refreshToken: validated.tokens.refreshToken,

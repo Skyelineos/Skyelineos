@@ -60,6 +60,7 @@ function makeDb(seed: Record<string, any> = {}) {
     collection: (name: string) => collectionRef(`${path}/${name}`),
   });
   const collectionRef = (path: string): any => ({
+    where: () => ({ get: async () => ({ docs: [] }) }),
     doc: (id?: string) => docRef(id ? `${path}/${id}` : `${path}/slot-${++autoId}`),
     get: async () => ({
       docs: Array.from(store.entries())

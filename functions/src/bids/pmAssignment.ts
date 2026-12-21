@@ -12,6 +12,7 @@
 // of two copies that can drift.
 import * as admin from 'firebase-admin';
 import { effectiveRole } from '../middleware/authMiddleware';
+import { callerStaffOrgOk } from '../lib/tenantAuth';
 
 export async function isPmAssignedToProject(
   db: admin.firestore.Firestore,
@@ -55,7 +56,7 @@ export async function staffProjectAccess(
   db: admin.firestore.Firestore,
   uid: string,
   projectId: string,
-  opts?: { allowDesigner?: boolean },
+  opts?: { allowDesigner?: boolean; requestedOrgId?: unknown },
 ): Promise<{ allowed: boolean; role: string }> {
   if (!uid) return { allowed: false, role: '' };
   let role = '';
@@ -65,13 +66,32 @@ export async function staffProjectAccess(
   } catch {
     return { allowed: false, role: '' };
   }
-  if (role === 'admin' || role === 'gc') return { allowed: true, role };
-  if (
-    role === 'projectManager'
-    || (opts?.allowDesigner && role === 'designer')
-  ) {
-    const assigned = await isPmAssignedToProject(db, projectId, uid);
-    return { allowed: assigned, role };
+  const staffRole = role === 'admin' || role === 'gc' || role === 'projectManager'
+    || (opts?.allowDesigner && role === 'designer');
+  if (!staffRole) return { allowed: false, role };
+  // Builder2 proof: staff authority is org-bound. With a named project,
+  // its effective org must be one of the caller's memberships (legacy
+  // dual-read inside staffOrgAccessOk). A missing project keeps the old
+  // shape: GC/admin pass (handler 404s), PM/designer fail assignment.
+  if (projectId) {
+    let projOrgId: unknown;
+    let projExists = false;
+    try {
+      const projSnap = await db.collection('projects').doc(projectId).get();
+      projExists = projSnap.exists;
+      projOrgId = (projSnap.data() as any)?.orgId;
+    } catch {
+      return { allowed: false, role };
+    }
+    if (projExists) {
+      const orgOk = await callerStaffOrgOk(db as any, uid, projOrgId, {
+        requestedOrgId: opts?.requestedOrgId,
+        denyLegacyCallerStampedOther: role === 'admin' || role === 'gc',
+      }).catch(() => false);
+      if (!orgOk) return { allowed: false, role };
+    }
   }
-  return { allowed: false, role };
+  if (role === 'admin' || role === 'gc') return { allowed: true, role };
+  const assigned = await isPmAssignedToProject(db, projectId, uid);
+  return { allowed: assigned, role };
 }

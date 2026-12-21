@@ -16,6 +16,7 @@
 // Authorized: gc / projectManager / admin.
 
 import type { Express } from 'express';
+import { requestedOrgIdFromReq } from '../lib/tenantAuth';
 import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
 import { FieldValue } from 'firebase-admin/firestore';
@@ -105,7 +106,7 @@ export function registerCommenceRoute(
       const project = projectSnap.data() as any;
 
       // Wave33: PM must be assigned to this project.
-      const access = await staffProjectAccess(db, reviewerUid, String(projectId));
+      const access = await staffProjectAccess(db, reviewerUid, String(projectId), { requestedOrgId: requestedOrgIdFromReq(req) });
       if (!access.allowed) return res.status(403).json({ error: 'Not assigned to this project' });
 
       // ── Idempotency guard ──────────────────────────────────────────────────

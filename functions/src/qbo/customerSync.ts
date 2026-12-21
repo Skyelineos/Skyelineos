@@ -12,7 +12,7 @@
 //     `qboCustomerId`. New customers → new projects. Existing matches → patch
 //     contact info / address / display name if they changed.
 //
-//   upsertQboCustomerAsProject(db, customer)
+//   upsertQboCustomerAsProject(db, customer, scope)
 //     Single-customer upsert. Called by the Intuit webhook handler when a
 //     Customer Create/Update event arrives so we only fetch + upsert the one
 //     that changed.
@@ -26,6 +26,7 @@ import type { firestore as adminFirestore } from 'firebase-admin';
 import { Timestamp } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 import { qboRequest } from './qboClient';
+import { filterDocsForOrg } from '../lib/tenantAuth';
 
 // ── QBO Customer shape (only the fields we read) ────────────────────────────
 
@@ -138,21 +139,30 @@ function projectNeedsUpdate(
 export async function upsertQboCustomerAsProject(
   db: adminFirestore.Firestore,
   customer: QboCustomer,
+  scope?: string | null,
 ): Promise<{ result: 'created' | 'updated' | 'unchanged' | 'error'; projectId?: string; error?: string }> {
   if (!customer || !customer.Id) {
     return { result: 'error', error: 'Missing customer.Id' };
   }
   const fields = customerToProjectFields(customer);
   try {
-    const existing = await db
+    const existingSnap = await db
       .collection('projects')
       .where('qboCustomerId', '==', String(customer.Id))
-      .limit(1)
+      .limit(10)
       .get();
+    // Builder2: same QBO customer id in two orgs = two projects; only
+    // match/update a project in this connection's org.
+    const ownDocs = filterDocsForOrg(
+      existingSnap.docs.map((d) => ({ id: d.id, orgId: (d.data() as any)?.orgId, ref: d.ref, data: () => d.data() })),
+      scope ?? null,
+    );
+    const existing = { empty: ownDocs.length === 0, docs: ownDocs };
 
     if (existing.empty) {
       const docRef = await db.collection('projects').add({
         ...fields,
+        ...(scope ? { orgId: scope } : {}),
         status: 'active',
         qboCustomerId: String(customer.Id),
         qboSyncedAt: Timestamp.now(),
@@ -208,6 +218,7 @@ export async function upsertQboCustomerAsProject(
  */
 export async function syncQboCustomersToProjects(
   db: adminFirestore.Firestore,
+  scope?: string | null,
 ): Promise<CustomerSyncStats> {
   const stats: CustomerSyncStats = {
     synced: 0,
@@ -227,13 +238,15 @@ export async function syncQboCustomersToProjects(
     db,
     'GET',
     `query?query=${encodeURIComponent(queryStr)}`,
+    undefined,
+    scope,
   );
   const customers: QboCustomer[] = Array.isArray(resp?.QueryResponse?.Customer)
     ? resp.QueryResponse.Customer
     : [];
 
   for (const customer of customers) {
-    const { result, error } = await upsertQboCustomerAsProject(db, customer);
+    const { result, error } = await upsertQboCustomerAsProject(db, customer, scope);
     if (result === 'created') {
       stats.created += 1;
       stats.synced += 1;
@@ -267,6 +280,7 @@ export async function syncQboCustomersToProjects(
  */
 export async function listQboCustomers(
   db: adminFirestore.Firestore,
+  scope?: string | null,
 ): Promise<QboCustomerRow[]> {
   const queryStr =
     `SELECT * FROM Customer WHERE Active = true MAXRESULTS 1000`;
@@ -274,6 +288,8 @@ export async function listQboCustomers(
     db,
     'GET',
     `query?query=${encodeURIComponent(queryStr)}`,
+    undefined,
+    scope,
   );
   const customers: QboCustomer[] = Array.isArray(resp?.QueryResponse?.Customer)
     ? resp.QueryResponse.Customer
@@ -287,20 +303,18 @@ export async function listQboCustomers(
     const existing = await db
       .collection('projects')
       .where('qboCustomerId', '!=', '')
-      .select('qboCustomerId')
+      .select('qboCustomerId', 'orgId')
       .get();
-    for (const d of existing.docs) {
-      const id = (d.data() as any)?.qboCustomerId;
-      if (id) importedIds.add(String(id));
+    for (const d of filterDocsForOrg(existing.docs.map((x) => ({ orgId: (x.data() as any)?.orgId, qboCustomerId: (x.data() as any)?.qboCustomerId })), scope ?? null)) {
+      if (d.qboCustomerId) importedIds.add(String(d.qboCustomerId));
     }
   } catch (err) {
     // Index missing or no docs match — fall back to a tolerant scan. We'd
     // rather return rows with `alreadyImported: false` than 500 the UI.
     try {
       const all = await db.collection('projects').get();
-      for (const d of all.docs) {
-        const id = (d.data() as any)?.qboCustomerId;
-        if (id) importedIds.add(String(id));
+      for (const d of filterDocsForOrg(all.docs.map((x) => ({ orgId: (x.data() as any)?.orgId, qboCustomerId: (x.data() as any)?.qboCustomerId })), scope ?? null)) {
+        if (d.qboCustomerId) importedIds.add(String(d.qboCustomerId));
       }
     } catch {
       // Give up on the cross-ref; leave the set empty.
@@ -351,6 +365,7 @@ export async function listQboCustomers(
 export async function importSelectedQboCustomers(
   db: adminFirestore.Firestore,
   customerIds: string[],
+  scope?: string | null,
 ): Promise<CustomerSyncStats & { requested: number; matched: number }> {
   const stats: CustomerSyncStats & { requested: number; matched: number } = {
     synced: 0,
@@ -389,6 +404,8 @@ export async function importSelectedQboCustomers(
       db,
       'GET',
       `query?query=${encodeURIComponent(queryStr)}`,
+      undefined,
+      scope,
     );
     const got: QboCustomer[] = Array.isArray(resp?.QueryResponse?.Customer)
       ? resp.QueryResponse.Customer
@@ -398,7 +415,7 @@ export async function importSelectedQboCustomers(
   stats.matched = customers.length;
 
   for (const customer of customers) {
-    const { result, error } = await upsertQboCustomerAsProject(db, customer);
+    const { result, error } = await upsertQboCustomerAsProject(db, customer, scope);
     if (result === 'created') {
       stats.created += 1;
       stats.synced += 1;

@@ -30,6 +30,7 @@ import * as admin from 'firebase-admin';
 import type { firestore as adminFirestore } from 'firebase-admin';
 import * as crypto from 'crypto';
 import { qboRequest } from './qboClient';
+import { singletonScope, requestedOrgIdFromReq } from '../lib/tenantAuth';
 // SKY-003 round 7 (P3 — ChatGPT sixth review): the staff routes in this
 // module sit ahead of the global /api auth middleware (so the public
 // Intuit webhook can land), so they verify the Firebase ID token
@@ -130,9 +131,10 @@ function verifyIntuitSignature(
 async function fetchQboCustomer(
   db: adminFirestore.Firestore,
   customerId: string,
+  scope?: string | null,
 ): Promise<QboCustomer | null> {
   try {
-    const resp = await qboRequest(db, 'GET', `customer/${encodeURIComponent(customerId)}`);
+    const resp = await qboRequest(db, 'GET', `customer/${encodeURIComponent(customerId)}`, undefined, scope);
     const c = resp?.Customer || resp?.customer || null;
     return c || null;
   } catch (err: any) {
@@ -159,6 +161,23 @@ async function processIntuitPayload(
     ? payload.eventNotifications
     : [];
   for (const note of notifications) {
+    // Builder2: realm -> connection doc -> org scope. An unknown realm
+    // is a wrong-org job: skip, never upsert into the legacy org.
+    let scope: string | null = null;
+    try {
+      const connSnap = await db.collection('qboConnections')
+        .where('realmId', '==', String(note?.realmId || '')).limit(2).get();
+      const live = connSnap.docs.filter((d: any) => d.data()?.refreshToken);
+      if (live.length !== 1) {
+        console.warn('[qbo/webhook] realm not uniquely connected, skipping', note?.realmId, live.length);
+        continue;
+      }
+      const connDoc = live[0];
+      scope = connDoc.id === 'global' ? null : connDoc.id;
+    } catch (err: any) {
+      console.error('[qbo/webhook] realm lookup failed:', err?.message);
+      continue;
+    }
     const entities = Array.isArray(note?.dataChangeEvent?.entities)
       ? note.dataChangeEvent!.entities!
       : [];
@@ -167,7 +186,7 @@ async function processIntuitPayload(
       const op = String(entity.operation || '');
       if (op !== 'Create' && op !== 'Update') continue;
       if (!entity.id) continue;
-      const customer = await fetchQboCustomer(db, String(entity.id));
+      const customer = await fetchQboCustomer(db, String(entity.id), scope);
       if (!customer) {
         console.warn(
           '[qbo/webhook] customer fetch returned null for id',
@@ -175,7 +194,7 @@ async function processIntuitPayload(
         );
         continue;
       }
-      const out = await upsertQboCustomerAsProject(db, customer);
+      const out = await upsertQboCustomerAsProject(db, customer, scope);
       console.log(
         `[qbo/webhook] Customer ${op} ${entity.id} → ${out.result}` +
           (out.projectId ? ` (project ${out.projectId})` : '') +
@@ -307,7 +326,7 @@ export function registerQboWebhookRoutes(
         res.status(403).json({ error: 'Staff role required' });
         return;
       }
-      const stats = await syncQboCustomersToProjects(db);
+      const stats = await syncQboCustomersToProjects(db, await singletonScope(db as any, uid, requestedOrgIdFromReq(req)));
       res.json(stats);
     } catch (err: any) {
       if (err?.code === 'not_connected') {
@@ -325,29 +344,29 @@ export function registerQboWebhookRoutes(
   // The guard verifies the token AND the emergency session cutoff
   // (SKY-003 round 7, P3) — a pre-cutoff token is rejected before the
   // staff check, exactly as the global middleware does.
-  async function requireStaff(req: any, res: Response): Promise<boolean> {
+  async function requireStaff(req: any, res: Response): Promise<string | null> {
     const authHeader = String(req.headers.authorization || '');
     if (!authHeader.startsWith('Bearer ')) {
       res.status(401).json({ error: 'No token' });
-      return false;
+      return null;
     }
     let uid: string;
     try {
       const decoded = await admin.auth().verifyIdToken(authHeader.slice(7));
       if (!isSessionAfterCutoff(decoded)) {
         res.status(401).json({ error: 'Session expired — please sign in again' });
-        return false;
+        return null;
       }
       uid = decoded.uid;
     } catch {
       res.status(401).json({ error: 'Invalid token' });
-      return false;
+      return null;
     }
     if (!(await callerIsStaff(db, uid))) {
       res.status(403).json({ error: 'Staff role required' });
-      return false;
+      return null;
     }
-    return true;
+    return uid;
   }
 
   // GET /api/qbo/customers — list every active QBO customer for the staff
@@ -355,8 +374,9 @@ export function registerQboWebhookRoutes(
   // so the modal can render a useful default sort + "already imported" badge.
   app.get('/api/qbo/customers', async (req: any, res: Response) => {
     try {
-      if (!(await requireStaff(req, res))) return;
-      const rows = await listQboCustomers(db);
+      const staffUid = await requireStaff(req, res);
+      if (!staffUid) return;
+      const rows = await listQboCustomers(db, await singletonScope(db as any, staffUid, requestedOrgIdFromReq(req)));
       res.json({ customers: rows });
     } catch (err: any) {
       if (err?.code === 'not_connected') {
@@ -374,7 +394,8 @@ export function registerQboWebhookRoutes(
   // IDs that disappeared between list → import.
   app.post('/api/qbo/import-customers', async (req: any, res: Response) => {
     try {
-      if (!(await requireStaff(req, res))) return;
+      const staffUid = await requireStaff(req, res);
+      if (!staffUid) return;
       const body = req.body || {};
       const customerIds: string[] = Array.isArray(body.customerIds)
         ? body.customerIds
@@ -385,7 +406,7 @@ export function registerQboWebhookRoutes(
           .json({ error: 'customerIds must be a non-empty array' });
         return;
       }
-      const stats = await importSelectedQboCustomers(db, customerIds);
+      const stats = await importSelectedQboCustomers(db, customerIds, await singletonScope(db as any, staffUid, requestedOrgIdFromReq(req)));
       res.json(stats);
     } catch (err: any) {
       if (err?.code === 'not_connected') {

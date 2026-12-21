@@ -27,6 +27,7 @@
 //   GET    /api/bids/trades                     Canonical trade list (for UI)
 
 import type { Express, Request, Response } from 'express';
+import { requestedOrgIdFromReq } from '../lib/tenantAuth';
 import * as admin from 'firebase-admin';
 import {
   queueSolicitationsForProject,
@@ -62,7 +63,7 @@ async function requireProjectStaff(
     res.status(401).json({ error: 'Sign in required' });
     return false;
   }
-  const access = await staffProjectAccess(db, uid, projectId);
+  const access = await staffProjectAccess(db, uid, projectId, { requestedOrgId: requestedOrgIdFromReq(req) });
   if (!access.allowed) {
     res.status(403).json({ error: 'Only staff assigned to this project can manage bid solicitations' });
     return false;

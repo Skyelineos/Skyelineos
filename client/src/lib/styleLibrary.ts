@@ -27,6 +27,7 @@ import {
   where,
   serverTimestamp,
 } from 'firebase/firestore';
+import { filterRowsForActiveOrg, orgStamp } from './settingsDoc';
 import { db } from '@/lib/firebase';
 import { STYLE_PROFILES, type StyleProfileSeed } from '@/lib/styleDiscovery';
 
@@ -103,7 +104,7 @@ export function subscribeStyleLibrary(
     collection(db, 'styleLibrary'),
     (snap) =>
       cb(
-        snap.docs.map((d) => ({ id: d.id, ...d.data() }) as StyleLibraryImage)
+        filterRowsForActiveOrg(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as StyleLibraryImage))
       ),
     onErr
   );
@@ -114,6 +115,7 @@ export async function addStyleLibraryImage(
 ) {
   const ref = await addDoc(collection(db, 'styleLibrary'), {
     ...data,
+    ...orgStamp(),
     createdAt: serverTimestamp(),
   });
   return ref.id;

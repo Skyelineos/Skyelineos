@@ -268,3 +268,77 @@ export function financialRowInOrg(
   };
   return filterFinancialRowsForOrg([flat], orgId, projectOrgById).length === 1;
 }
+
+/** Effective org of a doc: its stamp, else the one legacy org (dual-read). */
+export function effectiveOrgId(docOrgId: unknown): string {
+  return typeof docOrgId === 'string' && docOrgId ? docOrgId : LEGACY_ORG_ID;
+}
+
+/**
+ * Builder2 proof gate for STAFF authority (admin/gc/PM/designer), whose
+ * global role otherwise bypasses per-project checks in every org.
+ * Pure decision given the caller's active membership org ids:
+ * - caller HAS memberships: doc's effective org must be one of them
+ *   (a legacy unstamped doc is the legacy org's — an orgB GC is denied,
+ *   a skyeline member is allowed: dual-read preserved, nothing hidden
+ *   from its own org).
+ * - caller has NO memberships (legacy mode): legacy/skyeline docs pass;
+ *   a doc stamped with another org is denied only when
+ *   denyLegacyCallerStampedOther (admin/gc bypass roles — mirrors
+ *   filterDocsForOrg legacy-null). Assigned PM/designer with no
+ *   memberships keep their explicit per-project grant (dual-read).
+ * - a selected org (X-Org-Id) must equal the doc's effective org.
+ * Client/sub explicit grants (ownership/assignment) do NOT use this
+ * gate: a shared sub/client legitimately spans orgs.
+ */
+export function staffOrgAccessOk(
+  membershipOrgIds: string[],
+  docOrgId: unknown,
+  opts: { requestedOrgId?: unknown; denyLegacyCallerStampedOther?: boolean } = {},
+): boolean {
+  const eff = effectiveOrgId(docOrgId);
+  if (opts.requestedOrgId != null) {
+    if (typeof opts.requestedOrgId !== 'string' || !opts.requestedOrgId) return false;
+    if (opts.requestedOrgId !== eff) return false;
+    // Selecting an org you are not a member of never grants access,
+    // except the legacy org in legacy mode (resolveCallerOrgId parity).
+    if (membershipOrgIds.length > 0 && !membershipOrgIds.includes(opts.requestedOrgId)) return false;
+    if (membershipOrgIds.length === 0 && opts.requestedOrgId !== LEGACY_ORG_ID) return false;
+  }
+  if (membershipOrgIds.length > 0) return membershipOrgIds.includes(eff);
+  if (eff === LEGACY_ORG_ID) return true;
+  return !opts.denyLegacyCallerStampedOther;
+}
+
+/** Async wrapper: load memberships once (or reuse a preloaded list). */
+export async function callerStaffOrgOk(
+  db: TenantDb,
+  uid: string,
+  docOrgId: unknown,
+  opts: {
+    requestedOrgId?: unknown;
+    denyLegacyCallerStampedOther?: boolean;
+    membershipOrgIds?: string[];
+  } = {},
+): Promise<boolean> {
+  if (!uid) return false;
+  const orgs = opts.membershipOrgIds
+    ?? (await activeMemberships(db, uid)).map((m) => m.orgId);
+  return staffOrgAccessOk(orgs, docOrgId, opts);
+}
+
+/**
+ * Singleton scope (settings/config docs): the doc id a caller may read
+ * or write. Legacy mode / legacy org keep the historic id ('global' /
+ * bare key) so nothing moves in prod; any other org gets its own doc
+ * and can never read or overwrite the legacy singleton. Throws
+ * TenantAuthError on a forged org selection (resolveCallerOrgId).
+ */
+export async function singletonScope(
+  db: TenantDb,
+  uid: string,
+  requestedOrgId?: unknown,
+): Promise<string | null> {
+  const orgId = await resolveCallerOrgId(db, uid, requestedOrgId);
+  return orgId && orgId !== LEGACY_ORG_ID ? orgId : null;
+}

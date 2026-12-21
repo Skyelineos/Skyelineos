@@ -14,6 +14,7 @@
 // previously any projectManager could delete on any project).
 
 import type { Express } from 'express';
+import { requestedOrgIdFromReq } from '../lib/tenantAuth';
 import * as admin from 'firebase-admin';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
@@ -68,7 +69,7 @@ export function registerDeleteBidRequestRoute(
       // Checked after payload validation (the projectId is needed)
       // and before the request is loaded or anything is deleted, so
       // an unassigned PM cannot even probe request existence.
-      const deleterAccess = await staffProjectAccess(db, uid, data.projectId);
+      const deleterAccess = await staffProjectAccess(db, uid, data.projectId, { requestedOrgId: requestedOrgIdFromReq(req) });
       if (!deleterAccess.allowed) {
         return res.status(403).json({ error: 'Only staff assigned to this project can delete bid requests' });
       }

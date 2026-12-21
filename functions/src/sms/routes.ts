@@ -43,6 +43,7 @@ import { generateResponse, generateOutbound, parseExpenseFromMessage } from './m
 import type { ParsedExpense } from './messagingAgent';
 import { assignExpenseToDrawPeriod } from '../expenses/drawRoutes';
 import { staffOnly } from '../communications/staffAuth';
+import { resolveCallerOrgId, filterDocsForOrg, requestedOrgIdFromReq, TenantAuthError, callerStaffOrgOk, resolveOrgIdForWrite } from '../lib/tenantAuth';
 import { toE164, classifySmsKeyword, applySmsKeyword } from '../notifications/sms';
 import type {
   SmsContact,
@@ -716,12 +717,15 @@ export function registerSmsStaffRoutes(app: Express, db: adminFirestore.Firestor
         .orderBy('lastMessageAt', 'desc')
         .limit(limit)
         .get();
-      const threads = snap.docs.map((d) => ({
+      const rows = snap.docs.map((d) => ({
         id: d.id,
         ...serializeTimestamps(d.data()),
       }));
-      return res.json({ threads });
+      // Builder2: SMS inbox was unfiltered mixed-org.
+      const orgId = await resolveCallerOrgId(db as any, req.user?.uid, requestedOrgIdFromReq(req));
+      return res.json({ threads: filterDocsForOrg(rows, orgId) });
     } catch (e: any) {
+      if (e instanceof TenantAuthError) return res.status(403).json({ error: e.message });
       console.error('[sms/threads] failed:', e?.message);
       return res.status(500).json({ error: e?.message || 'list_failed' });
     }
@@ -732,6 +736,9 @@ export function registerSmsStaffRoutes(app: Express, db: adminFirestore.Firestor
     try {
       const { thread, messages } = await loadThread(db, req.params.id, 200);
       if (!thread) return res.status(404).json({ error: 'thread not found' });
+      if (!(await callerStaffOrgOk(db as any, req.user?.uid, (thread as any).orgId, { requestedOrgId: requestedOrgIdFromReq(req), denyLegacyCallerStampedOther: true }))) {
+        return res.status(403).json({ error: 'Thread belongs to another organization' });
+      }
       // Reset unread on view.
       try {
         await db.collection(SMS_COLLECTIONS.threads).doc(req.params.id).update({ unreadCount: 0 });
@@ -770,11 +777,18 @@ export function registerSmsStaffRoutes(app: Express, db: adminFirestore.Firestor
         updatedAt: FieldValue.serverTimestamp(),
       };
 
+      const contactOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user?.uid, requestedOrgId: requestedOrgIdFromReq(req) });
+      if (contactOrgId) (payload as any).orgId = contactOrgId;
       const existing = await db.collection(SMS_COLLECTIONS.contacts)
-        .where('phoneNumber', '==', phone).limit(1).get();
-      if (!existing.empty) {
-        const ref = existing.docs[0].ref;
-        await ref.set(payload, { merge: true });
+        .where('phoneNumber', '==', phone).limit(10).get();
+      // Builder2: phone upsert must not hijack another org's contact —
+      // only merge into a row in the caller's org; else create own row.
+      const callerOrgId = await resolveCallerOrgId(db as any, req.user?.uid, requestedOrgIdFromReq(req));
+      const ownExisting = existing.docs.find((d) => filterDocsForOrg([{ orgId: (d.data() as any)?.orgId }], callerOrgId).length === 1);
+      if (ownExisting) {
+        const ref = ownExisting.ref;
+        const { orgId: _keepOrg, ...mergePayload } = payload as any;
+        await ref.set(mergePayload, { merge: true });
         const fresh = await ref.get();
         return res.json({ contact: { id: fresh.id, ...serializeTimestamps(fresh.data() as any) } });
       }
@@ -797,9 +811,11 @@ export function registerSmsStaffRoutes(app: Express, db: adminFirestore.Firestor
       let q: FirebaseFirestore.Query = db.collection(SMS_COLLECTIONS.contacts);
       if (role && ROLES_RUNTIME.includes(role)) q = q.where('role', '==', role);
       const snap = await q.limit(500).get();
-      const contacts = snap.docs.map((d) => ({ id: d.id, ...serializeTimestamps(d.data()) }));
-      return res.json({ contacts });
+      const rows = snap.docs.map((d) => ({ id: d.id, ...serializeTimestamps(d.data()) }));
+      const orgId = await resolveCallerOrgId(db as any, req.user?.uid, requestedOrgIdFromReq(req));
+      return res.json({ contacts: filterDocsForOrg(rows, orgId) });
     } catch (e: any) {
+      if (e instanceof TenantAuthError) return res.status(403).json({ error: e.message });
       console.error('[sms/contacts GET] failed:', e?.message);
       return res.status(500).json({ error: e?.message || 'list_failed' });
     }

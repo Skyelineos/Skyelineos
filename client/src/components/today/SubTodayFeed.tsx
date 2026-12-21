@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { settingsDocId } from '../../lib/settingsDoc';
 import { collection, query, where, onSnapshot, orderBy, limit, doc, getDoc } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { useAuth } from '@/hooks/use-auth';
@@ -87,7 +88,7 @@ export function SubTodayFeed() {
   useEffect(() => {
     (async () => {
       try {
-        const docSnap = await getDoc(doc(db, 'settings', 'companyInfo'));
+        const docSnap = await getDoc(doc(db, 'settings', settingsDocId('companyInfo')));
         if (docSnap.exists()) {
           const data = docSnap.data() as any;
           setContactInfo({

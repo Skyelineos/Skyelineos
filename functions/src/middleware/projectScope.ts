@@ -33,6 +33,7 @@ import {
   callerCanAccessProject,
   clientLinkedContactIds,
 } from './requireProjectAccess';
+import { activeMemberships, callerStaffOrgOk } from '../lib/tenantAuth';
 
 export const GC_ROLES = new Set(['admin', 'gc']);
 
@@ -88,9 +89,14 @@ export async function accessibleProjectIds(
     return [];
   }
 
+  // Builder2: load staff memberships once for the candidate loop
+  // (client/sub explicit grants are not org-gated).
+  const membershipOrgIds = (role === 'projectManager' || role === 'designer')
+    ? (await activeMemberships(db as any, uid)).map((m) => m.orgId)
+    : undefined;
   const out: string[] = [];
   for (const [id, data] of candidates.entries()) {
-    if (await callerCanAccessProject(db, uid, role, data, linkedIds)) out.push(id);
+    if (await callerCanAccessProject(db, uid, role, data, linkedIds, { membershipOrgIds })) out.push(id);
   }
   return out.sort();
 }
@@ -124,7 +130,18 @@ export async function checkStaffProjectWrite(
 ): Promise<ProjectWriteDecision> {
   const role = normalizeRole(rawRole);
   const pid = rawProjectId == null ? '' : String(rawProjectId).trim();
-  if (GC_ROLES.has(role)) return { ok: true, projectId: pid };
+  if (GC_ROLES.has(role)) {
+    // Builder2: GC write authority is org-bound when a project is named.
+    if (pid) {
+      const snap = await db.collection('projects').doc(pid).get();
+      if (snap.exists && !(await callerStaffOrgOk(db as any, uid, (snap.data() as any)?.orgId, {
+        denyLegacyCallerStampedOther: true,
+      }))) {
+        return { ok: false, status: 403, error: 'Project belongs to another organization' };
+      }
+    }
+    return { ok: true, projectId: pid };
+  }
   if (role !== 'projectManager') return { ok: false, status: 403, error: 'Insufficient permissions' };
   if (!pid) return { ok: false, status: 400, error: 'projectId required' };
   const snap = await db.collection('projects').doc(pid).get();

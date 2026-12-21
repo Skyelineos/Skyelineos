@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
+import { filterRowsForActiveOrg, orgStamp } from '@/lib/settingsDoc';
 import { useLocation } from 'wouter';
 import {
   collection, addDoc, updateDoc, deleteDoc, doc, onSnapshot,
@@ -989,9 +990,9 @@ function EstimateModal({
   const [firestoreTrades, setFirestoreTrades] = useState<string[]>([]);
   useEffect(() => {
     getDocs(query(collection(db, 'trades'), orderBy('name'))).then(snap => {
-      const names = snap.docs
-        .filter(d => (d.data() as any).isActive !== false)
-        .map(d => (d.data() as any).name as string)
+      const names = filterRowsForActiveOrg(snap.docs.map(d => d.data() as any))
+        .filter((d: any) => d.isActive !== false)
+        .map((d: any) => d.name as string)
         .filter(Boolean);
       if (names.length) setFirestoreTrades(names);
     }).catch(() => {});

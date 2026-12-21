@@ -14,7 +14,8 @@ import * as admin from 'firebase-admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { TRIGGER_CATALOG, AUDIENCES, defaultFlow, getTrigger, Audience } from './triggerCatalog';
-import { fireTrigger } from './fireTrigger';
+import { fireTrigger, notificationRulesDoc } from './fireTrigger';
+import { singletonScope, requestedOrgIdFromReq } from '../lib/tenantAuth';
 
 async function requireAdmin(req: any, res: any): Promise<string | null> {
   const authHeader = req.headers.authorization;
@@ -89,7 +90,8 @@ export function registerNotificationRulesRoutes(app: Express, db: admin.firestor
   app.post('/api/notifications/rules/init', async (req: any, res: any) => {
     const uid = await requireAdmin(req, res);
     if (!uid) return;
-    const ref = db.doc('settings/notificationRules');
+    const scope = await singletonScope(db as any, uid, requestedOrgIdFromReq(req));
+    const ref = db.doc(notificationRulesDoc(scope));
     const snap = await ref.get();
     const existing = (snap.exists ? (snap.data() as any) : {})?.flows || {};
     const defaults = buildDefaults();

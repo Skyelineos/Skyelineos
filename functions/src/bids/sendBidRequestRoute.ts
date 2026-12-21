@@ -28,7 +28,7 @@ import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance
 import { redactToken } from './bidTokenEndpoint';
 import { staffProjectAccess } from './pmAssignment';
 import { blacklistedVendorIndexes } from './blacklist';
-import { resolveOrgIdForWrite } from '../lib/tenantAuth';
+import { resolveOrgIdForWrite, requestedOrgIdFromReq } from '../lib/tenantAuth';
 import { hashBearerToken } from '../lib/tokenHash';
 
 // SKY-003 round 11 (Fix 2): the trusted linkedVia values — the same set
@@ -581,7 +581,7 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
       // Round 14 follow-up: the check itself now lives in the
       // shared staffProjectAccess helper (pmAssignment.ts) so every
       // bid staff route enforces the identical rule.
-      const senderAccess = await staffProjectAccess(db, uid, data.projectId, { allowDesigner: true });
+      const senderAccess = await staffProjectAccess(db, uid, data.projectId, { allowDesigner: true, requestedOrgId: requestedOrgIdFromReq(req) });
       if (!senderAccess.allowed) {
         return res.status(403).json({ error: 'Only staff assigned to this project can send bid invitations' });
       }
@@ -672,7 +672,7 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
 
       // Channel governance for direct (non-batched) sends — honor the admin's
       // 'bid_invitation' (audience: sub) channel toggles from Settings → Triggers.
-      const inviteFlow = await loadFlowFor(db, 'bid_invitation', 'sub');
+      const inviteFlow = await loadFlowFor(db, 'bid_invitation', 'sub', data.projectId);
       const inviteStep = inviteFlow.steps?.[0];
       const allowInviteEmail = inviteFlow.enabled !== false && inviteStep?.channels?.email !== false;
       const allowInviteSms = inviteFlow.enabled !== false && inviteStep?.channels?.sms === true;

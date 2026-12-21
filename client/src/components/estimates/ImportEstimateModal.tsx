@@ -16,6 +16,7 @@
 //                            its in-memory state — no Firestore write here.
 //
 // In both modes the PDF lands at projects/{projectId}/estimate-imports/{uuid}.{ext}
+import { filterRowsForActiveOrg, orgStamp } from '@/lib/settingsDoc';
 // (Storage rules: isOnProject(projectId)). The file always stays attached for
 // auditability.
 //
@@ -131,7 +132,7 @@ export function ImportEstimateModal({
     if (!open) return;
     getDocs(query(collection(db, 'trades'), orderBy('name')))
       .then(snap => {
-        const list = snap.docs.map(d => (d.data() as any).name).filter(Boolean);
+        const list = filterRowsForActiveOrg(snap.docs.map(d => d.data() as any)).map((d: any) => d.name).filter(Boolean);
         if (list.length) setTrades(list);
       })
       .catch(() => { /* fallback list is fine */ });

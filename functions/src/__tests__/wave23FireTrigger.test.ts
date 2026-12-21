@@ -27,7 +27,7 @@ function harness(opts: {
     sub1: { role: 'sub' }, gc1: { role: 'gc' }, client1: { role: 'client', linkedContactId: 'c1' },
     des1: { role: 'designer' }, pm1: { role: 'projectManager' },
   };
-  const memberships = opts.memberships ?? [];
+  const memberships = opts.memberships ?? [{ orgId: 'orgA', userId: 'gc1', role: 'gc', status: 'active' }];
   const db: any = {
     collection: (name: string) => ({
       doc: (id: string) => ({
@@ -132,6 +132,10 @@ describe('wave23 fireTrigger role gating', () => {
       body: { kind: 'schedule_published', projectId: 'p1' },
     })).statusCode).toBe(403);
     expect((await call({ ...gc, body: { kind: 'schedule_published', projectId: 'p1' } })).statusCode).toBe(200);
+    // Builder2: legacy GC with NO memberships is denied a stamped
+    // other-org project (was allowed under the old fire gate).
+    const legacy = harness({ memberships: [] });
+    expect((await legacy.call({ ...gc, body: { kind: 'schedule_published', projectId: 'p1' } })).statusCode).toBe(403);
   });
 
   test('unknown kind 400, project-audience kind without projectId 400', async () => {

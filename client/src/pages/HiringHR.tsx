@@ -1,4 +1,5 @@
 import React,{useEffect,useMemo,useState} from 'react';
+import {filterRowsForActiveOrg,orgStamp} from '@/lib/settingsDoc';
 import {AppLayout} from '@/components/layout/AppLayout';
 import {Button} from '@/components/ui/button';import {Input} from '@/components/ui/input';
 import {Badge} from '@/components/ui/badge';import {Card,CardContent} from '@/components/ui/card';
@@ -6,20 +7,20 @@ import {collection,onSnapshot,addDoc,updateDoc,doc,serverTimestamp} from 'fireba
 import {db} from '@/lib/firebase';
 import {APPLICANT_STAGES,SCORECARD_FIELDS,ONBOARDING_ITEMS,TRAINING_MODULES,scorecardVerdict,nextStage,onboardingProgress,kpiFlag} from '@/lib/hr/hr';
 type Row={id:string;[k:string]:any};
-const useCol=(name:string)=>{const[rows,setRows]=useState<Row[]>([]);useEffect(()=>onSnapshot(collection(db,name),s=>setRows(s.docs.map(d=>({id:d.id,...d.data()}))),()=>setRows([])),[name]);return rows;};
-const stamp={createdAt:serverTimestamp(),updatedAt:serverTimestamp()};
+const useCol=(name:string)=>{const[rows,setRows]=useState<Row[]>([]);useEffect(()=>onSnapshot(collection(db,name),s=>setRows(filterRowsForActiveOrg(s.docs.map(d=>({id:d.id,...d.data()})))),()=>setRows([])),[name]);return rows;};
+const stamp=()=>({createdAt:serverTimestamp(),updatedAt:serverTimestamp(),...orgStamp()});
 export default function HiringHR(){
  const openings=useCol('hrOpenings'),applicants=useCol('hrApplicants'),onboard=useCol('hrOnboarding'),training=useCol('hrTraining'),kpis=useCol('hrKpiAudits');
  const[tab,setTab]=useState('pipeline');const[title,setTitle]=useState('Assistant / Junior Superintendent — McCall, Idaho');const[pay,setPay]=useState('60000');const[name,setName]=useState('');const[sel,setSel]=useState('');const[scores,setScores]=useState<any>({});const[video,setVideo]=useState<Record<string,string>>({});const[kpi,setKpi]=useState<any>({name:'',month:'',gate:'',punch:'',log:'',safety:'0'});
  const applicant=applicants.find(a=>a.id===sel);const verdict=useMemo(()=>scorecardVerdict(scores),[scores]);
- const addOpening=()=>title&&addDoc(collection(db,'hrOpenings'),{title,payAnnual:Number(pay)||null,status:'open',location:'McCall, Idaho',...stamp});
- const addApplicant=()=>name&&addDoc(collection(db,'hrApplicants'),{name,stage:'applied',openingId:openings[0]?.id||null,...stamp}).then(()=>setName(''));
+ const addOpening=()=>title&&addDoc(collection(db,'hrOpenings'),{title,payAnnual:Number(pay)||null,status:'open',location:'McCall, Idaho',...stamp()});
+ const addApplicant=()=>name&&addDoc(collection(db,'hrApplicants'),{name,stage:'applied',openingId:openings[0]?.id||null,...stamp()}).then(()=>setName(''));
  const move=(a:Row)=>{const n=nextStage(a.stage);if(n)updateDoc(doc(db,'hrApplicants',a.id),{stage:n,updatedAt:serverTimestamp()});};
  const saveScore=()=>applicant&&updateDoc(doc(db,'hrApplicants',applicant.id),{scorecard:scores,scoreAverage:verdict.average,scoreVerdict:verdict.reason,updatedAt:serverTimestamp()});
  const toggleOnboard=(r:Row,item:string)=>updateDoc(doc(db,'hrOnboarding',r.id),{done:{...(r.done||{}),[item]:!r.done?.[item]},updatedAt:serverTimestamp()});
- const startOnboard=()=>applicant&&addDoc(collection(db,'hrOnboarding'),{applicantId:applicant.id,name:applicant.name,done:{},...stamp});
- const completeTraining=(m:any)=>addDoc(collection(db,'hrTraining'),{moduleId:m.id,title:m.title,person:applicant?.name||'Unassigned',videoUrl:video[m.id]||'',status:'complete',...stamp});
- const saveKpi=()=>kpi.name&&addDoc(collection(db,'hrKpiAudits'),{name:kpi.name,month:kpi.month,gateFirstPassPct:Number(kpi.gate)||null,punchItems:Number(kpi.punch)||0,logOnTimePct:Number(kpi.log)||null,safetyIncidents:Number(kpi.safety)||0,flag:kpiFlag({gateFirstPassPct:kpi.gate===''?undefined:Number(kpi.gate),punchItems:Number(kpi.punch)||0,logOnTimePct:kpi.log===''?undefined:Number(kpi.log),safetyIncidents:Number(kpi.safety)||0}),...stamp});
+ const startOnboard=()=>applicant&&addDoc(collection(db,'hrOnboarding'),{applicantId:applicant.id,name:applicant.name,done:{},...stamp()});
+ const completeTraining=(m:any)=>addDoc(collection(db,'hrTraining'),{moduleId:m.id,title:m.title,person:applicant?.name||'Unassigned',videoUrl:video[m.id]||'',status:'complete',...stamp()});
+ const saveKpi=()=>kpi.name&&addDoc(collection(db,'hrKpiAudits'),{name:kpi.name,month:kpi.month,gateFirstPassPct:Number(kpi.gate)||null,punchItems:Number(kpi.punch)||0,logOnTimePct:Number(kpi.log)||null,safetyIncidents:Number(kpi.safety)||0,flag:kpiFlag({gateFirstPassPct:kpi.gate===''?undefined:Number(kpi.gate),punchItems:Number(kpi.punch)||0,logOnTimePct:kpi.log===''?undefined:Number(kpi.log),safetyIncidents:Number(kpi.safety)||0}),...stamp()});
  return <AppLayout><div className="p-3 sm:p-6 space-y-4 max-w-6xl mx-auto">
  <div><h1 className="text-2xl font-bold">Hiring / HR</h1><p className="text-sm text-muted-foreground">Staff only. Openings, applicants, scorecards, onboarding, training, super KPIs. No payroll/tax here.</p></div>
  <div className="flex gap-2 flex-wrap">{['pipeline','scorecard','onboarding','training','kpi'].map(t=><Button key={t} variant={tab===t?'default':'outline'} onClick={()=>setTab(t)}>{t}</Button>)}</div>

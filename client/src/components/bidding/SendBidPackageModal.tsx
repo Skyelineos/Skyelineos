@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
+import { filterRowsForActiveOrg, orgStamp } from '@/lib/settingsDoc';
 import {
   collection, addDoc, setDoc, serverTimestamp, getDocs, query, orderBy, doc, updateDoc, where,
 } from 'firebase/firestore';
@@ -180,8 +181,7 @@ export function SendBidPackageModal({ open, projectId, projectName, onClose }: P
         // Load trade templates so we can apply / save default scopes.
         const tradesSnap = await getDocs(collection(db, 'trades'));
         const templates: Record<string, { id: string; defaultScope: string }> = {};
-        tradesSnap.docs.forEach(d => {
-          const data = d.data() as any;
+        filterRowsForActiveOrg(tradesSnap.docs.map(d => ({ id: d.id, ...(d.data() as any) }))).forEach((data: any) => { const d = { id: data.id };
           if (data.name) templates[String(data.name)] = { id: d.id, defaultScope: String(data.defaultScope || '') };
         });
         setTradeTemplates(templates);
@@ -416,14 +416,16 @@ export function SendBidPackageModal({ open, projectId, projectName, onClose }: P
         // be defensive in case of races).
         const tradesSnap = await getDocs(query(collection(db, 'trades'), where('name', '==', trade)));
         let id = '';
-        if (!tradesSnap.empty) {
-          id = tradesSnap.docs[0].id;
+        const ownTrade = filterRowsForActiveOrg(tradesSnap.docs.map(d => ({ id: d.id, ...(d.data() as any) })))[0];
+        if (ownTrade) {
+          id = ownTrade.id;
           await updateDoc(doc(db, 'trades', id), {
             defaultScope: scope,
             updatedAt: serverTimestamp(),
           });
         } else {
           const ref = await addDoc(collection(db, 'trades'), {
+            ...orgStamp(),
             name: trade,
             description: 'Added from bid package scope template',
             category: 'Construction',

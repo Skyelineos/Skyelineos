@@ -7,6 +7,8 @@ import {
   addDoc, collection, deleteDoc, deleteField, doc, getCountFromServer, getDocs, limit,
   onSnapshot, orderBy, query, serverTimestamp, updateDoc, where,
 } from 'firebase/firestore';
+import { filterRowsForActiveOrg, orgStamp } from './settingsDoc';
+import { orgHeaderValue } from './orgHeader';
 import { db } from '@/lib/firebase';
 import {
   computeInviteReadiness, computeTemplateSeedingStatus, validateChecklistInput,
@@ -22,7 +24,7 @@ export function subscribeChecklists(
 ): () => void {
   const q = query(collection(db, ONBOARDING_COLLECTION), orderBy('createdAt', 'desc'));
   return onSnapshot(q, (snap) => {
-    onData(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<OnboardingChecklist, 'id'>) })));
+    onData(filterRowsForActiveOrg(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<OnboardingChecklist, 'id'>) }))));
   }, onError);
 }
 
@@ -37,6 +39,7 @@ export async function createChecklist(input: {
     projectId: input.projectId || '',
     projectName: input.projectName || '',
     steps: {},
+    ...orgStamp(),
     version: 1,
     createdBy: input.createdBy || '',
     createdAt: serverTimestamp(),
@@ -70,13 +73,16 @@ async function count(q: ReturnType<typeof query>): Promise<number> {
 
 export async function loadTemplateSeedingStatus(): Promise<TemplateSeedingStatus> {
   const templates = collection(db, 'templates');
+  // Builder2: non-legacy org counts only its own stamped templates.
+  const org = orgHeaderValue();
+  const scoped = org && org !== 'skyeline' ? [where('orgId', '==', org)] : [];
   const [estimate, selections, tasks, styleQuiz, schedule, email] = await Promise.all([
-    count(query(templates, where('category', '==', 'estimate'))),
-    count(query(templates, where('category', '==', 'selections'))),
-    count(query(templates, where('category', '==', 'job'))),
-    count(query(templates, where('category', '==', 'styleQuiz'))),
-    count(query(collection(db, 'scheduleTemplates'))),
-    count(query(collection(db, 'emailTemplates'))),
+    count(query(templates, where('category', '==', 'estimate'), ...scoped)),
+    count(query(templates, where('category', '==', 'selections'), ...scoped)),
+    count(query(templates, where('category', '==', 'job'), ...scoped)),
+    count(query(templates, where('category', '==', 'styleQuiz'), ...scoped)),
+    count(query(collection(db, 'scheduleTemplates'), ...scoped)),
+    count(query(collection(db, 'emailTemplates'), ...scoped)),
   ]);
   return computeTemplateSeedingStatus({ estimate, selections, tasks, styleQuiz, schedule, email });
 }
@@ -101,22 +107,27 @@ export async function loadLiveOnboardingData(): Promise<LiveOnboardingData> {
     catch (e: any) { errors.push(`${label}: ${e?.message || 'could not load'}`); return fallback; }
   };
   const [projectCount, projects, users, contacts, invites, templates] = await Promise.all([
-    attempt('Projects count', () => count(query(collection(db, 'projects'))), null as number | null),
+    attempt('Projects count', async () => {
+      const org = orgHeaderValue();
+      if (org && org !== 'skyeline') return count(query(collection(db, 'projects'), where('orgId', '==', org)));
+      return count(query(collection(db, 'projects')));
+    }, null as number | null),
     attempt('Projects list', async () => {
-      const snap = await getDocs(query(collection(db, 'projects'), limit(100)));
-      return snap.docs.map((d) => ({ id: d.id, name: String((d.data() as any).name || d.id) }));
+      const snap = await getDocs(query(collection(db, 'projects'), limit(500)));
+      return filterRowsForActiveOrg(snap.docs.map((d) => ({ id: d.id, name: String((d.data() as any).name || d.id), orgId: (d.data() as any).orgId })))
+        .slice(0, 100).map(({ id, name }) => ({ id, name }));
     }, [] as Array<{ id: string; name: string }>),
     attempt('Users', async () => {
       const snap = await getDocs(query(collection(db, 'users'), limit(500)));
-      return snap.docs.map((d) => d.data() as Record<string, unknown>);
+      return filterRowsForActiveOrg(snap.docs.map((d) => d.data() as Record<string, unknown>));
     }, null as Array<Record<string, unknown>> | null),
     attempt('Contacts', async () => {
       const snap = await getDocs(query(collection(db, 'contacts'), limit(1000)));
-      return snap.docs.map((d) => d.data() as Record<string, unknown>);
+      return filterRowsForActiveOrg(snap.docs.map((d) => d.data() as Record<string, unknown>));
     }, null as Array<Record<string, unknown>> | null),
     attempt('Portal invites', async () => {
       const snap = await getDocs(query(collection(db, 'portalInvites'), limit(1000)));
-      return snap.docs.map((d) => d.data() as Record<string, unknown>);
+      return filterRowsForActiveOrg(snap.docs.map((d) => d.data() as Record<string, unknown>));
     }, null as Array<Record<string, unknown>> | null),
     attempt('Templates', () => loadTemplateSeedingStatus(), null as TemplateSeedingStatus | null),
   ]);

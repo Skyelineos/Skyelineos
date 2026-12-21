@@ -16,6 +16,12 @@ import * as admin from 'firebase-admin';
 
 const TOKEN_ENDPOINT = 'https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer';
 
+/** Builder2 singleton scope: legacy org keeps 'global'; any other org
+ * gets its own connection doc and can never read/overwrite Skyeline's. */
+export function qboConnectionDocId(scope?: string | null): string {
+  return scope && scope !== 'skyeline' && scope !== 'global' ? scope : 'global';
+}
+
 export function qboApiBase(env: string): string {
   return env === 'production'
     ? 'https://quickbooks.api.intuit.com'
@@ -30,8 +36,8 @@ export interface QboToken {
 
 // Read the shared connection, refreshing the access token if it's within 60s of
 // expiry. Throws { code: 'not_connected' } when QBO has never been linked.
-export async function getValidToken(db: adminFirestore.Firestore): Promise<QboToken> {
-  const ref = db.collection('qboConnections').doc('global');
+export async function getValidToken(db: adminFirestore.Firestore, scope?: string | null): Promise<QboToken> {
+  const ref = db.collection('qboConnections').doc(qboConnectionDocId(scope));
   const snap = await ref.get();
   if (!snap.exists) {
     throw Object.assign(new Error('QuickBooks is not connected'), { code: 'not_connected' });
@@ -110,9 +116,10 @@ export function qboEsc(s: string): string {
 // Is QBO connected right now (used by the UI to show/hide sync controls)?
 export async function qboConnectionStatus(
   db: adminFirestore.Firestore,
+  scope?: string | null,
 ): Promise<{ connected: boolean; env: string }> {
   try {
-    const snap = await db.collection('qboConnections').doc('global').get();
+    const snap = await db.collection('qboConnections').doc(qboConnectionDocId(scope)).get();
     const data = snap.exists ? (snap.data() as any) : null;
     const connected = !!(data && data.refreshToken && (data.refreshTokenExpiresAt || 0) > Date.now());
     return { connected, env: data?.env || process.env.QBO_ENV || 'sandbox' };

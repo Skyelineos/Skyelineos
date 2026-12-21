@@ -1,4 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { filterRowsForActiveOrg, orgStamp } from '@/lib/settingsDoc';
+import { orgHeaderValue } from '@/lib/orgHeader';
+const costCodeDocId = (code: string) => { const o = orgHeaderValue(); return o && o !== 'skyeline' ? `${o}__${code}` : code; };
 import { AppLayout } from '@/components/layout/AppLayout';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -90,7 +93,7 @@ export default function CostCodes() {
   useEffect(() => {
     const q = query(collection(db, 'costCodes'), orderBy('code'));
     return onSnapshot(q, (snap) =>
-      setCodes(snap.docs.map((d) => d.data() as MasterCostCode))
+      setCodes(filterRowsForActiveOrg(snap.docs.map((d) => d.data() as MasterCostCode)))
     );
   }, []);
 
@@ -118,9 +121,10 @@ export default function CostCodes() {
     setSaving(true);
     try {
       await setDoc(
-        doc(db, 'costCodes', editing.code),
+        doc(db, 'costCodes', costCodeDocId(editing.code)),
         {
           ...editing,
+          ...orgStamp(),
           divisionNum: editing.code.split('-')[0],
           updatedAt: serverTimestamp(),
           ...(isNew ? { createdAt: serverTimestamp() } : {}),
@@ -135,7 +139,7 @@ export default function CostCodes() {
   };
 
   const toggleActive = (c: MasterCostCode) =>
-    updateDoc(doc(db, 'costCodes', c.code), {
+    updateDoc(doc(db, 'costCodes', costCodeDocId(c.code)), {
       active: c.active === false,
       updatedAt: serverTimestamp(),
     });

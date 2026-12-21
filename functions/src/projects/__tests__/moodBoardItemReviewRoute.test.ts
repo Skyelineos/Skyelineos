@@ -133,6 +133,10 @@ function seed() {
   };
   s['contacts/contact-client'] = { linkedUserId: UID.client };
   s['contacts/contact-other'] = { linkedUserId: UID.clientOther };
+  for (const who of ['gc', 'pm', 'designer'] as Who[]) {
+    s[`orgMemberships/org1_${UID[who]}`] = { orgId: 'org1', userId: UID[who], role: ROLE[who], status: 'active' };
+  }
+  s['organizations/org1'] = { status: 'active' };
   s['projects/projA/moodBoards/b1'] = board();
   s['projects/projA/moodBoards/bSsot'] = board({ status: 'Approved', inSsot: true });
   s['projects/projA/moodBoards/bDup'] = board({ items: [item1(), { ...item1(), title: 'Tile A copy' }] });

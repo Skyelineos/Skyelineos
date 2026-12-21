@@ -20,6 +20,7 @@
 // and functions/src/tasks/signoffRoute.ts (transactional update + audit row).
 
 /* eslint-disable import/namespace */
+import { requestedOrgIdFromReq } from '../lib/tenantAuth';
 // ^ firebase-admin's `admin.storage` / `admin.firestore` namespaces don't resolve
 //   under the root eslint import-plugin config (false positive); tsc validates them.
 import type { Express } from 'express';
@@ -143,7 +144,7 @@ export function registerEstimateRoutes(
       const projectId: string = String(estimate.projectId || '');
       // Wave33: PM must be assigned to the estimate's project (was any
       // PM, any estimate, arbitrary recipient + arbitrary bucket file).
-      const access = await staffProjectAccess(db, uid, projectId);
+      const access = await staffProjectAccess(db, uid, projectId, { requestedOrgId: requestedOrgIdFromReq(req) });
       if (!access.allowed) {
         return res.status(403).json({ error: 'Not assigned to this project' });
       }
