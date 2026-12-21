@@ -22,7 +22,10 @@ export function BuilderSetupSettings() {
   const save = async (finish: boolean) => {
     setSaving(true);
     try {
-      await saveBranding({ ...form, orgId: undefined, logoUrl: undefined, setupComplete: finish || !!form.setupComplete });
+      const { companyName, tagline, primaryColor, secondaryColor, accentColor, contactEmail, contactPhone, website, address, clientWelcome } = form;
+      await saveBranding({ companyName, tagline, contactEmail, contactPhone, website, address, clientWelcome,
+        ...(primaryColor ? { primaryColor } : {}), ...(secondaryColor ? { secondaryColor } : {}),
+        ...(accentColor ? { accentColor } : {}), setupComplete: finish || !!form.setupComplete });
       toast({ title: finish ? 'Setup complete' : 'Branding saved', description: 'Saved to your company login. Clients and subs in your company see this brand.' });
     } catch (e: any) { toast({ title: 'Save failed', description: e.message, variant: 'destructive' }); }
     finally { setSaving(false); }

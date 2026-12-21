@@ -209,6 +209,8 @@ describe('wave25 branding + default agreement', () => {
     expect(res.body.logoUrl).toBeNull();
     res = await call('GET /api/branding', { user: { uid: 'gcS' }, userProfile: { role: 'gc' } });
     expect(res.body.logoUrl).toContain('logo-1.png');
+    res = await call('PUT /api/branding/settings', { user:{uid:'gcS'}, userProfile:{role:'gc'}, body:{companyName:'Skyeline Homes', setupComplete:true} });
+    expect(res.statusCode).toBe(200); expect(res.body.branding.logoUrl).toContain('logo-1.png');
     // Forged org selection is a hard deny.
     res = await call('GET /api/branding', {
       user: { uid: 'gcB' }, userProfile: { role: 'gc' }, headers: { 'x-org-id': 'skyeline' },

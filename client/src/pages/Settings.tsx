@@ -33,6 +33,7 @@ import { BuilderSetupSettings } from '@/components/settings/BuilderSetupSettings
 import DefaultAgreementUpload from '@/components/admin/DefaultAgreementUpload';
 import { useBranding } from '@/contexts/BrandingContext';
 import { useState } from 'react';
+import { useAuth } from '@/hooks/use-auth';
 import { useToast } from '@/hooks/use-toast';
 
 /**
@@ -45,6 +46,8 @@ import { useToast } from '@/hooks/use-toast';
  */
 export default function Settings() {
   const { accentColor } = useTheme();
+  const { user } = useAuth();
+  const canSetup = user?.role === 'admin' || user?.role === 'gc';
   const { toast } = useToast();
   const { logoUrl, isLoading: brandingLoading, uploadLogo, removeLogo } = useBranding();
   
@@ -163,7 +166,7 @@ export default function Settings() {
         />
 
         {/* Settings Tabs */}
-        <Tabs defaultValue="setup" className="space-y-4">
+        <Tabs defaultValue={canSetup ? "setup" : "profile"} className="space-y-4">
           <TabsList className="grid w-full grid-cols-4 md:grid-cols-8">
             <TabsTrigger value="setup">Setup</TabsTrigger>
             <TabsTrigger value="profile">Preferences</TabsTrigger>

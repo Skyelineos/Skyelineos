@@ -86,12 +86,11 @@ async function scopeFor(db: any, req: any): Promise<string> {
 /** Read the caller's settings doc, with the legacy dual-read fallback. */
 async function readSettings(db: any, scope: string): Promise<any | null> {
   const snap = await db.collection('companySettings').doc(scope).get();
-  if (snap.exists) return snap.data() || {};
   if (scope === LEGACY_ORG_ID) {
     const legacy = await db.collection('companySettings').doc('legacy').get();
-    if (legacy.exists) return legacy.data() || {};
+    if (legacy.exists) return { ...(legacy.data() || {}), ...(snap.exists ? snap.data() || {} : {}) };
   }
-  return null;
+  return snap.exists ? snap.data() || {} : null;
 }
 
 async function signedUrl(bucket: any, path: unknown): Promise<string | null> {
