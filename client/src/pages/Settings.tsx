@@ -29,9 +29,11 @@ import { NotificationTriggersSettings } from '@/components/settings/Notification
 import { useFcmToken } from '@/hooks/useFcmToken';
 import { ProjectDefaultsSettings } from '@/components/settings/ProjectDefaultsSettings';
 import { CompanyContactSettings } from '@/components/settings/CompanyContactSettings';
+import { BuilderSetupSettings } from '@/components/settings/BuilderSetupSettings';
 import DefaultAgreementUpload from '@/components/admin/DefaultAgreementUpload';
 import { useBranding } from '@/contexts/BrandingContext';
 import { useState } from 'react';
+import { useAuth } from '@/hooks/use-auth';
 import { useToast } from '@/hooks/use-toast';
 
 /**
@@ -44,6 +46,8 @@ import { useToast } from '@/hooks/use-toast';
  */
 export default function Settings() {
   const { accentColor } = useTheme();
+  const { user } = useAuth();
+  const canSetup = user?.role === 'admin' || user?.role === 'gc';
   const { toast } = useToast();
   const { logoUrl, isLoading: brandingLoading, uploadLogo, removeLogo } = useBranding();
   
@@ -162,8 +166,9 @@ export default function Settings() {
         />
 
         {/* Settings Tabs */}
-        <Tabs defaultValue="profile" className="space-y-4">
-          <TabsList className="grid w-full grid-cols-7">
+        <Tabs defaultValue={canSetup ? "setup" : "profile"} className="space-y-4">
+          <TabsList className="grid w-full grid-cols-4 md:grid-cols-8">
+            <TabsTrigger value="setup">Setup</TabsTrigger>
             <TabsTrigger value="profile">Preferences</TabsTrigger>
             <TabsTrigger value="theme">Theme</TabsTrigger>
             <TabsTrigger value="notifications">Notifications</TabsTrigger>
@@ -316,6 +321,7 @@ export default function Settings() {
           </TabsContent>
 
           {/* Company Settings */}
+          <TabsContent value="setup" className="space-y-6"><BuilderSetupSettings /></TabsContent>
           <TabsContent value="company" className="space-y-6">
             {/* Company Logo Section */}
             <Card className="bg-gray-50">

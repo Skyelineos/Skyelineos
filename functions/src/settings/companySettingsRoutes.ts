@@ -1,6 +1,7 @@
 // Wave 25-B: real endpoints for two formerly-dead client surfaces.
 //
 //   GET    /api/branding                                  (any signed-in role)
+//   PUT    /api/branding/settings                         (admin/gc setup mode)
 //   POST   /api/branding/logo                             (admin/gc, multipart 'logo')
 //   DELETE /api/branding/logo                             (admin/gc)
 //   GET    /api/system-settings/default_subcontractor_agreement
@@ -37,6 +38,8 @@ import {
   requestedOrgIdFromReq,
   TenantAuthError,
   LEGACY_ORG_ID,
+  requireOrgAccess,
+  requireRole as requireMembershipRole,
 } from '../lib/tenantAuth';
 
 export const DEFAULT_AGREEMENT_KEY = 'default_subcontractor_agreement';
@@ -81,16 +84,25 @@ async function scopeFor(db: any, req: any): Promise<string> {
   const orgId = await resolveCallerOrgId(db, req.user?.uid, requestedOrgIdFromReq(req));
   return orgId ?? 'legacy';
 }
+/** Writes to a real org require admin/gc membership in THAT org, not
+ * merely a global GC role. Legacy single-tenant path unchanged. */
+async function scopeForWrite(db: any, req: any): Promise<string> {
+  const scope = await scopeFor(db, req);
+  if (scope !== 'legacy') {
+    const membership = await requireOrgAccess(db, req.user?.uid, scope);
+    requireMembershipRole(membership, ['admin', 'gc']);
+  }
+  return scope;
+}
 
 /** Read the caller's settings doc, with the legacy dual-read fallback. */
 async function readSettings(db: any, scope: string): Promise<any | null> {
   const snap = await db.collection('companySettings').doc(scope).get();
-  if (snap.exists) return snap.data() || {};
   if (scope === LEGACY_ORG_ID) {
     const legacy = await db.collection('companySettings').doc('legacy').get();
-    if (legacy.exists) return legacy.data() || {};
+    if (legacy.exists) return { ...(legacy.data() || {}), ...(snap.exists ? snap.data() || {} : {}) };
   }
-  return null;
+  return snap.exists ? snap.data() || {} : null;
 }
 
 async function signedUrl(bucket: any, path: unknown): Promise<string | null> {
@@ -105,6 +117,28 @@ async function signedUrl(bucket: any, path: unknown): Promise<string | null> {
     console.error('[companySettings] signed URL failed:', (err as Error)?.message);
     return null;
   }
+}
+
+const HEX = /^#[0-9a-fA-F]{6}$/;
+const cleanText = (v: unknown, max: number) => typeof v === 'string' ? v.trim().slice(0, max) : '';
+function brandingView(settings: any, logoUrl: string | null, scope: string) {
+  const color = (v: unknown, fallback: string) => typeof v === 'string' && HEX.test(v) ? v : fallback;
+  return {
+    orgId: scope === 'legacy' ? null : scope,
+    companyName: cleanText(settings?.companyName, 120) || (scope === 'legacy' || scope === LEGACY_ORG_ID ? 'Skyeline Homes' : 'Your Company'),
+    tagline: cleanText(settings?.tagline, 160),
+    logoUrl, logo: logoUrl,
+    primaryColor: color(settings?.primaryColor, '#C9A96E'),
+    secondaryColor: color(settings?.secondaryColor, '#657179'),
+    accentColor: color(settings?.accentColor, '#C9A96E'),
+    contactEmail: cleanText(settings?.contactEmail, 160),
+    contactPhone: cleanText(settings?.contactPhone, 40),
+    website: cleanText(settings?.website, 200),
+    address: cleanText(settings?.address, 240),
+    clientWelcome: cleanText(settings?.clientWelcome, 600),
+    setupComplete: settings?.setupComplete === true,
+    theme: 'light',
+  };
 }
 
 function tenantError(res: any, err: unknown): boolean {
@@ -128,20 +162,55 @@ export function registerCompanySettingsRoutes(
       const scope = await scopeFor(db, req);
       const settings = await readSettings(db, scope);
       const logoUrl = await signedUrl(bucket(), settings?.logoPath);
-      res.json({
-        companyName: settings?.companyName || 'Skyeline Homes',
-        // null (not a fabricated asset path) when no logo is uploaded.
-        logoUrl,
-        logo: logoUrl,
-        primaryColor: '#2563eb',
-        secondaryColor: '#10b981',
-        accentColor: '#f59e0b',
-        theme: 'light',
-      });
+      res.json(brandingView(settings, logoUrl, scope));
     } catch (err) {
       if (tenantError(res, err)) return;
       console.error('[branding] get error:', (err as Error)?.message);
       res.status(500).json({ error: 'Failed to load branding' });
+    }
+  });
+
+  app.put('/api/branding/settings', requireGcOnly, async (req: any, res: any) => {
+    try {
+      const b = req.body || {};
+      const allowed = ['companyName','tagline','primaryColor','secondaryColor','accentColor','contactEmail','contactPhone','website','address','clientWelcome','setupComplete'];
+      const unknown = Object.keys(b).filter((k) => !allowed.includes(k));
+      if (unknown.length) return res.status(400).json({ error: `Unsupported branding field: ${unknown[0]}` });
+      for (const k of ['primaryColor','secondaryColor','accentColor']) {
+        if (b[k] !== undefined && (typeof b[k] !== 'string' || !HEX.test(b[k]))) {
+          return res.status(400).json({ error: `${k} must be a #RRGGBB color` });
+        }
+      }
+      if (b.contactEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(b.contactEmail).trim())) {
+        return res.status(400).json({ error: 'contactEmail must be a valid email' });
+      }
+      if (b.website && !/^https:\/\/[^\s]+$/i.test(String(b.website).trim())) {
+        return res.status(400).json({ error: 'website must start with https://' });
+      }
+      if (b.setupComplete !== undefined && typeof b.setupComplete !== 'boolean') {
+        return res.status(400).json({ error: 'setupComplete must be true or false' });
+      }
+      const scope = await scopeForWrite(db, req);
+      const patch: any = {
+        ...(scope !== 'legacy' ? { orgId: scope } : {}),
+        updatedAt: FieldValue.serverTimestamp(), updatedBy: req.user?.uid || null,
+      };
+      const limits: Record<string, number> = { companyName:120, tagline:160, contactEmail:160, contactPhone:40, website:200, address:240, clientWelcome:600 };
+      for (const [k,max] of Object.entries(limits)) if (b[k] !== undefined) patch[k] = cleanText(b[k], max);
+      for (const k of ['primaryColor','secondaryColor','accentColor']) if (b[k] !== undefined) patch[k] = b[k];
+      if (b.setupComplete !== undefined) patch.setupComplete = b.setupComplete;
+      if (patch.setupComplete === true && !patch.companyName) {
+        const existing = await readSettings(db, scope);
+        if (!cleanText(existing?.companyName, 120)) return res.status(400).json({ error: 'Company name is required to finish setup' });
+      }
+      await db.collection('companySettings').doc(scope).set(patch, { merge: true });
+      const settings = await readSettings(db, scope);
+      const logoUrl = await signedUrl(bucket(), settings?.logoPath);
+      return res.json({ success: true, branding: brandingView(settings, logoUrl, scope) });
+    } catch (err) {
+      if (tenantError(res, err)) return;
+      console.error('[branding] settings error:', (err as Error)?.message);
+      return res.status(500).json({ error: 'Failed to save branding' });
     }
   });
 
@@ -151,7 +220,7 @@ export function registerCompanySettingsRoutes(
       if (!file) return res.status(400).json({ error: 'No logo file provided' });
       const ext = LOGO_TYPES[file.mimetype];
       if (!ext) return res.status(400).json({ error: 'Logo must be a PNG, JPG, GIF, or WebP image' });
-      const scope = await scopeFor(db, req);
+      const scope = await scopeForWrite(db, req);
       const path = `company-settings/${scope}/logo-${now()}.${ext}`;
       await bucket().file(path).save(file.buffer, {
         contentType: file.mimetype,
@@ -180,7 +249,7 @@ export function registerCompanySettingsRoutes(
 
   app.delete('/api/branding/logo', requireGcOnly, async (req: any, res: any) => {
     try {
-      const scope = await scopeFor(db, req);
+      const scope = await scopeForWrite(db, req);
       const ref = db.collection('companySettings').doc(scope);
       const prior = (await ref.get()).data()?.logoPath;
       await ref.set({
@@ -228,7 +297,7 @@ export function registerCompanySettingsRoutes(
       if (file.mimetype !== 'application/pdf') {
         return res.status(400).json({ error: 'Default agreement must be a PDF' });
       }
-      const scope = await scopeFor(db, req);
+      const scope = await scopeForWrite(db, req);
       const path = `company-settings/${scope}/default-agreement-${now()}.pdf`;
       await bucket().file(path).save(file.buffer, {
         contentType: 'application/pdf',
@@ -257,7 +326,7 @@ export function registerCompanySettingsRoutes(
 
   app.delete(`/api/system-settings/${DEFAULT_AGREEMENT_KEY}`, requireGcOnly, async (req: any, res: any) => {
     try {
-      const scope = await scopeFor(db, req);
+      const scope = await scopeForWrite(db, req);
       const ref = db.collection('companySettings').doc(scope);
       const prior = (await ref.get()).data()?.defaultAgreementPath;
       await ref.set({
