@@ -50,7 +50,7 @@ export default function ProjectBudget() {
         {/* Budget snapshot + per-trade draws (new — driven by signed contract budget) */}
         <TradeDrawsPanel projectId={projectId!} />
         {/* Legacy BudgetTab kept for backward compatibility with existing data */}
-        <BudgetTab projectId={parseInt(projectId!)} />
+        <BudgetTab projectId={projectId!} />
       </div>
     </ProjectLayout>
   );

@@ -23,6 +23,67 @@ import type { Express } from 'express';
 import * as admin from 'firebase-admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import { resolveOrgIdForWrite } from '../lib/tenantAuth';
+import { createHash } from 'crypto';
+import { fireTriggerForMany } from '../notifications/fireTrigger';
+import { resolveAudience } from '../notifications/audienceResolvers';
+
+/**
+ * Deterministic id for a portal sub invoice, shared by the financials
+ * bill and its AP mirror. Scoped to sub + project + invoice number
+ * (hashed, so punctuation variants cannot collide): a retry or double
+ * submit hits create() ALREADY_EXISTS instead of booking the same bill
+ * twice, and the same invoice number on a different project is a
+ * different invoice. Pre-existing portal bills used random financials
+ * ids, so a retry of one of those can still duplicate once.
+ */
+export function portalInvoiceId(subContactId: string, projectId: string, invoiceNumber: string): string {
+  const hash = createHash('sha256')
+    .update(`${subContactId}\n${projectId}\n${String(invoiceNumber).trim()}`)
+    .digest('hex')
+    .slice(0, 32);
+  return `portal-${hash}`;
+}
+
+/**
+ * Fire the catalog's `sub_invoice_submitted` trigger (TODO since
+ * Dispatch 6 — staff were never told a portal invoice landed, so it
+ * sat unreviewed in Bills). Audience is admin/GC only: the template
+ * carries the amount, and D-001 keeps PMs out of financials. The
+ * submitter is excluded. Best-effort: caller catches, a notification
+ * failure never fails the submission.
+ */
+export async function notifySubInvoiceSubmitted(
+  db: admin.firestore.Firestore,
+  input: {
+    projectId: string;
+    projectName: string;
+    subName: string;
+    amount: number;
+    submitterUid: string;
+  },
+): Promise<string[]> {
+  const recipients = (await resolveAudience(db, 'admin_gc', {
+    projectId: input.projectId,
+  })).filter((uid) => uid && uid !== input.submitterUid);
+  if (!recipients.length) return [];
+  await fireTriggerForMany(
+    {
+      db,
+      triggerKey: 'sub_invoice_submitted',
+      audience: 'team',
+      projectId: input.projectId,
+      fromUserName: input.subName || undefined,
+      variables: {
+        subName: input.subName || 'A subcontractor',
+        projectName: input.projectName || 'a project',
+        amount: input.amount.toFixed(2),
+        link: '/bills',
+      },
+    },
+    recipients,
+  );
+  return recipients;
+}
 
 interface SubmitPayload {
   subContactId: string;
@@ -204,11 +265,23 @@ export function registerSubmitInvoiceRoute(
 
       const invoiceOrgId = await resolveOrgIdForWrite(db as any, { projectId: data.projectId });
       if (invoiceOrgId) billDoc.orgId = invoiceOrgId;
-      const ref = await db.collection('financials').add(billDoc);
+      // Deterministic id + create(): a retry/double-submit of the same
+      // invoice number on this project is a 409, never a second bill.
+      const invoiceId = portalInvoiceId(data.subContactId, data.projectId, billDoc.invoiceNumber);
+      const ref = db.collection('financials').doc(invoiceId);
+      try {
+        await ref.create(billDoc);
+      } catch (e: any) {
+        if (e?.code === 6 || /already exists/i.test(String(e?.message || ''))) {
+          return res.status(409).json({
+            error: 'This invoice number was already submitted for this project. If it needs a correction, contact the GC instead of resubmitting.',
+          });
+        }
+        throw e;
+      }
 
       // Mirror into AP so the client invoice builder sees one clean queue.
-      // Deterministic id: retry of the same sub invoice never duplicates.
-      const apId = `portal-${data.subContactId}-${String(data.invoiceNumber).trim().replace(/[^A-Za-z0-9_-]/g, '_')}`;
+      const apId = invoiceId;
       try {
         await db.collection('ap_invoices').doc(apId).create({
           vendor: subContactName, invoiceNumber: billDoc.invoiceNumber,
@@ -229,10 +302,18 @@ export function registerSubmitInvoiceRoute(
         if (!(e?.code === 6 || /already exists/i.test(String(e?.message || '')))) throw e;
       }
 
-      // TODO Dispatch 6: fire `sub_invoice_submitted` trigger
-      // audience=gc, projectId=data.projectId, vars={
-      //   subName: subContactName, amount, invoiceNumber, link: '/bills'
-      // }. Suppressed until the registry lands.
+      // Tell admin/GC a portal invoice landed (best-effort).
+      try {
+        await notifySubInvoiceSubmitted(db, {
+          projectId: data.projectId,
+          projectName,
+          subName: subContactName,
+          amount,
+          submitterUid: uid,
+        });
+      } catch (e: any) {
+        console.warn('[submitInvoice] sub_invoice_submitted notify failed (non-blocking):', e?.message || e);
+      }
 
       return res.json({
         ok: true,

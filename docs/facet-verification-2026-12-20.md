@@ -970,3 +970,83 @@ Builder 2, Stripe/money, Nicole pilot, backup, password rotation).
 Open policy: declined/expired/due-date resubmit semantics; cross-org
 singleton settings + OAuth connections remain Builder-2 gates; Twilio
 status webhooks absent (verify console before adding).
+
+# Finish-buildable continuation — Dec 20, 2026 (base `931aef8`, PR #187 merged)
+
+Honest ~93% unchanged. Holds unchanged: no prod backfill/enforcement,
+Builder 2 isolation (separate agent), public signup/invite, Stripe
+keys/money, Nicole pilot, legal final, backup PITR execution, password
+rotation, device audit, pricing/name. Fresh audit (TODO/501/dead-link/
+dead-API/mass-assignment/rules-vs-query) found no dead client `/api`
+calls (180 literals, all routed); the buildable gaps below were real.
+
+## Gaps closed
+
+1. **Sub invoice submitted — nobody was told, retries double-booked.**
+   `sub_invoice_submitted` catalog trigger existed since Dispatch 6 but
+   the submit route never fired it. Now fires best-effort after commit
+   to a new `admin_gc` audience (amount is financial; PM excluded per
+   D-001 — same fix applied to client-fired `invoice_received`, which
+   also carried amount to the project PM). Financials bill + AP mirror
+   now share a deterministic id (sub+project+invoice-number hash) with
+   `create()`: retry/double-submit is a 409, and the same invoice
+   number on a different project no longer collides in AP. Note:
+   pre-existing portal bills used random ids, so a retry of one of
+   those can still duplicate once.
+2. **Payment records were body-spread into Firestore.**
+   `POST /api/invoices/:id/payments` and `POST/PUT/DELETE
+   /api/client-payments` accepted any fields (negative/non-numeric
+   amount, forged createdBy, `type` flip on update, delete/edit of any
+   financials doc by id, link-PO to a nonexistent/other-project PO).
+   New pure allowlist validator (`paymentRecordValidation.ts`):
+   positive cent-rounded amount, ISO date, method enum, capped strings;
+   routes add type guards (invoice/bill vs client-payment), PO
+   existence + same-project check, server-stamped recorder, and
+   `recordedAt` as ISO string (serverTimestamp sentinel inside
+   arrayUnion is rejected by Firestore — appends always failed). Records
+   only — no money moves.
+3. **Client payments orphaned by parseInt(projectId).** Firestore ids
+   are strings; `ClientPaymentsTab` and `ProjectBudget→BudgetTab`
+   parseInt'ed them to NaN, so payments saved with `projectId: null`
+   (and `.toString()` on it could crash the tab). String ids end to
+   end (BudgetTab/LiveBudgetDashboard props, zod schema, filters);
+   server normalizes legacy numeric ids and rejects NaN/null.
+4. **Calendar token refresh always failed + wiped connection fields.**
+   `getServerCalendarToken` persisted via `set({calendar:{...}},
+   {merge:true})` — merge is top-level, so email/scope/orgId/
+   connectedByUid were replaced, and `expiresAt` was a plain object
+   with a `toMillis` function Firestore rejects, so refresh threw and
+   returned null. Now dot-path `update()` with a real `Timestamp`.
+5. **`/notifications` route missing; activity feed query denied.**
+   ProjectActivityFeed's "All notifications" button navigated to a
+   route that fell through to the catch-all, and its projectId-only
+   notifications query violates own-read rules, so the feed always
+   rendered empty. Feed now queries own uid + filters project
+   client-side; new `/notifications` page (own inbox, ?projectId=
+   filter, mark read/all, same-app-only link guard, honest load-error
+   state) wired for staff/designer/sub/client roles.
+
+## Suites run locally (direct binaries, no npx)
+
+Functions 74 suites / 1068 tests passed (incl. new
+paymentRecordValidation 10, submitInvoiceRoute 5, calendarService 3);
+client unit 38 / 370 (incl. notificationsPage 5); root + functions
+`tsc --noEmit` clean; vite build ok; unreachable-client 611/0;
+tenant-inventory --strict exit 0. Emulator rules suites unchanged
+(no rules edits) — CI is proof.
+
+## Remaining buildable / deferred (honest)
+
+- `POST /api/projects/:id/schedule/generate` honest 501, no client
+  caller — real generator is a product call (template seeding exists
+  client-side); not faked.
+- Signoff notifications still in-app `notify()` only (no catalog
+  `task_signoff_*` kinds exist); adding kinds + prefs is a deliberate
+  notification-design step, not a TODO flip.
+- Voice gather project resolution (`project: null`, phase 2) — needs
+  SMS-route resolution parity design; transfer fallback is honest.
+- Designer gallery/schedule global views, style-quiz renderings,
+  sales-pitch video slot: honest empty states / content-gated.
+- Dep prune candidates are tooling config-referenced (eslint/prettier/
+  husky/playwright); no blind prune.
+- Tyler-gated/held unchanged (see header).

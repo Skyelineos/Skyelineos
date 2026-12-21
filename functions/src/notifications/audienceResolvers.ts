@@ -12,6 +12,7 @@ import { isUsableContact } from '../contacts/archivedContact';
 import { activeMemberships, staffOrgAccessOk } from '../lib/tenantAuth';
 
 export type AudienceKind =
+  | 'admin_gc'
   | 'staff_on_project'
   | 'client_of_project'
   | 'sub_on_project'
@@ -171,6 +172,10 @@ async function resolveAudienceRaw(
   ctx: { projectId?: string; singleUid?: string },
 ): Promise<string[]> {
   switch (audience) {
+    case 'admin_gc':
+      // Admins + GCs only, no project PM. For financial kinds (sub
+      // invoice amounts) where D-001 keeps PMs out of the numbers.
+      return listAdminAndGcUids(db);
     case 'staff_on_project':
       return resolveStaffOnProject(db, ctx.projectId);
     case 'client_of_project':

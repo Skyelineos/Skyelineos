@@ -45,12 +45,12 @@ const KIND_AUDIENCE: Record<string, AudienceKind> = {
   change_order_created: 'client_of_project',
   selection_due: 'client_of_project',
   draw_requested: 'client_of_project',
-  invoice_received: 'staff_on_project',
+  invoice_received: 'admin_gc', // amount is financial — PM excluded (D-001)
   photo_uploaded: 'client_of_project',
   walkthrough_assigned: 'single_uid',
   estimate_sent: 'client_of_project',
   compliance_doc_uploaded: 'staff_on_project',
-  sub_invoice_submitted: 'staff_on_project',
+  sub_invoice_submitted: 'admin_gc', // amount is financial — PM excluded (D-001)
   design_review_requested: 'client_of_project',
   design_client_decided: 'staff_on_project',
 };

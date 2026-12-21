@@ -44,6 +44,7 @@ const Schedule = lazy(() => import('@/pages/Schedule'));
 const GlobalSchedule = lazy(() => import('@/pages/GlobalSchedule'));
 const Financials = lazy(() => import('@/pages/Financials'));
 const Messages = lazy(() => import('@/pages/Messages'));
+const Notifications = lazy(() => import('@/pages/Notifications'));
 const CommunicationCenter = lazy(() => import('@/pages/CommunicationCenter'));
 const Settings = lazy(() => import('@/pages/Settings'));
 const Contacts = lazy(() => import('@/pages/Contacts'));
@@ -852,6 +853,29 @@ function Router() {
           >
             <Suspense fallback={<MinimalSpinner title="Loading Messages" />}>
               <Messages />
+            </Suspense>
+          </RoleGuard>
+        </ProtectedRoute>
+      </Route>
+
+      {/* Own notification inbox. ProjectActivityFeed's "All
+          notifications" button has always pointed here; the route
+          itself was missing and fell through to the catch-all. */}
+      <Route path="/notifications">
+        <ProtectedRoute>
+          <RoleGuard
+            allowedRoles={[
+              'admin',
+              'gc',
+              'projectManager',
+              'designer',
+              'subcontractor',
+              'client',
+            ]}
+            showNotAuthorized
+          >
+            <Suspense fallback={<MinimalSpinner title="Loading Notifications" />}>
+              <Notifications />
             </Suspense>
           </RoleGuard>
         </ProtectedRoute>
