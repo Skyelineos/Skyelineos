@@ -20,13 +20,19 @@ interface OptimizedProjectsResult {
 
 // Optimized hook that implements intelligent caching, prefetching, and performance optimizations
 export function useOptimizedProjects(): OptimizedProjectsResult {
+  const { user: authUser } = useAuth();
+  const authRole = canonicalRole(authUser?.role);
+  // GET /api/project-managers is requireStaff — designer/client/sub got a
+  // guaranteed 403 on pages using this hook (2026-12-21 role audit).
+  const canReadProjectManagers = authRole === 'admin' || authRole === 'gc' || authRole === 'projectManager';
   // Fetch project managers (static data) - cached for 30 minutes, optional/resilient
-  const { 
-    data: projectManagers = [], 
-    isLoading: managersLoading 
+  const {
+    data: projectManagers = [],
+    isLoading: managersLoading
   } = useQuery<Contact[]>({
     queryKey: cacheKeys.projectManagers(),
     ...queryCache.staticData,
+    enabled: canReadProjectManagers,
     // Make this query optional - don't fail the whole app if it doesn't work
     retry: false,
     throwOnError: false,
@@ -192,9 +198,12 @@ export function useOptimizedProjects(): OptimizedProjectsResult {
 export function useOptimizedProject(projectId: string | undefined) {
   const { user } = useAuth();
   const isPm = canonicalRole(user?.role) === 'projectManager';
+  const role = canonicalRole(user?.role);
   const { data: projectManagers = [] } = useQuery<Contact[]>({
     queryKey: cacheKeys.projectManagers(),
     ...queryCache.staticData,
+    // requireStaff endpoint — don't fire a guaranteed 403 for portal roles.
+    enabled: role === 'admin' || role === 'gc' || role === 'projectManager',
   });
 
   const { data: project, isLoading, error } = useQuery<DatabaseProject>({

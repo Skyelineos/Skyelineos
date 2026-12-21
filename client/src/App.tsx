@@ -1131,7 +1131,7 @@ function Router() {
       <Route path="/daily">
         <ProtectedRoute>
           <RoleGuard
-            allowedRoles={['admin', 'gc', 'projectManager']}
+            allowedRoles={['admin', 'gc']}
             showNotAuthorized
           >
             <Suspense

@@ -44,7 +44,7 @@ describe('routesForRole', () => {
     assert.deepEqual(counts, {
       admin: [82, 0],
       gc: [67, 5],
-      pm: [45, 7],
+      pm: [44, 8], // /daily moved to gc-only (API requireGcOnly)
       client: [8, 7],
       designer: [8, 6],
       sub: [6, 6],

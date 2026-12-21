@@ -742,7 +742,7 @@ export default function Projects() {
               className="w-full"
             />
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <ToggleGroup
               type="single"
               value={viewMode}
@@ -760,7 +760,7 @@ export default function Projects() {
               </ToggleGroupItem>
             </ToggleGroup>
             <Select value={sortBy} onValueChange={setSortBy}>
-              <SelectTrigger className="w-44">
+              <SelectTrigger className="w-36 sm:w-44">
                 <SelectValue placeholder="Sort by..." />
               </SelectTrigger>
               <SelectContent>
@@ -787,7 +787,7 @@ export default function Projects() {
               </SelectContent>
             </Select>
             <Select value={statusFilter} onValueChange={setStatusFilter}>
-              <SelectTrigger className="w-40">
+              <SelectTrigger className="w-32 sm:w-40">
                 <SelectValue placeholder="All Status" />
               </SelectTrigger>
               <SelectContent>

@@ -29,8 +29,8 @@ export default function InvoiceBuilderPanel({ projectId }: { projectId: string }
 
   const load = useCallback(async () => {
     try {
-      const r = await apiRequest('GET', `/api/projects/${projectId}/invoice-build`);
-      const j = await r.json();
+      // apiRequest resolves to parsed JSON, not a Response.
+      const j = await apiRequest('GET', `/api/projects/${projectId}/invoice-build`);
       setData(j);
       if (j.build?.totals?.feePct !== null && j.build?.totals?.feePct !== undefined) {
         setFee(String(j.build.totals.feePct));
@@ -46,9 +46,9 @@ export default function InvoiceBuilderPanel({ projectId }: { projectId: string }
   const select = async (ids: string[], feePct?: number) => {
     setBusy(true);
     try {
-      const r = await apiRequest('POST', `/api/projects/${projectId}/invoice-build/select`,
+      // apiRequest throws on non-2xx; the resolved value is parsed JSON.
+      await apiRequest('POST', `/api/projects/${projectId}/invoice-build/select`,
         { apInvoiceIds: ids, ...(feePct !== undefined ? { feePct } : {}) });
-      if (!r.ok) throw new Error((await r.json().catch(() => ({})))?.error || 'Update failed');
       await load();
     } catch (e: any) { toast({ title: e.message, variant: 'destructive' }); }
     setBusy(false);
@@ -57,10 +57,8 @@ export default function InvoiceBuilderPanel({ projectId }: { projectId: string }
   const submit = async () => {
     setBusy(true);
     try {
-      const r = await apiRequest('POST', `/api/projects/${projectId}/invoice-build/submit`,
+      const j = await apiRequest('POST', `/api/projects/${projectId}/invoice-build/submit`,
         fee === '' ? {} : { feePct: Number(fee) });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error || 'Submit failed');
       toast({ title: `Invoice submitted — ${fmt(j.totals?.totalCents)} encapsulated` });
       await load();
     } catch (e: any) { toast({ title: e.message, variant: 'destructive' }); }
