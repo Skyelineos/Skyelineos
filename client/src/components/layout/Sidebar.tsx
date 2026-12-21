@@ -182,6 +182,7 @@ const PORTAL_HREFS = [
 // Hrefs whose route's RoleGuard excludes projectManager. We hide these in the
 // PM sidebar instead of regressing them to /not-authorized.
 const PM_RESTRICTED_HREFS = [
+  '/daily',
   '/marketing',
   '/hiring',
   '/sales',

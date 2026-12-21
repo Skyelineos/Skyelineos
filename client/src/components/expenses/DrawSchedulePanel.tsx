@@ -150,10 +150,12 @@ export default function DrawSchedulePanel({
         // Invoice status is additive — a failure here must not blank the panel.
         apiRequest(`/api/projects/${projectId}/client-invoices`).catch(() => null),
       ]);
-      const currentData = await currentRes.json();
-      const listData = await listRes.json();
+      // apiRequest resolves to the parsed JSON body (not a Response);
+      // calling .json() on it threw on every load (2026-12-21 audit).
+      const currentData = currentRes;
+      const listData = listRes;
       if (invoicesRes) {
-        const invoicesData = await invoicesRes.json().catch(() => []);
+        const invoicesData = invoicesRes;
         const byDraw: Record<string, ClientInvoice> = {};
         if (Array.isArray(invoicesData)) {
           for (const inv of invoicesData) {
@@ -195,11 +197,10 @@ export default function DrawSchedulePanel({
     }
     setSubmitting(true);
     try {
-      const res = await apiRequest(
+      const body = await apiRequest(
         `/api/projects/${projectId}/draw-periods/${current.id}/submit`,
         { method: 'POST', body: JSON.stringify({}) },
       );
-      const body = await res.json();
       if (body.idempotent) {
         toast({
           title: `Draw #${body.drawNumber} already submitted`,

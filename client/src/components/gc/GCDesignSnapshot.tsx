@@ -125,7 +125,7 @@ export default function GCDesignSnapshot({ projectId, projectName }: GCDesignSna
             </p>
           </div>
         </div>
-        <div className="flex flex-wrap items-center gap-3 md:shrink-0">
+        <div className="flex flex-wrap items-center gap-3 min-w-0">
           <div className="text-right text-xs text-gray-400">
             <div className="flex items-center gap-1 justify-end">
               <Clock className="h-3 w-3" />

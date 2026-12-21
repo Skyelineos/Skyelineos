@@ -60,9 +60,9 @@ export function emailDomain(email) {
 // Route subsets, grouped by the guard that protects them in App.tsx
 // ---------------------------------------------------------------------------
 // admin/gc/projectManager
-const STAFF_ROUTES = ['/dashboard', '/projects', '/schedule', '/global-schedule', '/tasks', '/change-orders', '/site-log', '/daily', '/timesheet', '/safety', '/contacts', '/communications', '/comms-log', '/settings', '/tools', '/tools/lumber', '/tools/bid-compare', '/timeline'];
+const STAFF_ROUTES = ['/dashboard', '/projects', '/schedule', '/global-schedule', '/tasks', '/change-orders', '/site-log', '/timesheet', '/safety', '/contacts', '/communications', '/comms-log', '/settings', '/tools', '/tools/lumber', '/tools/bid-compare', '/timeline'];
 // admin/gc only (financials, company-wide) — PM excluded
-const GC_ONLY_ROUTES = ['/sales', '/estimates', '/contracts', '/projects/setup', '/onboarding', '/financials', '/finance', '/bills', '/expenses', '/ap', '/ap/review-queue', '/reports', '/cost-codes', '/learned-rates', '/templates', '/import-center', '/marketing', '/hiring', '/admin/link-queue'];
+const GC_ONLY_ROUTES = ['/daily', '/sales', '/estimates', '/contracts', '/projects/setup', '/onboarding', '/financials', '/finance', '/bills', '/expenses', '/ap', '/ap/review-queue', '/reports', '/cost-codes', '/learned-rates', '/templates', '/import-center', '/marketing', '/hiring', '/admin/link-queue'];
 // admin only
 const ADMIN_ONLY_ROUTES = ['/users', '/master-tasks', '/task-library'];
 // every signed-in non-pending role (admin/gc/pm/designer/sub/client)
@@ -113,7 +113,7 @@ export function routesForRole(role, pid = '<AUDIT_PID>') {
     case 'pm':
       return {
         allowed: [...staffTop, ...proj(pid, staffProj)],
-        forbidden: ['/financials', '/bills', '/users', '/projects/setup', '/client-portal', '/subcontractor-portal', ...proj(pid, ['/budget'])],
+        forbidden: ['/daily', '/financials', '/bills', '/users', '/projects/setup', '/client-portal', '/subcontractor-portal', ...proj(pid, ['/budget'])],
       };
     case 'client':
       // Own portal + shared + the one project page clients may open.
@@ -320,7 +320,9 @@ async function main() {
         if (b.right > W + 2 && b.left < W) {
           // ignore elements inside an intentional horizontal scroller
           let p = el.parentElement, inScroll = false;
-          while (p) { const ps = getComputedStyle(p); if ((ps.overflowX === 'auto' || ps.overflowX === 'scroll') && p.getBoundingClientRect().right <= W + 2) { inScroll = true; break; } p = p.parentElement; }
+          // Clipped by an overflow hidden/clip ancestor (e.g. decorative
+          // absolute circles) is not page overflow — scrollW stays == W.
+          while (p) { const ps = getComputedStyle(p); if (['auto', 'scroll', 'hidden', 'clip'].includes(ps.overflowX) && p.getBoundingClientRect().right <= W + 2) { inScroll = true; break; } p = p.parentElement; }
           if (!inScroll) bad.push({ tag: el.tagName, cls: (el.className.baseVal ?? el.className ?? '').toString().slice(0, 90), right: Math.round(b.right), text: (el.textContent || '').trim().slice(0, 50) });
         }
       }

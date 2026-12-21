@@ -1209,16 +1209,16 @@ export default function Contacts() {
                       )}
                     <Card className="hover:shadow-md transition-shadow cursor-pointer">
                     <CardContent className="p-4">
-                      <div className="flex items-center justify-between">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <div
-                          className="flex items-center space-x-4 flex-1 cursor-pointer"
+                          className="flex items-center space-x-4 flex-1 min-w-0 cursor-pointer"
                           onClick={() => handleContactClick(contact)}
                         >
                           <div
                             className={`w-1 h-12 rounded-full ${getRoleColor(contact.role).split(' ')[0]}`}
                           ></div>
-                          <div className="flex-1">
-                            <div className="flex items-center space-x-3">
+                          <div className="flex-1 min-w-0">
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                               <h3 className="font-semibold text-base">
                                 {contact.name}
                               </h3>

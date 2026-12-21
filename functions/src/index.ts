@@ -844,7 +844,16 @@ app.get('/api/estimates/approved/:projectId', requireProjectAccess, async (req: 
 
 // Real Firestore bids endpoints
 // Bids reveal competitive sub pricing — restrict to staff on this project.
-app.get('/api/bids/:projectId', requireBidsStaff, requireProjectAccess, async (req: any, res: any) => {
+// Static GET /api/bids/* routes registered later (my-invite-projects in
+// sendBidRequestRoute, trades in bidSolicitationRoutes) must not be
+// captured as a projectId here — requireBidsStaff 403'd Sam's
+// my-invite-projects call, breaking first-invite visibility for subs
+// who are not yet project members (2026-12-21 role audit).
+const RESERVED_BID_SEGMENTS = new Set(['my-invite-projects', 'trades', 'solicitations']);
+app.get('/api/bids/:projectId', (req: any, res: any, next: any) => {
+  if (RESERVED_BID_SEGMENTS.has(req.params.projectId)) return next('route');
+  return next();
+}, requireBidsStaff, requireProjectAccess, async (req: any, res: any) => {
   try {
     const projectId = req.params.projectId;
     const bidsSnapshot = await db.collection('bids')

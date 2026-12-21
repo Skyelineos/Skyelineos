@@ -1,12 +1,22 @@
 import { useCallback, useEffect } from 'react';
 import { queryClient } from '@/lib/queryClient';
+import { useAuth } from '@/hooks/use-auth';
+import { canonicalRole } from '@shared/roleNormalize';
 
 // Performance optimization hook for faster app loading
 export function usePerformanceOptimizations() {
+  const { user } = useAuth();
+  const role = canonicalRole(user?.role);
+  // GET /api/projects is requireStaff (admin/gc/projectManager). Prefetching
+  // it for client/designer/sub fired a guaranteed 403 + console error on
+  // every page load (2026-12-21 role audit). Notifications need a signed-in
+  // user too — prefetching before auth hydrates fired 401s.
+  const canPrefetchProjects = role === 'admin' || role === 'gc' || role === 'projectManager';
   // Prefetch critical data on app initialization
   const prefetchCriticalData = useCallback(async () => {
+    if (!user) return;
     // Only prefetch if cache is empty to avoid unnecessary requests
-    if (!queryClient.getQueryData(['/api/projects'])) {
+    if (canPrefetchProjects && !queryClient.getQueryData(['/api/projects'])) {
       queryClient.prefetchQuery({
         queryKey: ['/api/projects'],
         staleTime: 10 * 60 * 1000, // 10 minutes
@@ -21,7 +31,7 @@ export function usePerformanceOptimizations() {
         gcTime: 5 * 60 * 1000,
       });
     }
-  }, []);
+  }, [user, canPrefetchProjects]);
 
   // Clean up stale cache entries periodically
   const optimizeCache = useCallback(() => {
