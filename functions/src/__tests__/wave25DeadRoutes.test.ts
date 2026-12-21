@@ -142,6 +142,7 @@ describe('wave25 branding + default agreement', () => {
     const memberships = [
       { orgId: 'orgA', userId: 'gcA', role: 'gc', status: 'active' },
       { orgId: 'orgB', userId: 'gcB', role: 'gc', status: 'active' },
+      { orgId: 'orgB', userId: 'clientB', role: 'client', status: 'active' },
     ];
     const { db, settings } = fakeDb({ memberships, settings: { legacy: { companyName: 'Skyeline Homes', primaryColor: '#111111' } } });
     const { call } = harness(db, fakeBucket().bucket);
@@ -153,6 +154,8 @@ describe('wave25 branding + default agreement', () => {
     expect(res.body).toMatchObject({ companyName:'Builder B', primaryColor:'#123456', clientWelcome:'Welcome B' });
     res = await call('PUT /api/branding/settings', { user:{uid:'gcB'}, userProfile:{role:'gc'}, headers:{'x-org-id':'orgA'}, body:{companyName:'Forged'} });
     expect(res.statusCode).toBe(403); expect(settings.orgA).toBeUndefined();
+    res = await call('PUT /api/branding/settings', { user:{uid:'clientB'}, userProfile:{role:'gc'}, body:{companyName:'Nope'} });
+    expect(res.statusCode).toBe(403);
     res = await call('PUT /api/branding/settings', { ...gc, body:{ primaryColor:'red;evil' } });
     expect(res.statusCode).toBe(400);
     res = await call('PUT /api/branding/settings', { ...gc, body:{ orgId:'orgB' } });

@@ -38,6 +38,8 @@ import {
   requestedOrgIdFromReq,
   TenantAuthError,
   LEGACY_ORG_ID,
+  requireOrgAccess,
+  requireRole as requireMembershipRole,
 } from '../lib/tenantAuth';
 
 export const DEFAULT_AGREEMENT_KEY = 'default_subcontractor_agreement';
@@ -81,6 +83,16 @@ export interface CompanySettingsDeps {
 async function scopeFor(db: any, req: any): Promise<string> {
   const orgId = await resolveCallerOrgId(db, req.user?.uid, requestedOrgIdFromReq(req));
   return orgId ?? 'legacy';
+}
+/** Writes to a real org require admin/gc membership in THAT org, not
+ * merely a global GC role. Legacy single-tenant path unchanged. */
+async function scopeForWrite(db: any, req: any): Promise<string> {
+  const scope = await scopeFor(db, req);
+  if (scope !== 'legacy') {
+    const membership = await requireOrgAccess(db, req.user?.uid, scope);
+    requireMembershipRole(membership, ['admin', 'gc']);
+  }
+  return scope;
 }
 
 /** Read the caller's settings doc, with the legacy dual-read fallback. */
@@ -178,7 +190,7 @@ export function registerCompanySettingsRoutes(
       if (b.setupComplete !== undefined && typeof b.setupComplete !== 'boolean') {
         return res.status(400).json({ error: 'setupComplete must be true or false' });
       }
-      const scope = await scopeFor(db, req);
+      const scope = await scopeForWrite(db, req);
       const patch: any = {
         ...(scope !== 'legacy' ? { orgId: scope } : {}),
         updatedAt: FieldValue.serverTimestamp(), updatedBy: req.user?.uid || null,
@@ -208,7 +220,7 @@ export function registerCompanySettingsRoutes(
       if (!file) return res.status(400).json({ error: 'No logo file provided' });
       const ext = LOGO_TYPES[file.mimetype];
       if (!ext) return res.status(400).json({ error: 'Logo must be a PNG, JPG, GIF, or WebP image' });
-      const scope = await scopeFor(db, req);
+      const scope = await scopeForWrite(db, req);
       const path = `company-settings/${scope}/logo-${now()}.${ext}`;
       await bucket().file(path).save(file.buffer, {
         contentType: file.mimetype,
@@ -237,7 +249,7 @@ export function registerCompanySettingsRoutes(
 
   app.delete('/api/branding/logo', requireGcOnly, async (req: any, res: any) => {
     try {
-      const scope = await scopeFor(db, req);
+      const scope = await scopeForWrite(db, req);
       const ref = db.collection('companySettings').doc(scope);
       const prior = (await ref.get()).data()?.logoPath;
       await ref.set({
@@ -285,7 +297,7 @@ export function registerCompanySettingsRoutes(
       if (file.mimetype !== 'application/pdf') {
         return res.status(400).json({ error: 'Default agreement must be a PDF' });
       }
-      const scope = await scopeFor(db, req);
+      const scope = await scopeForWrite(db, req);
       const path = `company-settings/${scope}/default-agreement-${now()}.pdf`;
       await bucket().file(path).save(file.buffer, {
         contentType: 'application/pdf',
@@ -314,7 +326,7 @@ export function registerCompanySettingsRoutes(
 
   app.delete(`/api/system-settings/${DEFAULT_AGREEMENT_KEY}`, requireGcOnly, async (req: any, res: any) => {
     try {
-      const scope = await scopeFor(db, req);
+      const scope = await scopeForWrite(db, req);
       const ref = db.collection('companySettings').doc(scope);
       const prior = (await ref.get()).data()?.defaultAgreementPath;
       await ref.set({
