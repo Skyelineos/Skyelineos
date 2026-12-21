@@ -9,6 +9,7 @@ import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/hooks/use-auth';
 import { ChevronLeft, AlertTriangle } from 'lucide-react';
 import TakeoffStudio from '@/components/takeoff/TakeoffStudio';
+import { useScopedProjectList } from '@/hooks/useProjectScope';
 import { pushTakeoffToEstimate } from '@/lib/takeoff/pushToEstimate';
 
 // Canonical role names first (per shared/auth-types.ts); legacy snake_case
@@ -23,6 +24,9 @@ export default function ProjectTakeoff() {
   const { toast } = useToast();
   const [project, setProject] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  // PMs cannot read projects/{id} directly (rules dropped PM root read);
+  // the scoped list (sanitized API for PMs) still names their projects.
+  const scopedProjects = useScopedProjectList();
 
   useEffect(() => {
     if (!projectId) return;
@@ -32,11 +36,22 @@ export default function ProjectTakeoff() {
         if (snap.exists()) {
           setProject({ id: snap.id, ...snap.data() });
         }
+      } catch {
+        // Denied root read (PM): fall through to the scoped-list fallback
+        // below instead of an uncaught pageerror + "Project not found"
+        // (role audit 2026-12-21).
       } finally {
         setLoading(false);
       }
     })();
   }, [projectId]);
+
+  const scopedFallback = !project && projectId
+    ? scopedProjects.find((p) => p.id === projectId)
+    : undefined;
+  const effectiveProject = project ?? (scopedFallback
+    ? { id: scopedFallback.id, name: scopedFallback.name }
+    : null);
 
   const hasAccess = user && ALLOWED_ROLES.includes(user.role || '');
 
@@ -68,7 +83,7 @@ export default function ProjectTakeoff() {
     );
   }
 
-  if (!project) {
+  if (!effectiveProject) {
     return (
       <AppLayout>
         <div className="p-8">
@@ -86,20 +101,20 @@ export default function ProjectTakeoff() {
       <div className="flex flex-col h-screen">
         <div className="flex items-center gap-3 p-4 border-b bg-white">
           <Button variant="ghost" size="sm" onClick={() => setLocation(`/projects/${projectId}`)}>
-            <ChevronLeft className="w-4 h-4 mr-1" /> {project.name}
+            <ChevronLeft className="w-4 h-4 mr-1" /> {effectiveProject.name}
           </Button>
           <span className="text-sm text-gray-500">/ Takeoff</span>
         </div>
         <div className="flex-1 overflow-hidden">
           <TakeoffStudio
             projectId={projectId!}
-            projectName={project.name}
+            projectName={effectiveProject.name}
             onPushToEstimate={async (items) => {
               // Real write: appends/updates line items on the project's open
               // estimate (creating a draft if none exists), then opens it.
               const result = await pushTakeoffToEstimate({
                 projectId: projectId!,
-                projectName: project.name,
+                projectName: effectiveProject.name,
                 items,
                 actorUid: user?.firebaseUid || user?.id?.toString(),
               });
