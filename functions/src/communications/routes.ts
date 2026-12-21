@@ -15,7 +15,7 @@ import type { firestore as adminFirestore } from 'firebase-admin';
 import { staffOnly } from './staffAuth';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
 import { analyzeThread, summarizeThread, summarizeProject, BudgetExceededError } from './aiBrain';
-import { callerStaffOrgOk, requestedOrgIdFromReq } from '../lib/tenantAuth';
+import { callerStaffOrgOk, requestedOrgIdFromReq, TenantAuthError } from '../lib/tenantAuth';
 
 export function registerCommunicationAiRoutes(app: Express, db: adminFirestore.Firestore): void {
   const threadScope = async (req: any, res: Response, next: any) => {
@@ -43,7 +43,7 @@ export function registerCommunicationAiRoutes(app: Express, db: adminFirestore.F
     const assigned=Array.isArray(proj.data()?.assignedUserIds)?proj.data()!.assignedUserIds.map(String):[];
     if (!assigned.includes(req.user.uid)) return res.status(403).json({error:'No access to this thread'});
     return next();
-    } catch (e:any) { return res.status(500).json({error:'Failed to verify thread access'}); }
+    } catch (e:any) { if (e instanceof TenantAuthError) return res.status(403).json({error:e.message}); return res.status(500).json({error:'Failed to verify thread access'}); }
   };
   app.post('/api/communications/threads/:threadId/analyze', staffOnly, threadScope, async (req: any, res: Response) => {
     try {

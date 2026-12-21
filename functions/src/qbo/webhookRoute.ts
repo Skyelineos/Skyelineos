@@ -167,11 +167,12 @@ async function processIntuitPayload(
     try {
       const connSnap = await db.collection('qboConnections')
         .where('realmId', '==', String(note?.realmId || '')).limit(2).get();
-      if (connSnap.empty) {
-        console.warn('[qbo/webhook] unknown realm, skipping', note?.realmId);
+      const live = connSnap.docs.filter((d: any) => d.data()?.refreshToken);
+      if (live.length !== 1) {
+        console.warn('[qbo/webhook] realm not uniquely connected, skipping', note?.realmId, live.length);
         continue;
       }
-      const connDoc = connSnap.docs[0];
+      const connDoc = live[0];
       scope = connDoc.id === 'global' ? null : connDoc.id;
     } catch (err: any) {
       console.error('[qbo/webhook] realm lookup failed:', err?.message);

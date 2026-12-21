@@ -2415,9 +2415,15 @@ service cloud.firestore {
       allow read: if isGC() && templateVisible(resource.data)
         && (settingsDoc == 'shared' || orgMemberOf(settingsDoc));
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data)
-        && (settingsDoc == 'shared' || orgMemberOf(settingsDoc));
+        && (settingsDoc == 'shared'
+            ? (!('orgId' in request.resource.data) || request.resource.data.orgId == null
+               || request.resource.data.orgId == '' || request.resource.data.orgId == 'skyeline')
+            : orgMemberOf(settingsDoc));
       allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable()
-        && (settingsDoc == 'shared' || orgMemberOf(settingsDoc));
+        && (settingsDoc == 'shared'
+            ? (!('orgId' in request.resource.data) || request.resource.data.orgId == null
+               || request.resource.data.orgId == '' || request.resource.data.orgId == 'skyeline')
+            : orgMemberOf(settingsDoc));
       allow delete: if isGCOnly() && orgReadOk(resource.data)
         && (settingsDoc == 'shared' || orgMemberOf(settingsDoc));
     }
@@ -2722,10 +2728,16 @@ service cloud.firestore {
         || (isSubOnly() && settingBase() == 'companyInfo'));
       allow create: if isGCOnly() && settingKnown() && settingOrgOk()
         && settingFieldsOk(request.resource.data.keys())
-        && orgIdCreateOk(request.resource.data);
+        && orgIdCreateOk(request.resource.data)
+        && (settingParts().size() == 2
+            || !('orgId' in request.resource.data) || request.resource.data.orgId == null
+            || request.resource.data.orgId == '' || request.resource.data.orgId == 'skyeline');
       allow update: if isGCOnly() && settingKnown() && settingOrgOk()
         && settingFieldsOk(request.resource.data.diff(resource.data).affectedKeys())
-        && orgReadOk(resource.data) && orgIdImmutable();
+        && orgReadOk(resource.data) && orgIdImmutable()
+        && (settingParts().size() == 2
+            || !('orgId' in request.resource.data) || request.resource.data.orgId == null
+            || request.resource.data.orgId == '' || request.resource.data.orgId == 'skyeline');
       allow delete: if isGCOnly() && settingKnown() && settingOrgOk() && orgReadOk(resource.data);
     }
 

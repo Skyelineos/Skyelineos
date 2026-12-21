@@ -172,9 +172,15 @@ async function callerMayPay(
   if (['admin', 'gc', 'projectmanager', 'pm'].includes(role)) {
     // Builder2: staff authority is org-bound; client ownership below
     // remains an explicit grant.
-    return callerStaffOrgOk(db as any, uid, project?.orgId, {
-      denyLegacyCallerStampedOther: role === 'admin' || role === 'gc',
+    const orgOk = await callerStaffOrgOk(db as any, uid, project?.orgId, {
+      denyLegacyCallerStampedOther: true,
     });
+    if (!orgOk) return false;
+    if (role === 'projectmanager' || role === 'pm') {
+      const assigned = Array.isArray(project?.assignedUserIds) ? project.assignedUserIds.map(String) : [];
+      return assigned.includes(uid);
+    }
+    return true;
   }
   const linkedContactId = user.linkedContactId;
   const ids = [uid, linkedContactId].filter(Boolean);

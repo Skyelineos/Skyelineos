@@ -20,7 +20,7 @@ import { resolveAiInboxLane, AiInboxExtraction, IntakeMailbox, MAX_INTAKE_MAILBO
 import { syncApprovedItemToQbo } from './qboSync';
 import { qboConnectionStatus } from '../qbo/client';
 import { rehydrateAttachments } from './attachments';
-import { singletonScope, requestedOrgIdFromReq, callerStaffOrgOk } from '../lib/tenantAuth';
+import { singletonScope, requestedOrgIdFromReq, callerStaffOrgOk, TenantAuthError } from '../lib/tenantAuth';
 
 function itemsRef(db: adminFirestore.Firestore) {
   return db.collection('ai_inbox_items');
@@ -189,6 +189,7 @@ export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Fir
         skippedReason: syncResult?.reason,
       });
     } catch (e: any) {
+      if (e instanceof TenantAuthError) return res.status(403).json({ error: e.message });
       console.error('[ai-inbox/approve] failed:', e);
       return res.status(500).json({ error: e?.message || 'unknown' });
     }
@@ -209,6 +210,7 @@ export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Fir
       }, { merge: true });
       return res.json({ ok: true });
     } catch (e: any) {
+      if (e instanceof TenantAuthError) return res.status(403).json({ error: e.message });
       console.error('[ai-inbox/reject] failed:', e);
       return res.status(500).json({ error: e?.message || 'unknown' });
     }
@@ -272,6 +274,7 @@ export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Fir
       }, { merge: true });
       return res.json({ ok: true, lane, category: x.category, projectId: x.projectId });
     } catch (e: any) {
+      if (e instanceof TenantAuthError) return res.status(403).json({ error: e.message });
       console.error('[ai-inbox/reprocess] failed:', e);
       return res.status(500).json({ error: e?.message || 'unknown' });
     }
