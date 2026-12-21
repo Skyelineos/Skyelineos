@@ -10,6 +10,7 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/hooks/use-auth';
+import { useScopedProjectList } from '@/hooks/useProjectScope';
 import {
   Hammer, Plus, ChevronLeft, ChevronRight, FolderOpen, FileText, AlertTriangle,
 } from 'lucide-react';
@@ -77,16 +78,18 @@ export default function LumberTakeoffPage() {
 
 function ProjectPicker() {
   const [, setLocation] = useLocation();
-  const [projects, setProjects] = useState<ProjectRow[]>([]);
+  // Scoped list: PMs cannot read projects/{id} directly (rules dropped PM
+  // root read) — the hook uses the sanitized API for PMs. A direct
+  // collection read here threw permission-denied and left PMs an empty
+  // picker (role audit 2026-12-21).
+  const scoped = useScopedProjectList();
+  const projects: ProjectRow[] = [...scoped].sort((a, b) => a.name.localeCompare(b.name));
   const [loading, setLoading] = useState(true);
-
   useEffect(() => {
-    (async () => {
-      const snap = await getDocs(query(collection(db, 'projects'), orderBy('name')));
-      setProjects(snap.docs.map(d => ({ id: d.id, name: d.data().name || 'Untitled', address: d.data().address })));
-      setLoading(false);
-    })();
-  }, []);
+    if (projects.length > 0) { setLoading(false); return; }
+    const t = setTimeout(() => setLoading(false), 2000);
+    return () => clearTimeout(t);
+  }, [projects.length]);
 
   return (
     <AppLayout>
