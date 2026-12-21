@@ -11,7 +11,7 @@ import { storage } from '@/lib/firebase';
 import { getAuth } from 'firebase/auth';
 import { Link } from 'wouter';
 import { AppLayout } from '@/components/layout/AppLayout';
-import { LienWaiverPDFService, classifyLienWaiver } from '@/components/pdf/LienWaiverPDFService';
+import { LienWaiverPDFService, lienWaiverTypeFor } from '@/components/pdf/LienWaiverPDFService';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -1028,18 +1028,24 @@ export default function AccountsPayable() {
                                         if (!Number.isFinite(poTotal) || poTotal <= 0) throw new Error('PO total must be a number');
                                       }
                                       const cumulative = inv.matchedPoId ? invoices.filter((x:any)=>x.matchedPoId===inv.matchedPoId && x.status!=='rejected').reduce((s:number,x:any)=>s+(Number(x.amount)||0),0) : inv.amount;
-                                      const waiverType = classifyLienWaiver(cumulative, poTotal);
+                                      const methodRaw = window.prompt('Payment method: check or ACH', 'check');
+                                      if (methodRaw === null) return;
+                                      const method = methodRaw.trim().toLowerCase() === 'ach' ? 'ach' as const : 'check' as const;
+                                      const unconditional = window.confirm('Unconditional waiver? OK only if the sub has ALREADY received cleared funds. Cancel = conditional (normal: takes effect when paid). Unconditional/ACH forms are DRAFTS needing attorney review.');
+                                      const waiverType = lienWaiverTypeFor({ cumulativeInvoiced: cumulative, poTotal, method, unconditional });
                                       if (waiverType==='unknown') throw new Error('PO total unknown');
-                                      const kind = waiverType==='conditional-final' ? 'FINAL' : 'PARTIAL (draft wording)';
+                                      const kind = waiverType.replace(/-/g, ' ').toUpperCase();
                                       if (!window.confirm(`Invoice cumulative $${cumulative.toLocaleString()} vs PO $${poTotal.toLocaleString()} = ${kind} lien release for ${inv.vendor} on ${inv.jobName}. Confirm?`)) return;
-                                      // Utah conditional FINAL boilerplate (email template): fill-in, then sub signs.
+                                      // Utah boilerplate (Tyler final + §38-1a-802 progress; unconditional/ACH draft-labeled): fill-in, then sub signs.
                                       const address = window.prompt('Property Location (address)', (inv as any).jobAddress || '') ?? '';
                                       const disputed = window.prompt('Amount of Disputed Claims (0 if none)', '0');
                                       if (disputed === null) return;
+                                      const paymentPeriod = waiverType.includes('progress') ? (window.prompt('Payment Period (e.g. through 2026-12-15)', '') ?? '') : undefined;
+                                      const paymentReference = method === 'ach' ? (window.prompt('ACH reference / trace number (blank if not sent yet)', '') ?? '') : undefined;
                                       const signer = window.prompt('Signer name (By:)', '') ?? '';
                                       const title = window.prompt("Signer title (It's:)", '') ?? '';
                                       LienWaiverPDFService.download({
-                                        type: waiverType, poTotal, cumulativeInvoiced: cumulative,
+                                        type: waiverType, poTotal, cumulativeInvoiced: cumulative, paymentPeriod, paymentReference,
                                         subName: inv.vendor,
                                         subCompany: inv.vendor,
                                         customer: 'Skyeline Homes LLC',
