@@ -55,7 +55,13 @@ export async function run(h) {
 
   // Per-step page + console error capture.
   let errors = [];
-  page.on('pageerror', (e) => errors.push('PAGEERR: ' + e.message));
+  // Include the stack: a bare "Missing or insufficient permissions."
+  // pageerror (unhandled Firestore listener rejection) names no
+  // collection, and the Dec 20 dashboard failure was unhuntable
+  // without knowing which listener rejected.
+  page.on('pageerror', (e) =>
+    errors.push('PAGEERR: ' + e.message + (e.stack ? `\n      ${e.stack.split('\n').slice(0, 6).join('\n      ')}` : '')),
+  );
   page.on('console', (m) => {
     if (m.type() === 'error') errors.push('CONSOLE: ' + m.text().slice(0, 240));
   });

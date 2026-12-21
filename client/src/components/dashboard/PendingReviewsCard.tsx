@@ -55,6 +55,9 @@ export function PendingReviewsCard() {
         if (s.exists()) {
           setPlaceId(String((s.data() as any).placeId || ''));
         }
+      } catch {
+        // Settings doc may not exist / not be readable yet — placeId
+        // stays empty; never an unhandled rejection on the dashboard.
       } finally {
         setPlaceIdLoaded(true);
       }
