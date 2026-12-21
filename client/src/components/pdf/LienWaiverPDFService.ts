@@ -171,11 +171,16 @@ export class LienWaiverPDFService {
     doc.setFontSize(13); doc.setFont('helvetica', 'bold');
     doc.text(doc.splitTextToSize(lines[0], 182), 14, 18);
     doc.setFontSize(10); doc.setFont('helvetica', 'normal'); let y = 34;
+    const draft = shape(d.type).draft;
+    const footer = () => { if (draft) { doc.setFont('helvetica', 'bold'); doc.setTextColor(180, 0, 0); doc.text('DRAFT — ATTORNEY REVIEW REQUIRED BEFORE USE', 14, 290); doc.setFont('helvetica', 'normal'); doc.setTextColor(0, 0, 0); } };
     for (const line of lines.slice(1)) {
       const w = doc.splitTextToSize(line || ' ', 182);
-      if (y + w.length * 6 > 282) { doc.addPage(); y = 18; }
+      if (y + w.length * 6 > 282) { footer(); doc.addPage(); y = 18; }
+      if (line.startsWith('DRAFT')) { doc.setFont('helvetica', 'bold'); doc.setTextColor(180, 0, 0); }
       doc.text(w, 14, y); y += w.length * 6 + 2;
+      doc.setFont('helvetica', 'normal'); doc.setTextColor(0, 0, 0);
     }
+    footer();
     return doc;
   }
   static download(d: LienWaiverData): void {
