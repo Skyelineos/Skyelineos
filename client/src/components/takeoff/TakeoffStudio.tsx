@@ -272,6 +272,11 @@ export default function TakeoffStudio({ projectId, projectName, scope, estimateI
       setTakeoffs(list);
       // Auto-select the most recent one if nothing selected.
       if (!activeTakeoffId && list.length > 0) setActiveTakeoffId(list[0].id);
+    }, () => {
+      // Denied scope (e.g. PM not in assignedUserIds for this project):
+      // degrade to an empty list instead of an uncaught listener error
+      // (role audit 2026-12-21).
+      setTakeoffs([]);
     });
     return unsub;
     // eslint-disable-next-line react-hooks/exhaustive-deps

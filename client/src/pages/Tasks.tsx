@@ -263,7 +263,9 @@ export function TasksContent({
   // sanitized API for PMs and assignment queries for designers.
   const projects = useScopedProjectList() as Project[];
 
-  // Subscribe to users
+  // Subscribe to users. Rules only let admin list users (others read own
+  // doc), so PMs get permission-denied here — degrade to no assignee list
+  // instead of an uncaught listener error (role audit 2026-12-21).
   useEffect(() => {
     const unsub = onSnapshot(collection(db, 'users'), (snap) => {
       setUsers(
@@ -272,7 +274,7 @@ export function TasksContent({
           return { id: d.id, name: data.name, role: data.role };
         })
       );
-    });
+    }, () => setUsers([]));
     return unsub;
   }, []);
 

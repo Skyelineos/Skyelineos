@@ -167,14 +167,15 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
       const h = container.clientHeight || 600;
       setViewSize(prev => (prev.w === w && prev.h === h) ? prev : { w, h });
     };
+    let id2 = 0;
     const id1 = requestAnimationFrame(() => {
       measure();
-      const id2 = requestAnimationFrame(measure);
-      (id1 as any).next = id2;
+      id2 = requestAnimationFrame(measure);
     });
     const tid = setTimeout(measure, 200);
     return () => {
       cancelAnimationFrame(id1);
+      if (id2) cancelAnimationFrame(id2);
       clearTimeout(tid);
     };
   }, [remeasureKey]);
