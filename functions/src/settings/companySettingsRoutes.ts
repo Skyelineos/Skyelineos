@@ -1,6 +1,7 @@
 // Wave 25-B: real endpoints for two formerly-dead client surfaces.
 //
 //   GET    /api/branding                                  (any signed-in role)
+//   PUT    /api/branding/settings                         (admin/gc setup mode)
 //   POST   /api/branding/logo                             (admin/gc, multipart 'logo')
 //   DELETE /api/branding/logo                             (admin/gc)
 //   GET    /api/system-settings/default_subcontractor_agreement
@@ -107,6 +108,28 @@ async function signedUrl(bucket: any, path: unknown): Promise<string | null> {
   }
 }
 
+const HEX = /^#[0-9a-fA-F]{6}$/;
+const cleanText = (v: unknown, max: number) => typeof v === 'string' ? v.trim().slice(0, max) : '';
+function brandingView(settings: any, logoUrl: string | null, scope: string) {
+  const color = (v: unknown, fallback: string) => typeof v === 'string' && HEX.test(v) ? v : fallback;
+  return {
+    orgId: scope === 'legacy' ? null : scope,
+    companyName: cleanText(settings?.companyName, 120) || (scope === 'legacy' || scope === LEGACY_ORG_ID ? 'Skyeline Homes' : 'Your Company'),
+    tagline: cleanText(settings?.tagline, 160),
+    logoUrl, logo: logoUrl,
+    primaryColor: color(settings?.primaryColor, '#C9A96E'),
+    secondaryColor: color(settings?.secondaryColor, '#657179'),
+    accentColor: color(settings?.accentColor, '#C9A96E'),
+    contactEmail: cleanText(settings?.contactEmail, 160),
+    contactPhone: cleanText(settings?.contactPhone, 40),
+    website: cleanText(settings?.website, 200),
+    address: cleanText(settings?.address, 240),
+    clientWelcome: cleanText(settings?.clientWelcome, 600),
+    setupComplete: settings?.setupComplete === true,
+    theme: 'light',
+  };
+}
+
 function tenantError(res: any, err: unknown): boolean {
   if (err instanceof TenantAuthError) {
     res.status(403).json({ error: err.message });
@@ -128,20 +151,55 @@ export function registerCompanySettingsRoutes(
       const scope = await scopeFor(db, req);
       const settings = await readSettings(db, scope);
       const logoUrl = await signedUrl(bucket(), settings?.logoPath);
-      res.json({
-        companyName: settings?.companyName || 'Skyeline Homes',
-        // null (not a fabricated asset path) when no logo is uploaded.
-        logoUrl,
-        logo: logoUrl,
-        primaryColor: '#2563eb',
-        secondaryColor: '#10b981',
-        accentColor: '#f59e0b',
-        theme: 'light',
-      });
+      res.json(brandingView(settings, logoUrl, scope));
     } catch (err) {
       if (tenantError(res, err)) return;
       console.error('[branding] get error:', (err as Error)?.message);
       res.status(500).json({ error: 'Failed to load branding' });
+    }
+  });
+
+  app.put('/api/branding/settings', requireGcOnly, async (req: any, res: any) => {
+    try {
+      const b = req.body || {};
+      const allowed = ['companyName','tagline','primaryColor','secondaryColor','accentColor','contactEmail','contactPhone','website','address','clientWelcome','setupComplete'];
+      const unknown = Object.keys(b).filter((k) => !allowed.includes(k));
+      if (unknown.length) return res.status(400).json({ error: `Unsupported branding field: ${unknown[0]}` });
+      for (const k of ['primaryColor','secondaryColor','accentColor']) {
+        if (b[k] !== undefined && (typeof b[k] !== 'string' || !HEX.test(b[k]))) {
+          return res.status(400).json({ error: `${k} must be a #RRGGBB color` });
+        }
+      }
+      if (b.contactEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(b.contactEmail).trim())) {
+        return res.status(400).json({ error: 'contactEmail must be a valid email' });
+      }
+      if (b.website && !/^https:\/\/[^\s]+$/i.test(String(b.website).trim())) {
+        return res.status(400).json({ error: 'website must start with https://' });
+      }
+      if (b.setupComplete !== undefined && typeof b.setupComplete !== 'boolean') {
+        return res.status(400).json({ error: 'setupComplete must be true or false' });
+      }
+      const scope = await scopeFor(db, req);
+      const patch: any = {
+        ...(scope !== 'legacy' ? { orgId: scope } : {}),
+        updatedAt: FieldValue.serverTimestamp(), updatedBy: req.user?.uid || null,
+      };
+      const limits: Record<string, number> = { companyName:120, tagline:160, contactEmail:160, contactPhone:40, website:200, address:240, clientWelcome:600 };
+      for (const [k,max] of Object.entries(limits)) if (b[k] !== undefined) patch[k] = cleanText(b[k], max);
+      for (const k of ['primaryColor','secondaryColor','accentColor']) if (b[k] !== undefined) patch[k] = b[k];
+      if (b.setupComplete !== undefined) patch.setupComplete = b.setupComplete;
+      if (patch.setupComplete === true && !patch.companyName) {
+        const existing = await readSettings(db, scope);
+        if (!cleanText(existing?.companyName, 120)) return res.status(400).json({ error: 'Company name is required to finish setup' });
+      }
+      await db.collection('companySettings').doc(scope).set(patch, { merge: true });
+      const settings = await readSettings(db, scope);
+      const logoUrl = await signedUrl(bucket(), settings?.logoPath);
+      return res.json({ success: true, branding: brandingView(settings, logoUrl, scope) });
+    } catch (err) {
+      if (tenantError(res, err)) return;
+      console.error('[branding] settings error:', (err as Error)?.message);
+      return res.status(500).json({ error: 'Failed to save branding' });
     }
   });
 

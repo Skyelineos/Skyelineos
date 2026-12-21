@@ -60,7 +60,7 @@ function fakeBucket() {
 function harness(db: any, bucket?: any) {
   const routes: Record<string, any[]> = {};
   const app: any = {};
-  for (const method of ['get', 'post', 'delete']) {
+  for (const method of ['get', 'post', 'put', 'delete']) {
     app[method] = (p: string, ...handlers: any[]) => { routes[`${method.toUpperCase()} ${p}`] = handlers; };
   }
   registerCompanySettingsRoutes(app, db, { bucket, now: () => 12345 });
@@ -94,13 +94,13 @@ describe('wave25 branding + default agreement', () => {
     const { db } = fakeDb();
     const { routes, gate } = harness(db, fakeBucket().bucket);
     for (const key of [
-      'GET /api/branding', 'POST /api/branding/logo', 'DELETE /api/branding/logo',
+      'GET /api/branding', 'PUT /api/branding/settings', 'POST /api/branding/logo', 'DELETE /api/branding/logo',
       'GET /api/system-settings/default_subcontractor_agreement',
       'POST /api/system-settings/file-upload',
       'DELETE /api/system-settings/default_subcontractor_agreement',
       'POST /api/contacts/import',
     ]) expect(routes[key]).toBeDefined();
-    for (const key of ['POST /api/branding/logo', 'DELETE /api/branding/logo',
+    for (const key of ['PUT /api/branding/settings', 'POST /api/branding/logo', 'DELETE /api/branding/logo',
       'POST /api/system-settings/file-upload',
       'DELETE /api/system-settings/default_subcontractor_agreement',
       'POST /api/contacts/import']) {
@@ -136,6 +136,27 @@ describe('wave25 branding + default agreement', () => {
     expect(res.body.logoUrl).toBeNull();
     expect(settings.legacy.logoPath).toBeNull();
     expect(fb.deleted).toContain('company-settings/legacy/logo-12345.png');
+  });
+
+  test('setup branding is org-scoped, validated, and never inherits legacy for Builder 2', async () => {
+    const memberships = [
+      { orgId: 'orgA', userId: 'gcA', role: 'gc', status: 'active' },
+      { orgId: 'orgB', userId: 'gcB', role: 'gc', status: 'active' },
+    ];
+    const { db, settings } = fakeDb({ memberships, settings: { legacy: { companyName: 'Skyeline Homes', primaryColor: '#111111' } } });
+    const { call } = harness(db, fakeBucket().bucket);
+    let res = await call('PUT /api/branding/settings', { user:{uid:'gcB'}, userProfile:{role:'gc'}, body:{ companyName:'Builder B', primaryColor:'#123456', clientWelcome:'Welcome B', setupComplete:true } });
+    expect(res.statusCode).toBe(200); expect(settings.orgB).toMatchObject({ orgId:'orgB', companyName:'Builder B', setupComplete:true });
+    res = await call('GET /api/branding', { user:{uid:'gcA'}, userProfile:{role:'gc'} });
+    expect(res.body.companyName).toBe('Your Company'); expect(res.body.primaryColor).toBe('#C9A96E');
+    res = await call('GET /api/branding', { user:{uid:'gcB'}, userProfile:{role:'gc'} });
+    expect(res.body).toMatchObject({ companyName:'Builder B', primaryColor:'#123456', clientWelcome:'Welcome B' });
+    res = await call('PUT /api/branding/settings', { user:{uid:'gcB'}, userProfile:{role:'gc'}, headers:{'x-org-id':'orgA'}, body:{companyName:'Forged'} });
+    expect(res.statusCode).toBe(403); expect(settings.orgA).toBeUndefined();
+    res = await call('PUT /api/branding/settings', { ...gc, body:{ primaryColor:'red;evil' } });
+    expect(res.statusCode).toBe(400);
+    res = await call('PUT /api/branding/settings', { ...gc, body:{ orgId:'orgB' } });
+    expect(res.statusCode).toBe(400);
   });
 
   test('default agreement: null when unset, PDF-only, known settingKey only, sub can read', async () => {
