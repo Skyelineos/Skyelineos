@@ -1,8 +1,8 @@
 /**
  * Recent activity feed for a single project.
  *
- * Pulls events from the notifications collection (the canonical event-log
- * channel) filtered to this project, last N days. Shown in reverse-
+ * Pulls the caller's own notifications (rules are own-read only)
+ * filtered to this project, last N days. Shown in reverse-
  * chronological order. Each row deep-links into the relevant sub-page when
  * the notification's refType is known.
  *
@@ -24,6 +24,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useLocation } from 'wouter';
 import { collection, onSnapshot, query, where, orderBy, limit } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { useAuth } from '@/hooks/use-auth';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -104,21 +105,27 @@ function fmtTime(ts: any): string {
 
 export function ProjectActivityFeed({ projectId, daysBack = 14 }: Props) {
   const [, setLocation] = useLocation();
+  const { user } = useAuth();
   const [items, setItems] = useState<NotifRow[]>([]);
+  const uid = user?.firebaseUid || (user?.id != null ? String(user.id) : '');
 
   useEffect(() => {
-    if (!projectId) return;
-    // No composite-index requirement: filter projectId server-side, sort + cap
-    // client-side. The notifications collection per project usually has < 200
-    // rows in a 14-day window so this is cheap.
+    if (!projectId || !uid) return;
+    // Rules allow reading only your OWN notifications
+    // (resource.data.userId == request.auth.uid), so a projectId-only
+    // query is denied wholesale and this feed always rendered empty.
+    // Query own rows (userId+createdAt index exists) and filter to the
+    // project client-side.
     const unsub = onSnapshot(
       query(
         collection(db, 'notifications'),
-        where('projectId', '==', projectId),
+        where('userId', '==', uid),
         limit(200),
       ),
       snap => {
-        const rows: NotifRow[] = snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
+        const rows: NotifRow[] = snap.docs
+          .map(d => ({ id: d.id, ...(d.data() as any) }))
+          .filter(r => String(r.projectId || '') === projectId);
         const cutoff = Date.now() - daysBack * 24 * 60 * 60 * 1000;
         const filtered = rows
           .filter(r => {
@@ -134,7 +141,7 @@ export function ProjectActivityFeed({ projectId, daysBack = 14 }: Props) {
       err => { console.warn('[ActivityFeed] subscribe failed', err); },
     );
     return () => unsub();
-  }, [projectId, daysBack]);
+  }, [projectId, daysBack, uid]);
 
   if (items.length === 0) {
     return (

@@ -2522,6 +2522,7 @@ app.get('/api/financial/enhanced-summary', requireFinance, async (req: any, res:
 // financial/cashWip.ts (unit-tested). Finance-gated like the summary
 // above: admin/gc only, PM/client/sub/designer get 403 (D-001).
 import { computeCashWip } from './financial/cashWip';
+import { validateClientPayment, validateInvoicePayment } from './financial/paymentRecordValidation';
 import { todayYmd } from './payments/clientInvoice';
 app.get('/api/financial/cash-wip', requireFinance, async (req: any, res: any) => {
   try {
@@ -2596,22 +2597,60 @@ app.get('/api/invoices/project/:projectId', requireProjectAccess, async (req: an
 
 app.post('/api/invoices/:id/payments', requireFinance, async (req: any, res: any) => {
   try {
+    const validated = validateInvoicePayment(req.body);
+    if (validated.ok === false) return res.status(400).json({ error: validated.error });
     const invoiceRef = db.collection('financials').doc(req.params.id);
     const invoiceSnap = await invoiceRef.get();
     if (!invoiceSnap.exists) return res.status(404).json({ error: 'Invoice not found' });
-    const { orgId: _fPayOrg, ...safeBody } = req.body || {};
-    const payment = { ...safeBody, recordedAt: FieldValue.serverTimestamp() };
+    // Only invoice/bill records take payments — never append a payment
+    // array onto a client-payment or other financials doc by id.
+    const docType = String((invoiceSnap.data() as any)?.type || '');
+    if (!['invoice', 'bill'].includes(docType)) {
+      return res.status(409).json({ error: 'Record is not an invoice' });
+    }
+    const payment = {
+      ...validated.record,
+      recordedByUid: req.user?.uid || null,
+      // ISO string, not FieldValue.serverTimestamp(): Firestore rejects
+      // server-timestamp sentinels inside arrayUnion elements, so the
+      // old shape failed every payment append. The ms timestamp also
+      // keeps two otherwise-identical payments from arrayUnion-deduping
+      // into one.
+      recordedAt: new Date().toISOString(),
+    };
     await invoiceRef.update({
       payments: FieldValue.arrayUnion(payment),
       updatedAt: FieldValue.serverTimestamp(),
     });
-    res.status(201).json({ success: true, payment });
+    res.status(201).json({ success: true, payment: validated.record });
   } catch (e) { res.status(500).json({ error: 'Failed to record payment' }); }
 });
 
 app.post('/api/invoices/:id/link-po/:poId', requireFinance, async (req: any, res: any) => {
   try {
-    await db.collection('financials').doc(req.params.id).update({
+    const invoiceRef = db.collection('financials').doc(req.params.id);
+    const invoiceSnap = await invoiceRef.get();
+    if (!invoiceSnap.exists) return res.status(404).json({ error: 'Invoice not found' });
+    const invoice = invoiceSnap.data() as any;
+    if (!['invoice', 'bill'].includes(String(invoice?.type || ''))) {
+      return res.status(409).json({ error: 'Record is not an invoice' });
+    }
+    // PO must exist (root collection, or the invoice project's
+    // subcollection) and, when both name a project, be the same project.
+    let po: any = null;
+    const rootPo = await db.collection('purchaseOrders').doc(req.params.poId).get();
+    if (rootPo.exists) po = rootPo.data();
+    else if (invoice.projectId) {
+      const subPo = await db.collection('projects').doc(String(invoice.projectId))
+        .collection('purchaseOrders').doc(req.params.poId).get();
+      if (subPo.exists) po = { ...subPo.data(), projectId: String(invoice.projectId) };
+    }
+    if (!po) return res.status(404).json({ error: 'Purchase order not found' });
+    if (invoice.projectId && po.projectId
+      && String(invoice.projectId) !== String(po.projectId)) {
+      return res.status(409).json({ error: 'Purchase order belongs to a different project' });
+    }
+    await invoiceRef.update({
       linkedPoId: req.params.poId,
       updatedAt: FieldValue.serverTimestamp(),
     });
@@ -2756,12 +2795,17 @@ app.get('/api/client-payments', requireFinance, async (req: any, res: any) => {
 
 app.post('/api/client-payments', requireFinance, async (req: any, res: any) => {
   try {
-    const { orgId: _fOrg, ...safePayment } = req.body || {};
-    const paymentOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user?.uid, projectId: req.body?.projectId });
+    const validated = validateClientPayment(req.body);
+    if (validated.ok === false) return res.status(400).json({ error: validated.error });
+    const paymentOrgId = await resolveOrgIdForWrite(db as any, {
+      uid: req.user?.uid,
+      projectId: String(validated.record.projectId),
+    });
     const ref = await db.collection('financials').add({
-      ...safePayment,
+      ...validated.record,
       ...(paymentOrgId ? { orgId: paymentOrgId } : {}),
       type: 'client-payment',
+      createdBy: req.user?.uid || null,
       createdAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
     });
@@ -2772,9 +2816,19 @@ app.post('/api/client-payments', requireFinance, async (req: any, res: any) => {
 
 app.put('/api/client-payments/:id', requireFinance, async (req: any, res: any) => {
   try {
-    const { orgId: _fpOrg, ...safePaymentUpdate } = req.body || {};
-    await db.collection('financials').doc(req.params.id).update({
-      ...safePaymentUpdate,
+    const validated = validateClientPayment(req.body);
+    if (validated.ok === false) return res.status(400).json({ error: validated.error });
+    const ref = db.collection('financials').doc(req.params.id);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Payment not found' });
+    // Type is immutable here: an update can never turn a client payment
+    // into an invoice/bill (or edit some other financials doc by id).
+    if (String((snap.data() as any)?.type || '') !== 'client-payment') {
+      return res.status(409).json({ error: 'Record is not a client payment' });
+    }
+    await ref.update({
+      ...validated.record,
+      updatedBy: req.user?.uid || null,
       updatedAt: FieldValue.serverTimestamp(),
     });
     res.json({ success: true });
@@ -2783,7 +2837,13 @@ app.put('/api/client-payments/:id', requireFinance, async (req: any, res: any) =
 
 app.delete('/api/client-payments/:id', requireFinance, async (req: any, res: any) => {
   try {
-    await db.collection('financials').doc(req.params.id).delete();
+    const ref = db.collection('financials').doc(req.params.id);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Payment not found' });
+    if (String((snap.data() as any)?.type || '') !== 'client-payment') {
+      return res.status(409).json({ error: 'Record is not a client payment' });
+    }
+    await ref.delete();
     res.json({ success: true });
   } catch (e) { res.status(500).json({ error: 'Failed to delete payment' }); }
 });

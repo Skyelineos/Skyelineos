@@ -24,7 +24,7 @@ import { apiRequest } from '@/lib/queryClient';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, PieChart as RechartsPieChart, Cell, Pie } from 'recharts';
 
 interface LiveBudgetDashboardProps {
-  projectId: number;
+  projectId: string;
 }
 
 interface TradeData {

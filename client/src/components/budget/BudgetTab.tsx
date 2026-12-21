@@ -43,20 +43,19 @@ import {
 } from 'lucide-react';
 
 const clientPaymentSchema = z.object({
-  projectId: z.number(),
+  projectId: z.string().min(1),
   amount: z.number().min(0.01, 'Amount must be greater than 0'),
   paymentDate: z.string(),
   paymentMethod: z.enum(['check', 'wire', 'ach', 'credit_card']),
   checkNumber: z.string().optional(),
   description: z.string().optional(),
   notes: z.string().optional(),
-  createdBy: z.number(),
 });
 
 type ClientPaymentFormData = z.infer<typeof clientPaymentSchema>;
 
 interface BudgetTabProps {
-  projectId: number;
+  projectId: string;
 }
 
 export default function BudgetTab({ projectId }: BudgetTabProps) {
@@ -121,7 +120,6 @@ export default function BudgetTab({ projectId }: BudgetTabProps) {
       checkNumber: '',
       description: '',
       notes: '',
-      createdBy: typeof user.id === 'string' ? parseInt(user.id) : user.id || 1,
     },
   });
 
@@ -147,7 +145,7 @@ export default function BudgetTab({ projectId }: BudgetTabProps) {
   });
 
   const updatePaymentMutation = useMutation({
-    mutationFn: ({ id, data }: { id: number; data: Partial<ClientPaymentFormData> }) => 
+    mutationFn: ({ id, data }: { id: string; data: Partial<ClientPaymentFormData> }) => 
       apiRequest('PUT', `/api/client-payments/${id}`, data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'client-payments'] });
@@ -168,7 +166,7 @@ export default function BudgetTab({ projectId }: BudgetTabProps) {
   });
 
   const deletePaymentMutation = useMutation({
-    mutationFn: (id: number) => apiRequest('DELETE', `/api/client-payments/${id}`),
+    mutationFn: (id: string) => apiRequest('DELETE', `/api/client-payments/${id}`),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'client-payments'] });
       queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'estimates-approved'] });
@@ -203,7 +201,7 @@ export default function BudgetTab({ projectId }: BudgetTabProps) {
     setShowAddPayment(true);
   };
 
-  const handleDelete = (id: number) => {
+  const handleDelete = (id: string) => {
     if (confirm('Are you sure you want to delete this payment?')) {
       deletePaymentMutation.mutate(id);
     }
