@@ -1001,7 +1001,9 @@ calls (180 literals, all routed); the buildable gaps below were real.
    New pure allowlist validator (`paymentRecordValidation.ts`):
    positive cent-rounded amount, ISO date, method enum, capped strings;
    routes add type guards (invoice/bill vs client-payment), PO
-   existence + same-project check, server-stamped recorder. Records
+   existence + same-project check, server-stamped recorder, and
+   `recordedAt` as ISO string (serverTimestamp sentinel inside
+   arrayUnion is rejected by Firestore — appends always failed). Records
    only — no money moves.
 3. **Client payments orphaned by parseInt(projectId).** Firestore ids
    are strings; `ClientPaymentsTab` and `ProjectBudget→BudgetTab`

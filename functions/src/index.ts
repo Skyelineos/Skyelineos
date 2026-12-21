@@ -2611,7 +2611,12 @@ app.post('/api/invoices/:id/payments', requireFinance, async (req: any, res: any
     const payment = {
       ...validated.record,
       recordedByUid: req.user?.uid || null,
-      recordedAt: FieldValue.serverTimestamp(),
+      // ISO string, not FieldValue.serverTimestamp(): Firestore rejects
+      // server-timestamp sentinels inside arrayUnion elements, so the
+      // old shape failed every payment append. The ms timestamp also
+      // keeps two otherwise-identical payments from arrayUnion-deduping
+      // into one.
+      recordedAt: new Date().toISOString(),
     };
     await invoiceRef.update({
       payments: FieldValue.arrayUnion(payment),
