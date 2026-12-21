@@ -38,7 +38,7 @@ interface TopNavbarProps {
 export function TopNavbar({ onMenuToggle, currentProject }: TopNavbarProps) {
   const [location] = useLocation();
   const { user, logout, memberships, activeOrgId, orgStatus, switchOrg } = useAuth();
-  const { logoUrl } = useBranding();
+  const { logoUrl, companyName } = useBranding();
   const { darkMode, toggleDarkMode } = useTheme();
   const [searchOpen, setSearchOpen] = useState(false);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
@@ -51,12 +51,12 @@ export function TopNavbar({ onMenuToggle, currentProject }: TopNavbarProps) {
 
   const getPageTitle = () => {
     // Always show company name on mobile/smaller views
-    return 'Skyeline Homes';
+    return companyName;
   };
 
   const getDesktopPageTitle = () => {
     // Always show company name in top ribbon on desktop
-    return 'Skyeline Homes';
+    return companyName;
   };
 
 
@@ -80,8 +80,8 @@ export function TopNavbar({ onMenuToggle, currentProject }: TopNavbarProps) {
           {/* Desktop logo — clickable, returns to role-aware home */}
           <Link href={homeRoute} className="hidden lg:block cursor-pointer transition-opacity hover:opacity-80" aria-label="Go to dashboard">
             <img
-              src="/logos/logo-transparent-cropped.png"
-              alt="Skyeline Homes"
+              src={logoUrl || "/logos/logo-transparent-cropped.png"}
+              alt={companyName}
               className="w-auto object-contain"
               style={{ height: '80px', maxWidth: '360px' }}
             />
@@ -90,8 +90,8 @@ export function TopNavbar({ onMenuToggle, currentProject }: TopNavbarProps) {
           {/* Mobile logo — clickable, returns to role-aware home */}
           <Link href={homeRoute} className="lg:hidden min-w-0 cursor-pointer transition-opacity hover:opacity-80" aria-label="Go to dashboard">
             <img
-              src="/logos/logo-transparent-cropped.png"
-              alt="Skyeline Homes"
+              src={logoUrl || "/logos/logo-transparent-cropped.png"}
+              alt={companyName}
               className="w-auto object-contain"
               style={{ height: '40px', maxWidth: '150px' }}
             />
