@@ -9,6 +9,7 @@
 import * as admin from 'firebase-admin';
 import { isDeactivatedProfile } from '../middleware/authMiddleware';
 import { isUsableContact } from '../contacts/archivedContact';
+import { activeMemberships, staffOrgAccessOk } from '../lib/tenantAuth';
 
 export type AudienceKind =
   | 'staff_on_project'
@@ -48,17 +49,32 @@ export async function resolveStaffOnProject(
   projectId: string | undefined,
 ): Promise<string[]> {
   const baseStaff = await listAdminAndGcUids(db);
-  const out = new Set(baseStaff);
+  const out = new Set<string>();
+  let projectOrgId: unknown;
+  let pmUid: unknown;
   if (projectId) {
     try {
       const proj = await db.collection('projects').doc(projectId).get();
       const data = proj.exists ? proj.data() as any : null;
-      const pmUid = data?.projectManagerUid || data?.pmUid || data?.assignedPMUid;
-      if (pmUid) out.add(String(pmUid));
+      projectOrgId = data?.orgId;
+      pmUid = data?.projectManagerUid || data?.pmUid || data?.assignedPMUid;
     } catch (e) {
       console.warn('[audience] staff_on_project project read failed', e);
     }
   }
+  // Builder2: admin/GC audience is org-bound when a project is named
+  // (another org's GC never gets this project's notifications).
+  // No project = legacy behavior unchanged.
+  for (const uid of baseStaff) {
+    if (!projectId) { out.add(uid); continue; }
+    try {
+      const memberships = await activeMemberships(db as any, uid);
+      if (staffOrgAccessOk(memberships.map((m) => m.orgId), projectOrgId, { denyLegacyCallerStampedOther: true })) {
+        out.add(uid);
+      }
+    } catch { /* fail closed for this recipient */ }
+  }
+  if (pmUid) out.add(String(pmUid));
   return Array.from(out).filter(Boolean);
 }
 

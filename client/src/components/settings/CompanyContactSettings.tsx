@@ -5,6 +5,7 @@
 // PMs can open Settings, so the form is disabled for them.
 
 import { useEffect, useState } from 'react';
+import { settingsDocId } from '../../lib/settingsDoc';
 import { doc, onSnapshot, setDoc, serverTimestamp } from 'firebase/firestore';
 import { db, auth } from '@/lib/firebase';
 import { useAuth } from '@/hooks/use-auth';
@@ -32,7 +33,7 @@ export function CompanyContactSettings() {
   const [dirty, setDirty] = useState(false);
 
   useEffect(() => {
-    const unsub = onSnapshot(doc(db, 'settings', 'companyInfo'), (snap) => {
+    const unsub = onSnapshot(doc(db, 'settings', settingsDocId('companyInfo')), (snap) => {
       if (!dirty) setContact(companyContactFromDoc(snap.data()));
       setLoading(false);
     }, () => setLoading(false));
@@ -51,7 +52,7 @@ export function CompanyContactSettings() {
     if (errors.length) return;
     setSaving(true);
     try {
-      await setDoc(doc(db, 'settings', 'companyInfo'), {
+      await setDoc(doc(db, 'settings', settingsDocId('companyInfo')), {
         ...companyContactPayload(contact),
         updatedAt: serverTimestamp(),
         updatedBy: auth.currentUser?.uid || null,

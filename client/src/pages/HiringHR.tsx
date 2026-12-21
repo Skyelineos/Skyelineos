@@ -1,4 +1,5 @@
 import React,{useEffect,useMemo,useState} from 'react';
+import {filterRowsForActiveOrg,orgStamp} from '@/lib/settingsDoc';
 import {AppLayout} from '@/components/layout/AppLayout';
 import {Button} from '@/components/ui/button';import {Input} from '@/components/ui/input';
 import {Badge} from '@/components/ui/badge';import {Card,CardContent} from '@/components/ui/card';
@@ -6,8 +7,8 @@ import {collection,onSnapshot,addDoc,updateDoc,doc,serverTimestamp} from 'fireba
 import {db} from '@/lib/firebase';
 import {APPLICANT_STAGES,SCORECARD_FIELDS,ONBOARDING_ITEMS,TRAINING_MODULES,scorecardVerdict,nextStage,onboardingProgress,kpiFlag} from '@/lib/hr/hr';
 type Row={id:string;[k:string]:any};
-const useCol=(name:string)=>{const[rows,setRows]=useState<Row[]>([]);useEffect(()=>onSnapshot(collection(db,name),s=>setRows(s.docs.map(d=>({id:d.id,...d.data()}))),()=>setRows([])),[name]);return rows;};
-const stamp={createdAt:serverTimestamp(),updatedAt:serverTimestamp()};
+const useCol=(name:string)=>{const[rows,setRows]=useState<Row[]>([]);useEffect(()=>onSnapshot(collection(db,name),s=>setRows(filterRowsForActiveOrg(s.docs.map(d=>({id:d.id,...d.data()})))),()=>setRows([])),[name]);return rows;};
+const stamp={createdAt:serverTimestamp(),updatedAt:serverTimestamp(),...orgStamp()};
 export default function HiringHR(){
  const openings=useCol('hrOpenings'),applicants=useCol('hrApplicants'),onboard=useCol('hrOnboarding'),training=useCol('hrTraining'),kpis=useCol('hrKpiAudits');
  const[tab,setTab]=useState('pipeline');const[title,setTitle]=useState('Assistant / Junior Superintendent — McCall, Idaho');const[pay,setPay]=useState('60000');const[name,setName]=useState('');const[sel,setSel]=useState('');const[scores,setScores]=useState<any>({});const[video,setVideo]=useState<Record<string,string>>({});const[kpi,setKpi]=useState<any>({name:'',month:'',gate:'',punch:'',log:'',safety:'0'});

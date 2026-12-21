@@ -36,7 +36,7 @@ import { loadFlowFor, renderTemplate } from '../notifications/fireTrigger';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
 import { staffProjectAccess } from './pmAssignment';
 import { blacklistedVendorIndexes } from './blacklist';
-import { resolveOrgIdForWrite } from '../lib/tenantAuth';
+import { resolveOrgIdForWrite, requestedOrgIdFromReq } from '../lib/tenantAuth';
 import { hashBearerToken } from '../lib/tokenHash';
 
 interface DispatchPayload {
@@ -356,7 +356,7 @@ export function registerBidPackageDispatchRoute(
       // profile) is refused. Checked after payload validation
       // (the projectId is needed) and before the package is loaded,
       // any token minted, or any email/SMS sent.
-      const senderAccess = await staffProjectAccess(db, senderUid, data.projectId);
+      const senderAccess = await staffProjectAccess(db, senderUid, data.projectId, { requestedOrgId: requestedOrgIdFromReq(req) });
       if (!senderAccess.allowed) {
         return res.status(403).json({ error: 'Only staff assigned to this project can dispatch bid packages' });
       }
@@ -631,7 +631,7 @@ export function registerBidPackageDispatchRoute(
       // Channel governance: honor the admin's 'bid_invitation' (audience: sub)
       // config — whether email/SMS are enabled and the SMS template. The branded
       // magic-link email HTML is preserved; config only gates it on/off.
-      const inviteFlow = await loadFlowFor(db, 'bid_invitation', 'sub');
+      const inviteFlow = await loadFlowFor(db, 'bid_invitation', 'sub', data.projectId);
       const inviteStep = inviteFlow.steps?.[0];
       const allowInviteEmail = inviteFlow.enabled !== false && inviteStep?.channels?.email !== false;
       const allowInviteSms = inviteFlow.enabled !== false && inviteStep?.channels?.sms === true;

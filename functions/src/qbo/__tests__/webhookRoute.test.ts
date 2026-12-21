@@ -144,6 +144,7 @@ function makeDb() {
   };
   return {
     collection: (name: string) => ({
+      where: () => ({ get: async () => ({ docs: [] }) }),
       doc: (id: string) => ({
         id,
         get: async () => {
@@ -225,7 +226,7 @@ describe('QBO staff routes: session cutoff (SKY-003 round 7, P3)', () => {
     expect(out.statusCode).toBe(200);
     expect(out.payload.synced).toBe(1);
     expect(getImportMock()).toHaveBeenCalledTimes(1);
-    expect(getImportMock()).toHaveBeenCalledWith(expect.anything(), ['QBO-1']);
+    expect(getImportMock()).toHaveBeenCalledWith(expect.anything(), ['QBO-1'], null); // Builder2 singleton scope (legacy)
   });
 
   test('pre-cutoff token cannot list QBO customers either (same guard)', async () => {

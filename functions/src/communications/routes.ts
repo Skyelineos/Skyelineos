@@ -15,14 +15,28 @@ import type { firestore as adminFirestore } from 'firebase-admin';
 import { staffOnly } from './staffAuth';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
 import { analyzeThread, summarizeThread, summarizeProject, BudgetExceededError } from './aiBrain';
+import { callerStaffOrgOk, requestedOrgIdFromReq } from '../lib/tenantAuth';
 
 export function registerCommunicationAiRoutes(app: Express, db: adminFirestore.Firestore): void {
   const threadScope = async (req: any, res: Response, next: any) => {
     try {
-    if (req.userRole !== 'projectManager') return next();
     const snap = await db.collection('communications').doc(String(req.params.threadId||'')).get();
     if (!snap.exists) return res.status(404).json({error:'Thread not found'});
     const t:any=snap.data()||{};
+    // Builder2: staff thread access is org-bound (thread stamp, else
+    // its project's org). PM assignment check below still applies.
+    let threadOrgId = t.orgId;
+    const pidForOrg = typeof t.projectId==='string'&&t.projectId ? t.projectId : (t.subjectRef?.type==='project'?String(t.subjectRef.id||''):'');
+    if (!threadOrgId && pidForOrg) {
+      const p = await db.collection('projects').doc(pidForOrg).get();
+      threadOrgId = p.data()?.orgId;
+    }
+    const orgOk = await callerStaffOrgOk(db as any, req.user.uid, threadOrgId, {
+      requestedOrgId: requestedOrgIdFromReq(req),
+      denyLegacyCallerStampedOther: req.userRole === 'admin' || req.userRole === 'gc',
+    });
+    if (!orgOk) return res.status(403).json({error:'No access to this thread'});
+    if (req.userRole !== 'projectManager') return next();
     const pid = typeof t.projectId==='string'&&t.projectId ? t.projectId : (t.subjectRef?.type==='project'?String(t.subjectRef.id||''):'');
     if (!pid) return res.status(403).json({error:'No access to this thread'});
     const proj=await db.collection('projects').doc(pid).get();

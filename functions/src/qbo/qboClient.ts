@@ -16,7 +16,7 @@
 import type { firestore as adminFirestore } from 'firebase-admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
-import { getValidToken, qbo, qboApiBase, type QboToken } from './client';
+import { getValidToken, qbo, qboApiBase, qboConnectionDocId, type QboToken } from './client';
 
 const TOKEN_ENDPOINT = 'https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer';
 
@@ -38,8 +38,9 @@ export interface QboConnection {
  */
 export async function getQboConnection(
   db: adminFirestore.Firestore,
+  scope?: string | null,
 ): Promise<QboConnection | null> {
-  const snap = await db.collection('qboConnections').doc('global').get();
+  const snap = await db.collection('qboConnections').doc(qboConnectionDocId(scope)).get();
   if (!snap.exists) return null;
   const data = snap.data() as any;
   if (!data) return null;
@@ -66,6 +67,7 @@ export async function getQboConnection(
 export async function refreshQboToken(
   db: adminFirestore.Firestore,
   connection: QboConnection,
+  scope?: string | null,
 ): Promise<QboConnection> {
   if (!connection.refreshToken) {
     throw Object.assign(new Error('Missing refresh token'), {
@@ -104,7 +106,7 @@ export async function refreshQboToken(
     refreshTokenExpiresAt:
       now + (tokens.x_refresh_token_expires_in || 8640000) * 1000,
   };
-  await db.collection('qboConnections').doc('global').set(
+  await db.collection('qboConnections').doc(qboConnectionDocId(scope)).set(
     {
       accessToken: next.accessToken,
       refreshToken: next.refreshToken,
@@ -132,8 +134,9 @@ export async function qboRequest(
   method: string,
   path: string,
   body?: any,
+  scope?: string | null,
 ): Promise<any> {
-  const token: QboToken = await getValidToken(db);
+  const token: QboToken = await getValidToken(db, scope);
   // Split optional ?query=... so we can pass it through `qbo()` cleanly.
   let pathOnly = path;
   let query: string | undefined;
@@ -150,4 +153,4 @@ export async function qboRequest(
 }
 
 // Re-export the underlying helpers so callers can drop into the lower-level API.
-export { getValidToken, qbo, qboApiBase, type QboToken };
+export { getValidToken, qbo, qboApiBase, qboConnectionDocId, type QboToken };

@@ -1,4 +1,7 @@
 import { useEffect, useState } from 'react';
+import { orgStamp } from '@/lib/settingsDoc';
+import { orgHeaderValue } from '@/lib/orgHeader';
+const descriptionTemplateScope = () => { const o = orgHeaderValue(); return o && o !== 'skyeline' ? o : 'shared'; };
 import {
   collection, query, orderBy, onSnapshot, addDoc, deleteDoc, doc, serverTimestamp, where,
 } from 'firebase/firestore';
@@ -44,7 +47,7 @@ export function DescriptionTemplatePicker({ currentValue, currentTrade, onInsert
   // Subscribe to templates from Firestore.
   useEffect(() => {
     const q = query(
-      collection(db, 'companySettings', 'shared', 'descriptionTemplates'),
+      collection(db, 'companySettings', descriptionTemplateScope(), 'descriptionTemplates'),
       orderBy('name'),
     );
     const unsub = onSnapshot(q,
@@ -82,11 +85,12 @@ export function DescriptionTemplatePicker({ currentValue, currentTrade, onInsert
     if (!currentValue.trim()) { toast({ title: 'Description is empty — nothing to save', variant: 'destructive' }); return; }
     setSavingNew(true);
     try {
-      await addDoc(collection(db, 'companySettings', 'shared', 'descriptionTemplates'), {
+      await addDoc(collection(db, 'companySettings', descriptionTemplateScope(), 'descriptionTemplates'), {
         name,
         content: currentValue,
         trade: currentTrade || null,
         createdBy: user?.id?.toString() || user?.email || 'unknown',
+        ...orgStamp(),
         createdAt: serverTimestamp(),
       });
       toast({ title: 'Template saved', description: `"${name}" added to your library` });
@@ -102,7 +106,7 @@ export function DescriptionTemplatePicker({ currentValue, currentTrade, onInsert
   const handleDelete = async (t: DescriptionTemplate) => {
     if (!confirm(`Delete template "${t.name}"? This affects everyone in the company.`)) return;
     try {
-      await deleteDoc(doc(db, 'companySettings', 'shared', 'descriptionTemplates', t.id));
+      await deleteDoc(doc(db, 'companySettings', descriptionTemplateScope(), 'descriptionTemplates', t.id));
     } catch (e: any) {
       toast({ title: 'Could not delete', description: e.message, variant: 'destructive' });
     }

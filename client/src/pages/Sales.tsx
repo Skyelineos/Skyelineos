@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { settingsDocId } from '../lib/settingsDoc';
 import { useLocation } from 'wouter';
 import {
   collection,
@@ -2198,7 +2199,7 @@ export default function Sales() {
   // the new DEFAULT_STAGES on every load. If detected, the doc is deleted and
   // DEFAULT_STAGES is used. User can re-customize via Edit Stages anytime.
   useEffect(() => {
-    getDoc(doc(db, 'settings', 'pipeline'))
+    getDoc(doc(db, 'settings', settingsDocId('pipeline')))
       .then((snap) => {
         if (!snap.exists()) return;
         const d = snap.data();
@@ -2223,7 +2224,7 @@ export default function Sales() {
 
         if (isLegacy) {
           // Remove the legacy doc so DEFAULT_STAGES is used.
-          deleteDoc(doc(db, 'settings', 'pipeline')).catch(() => {});
+          deleteDoc(doc(db, 'settings', settingsDocId('pipeline'))).catch(() => {});
           return; // Keep DEFAULT_STAGES — don't apply the legacy data
         }
         setStages(stored);
@@ -2239,7 +2240,7 @@ export default function Sales() {
   useEffect(() => {
     (async () => {
       try {
-        const flagRef = doc(db, 'settings', 'migrations');
+        const flagRef = doc(db, 'settings', settingsDocId('migrations'));
         const flagSnap = await getDoc(flagRef);
         if (flagSnap.exists() && flagSnap.data()?.pipelineV2_migrated) return;
 
@@ -2587,7 +2588,7 @@ export default function Sales() {
   };
 
   const handleSaveStages = async (newStages: StageConfig[]) => {
-    await setDoc(doc(db, 'settings', 'pipeline'), { stages: newStages }, { merge: true });
+    await setDoc(doc(db, 'settings', settingsDocId('pipeline')), { stages: newStages }, { merge: true });
     setStages(newStages);
   };
 

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { filterRowsForActiveOrg } from '@/lib/settingsDoc';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -64,7 +65,7 @@ export default function LearnedRates() {
       onSnapshot(
         collection(db, 'learnedRates'),
         (snap) =>
-          setRecords(snap.docs.map((d) => ({ ...(d.data() as LearnedRateRecord), id: d.id }))),
+          setRecords(filterRowsForActiveOrg(snap.docs.map((d) => ({ ...(d.data() as LearnedRateRecord), id: d.id })))),
         (e) => console.error('[LearnedRates] rates listener failed', e)
       ),
     []
@@ -75,8 +76,7 @@ export default function LearnedRates() {
         collection(db, 'costCodes'),
         (snap) => {
           setCodes(
-            snap.docs
-              .map((d) => d.data() as CostCodeLike)
+            filterRowsForActiveOrg(snap.docs.map((d) => d.data() as CostCodeLike))
               .filter((c) => typeof c.code === 'string' && c.code && c.active !== false)
               .sort((a, b) => a.code.localeCompare(b.code))
           );

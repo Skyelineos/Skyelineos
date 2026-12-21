@@ -708,8 +708,8 @@ service cloud.firestore {
     match /salesPitchSections/{sectionId} {
       allow read: if isActiveSignedIn();
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgIdImmutable();
-      allow delete: if isGCOnly();
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isGCOnly() && orgReadOk(resource.data);
     }
 
     // Pending trade requests (submitted during sub registration)
@@ -720,14 +720,21 @@ service cloud.firestore {
         && request.resource.data.get('status', '') == 'pending'
         && request.resource.data.keys().hasOnly(['tradeName','requestedBy','requestedByEmail','requestedByUid','status','createdAt','orgId'])
         && orgIdCreateOk(request.resource.data);
-      allow update: if isAdmin() && orgIdImmutable();
-      allow delete: if isAdmin();
+      allow update: if isAdmin() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isAdmin() && orgReadOk(resource.data);
     }
 
     // Approved trades list
     match /trades/{tradeId} {
+      // Builder2: read stays list-compatible (client post-filters by
+      // active org; orgReadOk on read would fail the whole unfiltered
+      // legacy list once another org stamps a trade — rules are not
+      // filters). Writes are org-bound: create stamps own org,
+      // update/delete only own-org or legacy-unstamped docs.
       allow read: if isActiveSignedIn();
-      allow write: if isAdmin();
+      allow create: if isAdmin() && orgIdCreateOk(request.resource.data);
+      allow update: if isAdmin() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isAdmin() && orgReadOk(resource.data);
     }
 
     // Master cost code catalog — company-wide spine for bid packages,
@@ -735,8 +742,15 @@ service cloud.firestore {
     // excludes PM per D-001); clients see rolled-up project budgets,
     // never the raw master list.
     match /costCodes/{code} {
-      allow read, write: if isGCOnly();
-      allow delete: if isAdmin();
+      // Builder2: code alone collides across orgs — non-legacy org
+      // docs are {orgId}__{code} and must carry that org stamp.
+      allow read: if isGCOnly();
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data)
+        && (!('orgId' in request.resource.data) || request.resource.data.orgId == null
+            || request.resource.data.orgId == '' || request.resource.data.orgId == 'skyeline'
+            || code == request.resource.data.orgId + '__' + request.resource.data.get('code', ''));
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isAdmin() && orgReadOk(resource.data);
     }
 
     // HR v1 — hiring/onboarding/training/KPI. Admin+GC only: PMs are
@@ -744,32 +758,32 @@ service cloud.firestore {
     match /hrOpenings/{id} {
       allow read: if isGCOnly();
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgIdImmutable();
-      allow delete: if isAdmin();
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isAdmin() && orgReadOk(resource.data);
     }
     match /hrApplicants/{id} {
       allow read: if isGCOnly();
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgIdImmutable();
-      allow delete: if isAdmin();
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isAdmin() && orgReadOk(resource.data);
     }
     match /hrOnboarding/{id} {
       allow read: if isGCOnly();
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgIdImmutable();
-      allow delete: if isAdmin();
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isAdmin() && orgReadOk(resource.data);
     }
     match /hrTraining/{id} {
       allow read: if isGCOnly();
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgIdImmutable();
-      allow delete: if isAdmin();
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isAdmin() && orgReadOk(resource.data);
     }
     match /hrKpiAudits/{id} {
       allow read: if isGCOnly();
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgIdImmutable();
-      allow delete: if isAdmin();
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isAdmin() && orgReadOk(resource.data);
     }
     // Learned rates — price book decomposed from awarded/manual bids.
     // Staff-only admin/gc (isGCOnly excludes PM per D-001; client/sub/
@@ -827,7 +841,9 @@ service cloud.firestore {
             && request.resource.data.rejectionReason == null
             && request.resource.data.costCode is string
             && request.resource.data.costCode.size() > 0
-            && exists(/databases/$(database)/documents/costCodes/$(request.resource.data.costCode)))
+            && (exists(/databases/$(database)/documents/costCodes/$(request.resource.data.costCode))
+                || (resource.data.get('orgId', '') is string && resource.data.get('orgId', '') != ''
+                    && exists(/databases/$(database)/documents/costCodes/$(resource.data.orgId + '__' + request.resource.data.costCode)))))
           // pending -> rejected: this human, timestamped, no approval stamp
           || (request.resource.data.status == 'rejected'
             && request.resource.data.rejectedBy == request.auth.uid
@@ -836,8 +852,8 @@ service cloud.firestore {
             && request.resource.data.approvedBy == null
             && request.resource.data.approvedAt == null)
         )
-        && orgIdImmutable();
-      allow delete: if isAdmin();
+        && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isAdmin() && orgReadOk(resource.data);
     }
 
     // Estimates — linked to clients and jobs.
@@ -918,8 +934,8 @@ service cloud.firestore {
     match /styleLibrary/{imageId} {
       allow read: if isActiveSignedIn();
       allow create: if isAdmin() && orgIdCreateOk(request.resource.data);
-      allow update: if isAdmin() && orgIdImmutable();
-      allow delete: if isAdmin();
+      allow update: if isAdmin() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isAdmin() && orgReadOk(resource.data);
     }
 
     // Per-contact like/pass reactions. Contact-scoped so leads can run Design
@@ -1874,8 +1890,8 @@ service cloud.firestore {
       // sub-to-contact linkage internals (route guard narrowed to match).
       allow read: if isGCOnly();
       allow create: if false;          // Cloud Function only (admin SDK)
-      allow update: if isGCOnly() && orgIdImmutable();     // GC/admin marks resolved
-      allow delete: if isAdmin();
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();     // GC/admin marks resolved
+      allow delete: if isAdmin() && orgReadOk(resource.data);
     }
 
     match /projects/{projectId}/selections/{selectionId} {
@@ -2390,12 +2406,20 @@ service cloud.firestore {
     // Saved description templates — reusable scope-of-work text shared across
     // the company. Used by the Estimate Details line-item picker.
     match /companySettings/{settingsDoc}/descriptionTemplates/{templateId} {
-      // Wave38: parent pinned — client only ever uses 'shared'; any
-      // other parent was plantable/readable cross-scope.
-      allow read: if settingsDoc == 'shared' && isGC() && templateVisible(resource.data);
-      allow create: if settingsDoc == 'shared' && isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if settingsDoc == 'shared' && isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
-      allow delete: if settingsDoc == 'shared' && isGCOnly() && orgReadOk(resource.data);
+      // Builder2: parent is 'shared' (legacy) or the caller's own org
+      // id — another org's template library is neither readable nor
+      // plantable. Legacy 'shared' residual: a Builder2 GC direct-SDK
+      // read of shared legacy templates remains possible until
+      // membership seeding/backfill (held gate); the client routes
+      // non-legacy orgs to their own parent.
+      allow read: if isGC() && templateVisible(resource.data)
+        && (settingsDoc == 'shared' || orgMemberOf(settingsDoc));
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data)
+        && (settingsDoc == 'shared' || orgMemberOf(settingsDoc));
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable()
+        && (settingsDoc == 'shared' || orgMemberOf(settingsDoc));
+      allow delete: if isGCOnly() && orgReadOk(resource.data)
+        && (settingsDoc == 'shared' || orgMemberOf(settingsDoc));
     }
 
     // Saved bid-package templates — reusable trade + scope groupings the GC
@@ -2666,30 +2690,43 @@ service cloud.firestore {
       // post-image) so a pre-existing legacy extra key does not
       // block legitimate saves — it just can never be changed/added
       // to via the client again.
+      // Builder2 singleton scope: legacy keeps settings/{key}; a
+      // non-legacy org uses settings/{key}__{orgId}, bound here to an
+      // active membership of that org. Bare legacy doc residual: a
+      // Builder2 admin direct-SDK read of the unstamped legacy doc
+      // cannot be distinguished from a legacy admin until membership
+      // seeding/backfill (held gate) — client/server route Builder2
+      // to its scoped doc.
+      function settingParts() { return settingId.split('__'); }
+      function settingBase() { return settingParts()[0]; }
+      function settingOrgOk() {
+        return settingParts().size() == 1
+          || (settingParts().size() == 2 && orgMemberOf(settingParts()[1]));
+      }
       function settingKnown() {
-        return settingId in ['companyInfo','google','pipeline','projectDefaults',
+        return settingBase() in ['companyInfo','google','pipeline','projectDefaults',
           'financialPosition','overhead','notificationRules','migrations'];
       }
       function settingFieldsOk(keys) {
-        return (settingId == 'companyInfo' && keys.hasOnly(['gcName','gcPhone','gcEmail','companyPhone','companyEmail','updatedAt','updatedBy','orgId']))
-          || (settingId == 'google' && keys.hasOnly(['placeId','updatedAt','orgId']))
-          || (settingId == 'pipeline' && keys.hasOnly(['stages','updatedAt','orgId']))
-          || (settingId == 'projectDefaults' && keys.hasOnly(['scheduleTemplateId','jobTaskTemplateId','estimateTemplateId','seedSelections','updatedAt','orgId']))
-          || (settingId == 'financialPosition' && keys.hasOnly(['cashOnHand','ap','ar','lastUpdated','source','updatedAt','orgId']))
-          || (settingId == 'overhead' && keys.hasOnly(['items','updatedAt','updatedBy','orgId']))
-          || (settingId == 'notificationRules' && keys.hasOnly(['flows','updatedAt','updatedBy','orgId']))
-          || (settingId == 'migrations' && keys.hasOnly(['pipelineV2_migrated','ranAt','mappedCount','deletedCount','pendingDeletes','orgId']));
+        return (settingBase() == 'companyInfo' && keys.hasOnly(['gcName','gcPhone','gcEmail','companyPhone','companyEmail','updatedAt','updatedBy','orgId']))
+          || (settingBase() == 'google' && keys.hasOnly(['placeId','updatedAt','orgId']))
+          || (settingBase() == 'pipeline' && keys.hasOnly(['stages','updatedAt','orgId']))
+          || (settingBase() == 'projectDefaults' && keys.hasOnly(['scheduleTemplateId','jobTaskTemplateId','estimateTemplateId','seedSelections','updatedAt','orgId']))
+          || (settingBase() == 'financialPosition' && keys.hasOnly(['cashOnHand','ap','ar','lastUpdated','source','updatedAt','orgId']))
+          || (settingBase() == 'overhead' && keys.hasOnly(['items','updatedAt','updatedBy','orgId']))
+          || (settingBase() == 'notificationRules' && keys.hasOnly(['flows','updatedAt','updatedBy','orgId']))
+          || (settingBase() == 'migrations' && keys.hasOnly(['pipelineV2_migrated','ranAt','mappedCount','deletedCount','pendingDeletes','orgId']));
       }
-      allow read: if orgReadOk(resource.data) && (isGCOnly()
-        || (isProjectManager() && settingId in ['companyInfo','pipeline','projectDefaults'])
-        || (isSubOnly() && settingId == 'companyInfo'));
-      allow create: if isGCOnly() && settingKnown()
+      allow read: if settingOrgOk() && orgReadOk(resource.data) && (isGCOnly()
+        || (isProjectManager() && settingBase() in ['companyInfo','pipeline','projectDefaults'])
+        || (isSubOnly() && settingBase() == 'companyInfo'));
+      allow create: if isGCOnly() && settingKnown() && settingOrgOk()
         && settingFieldsOk(request.resource.data.keys())
         && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && settingKnown()
+      allow update: if isGCOnly() && settingKnown() && settingOrgOk()
         && settingFieldsOk(request.resource.data.diff(resource.data).affectedKeys())
         && orgReadOk(resource.data) && orgIdImmutable();
-      allow delete: if isGCOnly() && settingKnown() && orgReadOk(resource.data);
+      allow delete: if isGCOnly() && settingKnown() && settingOrgOk() && orgReadOk(resource.data);
     }
 
     // Playbook — Tyler's private internal journal of best practices, delay
@@ -2699,8 +2736,8 @@ service cloud.firestore {
     match /playbookEntries/{entryId} {
       allow read: if isGCOnly();
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgIdImmutable();
-      allow delete: if isGCOnly();
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isGCOnly() && orgReadOk(resource.data);
     }
 
     // Top-level project schedule docs (Gantt module persistence). Each doc id
@@ -2746,8 +2783,8 @@ service cloud.firestore {
       // contact/email/role) — GC/admin only.
       allow read: if isGCOnly();
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgIdImmutable();
-      allow delete: if isGCOnly();
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isGCOnly() && orgReadOk(resource.data);
     }
 
     // Portal-invite email templates — staff-managed library of selectable
@@ -2812,26 +2849,30 @@ service cloud.firestore {
     match /lots/{lotId} {
       allow read: if isGCOnly();
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgIdImmutable();
-      allow delete: if isGCOnly();
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isGCOnly() && orgReadOk(resource.data);
     }
 
     // Onboarding v1 checklists — staff-only setup records (new company/
     // project). Internal notes + progress; never client/sub/designer/PM
     // visible, hence isGCOnly() (admin + gc), not isGC().
     match /onboardingChecklists/{checklistId} {
+      // Builder2: client list post-filters by active org, creates
+      // stamp org; update/delete org-bound here. Read orgReadOk is
+      // held with core enforcement (unfiltered legacy list would
+      // fail whole once another org stamps a checklist).
       allow read: if isGCOnly();
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgIdImmutable();
-      allow delete: if isGCOnly();
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isGCOnly() && orgReadOk(resource.data);
     }
 
     // Subscriptions — paid services tracker. Contains API keys → admin-only access.
     match /subscriptions/{subId} {
       allow read: if isAdmin();
       allow create: if isAdmin() && orgIdCreateOk(request.resource.data);
-      allow update: if isAdmin() && orgIdImmutable();
-      allow delete: if isAdmin();
+      allow update: if isAdmin() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isAdmin() && orgReadOk(resource.data);
     }
 
     // Content Studio drafts — GC + admin + project managers manage; designers can read.
@@ -2839,8 +2880,8 @@ service cloud.firestore {
       // Wave33: staff only (any designer read all drafts; PM delete).
       allow read: if isGC();
       allow create: if isGC() && orgIdCreateOk(request.resource.data);
-      allow update: if isGC() && orgIdImmutable();
-      allow delete: if isGCOnly();
+      allow update: if isGC() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isGCOnly() && orgReadOk(resource.data);
     }
 
     // Notifications — each user reads only their own. Any signed-in user can write
@@ -2944,8 +2985,8 @@ service cloud.firestore {
       // could reprice the company catalog).
       allow read: if isGC() || isDesignerOnly();
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgIdImmutable();
-      allow delete: if isGCOnly();
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isGCOnly() && orgReadOk(resource.data);
     }
 
     // Selections catalog (previously-used finishes + costs). Direct client
@@ -2960,10 +3001,11 @@ service cloud.firestore {
         || (isActiveSignedIn() && (isGC() || isDesignerOnly())
             && resource.data.get('savedBy', '') == request.auth.uid
             && request.resource.data.get('savedBy', '') == resource.data.get('savedBy', '')))
-        && orgIdImmutable();
-      allow delete: if isGCOnly()
+        && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if (isGCOnly()
         || (isActiveSignedIn() && (isGC() || isDesignerOnly())
-            && resource.data.get('savedBy', '') == request.auth.uid);
+            && resource.data.get('savedBy', '') == request.auth.uid))
+        && orgReadOk(resource.data);
     }
 
     // Document & email templates
@@ -3177,7 +3219,7 @@ service cloud.firestore {
       // The admin UI flips review state + can stash a correction/answer. The
       // actual approve→QBO write goes through the Cloud Function (which also
       // sets qboSyncStatus/qboEntityId), so those stay server-only here.
-      allow update: if isAdmin()
+      allow update: if isAdmin() && orgReadOk(resource.data)
         && request.resource.data.diff(resource.data).affectedKeys()
              .hasOnly([
                'reviewStatus',
@@ -3193,7 +3235,9 @@ service cloud.firestore {
     // AI Inbox config — rolling daily AI-spend guardrail + budget. Read by the
     // admin UI; written only by the Cloud Function (Admin SDK).
     match /ai_inbox_config/{docId} {
-      allow read: if isAdmin();
+      // Builder2: config doc id is 'global' (legacy) or the org id;
+      // a non-legacy org's config is readable only by its members.
+      allow read: if isAdmin() && (docId == 'global' || orgMemberOf(docId));
       allow write: if false; // Cloud Function only
     }
 
@@ -3284,14 +3328,14 @@ service cloud.firestore {
     match /marketingCampaigns/{campaignId} {
       allow read: if isGCOnly();
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgIdImmutable();
-      allow delete: if isGCOnly();
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isGCOnly() && orgReadOk(resource.data);
     }
     match /marketingContent/{contentId} {
       allow read: if isGCOnly();
       allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
-      allow update: if isGCOnly() && orgIdImmutable();
-      allow delete: if isGCOnly();
+      allow update: if isGCOnly() && orgReadOk(resource.data) && orgIdImmutable();
+      allow delete: if isGCOnly() && orgReadOk(resource.data);
     }
 
     // Multi-tenancy Phase 0: organizations + memberships. A member reads

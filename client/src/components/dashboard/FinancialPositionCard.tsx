@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { settingsDocId } from '../../lib/settingsDoc';
 import { collection, getDocs, doc, getDoc, setDoc, serverTimestamp } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -33,7 +34,7 @@ export function FinancialPositionCard() {
     async function load() {
       try {
         // Load manual cash/AP override from settings
-        const snap = await getDoc(doc(db, 'settings', 'financialPosition'));
+        const snap = await getDoc(doc(db, 'settings', settingsDocId('financialPosition')));
         const manual = snap.exists() ? snap.data() as FinancialPosition : { cashOnHand: 0, ap: 0, ar: 0, lastUpdated: undefined, source: undefined } as FinancialPosition;
 
         // Calculate AR from outstanding invoices (live from Firestore)
@@ -76,7 +77,7 @@ export function FinancialPositionCard() {
         source: 'manual' as const,
         lastUpdated: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: '2-digit' }),
       };
-      await setDoc(doc(db, 'settings', 'financialPosition'), { ...data, updatedAt: serverTimestamp() }, { merge: true });
+      await setDoc(doc(db, 'settings', settingsDocId('financialPosition')), { ...data, updatedAt: serverTimestamp() }, { merge: true });
       setPosition(p => ({ ...p, ...data }));
       setEditing(false);
     } finally {

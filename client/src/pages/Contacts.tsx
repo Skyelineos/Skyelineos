@@ -1,4 +1,5 @@
 import { Fragment, useState, useEffect, useMemo } from 'react';
+import { settingsDocId, filterRowsForActiveOrg, orgStamp } from '../lib/settingsDoc';
 import { patchContact, createContact } from '@/lib/contacts/loadContacts';
 import {
   collection,
@@ -283,7 +284,7 @@ export default function Contacts() {
     const unsub = onSnapshot(
       q,
       (snap) => {
-        setTrades(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Trade));
+        setTrades(filterRowsForActiveOrg(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Trade)));
         setIsLoadingTrades(false);
       },
       () => {
@@ -297,7 +298,7 @@ export default function Contacts() {
   useEffect(() => {
     (async () => {
       try {
-        const snap = await getDoc(doc(db, 'settings', 'pipeline'));
+        const snap = await getDoc(doc(db, 'settings', settingsDocId('pipeline')));
         const data = snap.exists() ? snap.data() : null;
         if (
           data?.stages &&
@@ -640,6 +641,7 @@ export default function Contacts() {
     try {
       await addDoc(collection(db, 'trades'), {
         ...tradeFormData,
+        ...orgStamp(),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });

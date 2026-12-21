@@ -30,6 +30,7 @@ import type { Firestore } from 'firebase-admin/firestore';
 import { requireStaff, requireGcOnly } from '../middleware/rbac';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
 import { filterTasksForRole } from '../middleware/projectScope';
+import { resolveCallerOrgId, filterDocsForOrg, requestedOrgIdFromReq, TenantAuthError } from '../lib/tenantAuth';
 import {
   generateProjectTaskList,
   recommendSubForTask,
@@ -246,18 +247,25 @@ export function registerDailyWorkflowRoutes(app: Express, db: Firestore) {
   // GET /api/daily-digest — all active projects rolled up
   // Cross-project rollup — P0 round 4 (Blocker D): GC/admin only (was
   // requireStaff: any PM got every project's digest, unscoped).
-  app.get('/api/daily-digest', requireGcOnly, async (_req: Request, res: Response) => {
+  app.get('/api/daily-digest', requireGcOnly, async (req: Request, res: Response) => {
     try {
       // "Active" = not status=complete/archived. We filter generously: if the
       // project doc has no status, assume active.
       const projSnap = await db.collection('projects').get();
+      // Builder2: digest was every org's active projects (sub phones
+      // included via buildDailyWorkflow) — scope to caller's org.
+      const callerOrgId = await resolveCallerOrgId(db as any, (req as any).user?.uid, requestedOrgIdFromReq(req));
+      const scopedProjects = filterDocsForOrg(
+        projSnap.docs.map((doc) => ({ id: doc.id, status: doc.data()?.status, orgId: doc.data()?.orgId })),
+        callerOrgId,
+      );
       const activeProjectIds: string[] = [];
-      projSnap.forEach((doc) => {
-        const status = String(doc.data()?.status || 'ACTIVE').toUpperCase();
+      for (const doc of scopedProjects) {
+        const status = String(doc.status || 'ACTIVE').toUpperCase();
         if (status !== 'COMPLETED' && status !== 'ARCHIVED' && status !== 'CANCELLED') {
           activeProjectIds.push(doc.id);
         }
-      });
+      }
 
       const workflows: DailyWorkflowResponse[] = [];
       for (const pid of activeProjectIds) {
@@ -268,14 +276,15 @@ export function registerDailyWorkflowRoutes(app: Express, db: Firestore) {
         }
       }
 
-      res.json({
+      return res.json({
         date: new Date().toISOString().slice(0, 10),
         projectCount: workflows.length,
         projects: workflows,
       });
     } catch (err: any) {
+      if (err instanceof TenantAuthError) return res.status(403).json({ error: err.message });
       console.error('[dailyDigest] error:', err);
-      res.status(500).json({ error: err.message || 'failed to build digest' });
+      return res.status(500).json({ error: err.message || 'failed to build digest' });
     }
   });
 

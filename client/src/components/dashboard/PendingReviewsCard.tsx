@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { settingsDocId } from '../../lib/settingsDoc';
 import {
   collection, doc, getDoc, onSnapshot, query, serverTimestamp, setDoc, updateDoc, where,
 } from 'firebase/firestore';
@@ -50,7 +51,7 @@ export function PendingReviewsCard() {
   useEffect(() => {
     (async () => {
       try {
-        const s = await getDoc(doc(db, 'settings', 'google'));
+        const s = await getDoc(doc(db, 'settings', settingsDocId('google')));
         if (s.exists()) {
           setPlaceId(String((s.data() as any).placeId || ''));
         }
@@ -63,7 +64,7 @@ export function PendingReviewsCard() {
   const savePlaceId = async (next: string) => {
     setPlaceId(next);
     try {
-      await setDoc(doc(db, 'settings', 'google'), {
+      await setDoc(doc(db, 'settings', settingsDocId('google')), {
         placeId: next,
         updatedAt: serverTimestamp(),
       }, { merge: true });

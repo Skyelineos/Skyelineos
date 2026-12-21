@@ -13,6 +13,7 @@ import {
   collection, doc, getDoc, getDocs, query, where, limit, writeBatch,
   serverTimestamp, addDoc,
 } from 'firebase/firestore';
+import { settingsDocId } from './settingsDoc';
 import { db } from '@/lib/firebase';
 import { applyJobTemplate } from '@/lib/applyJobTemplate';
 import { STARTER_SCHEDULE_TEMPLATES, type StarterScheduleTask } from '@/data/skyelineStarterTemplates';
@@ -32,7 +33,7 @@ export interface ProjectDefaults {
 
 export async function getProjectDefaults(): Promise<ProjectDefaults> {
   try {
-    const snap = await getDoc(doc(db, 'settings', 'projectDefaults'));
+    const snap = await getDoc(doc(db, 'settings', settingsDocId('projectDefaults')));
     return snap.exists() ? (snap.data() as ProjectDefaults) : {};
   } catch {
     return {};
@@ -72,7 +73,7 @@ export async function saveProjectDefaults(d: ProjectDefaults): Promise<void> {
   if (d.jobTaskTemplateId !== undefined) clean.jobTaskTemplateId = d.jobTaskTemplateId;
   if (d.estimateTemplateId !== undefined) clean.estimateTemplateId = d.estimateTemplateId;
   if (d.seedSelections !== undefined) clean.seedSelections = d.seedSelections;
-  await setDoc(doc(db, 'settings', 'projectDefaults'), { ...clean, updatedAt: serverTimestamp() }, { merge: true });
+  await setDoc(doc(db, 'settings', settingsDocId('projectDefaults')), { ...clean, updatedAt: serverTimestamp() }, { merge: true });
 }
 
 // ── helpers ────────────────────────────────────────────────────────────────

@@ -30,7 +30,7 @@ import * as admin from 'firebase-admin';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { createHash, randomBytes } from 'crypto';
 import { parseExpiryMs } from '../lib/expiry';
-import { resolveOrgIdForWrite } from '../lib/tenantAuth';
+import { resolveOrgIdForWrite, requestedOrgIdFromReq } from '../lib/tenantAuth';
 import { staffProjectAccess } from '../bids/pmAssignment';
 
 export const SIGN_TOKEN_COLLECTION = 'proposalSignTokens';
@@ -113,7 +113,7 @@ export function registerProposalSignStaffRoutes(app: Express, db: admin.firestor
       const estimate = estSnap.data() as any;
       // Wave33: PM must be assigned (unassigned PM could mint a link
       // and sign as the client).
-      const access = await staffProjectAccess(db, uid, String(estimate.projectId || ''));
+      const access = await staffProjectAccess(db, uid, String(estimate.projectId || ''), { requestedOrgId: requestedOrgIdFromReq(req) });
       if (!access.allowed) return res.status(403).json({ error: 'Not assigned to this project' });
       if (estimate.status !== 'sent') {
         return res.status(409).json({
@@ -178,7 +178,7 @@ export function registerProposalSignStaffRoutes(app: Express, db: admin.firestor
       if (!id) return res.status(400).json({ error: 'estimate id required' });
       const estSnap = await db.collection('estimates').doc(id).get();
       if (!estSnap.exists) return res.status(404).json({ error: 'Estimate not found' });
-      const access = await staffProjectAccess(db, req.user?.uid || '', String((estSnap.data() as any).projectId || ''));
+      const access = await staffProjectAccess(db, req.user?.uid || '', String((estSnap.data() as any).projectId || ''), { requestedOrgId: requestedOrgIdFromReq(req) });
       if (!access.allowed) return res.status(403).json({ error: 'Not assigned to this project' });
       const revoked = await revokePendingTokens(db, id, req.user?.uid || 'web');
       return res.json({ ok: true, revoked });

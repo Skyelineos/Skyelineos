@@ -1,4 +1,5 @@
 import { collection, addDoc, getDocs, query, serverTimestamp, where, doc, updateDoc } from 'firebase/firestore';
+import { filterRowsForActiveOrg, orgStamp } from './settingsDoc';
 import { db } from './firebase';
 
 // Skyeline Homes' subcontractor + vendor rolodex, hand-extracted from
@@ -376,8 +377,8 @@ export async function seedSkyelineSubcontractors(createdBy?: string): Promise<Se
   // the trade combobox + filters know about it.
   const tradesSnap = await getDocs(collection(db, 'trades'));
   const existingTradeNames = new Set<string>();
-  tradesSnap.forEach(d => {
-    const n = (d.data() as any).name;
+  filterRowsForActiveOrg(tradesSnap.docs.map(d => d.data() as any)).forEach((data: any) => {
+    const n = data.name;
     if (typeof n === 'string') existingTradeNames.add(n.trim().toLowerCase());
   });
   const uniqueTrades = Array.from(new Set(SUBCONTRACTORS.map(s => s.trade).filter(Boolean)));
@@ -387,6 +388,7 @@ export async function seedSkyelineSubcontractors(createdBy?: string): Promise<Se
     if (existingTradeNames.has(key)) continue;
     try {
       await addDoc(collection(db, 'trades'), {
+        ...orgStamp(),
         name: tradeName,
         description: 'Added by Skyeline subcontractor import',
         category: 'Construction',

@@ -31,6 +31,7 @@
 // including received bid amounts).
 
 import type { Express } from 'express';
+import { requestedOrgIdFromReq } from '../lib/tenantAuth';
 import * as admin from 'firebase-admin';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { staffProjectAccess } from './pmAssignment';
@@ -75,7 +76,7 @@ export function registerBidsSummaryRoute(app: Express, db: admin.firestore.Fires
       const projectId = req.params.id;
       if (!projectId) return res.status(400).json({ error: 'Missing project id' });
 
-      const access = await staffProjectAccess(db, decoded.uid, projectId);
+      const access = await staffProjectAccess(db, decoded.uid, projectId, { requestedOrgId: requestedOrgIdFromReq(req) });
       if (!access.allowed) {
         return res.status(403).json({ error: 'Only staff assigned to this project can view its bid summary' });
       }

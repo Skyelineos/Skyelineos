@@ -8,6 +8,7 @@
 // pipeline. SMS still always honors an individual's STOP/opt-out.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { settingsDocId } from '../../lib/settingsDoc';
 import { doc, onSnapshot, setDoc, serverTimestamp } from 'firebase/firestore';
 import { auth, db } from '@/lib/firebase';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
@@ -107,7 +108,7 @@ export function NotificationTriggersSettings() {
 
   // Live-subscribe to the saved rules. Don't clobber unsaved local edits.
   useEffect(() => {
-    const unsub = onSnapshot(doc(db, 'settings', 'notificationRules'), (snap) => {
+    const unsub = onSnapshot(doc(db, 'settings', settingsDocId('notificationRules')), (snap) => {
       const data = snap.data() as any;
       if (data?.flows && !dirtyRef.current) setFlows(data.flows);
       setLoading(false);
@@ -145,7 +146,7 @@ export function NotificationTriggersSettings() {
   async function handleSave() {
     setSaving(true);
     try {
-      await setDoc(doc(db, 'settings', 'notificationRules'), {
+      await setDoc(doc(db, 'settings', settingsDocId('notificationRules')), {
         flows,
         updatedAt: serverTimestamp(),
         updatedBy: auth.currentUser?.uid || null,

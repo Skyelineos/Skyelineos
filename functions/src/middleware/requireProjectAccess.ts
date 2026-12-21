@@ -33,6 +33,7 @@ import type { Response, NextFunction } from 'express';
 import * as admin from 'firebase-admin';
 import { FieldPath } from 'firebase-admin/firestore';
 import { normalizeRole } from './rbac';
+import { callerStaffOrgOk, requestedOrgIdFromReq, TenantAuthError } from '../lib/tenantAuth';
 
 // Roles that bypass per-project checks — same as firestore.rules `isGCOnly()`.
 // Note: projectManager is NOT here. Even though PM is "GC's delegate" for
@@ -42,6 +43,11 @@ const BYPASS_ROLES = new Set(['admin', 'gc']);
 
 // Roles that map to the assignedUserIds membership check.
 const ASSIGNED_UID_ROLES = new Set(['projectManager', 'sub', 'designer']);
+
+// Builder2 proof: staff authority (global role) is org-bound. Client/sub
+// explicit grants (ownership/assignment) are not — a shared sub or client
+// legitimately spans orgs. See staffOrgAccessOk in lib/tenantAuth.
+const STAFF_ORG_ROLES = new Set(['admin', 'gc', 'projectManager', 'designer']);
 
 function parseIdList(raw: any): string[] {
   if (!raw) return [];
@@ -154,9 +160,21 @@ export async function callerCanAccessProject(
   rawRole: unknown,
   projectData: any,
   linkedContactIds?: string[],
+  opts: { requestedOrgId?: unknown; membershipOrgIds?: string[] } = {},
 ): Promise<boolean> {
   const role = normalizeRole(rawRole);
   if (!uid || !projectData) return false;
+  // Org gate first for staff: a Builder-2 GC/PM/designer must never reach
+  // a Skyeline (legacy) project by direct ID, and vice versa. Legacy
+  // dual-read preserved inside staffOrgAccessOk.
+  if (STAFF_ORG_ROLES.has(role)) {
+    const orgOk = await callerStaffOrgOk(db as any, uid, projectData.orgId, {
+      requestedOrgId: opts.requestedOrgId,
+      membershipOrgIds: opts.membershipOrgIds,
+      denyLegacyCallerStampedOther: BYPASS_ROLES.has(role),
+    });
+    if (!orgOk) return false;
+  }
   if (BYPASS_ROLES.has(role)) return true;
   if (role === 'client') {
     const ids = linkedContactIds ?? (await clientLinkedContactIds(db, uid));
@@ -211,43 +229,24 @@ export async function requireProjectAccess(
     (req as any).projectRole = role;
     (req as any).project = { id: projSnap.id, data: projectData };
 
-    // Admin + GC always pass — matches firestore.rules `isGCOnly()`.
-    if (BYPASS_ROLES.has(role)) {
+    // Unified check: org gate (staff) + role membership, same predicate
+    // as callerCanAccessProject so middleware and helpers cannot drift.
+    // A forged/mismatched X-Org-Id selection denies staff access.
+    let requestedOrgId: unknown;
+    try { requestedOrgId = requestedOrgIdFromReq(req); }
+    catch (e) {
+      if (e instanceof TenantAuthError) {
+        res.status(403).json({ error: e.message });
+        return;
+      }
+      throw e;
+    }
+    if (await callerCanAccessProject(db, uid, role, projectData, undefined, { requestedOrgId })) {
       next();
       return;
     }
-
-    // Client: verify ownership by uid OR any linked contact id.
-    if (role === 'client') {
-      const linkedContactIds = await clientLinkedContactIds(db, uid);
-      if (clientOwnsProject(projectData, uid, linkedContactIds)) {
-        next();
-        return;
-      }
-      res.status(403).json({ error: 'No access to this project' });
-      return;
-    }
-
-    // PM / Sub / Designer: must be in assignedUserIds, OR (designer only)
-    // must match assignedDesignerId.
-    if (ASSIGNED_UID_ROLES.has(role)) {
-      const assigned = Array.isArray(projectData.assignedUserIds)
-        ? projectData.assignedUserIds.map(String)
-        : [];
-      if (assigned.includes(uid)) {
-        next();
-        return;
-      }
-      if (role === 'designer' && projectData.assignedDesignerId === uid) {
-        next();
-        return;
-      }
-      res.status(403).json({ error: 'Not assigned to this project' });
-      return;
-    }
-
-    // Any other role (pending_gc, unrecognized) has no access.
     res.status(403).json({ error: 'No access to this project' });
+    return;
   } catch (err: any) {
     console.error('[requireProjectAccess] error:', err);
     res

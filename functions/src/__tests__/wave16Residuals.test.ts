@@ -10,6 +10,6 @@ describe('wave16 residuals',()=>{
   const r=read('firestore.rules');
   expect(r).toContain('function isActiveSignedIn()');
   expect(r).toContain("match /scheduleTemplates/{templateId} {\n      allow read: if isGC() && templateVisible(resource.data);"); // wave23 org/draft
-  expect(r).toContain("(isSubOnly() && settingId == 'companyInfo')"); // wave38 narrowed allowlist
+  expect(r).toContain("(isSubOnly() && settingBase() == 'companyInfo')"); // wave38 narrowed allowlist
  });
 });

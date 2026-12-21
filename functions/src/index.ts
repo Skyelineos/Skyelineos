@@ -60,8 +60,9 @@ import { callerCanAccessProject as callerCanAccessProjectP0 } from './middleware
 import { loadProjectContacts } from './contacts/projectContacts';
 // P0 round 3 — PM project DTO, contact scoping, social publish routes.
 import { sanitizeProjectForRole } from './projects/projectDto';
-import { resolveOrgIdForWrite, resolveCallerOrgId, filterDocsForOrg, filterFinancialRowsForOrg, requestedOrgIdFromReq, TenantAuthError } from './lib/tenantAuth';
+import { resolveOrgIdForWrite, resolveCallerOrgId, filterDocsForOrg, filterFinancialRowsForOrg, requestedOrgIdFromReq, TenantAuthError, callerStaffOrgOk, singletonScope } from './lib/tenantAuth';
 import { isUsableContact } from './contacts/archivedContact';
+import { qboConnectionDocId } from './qbo/client';
 import { sanitizeSelectionForRole } from './projects/selectionDto';
 import {
   splitSelectionInternal, mergeSelectionInternal, selectionInternalRef,
@@ -867,8 +868,11 @@ app.get('/api/bids/:projectId', requireBidsStaff, requireProjectAccess, async (r
 app.get('/api/trades', requireRole('admin','gc','projectManager','designer'), async (req: any, res: any) => {
   try {
     const tradesSnapshot = await db.collection('trades').get();
-    
-    if (tradesSnapshot.empty) {
+    // Builder2: mixed-org list — caller sees only own-org (+legacy for
+    // the legacy org) trades; another org's taxonomy never leaks.
+    const visibleTrades = await orgFilterRowsForReq(req, tradesSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+
+    if (visibleTrades.length === 0) {
       // Return default trades if none exist
       console.log('📋 No trades found, returning default trades');
       const defaultTrades = [
@@ -880,11 +884,13 @@ app.get('/api/trades', requireRole('admin','gc','projectManager','designer'), as
       ];
       
       // Optionally seed the database
+      const seedOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user?.uid, requestedOrgId: requestedOrgIdFromReq(req) });
       const batch = db.batch();
       defaultTrades.forEach(trade => {
         const tradeRef = db.collection('trades').doc();
         batch.set(tradeRef, {
           ...trade,
+          ...(seedOrgId ? { orgId: seedOrgId } : {}),
           createdAt: FieldValue.serverTimestamp()
         });
       });
@@ -893,10 +899,7 @@ app.get('/api/trades', requireRole('admin','gc','projectManager','designer'), as
       return res.json(defaultTrades);
     }
     
-    const trades = tradesSnapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    }));
+    const trades = visibleTrades;
     
     console.log(`🔧 Retrieved ${trades.length} trades from Firestore`);
     res.json(trades);
@@ -916,8 +919,11 @@ app.post('/api/trades', requireStaff, async (req: any, res: any) => {
       return res.status(400).json({ error: 'Trade name is required' });
     }
     
+    const { orgId: _tOrgId, ...safeTradeData } = tradeData || {};
+    const tradeOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user?.uid, requestedOrgId: requestedOrgIdFromReq(req) });
     const docRef = await db.collection('trades').add({
-      ...tradeData,
+      ...safeTradeData,
+      ...(tradeOrgId ? { orgId: tradeOrgId } : {}),
       isActive: tradeData.isActive !== false,
       createdAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp()
@@ -941,8 +947,12 @@ app.post('/api/trades', requireStaff, async (req: any, res: any) => {
 app.patch('/api/trades/:id', requireStaff, async (req: any, res: any) => {
   try {
     const tradeId = req.params.id;
-    const tradeData = req.body;
-    
+    const { orgId: _tpOrg, ...tradeData } = req.body || {};
+    const tradeSnap = await db.collection('trades').doc(tradeId).get();
+    if (!tradeSnap.exists) return res.status(404).json({ error: 'Trade not found' });
+    if (!(await callerStaffOrgOk(db as any, req.user.uid, (tradeSnap.data() as any)?.orgId, { requestedOrgId: requestedOrgIdFromReq(req), denyLegacyCallerStampedOther: true }))) {
+      return res.status(403).json({ error: 'Trade belongs to another organization' });
+    }
     await db.collection('trades').doc(tradeId).update({
       ...tradeData,
       updatedAt: FieldValue.serverTimestamp()
@@ -961,7 +971,11 @@ app.patch('/api/trades/:id', requireStaff, async (req: any, res: any) => {
 app.delete('/api/trades/:id', requireGcOnly, async (req: any, res: any) => {
   try {
     const tradeId = req.params.id;
-    
+    const tradeSnap = await db.collection('trades').doc(tradeId).get();
+    if (!tradeSnap.exists) return res.status(404).json({ error: 'Trade not found' });
+    if (!(await callerStaffOrgOk(db as any, req.user.uid, (tradeSnap.data() as any)?.orgId, { requestedOrgId: requestedOrgIdFromReq(req), denyLegacyCallerStampedOther: true }))) {
+      return res.status(403).json({ error: 'Trade belongs to another organization' });
+    }
     await db.collection('trades').doc(tradeId).delete();
     
     console.log(`✅ Deleted trade: ${tradeId}`);
@@ -2031,8 +2045,11 @@ app.get('/api/designer/access-requests', authMiddleware, async (req: any, res: a
         .orderBy('requestedAt', 'desc');
     }
     const snap = await q.get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-  } catch (e: any) { res.status(500).json({ error: e.message }); }
+    const rows = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    // Builder2: GC list was unfiltered mixed-org; scope by the request's
+    // org stamp, else its project's org (financial shadow filter).
+    res.json(role === 'admin' || role === 'gc' ? await orgFilterFinancialForReq(req, rows) : rows);
+  } catch (e: any) { if (e instanceof TenantAuthError) return res.status(403).json({ error: e.message }); res.status(500).json({ error: e.message }); }
 });
 
 // P0-4 (isolation round 2b): the role came from req.user.role (a token
@@ -2066,7 +2083,7 @@ app.patch('/api/designer/access-requests/:reqId', authMiddleware, async (req: an
     if (!targetProjectId) return res.status(400).json({ error: 'Access request has no projectId' });
     const projSnap = await db.collection('projects').doc(targetProjectId).get();
     if (!projSnap.exists) return res.status(404).json({ error: 'Project not found' });
-    if (!isGc && !(await callerCanAccessProjectP0(db, req.user.uid, role, projSnap.data() || {}))) {
+    if (!(await callerCanAccessProjectP0(db, req.user.uid, role, projSnap.data() || {}, undefined, { requestedOrgId: requestedOrgIdFromReq(req) }))) {
       return res.status(403).json({ error: 'Not assigned to this project' });
     }
 
@@ -2110,7 +2127,8 @@ app.get('/api/catalog', authMiddleware, requireRole('admin','gc','projectManager
     const snap = await db.collection('selectionsCatalog')
       .orderBy('usedCount', 'desc')
       .get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    // Builder2: mixed-org list filtered to caller's org.
+    res.json(await orgFilterRowsForReq(req, snap.docs.map(d => ({ id: d.id, ...d.data() }))));
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
@@ -2141,6 +2159,9 @@ app.delete('/api/catalog/:itemId', authMiddleware, requireRole('admin','gc','pro
     const role = String(req.userProfile?.role || '');
     if (!isGcOrAdmin(role) && snap.data()?.savedBy !== req.user.uid) {
       return res.status(403).json({ error: 'Only the saver or admin/GC can delete a catalog item' });
+    }
+    if (!(await callerStaffOrgOk(db as any, req.user.uid, (snap.data() as any)?.orgId, { requestedOrgId: requestedOrgIdFromReq(req), denyLegacyCallerStampedOther: isGcOrAdmin(role) }))) {
+      return res.status(403).json({ error: 'Catalog item belongs to another organization' });
     }
     await ref.delete();
     res.json({ success: true });
@@ -2182,10 +2203,12 @@ app.post('/api/qbo/oauth/start', requireAdmin, async (req: any, res: any) => {
     }
     const state = require('crypto').randomBytes(32).toString('hex');
     const bindNonce = require('crypto').randomBytes(32).toString('hex');
+    // Builder2: scope from memberships, never the profile orgId field.
+    const qboScope = await singletonScope(db as any, req.user.uid, requestedOrgIdFromReq(req));
     await db.collection('qboOAuthStates').doc(hashBearerToken(state)).set({ stateHash: hashBearerToken(state),
       bindHash: hashBearerToken(bindNonce),
       adminUid: req.user.uid,
-      orgId: typeof req.userProfile?.orgId === 'string' ? req.userProfile.orgId : null,
+      orgId: qboScope,
       env,
       createdAt: FieldValue.serverTimestamp(),
       expiresAtMs: Date.now() + 10 * 60 * 1000,
@@ -2284,7 +2307,7 @@ app.get('/qbo/oauth/callback', async (req: any, res: any) => {
     }
     const env = ['sandbox', 'production'].includes(stateData.env) ? stateData.env : 'sandbox';
 
-    await db.collection('qboConnections').doc('global').set({
+    await db.collection('qboConnections').doc(qboConnectionDocId(stateData.orgId ?? null)).set({
       realmId: validated.realmId,
       accessToken: validated.tokens.accessToken,
       refreshToken: validated.tokens.refreshToken,

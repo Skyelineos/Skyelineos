@@ -27,6 +27,8 @@ import * as admin from 'firebase-admin';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { adminOnly } from '../ingestionLab/adminAuth';
 import { qboAdminStatus } from '../lib/connectionStatus';
+import { singletonScope, requestedOrgIdFromReq, TenantAuthError, effectiveOrgId, LEGACY_ORG_ID, callerStaffOrgOk } from '../lib/tenantAuth';
+import { qboConnectionDocId } from './client';
 
 const TOKEN_ENDPOINT = 'https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer';
 
@@ -44,8 +46,8 @@ interface QboToken {
 
 // Read the shared connection, refreshing the access token if it's within 60s of
 // expiry. Throws { code: 'not_connected' } when QBO has never been linked.
-async function getValidToken(db: adminFirestore.Firestore): Promise<QboToken> {
-  const ref = db.collection('qboConnections').doc('global');
+async function getValidToken(db: adminFirestore.Firestore, scope?: string | null): Promise<QboToken> {
+  const ref = db.collection('qboConnections').doc(qboConnectionDocId(scope));
   const snap = await ref.get();
   if (!snap.exists) {
     throw Object.assign(new Error('QuickBooks is not connected'), { code: 'not_connected' });
@@ -167,7 +169,13 @@ async function callerMayPay(
   const userSnap = await db.collection('users').doc(uid).get();
   const user = userSnap.data() as any || {};
   const role = String(effectiveRole(user) || '').toLowerCase().replace(/_/g, '');
-  if (['admin', 'gc', 'projectmanager', 'pm'].includes(role)) return true;
+  if (['admin', 'gc', 'projectmanager', 'pm'].includes(role)) {
+    // Builder2: staff authority is org-bound; client ownership below
+    // remains an explicit grant.
+    return callerStaffOrgOk(db as any, uid, project?.orgId, {
+      denyLegacyCallerStampedOther: role === 'admin' || role === 'gc',
+    });
+  }
   const linkedContactId = user.linkedContactId;
   const ids = [uid, linkedContactId].filter(Boolean);
   if (ids.includes(project.clientId)) return true;
@@ -177,9 +185,10 @@ async function callerMayPay(
 
 export function registerQboPaymentLink(app: Express, db: adminFirestore.Firestore) {
   // Lightweight connection probe for the UI.
-  app.get('/api/qbo/status', async (_req: Request, res: Response) => {
+  app.get('/api/qbo/status', async (req: any, res: Response) => {
     try {
-      const snap = await db.collection('qboConnections').doc('global').get();
+      const scope = req.user?.uid ? await singletonScope(db as any, req.user.uid, requestedOrgIdFromReq(req)) : null;
+      const snap = await db.collection('qboConnections').doc(qboConnectionDocId(scope)).get();
       const data = snap.exists ? (snap.data() as any) : null;
       const connected = !!(data && data.refreshToken && (data.refreshTokenExpiresAt || 0) > Date.now());
       res.json({ connected, env: data?.env || process.env.QBO_ENV || 'sandbox' });
@@ -192,9 +201,10 @@ export function registerQboPaymentLink(app: Express, db: adminFirestore.Firestor
   // to read qboConnections/global directly (tokens shipped to the browser);
   // this returns status fields only. Disconnect is server-side for the same
   // reason — rules deny client writes, so the old button always failed.
-  app.get('/api/qbo/admin-status', adminOnly, async (_req: Request, res: Response) => {
+  app.get('/api/qbo/admin-status', adminOnly, async (req: any, res: Response) => {
     try {
-      const snap = await db.collection('qboConnections').doc('global').get();
+      const scope = await singletonScope(db as any, req.user.uid, requestedOrgIdFromReq(req));
+      const snap = await db.collection('qboConnections').doc(qboConnectionDocId(scope)).get();
       res.json(qboAdminStatus(snap.exists ? (snap.data() as any) : null));
     } catch (e: any) {
       console.error('[qbo/admin-status] failed:', e);
@@ -204,7 +214,8 @@ export function registerQboPaymentLink(app: Express, db: adminFirestore.Firestor
 
   app.post('/api/qbo/disconnect', adminOnly, async (req: any, res: Response) => {
     try {
-      await db.collection('qboConnections').doc('global').set({
+      const scope = await singletonScope(db as any, req.user.uid, requestedOrgIdFromReq(req));
+      await db.collection('qboConnections').doc(qboConnectionDocId(scope)).set({
         accessToken: '',
         refreshToken: '',
         disconnectedAt: FieldValue.serverTimestamp(),
@@ -251,7 +262,8 @@ export function registerQboPaymentLink(app: Express, db: adminFirestore.Firestor
       if (amount <= 0) return res.status(400).json({ error: 'Draw has no amount to bill' });
       if (draw.status === 'paid') return res.status(400).json({ error: 'This draw is already paid' });
 
-      const token = await getValidToken(db);
+      const projOrg = effectiveOrgId(project.orgId);
+      const token = await getValidToken(db, projOrg === LEGACY_ORG_ID ? null : projOrg);
 
       // Idempotent: reuse the cached QBO invoice if we already minted one.
       if (draw.qboInvoiceId) {
