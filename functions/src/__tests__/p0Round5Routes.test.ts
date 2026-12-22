@@ -679,4 +679,55 @@ describe('contractAmount guard: missing contract amount fails closed (Dec 16, 20
     expect((await decide('coNoContract', 'approved')).status).toBe(200);
     expect(db.store.get('projects/projC').contractAmount).toBe(105000);
   });
+
+  // Dec 21, 2026: `0` is ImportCenter's blank-cell value and a negative
+  // total is corrupt — neither is a base. Approving against 0 would
+  // overwrite the contract with just the CO amount (the original bug).
+  test.each([
+    ['zero (blank import)', 0, /no contract amount recorded/],
+    ['negative', -5000, /not a valid number/],
+  ])('contractAmount %s blocks approval → 409, no writes', async (_label, contractAmount, pattern) => {
+    db.store.set('projects/projC', { name: 'Bad Base', contractAmount, assignedUserIds: [], clientIds: [] });
+    const before = snapshot();
+    const out = await decide('coNoContract', 'approved');
+    expect(out.status).toBe(409);
+    expect(out.body.error).toMatch(pattern);
+    expect(snapshot()).toBe(before);
+  });
+
+  // Dec 21, 2026: the create endpoint had no guard at all — the client
+  // guard (qaPostLaunch) only covers the GC UI's direct addDoc path.
+  describe('create endpoint enforces the same guard', () => {
+    const create = (body: any) => call(app, 'POST /api/projects/:projectId/change-orders',
+      makeReq('gc', { params: { projectId: 'projC' }, body }));
+
+    test.each([
+      ['missing', undefined, /no contract amount recorded/],
+      ['zero (blank import)', 0, /no contract amount recorded/],
+      ['string', '850000', /not a valid number/],
+      ['negative', -5, /not a valid number/],
+    ])('non-zero CO with %s contractAmount → 409, nothing created', async (_label, contractAmount, pattern) => {
+      db.store.set('projects/projC', { name: 'No Base', contractAmount, budget: 80000, assignedUserIds: [], clientIds: [] });
+      const before = snapshot();
+      const out = await create({ title: 'New CO', amount: 5000 });
+      expect(out.status).toBe(409);
+      expect(out.body.error).toMatch(pattern);
+      expect(snapshot()).toBe(before);
+    });
+
+    test('credit CO is non-zero too → 409 without a contract total', async () => {
+      const out = await create({ title: 'Credit', amount: 5000, type: 'credit' });
+      expect(out.status).toBe(409);
+      expect(out.body.error).toMatch(/no contract amount recorded/);
+    });
+
+    test('$0 CO and recorded-total CO still create; invalid amount → 400', async () => {
+      expect((await create({ title: 'Zero', amount: 0 })).status).toBe(201);
+      expect((await create({ title: 'Bad', amount: 'lots' })).status).toBe(400);
+      db.store.set('projects/projC', { name: 'Real', contractAmount: 100000, assignedUserIds: [], clientIds: [] });
+      const ok = await create({ title: 'New CO', amount: 5000 });
+      expect(ok.status).toBe(201);
+      expect(ok.body).toMatchObject({ status: 'pending', origin: 'gc', amount: 5000 });
+    });
+  });
 });
