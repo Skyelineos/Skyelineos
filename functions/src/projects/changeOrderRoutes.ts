@@ -85,6 +85,21 @@ export function signedChangeOrderDelta(co: any): number {
   return co?.type === 'credit' ? -Math.abs(raw) : raw;
 }
 
+/**
+ * Contract-total guard (mirrors client/src/lib/changeOrders/contractGuard.ts):
+ * a non-zero CO may only be created/approved against a positive numeric
+ * contractAmount. Missing/null and the `0` ImportCenter writes for a blank
+ * cell both mean "not recorded" (unknown is never $0); a present-but-invalid
+ * value (string, NaN, negative, …) is corrupt data. Budget is an estimate,
+ * never a contract base — no fallback. Returns null when the base is usable.
+ */
+export function contractBaseProblem(proj: any): 'missing' | 'invalid' | null {
+  const raw = proj?.contractAmount;
+  if (raw === undefined || raw === null || raw === 0) return 'missing';
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return 'invalid';
+  return null;
+}
+
 /** Trade whose budget line a CO moves; stamped as budgetTrade at approval. */
 export function budgetTradeFor(co: any): string {
   const trade = String(co?.budgetTrade || co?.tradeCategory || co?.trade || '').trim();
@@ -210,6 +225,29 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
           delete body.tradeCategory;
         }
         delete body.trade;
+        // Contract-total guard at creation (the GC UI checks client-side
+        // and writes directly; this API path must not be a bypass). A $0
+        // CO changes no contract total and stays allowed, mirroring the
+        // decision guard. Read-then-add is safe here: contract-amount
+        // only ever fills a missing total, and approval re-checks the
+        // base inside its transaction before any money moves.
+        const delta = signedChangeOrderDelta(body);
+        if (!Number.isFinite(delta)) {
+          return res.status(400).json({ error: 'Change order amount is invalid' });
+        }
+        if (delta !== 0) {
+          const projSnap = await db.collection('projects').doc(projectId).get();
+          if (!projSnap.exists) {
+            return res.status(409).json({ error: 'Project not found — contract amount cannot be verified' });
+          }
+          const problem = contractBaseProblem(projSnap.data());
+          if (problem === 'missing') {
+            return res.status(409).json({ error: 'Project has no contract amount recorded — set the contract amount on the project before creating a change order that changes it' });
+          }
+          if (problem === 'invalid') {
+            return res.status(409).json({ error: 'Project contract amount is not a valid number — fix the contract amount on the project before creating a change order that changes it' });
+          }
+        }
         const coOrgId = await resolveOrgIdForWrite(db as any, { projectId });
         const ref = await db.collection('changeOrders').add({
           ...body,
@@ -406,14 +444,16 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
               // contractAmount (imported string, NaN, …) is corrupt
               // data that must be fixed, never silently routed around.
               const proj = projSnap.data() as any;
-              const present = proj.contractAmount !== undefined && proj.contractAmount !== null;
-              if (present && !(typeof proj.contractAmount === 'number' && Number.isFinite(proj.contractAmount))) {
+              // `0` (ImportCenter blank) and negative totals are not a
+              // usable base either — same rule as the client guard.
+              const problem = contractBaseProblem(proj);
+              if (problem === 'invalid') {
                 throw coError(409, 'Project contract amount is not a valid number — fix the contract amount on the project before approving or voiding a change order that changes it');
               }
-              contractBase = present ? proj.contractAmount : null;
-              if (contractBase === null) {
+              if (problem === 'missing') {
                 throw coError(409, 'Project has no contract amount recorded — set the contract amount on the project before approving or voiding a change order that changes it');
               }
+              contractBase = proj.contractAmount;
             }
           }
           // Budget line read (all reads before writes). Only a non-zero
