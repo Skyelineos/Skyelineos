@@ -21,6 +21,14 @@
 // public-access-prevention enforced.
 const unknown = process.argv.slice(2).filter((a) => !['--execute', '--plan'].includes(a));
 if (unknown.length) { console.error('Unknown args: ' + unknown.join(',')); process.exit(2); }
+// Staging guard (restored Dec 21, 2026 — lost in the Dec 20 rewrite,
+// which left CI verify red on main): a rehearsal restore target named
+// via env must be exactly the staging project, never prod.
+const stagingProject = process.env.TENANT_STAGING_PROJECT;
+if (stagingProject && stagingProject !== 'skyelineos-staging') {
+  console.error(`Refused: restore target must be exactly skyelineos-staging (got ${stagingProject})`);
+  process.exit(2);
+}
 console.log(JSON.stringify({
   mode: 'dry-run-only',
   verifiedDec20: {
@@ -43,6 +51,6 @@ console.log(JSON.stringify({
   costPerMonth: '~$0.05 total at current size',
 }, null, 2));
 if (process.argv.includes('--execute')) {
-  console.error('Refused: setup needs Tyler console session first. See docs/backup-restore-rehearsal.md');
+  console.error('Refused: rehearsal execution is gated — setup needs Tyler console session first. See docs/backup-restore-rehearsal.md');
   process.exit(2);
 }
