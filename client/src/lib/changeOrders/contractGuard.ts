@@ -67,12 +67,14 @@ export function checkContractForChangeOrder(
         'This project\'s recorded contract total is not a valid number, so a change order cannot be created against it. Fix the contract total on the project first.',
     };
   }
-  if (raw + amount <= 0) {
+  // Cent precision, mirroring the server guard: float residue must
+  // not sneak a zeroed contract past as a tiny positive total.
+  if (Math.round((raw + amount) * 100) <= 0) {
     return {
       ok: false,
       reason: 'exceeds-contract',
       message:
-        'This credit is as large as the whole contract total, so it would reduce the contract total to $0 or less. A contract total must stay above $0 — reduce the credit or correct the contract total first.',
+        'This credit is as large as the whole contract total, so it would reduce the contract total to $0 or less. A contract total must stay above $0 — reduce the credit, or have an admin correct the project\'s contract total first.',
     };
   }
   return { ok: true };

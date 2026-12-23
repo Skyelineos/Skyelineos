@@ -113,6 +113,16 @@ export function contractBaseProblem(proj: any): 'missing' | 'invalid' | null {
   return null;
 }
 
+/**
+ * Round 9: would applying `delta` take the contract total to $0 or
+ * below? Compared at cent precision — accumulated float residue
+ * (0.1 + 0.2 - 0.3 = 5.5e-17) must not sneak a zeroed contract past
+ * the guard as a tiny positive total.
+ */
+export function contractResultNonPositive(base: number, delta: number): boolean {
+  return Math.round((base + delta) * 100) <= 0;
+}
+
 /** Trade whose budget line a CO moves; stamped as budgetTrade at approval. */
 export function budgetTradeFor(co: any): string {
   const trade = String(co?.budgetTrade || co?.tradeCategory || co?.trade || '').trim();
@@ -265,8 +275,8 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
           // $0 or below can never be approved — reject at creation
           // instead of minting a pending CO that only fails later.
           // (Approval re-checks against the then-current total.)
-          if (proj.contractAmount + delta <= 0) {
-            return res.status(409).json({ error: `This change order would reduce the contract total to $0 or less (current contract total $${proj.contractAmount}) — a contract total must stay above $0. Reduce the credit or correct the contract total first.` });
+          if (contractResultNonPositive(proj.contractAmount, delta)) {
+            return res.status(409).json({ error: `This change order would reduce the contract total to $0 or less (current contract total $${proj.contractAmount}) — a contract total must stay above $0. Reduce the credit, or have an admin correct the project's contract total first.` });
           }
         }
         const coOrgId = await resolveOrgIdForWrite(db as any, { projectId });
@@ -484,10 +494,10 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
               // the transaction against the live total, before any
               // write; same-decision replay returned above, so an
               // already-approved CO never newly fails here.
-              if (contractBase + contractDelta <= 0) {
+              if (contractResultNonPositive(contractBase, contractDelta)) {
                 throw coError(409, decision === 'approved'
-                  ? `This change order would reduce the contract total to $0 or less (current contract total $${contractBase}) — a contract total must stay above $0. Reduce the credit or correct the contract total before approving.`
-                  : `Voiding this change order would reduce the contract total to $0 or less (current contract total $${contractBase}) — a contract total must stay above $0. Reconcile the intervening change orders or correct the contract total before voiding.`);
+                  ? `This change order would reduce the contract total to $0 or less (current contract total $${contractBase}) — a contract total must stay above $0. Reduce the credit, or have an admin correct the project's contract total before approving.`
+                  : `Voiding this change order would reduce the contract total to $0 or less (current contract total $${contractBase}) — a contract total must stay above $0. Reconcile the intervening change orders, or have an admin correct the project's contract total before voiding.`);
               }
             }
           }

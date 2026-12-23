@@ -774,6 +774,21 @@ describe('credit CO guard: approval cannot drive contract total to $0 or below',
     expect(contract()).toBe(100000);
   });
 
+  test('float residue cannot sneak a zeroed contract past (cent-precision guard); $0.01 remainder passes', async () => {
+    // Accumulated float: 0.1 + 0.2 = 0.30000000000000004; a $0.30 credit
+    // leaves 5.5e-17 — a zeroed contract, not a positive total.
+    db.store.set('projects/projA', { ...db.store.get('projects/projA'), contractAmount: 0.1 + 0.2 });
+    seedCo('coResidueCredit', { amount: 0.3, type: 'credit' });
+    const before = snapshot();
+    expect((await decide('gc', 'coResidueCredit', 'approved')).status).toBe(409);
+    expect(snapshot()).toBe(before);
+    // A real one-cent remainder is a positive total and approves.
+    db.store.set('projects/projA', { ...db.store.get('projects/projA'), contractAmount: 100 });
+    seedCo('coPennyCredit', { amount: 99.99, type: 'credit' });
+    expect((await decide('gc', 'coPennyCredit', 'approved')).status).toBe(200);
+    expect(contract()).toBeCloseTo(0.01, 10);
+  });
+
   test('negative addition amount is a signed credit → same 409', async () => {
     seedCo('coNegativeAddition', { amount: -100001, type: 'addition' });
     const before = snapshot();
