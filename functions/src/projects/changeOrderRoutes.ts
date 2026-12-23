@@ -57,6 +57,19 @@
 // cf. expense void): both are idempotent by coId, void removal runs
 // post-commit, and a same-decision replay reconciles a crash between
 // the steps.
+// Round 9 (Dec 22, 2026): the contract-base guard required a positive
+// base but never checked the RESULT — a credit CO larger than the
+// current contract total could drive contractAmount to $0 or below at
+// approval. A $0 total is also the "not recorded" sentinel
+// (contractBaseProblem), so landing on exactly $0 would corrupt every
+// downstream base/percent-billed check. Approval (and void-reversal,
+// where interleaved credits can make reversing an earlier additive CO
+// overshoot) now rejects any contract delta whose result is <= $0,
+// inside the transaction, before any write. Same-decision replay
+// returns before the guard, so an already-approved CO never newly
+// fails. Create paths (server + client guard) reject early too;
+// direct GC creates in Firestore can still mint a pending oversized
+// credit, but approval here is the authoritative gate.
 
 import * as admin from 'firebase-admin';
 import { FieldValue } from 'firebase-admin/firestore';
@@ -240,12 +253,20 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
           if (!projSnap.exists) {
             return res.status(409).json({ error: 'Project not found — contract amount cannot be verified' });
           }
-          const problem = contractBaseProblem(projSnap.data());
+          const proj = projSnap.data() as any;
+          const problem = contractBaseProblem(proj);
           if (problem === 'missing') {
             return res.status(409).json({ error: 'Project has no contract amount recorded — set the contract amount on the project before creating a change order that changes it' });
           }
           if (problem === 'invalid') {
             return res.status(409).json({ error: 'Project contract amount is not a valid number — fix the contract amount on the project before creating a change order that changes it' });
+          }
+          // Round 9: a credit that would take the contract total to
+          // $0 or below can never be approved — reject at creation
+          // instead of minting a pending CO that only fails later.
+          // (Approval re-checks against the then-current total.)
+          if (proj.contractAmount + delta <= 0) {
+            return res.status(409).json({ error: `This change order would reduce the contract total to $0 or less (current contract total $${proj.contractAmount}) — a contract total must stay above $0. Reduce the credit or correct the contract total first.` });
           }
         }
         const coOrgId = await resolveOrgIdForWrite(db as any, { projectId });
@@ -454,6 +475,20 @@ export function registerChangeOrderRoutes(app: any, db: admin.firestore.Firestor
                 throw coError(409, 'Project has no contract amount recorded — set the contract amount on the project before approving or voiding a change order that changes it');
               }
               contractBase = proj.contractAmount;
+              // Round 9: the base being positive is not enough — the
+              // RESULT must stay positive. A credit CO >= the current
+              // total would land the contract at $0 (the "not
+              // recorded" sentinel) or below. Voiding is checked too:
+              // reversing an earlier additive CO after intervening
+              // credits can overshoot the same way. Checked inside
+              // the transaction against the live total, before any
+              // write; same-decision replay returned above, so an
+              // already-approved CO never newly fails here.
+              if (contractBase + contractDelta <= 0) {
+                throw coError(409, decision === 'approved'
+                  ? `This change order would reduce the contract total to $0 or less (current contract total $${contractBase}) — a contract total must stay above $0. Reduce the credit or correct the contract total before approving.`
+                  : `Voiding this change order would reduce the contract total to $0 or less (current contract total $${contractBase}) — a contract total must stay above $0. Reconcile the intervening change orders or correct the contract total before voiding.`);
+              }
             }
           }
           // Budget line read (all reads before writes). Only a non-zero

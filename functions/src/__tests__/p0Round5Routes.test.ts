@@ -731,3 +731,142 @@ describe('contractAmount guard: missing contract amount fails closed (Dec 16, 20
     });
   });
 });
+
+// Dec 22, 2026 (round 9): the base guard required a positive contract
+// total but never checked the result — a credit CO >= the current total
+// drove contractAmount to $0 (the "not recorded" sentinel) or below at
+// approval. Result must stay > $0, checked in-transaction; exactly $0
+// is rejected too.
+describe('credit CO guard: approval cannot drive contract total to $0 or below', () => {
+  const KEY = 'PATCH /api/projects/:projectId/change-orders/:coId/decision';
+  const app = makeApp();
+  beforeEach(() => { app.routes.clear(); registerChangeOrderRoutes(app, db as any); });
+  const decide = (who: Caller, coId: string, decision: string) =>
+    call(app, KEY, makeReq(who, { params: { projectId: 'projA', coId }, body: { decision } }));
+  const contract = () => db.store.get('projects/projA').contractAmount;
+  const seedCo = (id: string, over: any) => db.store.set(`changeOrders/${id}`, {
+    projectId: 'projA', title: id, status: 'pending', origin: 'gc',
+    contractAmountApplied: false, budgetApplied: false, ...over,
+  });
+
+  test('credit larger than the contract total → 409 at approval, no writes, CO stays pending (GC and client)', async () => {
+    seedCo('coBigCredit', { amount: 150000, type: 'credit' });
+    const before = snapshot();
+    const out = await decide('gc', 'coBigCredit', 'approved');
+    expect(out.status).toBe(409);
+    expect(out.body.error).toMatch(/reduce the contract total to \$0 or less/);
+    expect(snapshot()).toBe(before);
+    expect(db.store.get('changeOrders/coBigCredit').status).toBe('pending');
+    expect(contract()).toBe(100000);
+    // The owning client hits the same wall — no role bypass.
+    expect((await decide('clientA', 'coBigCredit', 'approved')).status).toBe(409);
+    expect(snapshot()).toBe(before);
+  });
+
+  test('credit exactly equal to the contract total → 409 (exactly $0 is not a contract total)', async () => {
+    seedCo('coEqualCredit', { amount: 100000, type: 'credit' });
+    const before = snapshot();
+    const out = await decide('gc', 'coEqualCredit', 'approved');
+    expect(out.status).toBe(409);
+    expect(out.body.error).toMatch(/reduce the contract total to \$0 or less/);
+    expect(snapshot()).toBe(before);
+    expect(db.store.get('changeOrders/coEqualCredit').status).toBe('pending');
+    expect(contract()).toBe(100000);
+  });
+
+  test('negative addition amount is a signed credit → same 409', async () => {
+    seedCo('coNegativeAddition', { amount: -100001, type: 'addition' });
+    const before = snapshot();
+    expect((await decide('gc', 'coNegativeAddition', 'approved')).status).toBe(409);
+    expect(snapshot()).toBe(before);
+    expect(contract()).toBe(100000);
+  });
+
+  test('credit smaller than the contract total approves normally and subtracts', async () => {
+    seedCo('coSmallCredit', { amount: 30000, type: 'credit' });
+    const out = await decide('gc', 'coSmallCredit', 'approved');
+    expect(out.status).toBe(200);
+    expect(contract()).toBe(70000);
+    expect(db.store.get('changeOrders/coSmallCredit'))
+      .toMatchObject({ status: 'approved', contractAmountApplied: true, contractDeltaApplied: -30000 });
+  });
+
+  test('additive CO is unaffected, however large', async () => {
+    seedCo('coBigAddition', { amount: 500000, type: 'addition' });
+    expect((await decide('gc', 'coBigAddition', 'approved')).status).toBe(200);
+    expect(contract()).toBe(600000);
+  });
+
+  test('void after approving a credit still reverses exactly once', async () => {
+    seedCo('coVoidCredit', { amount: 30000, type: 'credit' });
+    expect((await decide('gc', 'coVoidCredit', 'approved')).status).toBe(200);
+    expect(contract()).toBe(70000);
+    expect((await decide('gc', 'coVoidCredit', 'voided')).status).toBe(200);
+    expect(contract()).toBe(100000);
+    expect(db.store.get('changeOrders/coVoidCredit'))
+      .toMatchObject({ status: 'voided', contractAmountApplied: false });
+    const replay = await decide('gc', 'coVoidCredit', 'voided');
+    expect(replay.body.alreadyDecided).toBe(true);
+    expect(contract()).toBe(100000);
+  });
+
+  test('voiding an additive CO after an intervening credit cannot overshoot to $0; void in safe order works', async () => {
+    seedCo('coAdd7k', { amount: 7000, type: 'addition' });
+    seedCo('coCredit100k', { amount: 100000, type: 'credit' });
+    expect((await decide('gc', 'coAdd7k', 'approved')).status).toBe(200);
+    expect(contract()).toBe(107000);
+    expect((await decide('gc', 'coCredit100k', 'approved')).status).toBe(200);
+    expect(contract()).toBe(7000);
+    // Voiding the +7000 now would land the contract on exactly $0.
+    const before = snapshot();
+    const blocked = await decide('gc', 'coAdd7k', 'voided');
+    expect(blocked.status).toBe(409);
+    expect(blocked.body.error).toMatch(/Voiding this change order would reduce the contract total to \$0 or less/);
+    expect(snapshot()).toBe(before);
+    expect(db.store.get('changeOrders/coAdd7k').status).toBe('approved');
+    // Safe order: void the credit first, then the addition reverses cleanly.
+    expect((await decide('gc', 'coCredit100k', 'voided')).status).toBe(200);
+    expect(contract()).toBe(107000);
+    expect((await decide('gc', 'coAdd7k', 'voided')).status).toBe(200);
+    expect(contract()).toBe(100000);
+  });
+
+  test('idempotent replay of an already-approved credit never newly fails', async () => {
+    seedCo('coReplayCredit', { amount: 90000, type: 'credit' });
+    expect((await decide('gc', 'coReplayCredit', 'approved')).status).toBe(200);
+    expect(contract()).toBe(10000);
+    // Even if later activity shrank the total below the credit size,
+    // replaying the same approval is a no-op, not a new failure.
+    db.store.set('projects/projA', { ...db.store.get('projects/projA'), contractAmount: 5000 });
+    const replay = await decide('gc', 'coReplayCredit', 'approved');
+    expect(replay.status).toBe(200);
+    expect(replay.body.alreadyDecided).toBe(true);
+    expect(contract()).toBe(5000);
+  });
+
+  test('declining or voiding a pending oversized credit still works (no contract effect)', async () => {
+    seedCo('coDeclineCredit', { amount: 150000, type: 'credit' });
+    seedCo('coVoidPendingCredit', { amount: 150000, type: 'credit' });
+    expect((await decide('gc', 'coDeclineCredit', 'declined')).status).toBe(200);
+    expect((await decide('gc', 'coVoidPendingCredit', 'voided')).status).toBe(200);
+    expect(contract()).toBe(100000);
+  });
+
+  describe('create endpoint rejects an oversized credit early', () => {
+    const create = (body: any) => call(app, 'POST /api/projects/:projectId/change-orders',
+      makeReq('gc', { params: { projectId: 'projA' }, body }));
+
+    test('credit >= contract total → 409, nothing created; smaller credit creates', async () => {
+      const before = snapshot();
+      const big = await create({ title: 'Big credit', amount: 150000, type: 'credit' });
+      expect(big.status).toBe(409);
+      expect(big.body.error).toMatch(/reduce the contract total to \$0 or less/);
+      const equal = await create({ title: 'Equal credit', amount: 100000, type: 'credit' });
+      expect(equal.status).toBe(409);
+      expect(snapshot()).toBe(before);
+      const ok = await create({ title: 'Small credit', amount: 30000, type: 'credit' });
+      expect(ok.status).toBe(201);
+      expect(ok.body).toMatchObject({ status: 'pending', origin: 'gc', amount: 30000, type: 'credit' });
+    });
+  });
+});
