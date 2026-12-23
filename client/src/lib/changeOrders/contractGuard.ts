@@ -16,11 +16,19 @@
  *
  * A $0 change order changes no contract total, so it is allowed even
  * without a contract amount, mirroring the server decision guard.
+ *
+ * Round 9 (Dec 22, 2026): `amount` is the SIGNED delta (a credit CO
+ * passes -abs(amount), matching the server's signedChangeOrderDelta).
+ * A credit that would take the contract total to $0 or below is
+ * blocked here too — the server approval guard rejects it inside its
+ * transaction regardless, but failing at creation is clearer than a
+ * pending CO that can never be approved. Exactly $0 is rejected: $0
+ * is the "not recorded" sentinel, not a real contract total.
  */
 
 export type ContractGuardResult =
   | { ok: true }
-  | { ok: false; reason: 'no-project' | 'missing' | 'invalid' | 'invalid-amount'; message: string };
+  | { ok: false; reason: 'no-project' | 'missing' | 'invalid' | 'invalid-amount' | 'exceeds-contract'; message: string };
 
 export function checkContractForChangeOrder(
   project: { contractAmount?: unknown } | null | undefined,
@@ -57,6 +65,16 @@ export function checkContractForChangeOrder(
       reason: 'invalid',
       message:
         'This project\'s recorded contract total is not a valid number, so a change order cannot be created against it. Fix the contract total on the project first.',
+    };
+  }
+  // Cent precision, mirroring the server guard: float residue must
+  // not sneak a zeroed contract past as a tiny positive total.
+  if (Math.round((raw + amount) * 100) <= 0) {
+    return {
+      ok: false,
+      reason: 'exceeds-contract',
+      message:
+        'This credit is as large as the whole contract total, so it would reduce the contract total to $0 or less. A contract total must stay above $0 — reduce the credit, or have an admin correct the project\'s contract total first.',
     };
   }
   return { ok: true };

@@ -175,24 +175,42 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
       .catch(() => { if (!cancelled) setDialogContract('error'); });
     return () => { cancelled = true; };
   }, [dialogOpen, formData.projectId]);
+  // Signed delta for the guard: a credit CO's amount is stored positive
+  // but subtracts (server signedChangeOrderDelta). Probe with the real
+  // signed amount so an oversized credit warns in the dialog; fall back
+  // to 1 while the amount field is empty/invalid so a missing contract
+  // total still warns before anything is typed.
+  const dialogSignedAmount = (() => {
+    const parsed = parseFloat(formData.amount);
+    if (!Number.isFinite(parsed) || parsed === 0) return 1;
+    return formData.type === 'credit' ? -Math.abs(parsed) : parsed;
+  })();
+  const contractProbe = (() => {
+    if (!dialogOpen) return null;
+    if (dialogContract && dialogContract !== 'loading' && dialogContract !== 'error'
+        && dialogContract.projectId === formData.projectId) {
+      return checkContractForChangeOrder({ contractAmount: dialogContract.contractAmount }, dialogSignedAmount);
+    }
+    return null;
+  })();
   const contractWarning = (() => {
     if (!dialogOpen) return null;
     if (dialogContract === 'error') {
       return 'Could not verify this project\'s contract total. A non-zero change order will not be created until it can be verified.';
     }
-    if (dialogContract && dialogContract !== 'loading' && dialogContract.projectId === formData.projectId) {
-      const probe = checkContractForChangeOrder({ contractAmount: dialogContract.contractAmount }, 1);
-      return probe.ok ? null : probe.message;
-    }
-    return null;
+    return contractProbe && !contractProbe.ok ? contractProbe.message : null;
   })();
   // No other UI sets project.contractAmount (why 10/11 projects lack
   // one) — let the builder record it right here instead of dead-ending
   // the first change order (Claude check, Dec 17 2026).
   const [contractTotalInput, setContractTotalInput] = useState('');
   const [isSavingContract, setIsSavingContract] = useState(false);
-  const canSetContractTotal = !!contractWarning && dialogContract !== 'error'
-    && dialogContract !== 'loading' && !!formData.projectId;
+  // Only a missing/invalid total gets the record-it-here input; an
+  // oversized credit against a recorded total is fixed by reducing
+  // the credit, not by re-recording the total.
+  const canSetContractTotal = !!contractProbe && !contractProbe.ok
+    && (contractProbe.reason === 'missing' || contractProbe.reason === 'invalid')
+    && !!formData.projectId;
   const handleSetContractTotal = async () => {
     const value = parseFloat(contractTotalInput.replace(/[$,\s]/g, ''));
     if (!formData.projectId || !Number.isFinite(value) || value <= 0) {
@@ -304,7 +322,9 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
         }
         projectForGuard = { contractAmount: (snap.data() as any).contractAmount };
       }
-      const guard = checkContractForChangeOrder(projectForGuard, amount);
+      // Guard takes the signed delta: credit subtracts (see dialog probe).
+      const signedAmount = formData.type === 'credit' ? -Math.abs(amount) : amount;
+      const guard = checkContractForChangeOrder(projectForGuard, signedAmount);
       if (!guard.ok) {
         toast({ title: 'Change order not created', description: guard.message, variant: 'destructive' });
         return;

@@ -58,6 +58,23 @@ describe('checkContractForChangeOrder', () => {
   test('non-finite amount blocks', () => {
     expect(checkContractForChangeOrder({ contractAmount: 850000 }, NaN).ok).toBe(false);
   });
+
+  // Dec 22, 2026 (round 9): amount is the signed delta; a credit that
+  // would take the total to $0 or below blocks at creation, mirroring
+  // the server approval guard. Exactly $0 is rejected ($0 = not recorded).
+  test('credit >= contract total blocks (exceeds-contract); smaller credit allowed', () => {
+    for (const signed of [-850000, -900000]) {
+      const r = checkContractForChangeOrder({ contractAmount: 850000 }, signed);
+      expect(r.ok).toBe(false);
+      if (!r.ok) {
+        expect(r.reason).toBe('exceeds-contract');
+        expect(r.message).toMatch(/\$0 or less/);
+      }
+    }
+    expect(checkContractForChangeOrder({ contractAmount: 850000 }, -849999).ok).toBe(true);
+    // A large addition never exceeds — it only raises the total.
+    expect(checkContractForChangeOrder({ contractAmount: 850000 }, 5000000).ok).toBe(true);
+  });
 });
 
 describe('assessEnvironment (staging guard)', () => {
@@ -111,7 +128,7 @@ describe('fake numbers stay removed (AdminPortal / Settings)', () => {
 
   test('CO creation wiring calls the guard before addDoc and fails closed', () => {
     const src = read('../../pages/ChangeOrders.tsx');
-    const guardAt = src.indexOf('checkContractForChangeOrder(projectForGuard, amount)');
+    const guardAt = src.indexOf('checkContractForChangeOrder(projectForGuard, signedAmount)');
     const addAt = src.indexOf("addDoc(collection(db, 'changeOrders')");
     expect(guardAt).toBeGreaterThan(-1);
     expect(addAt).toBeGreaterThan(guardAt);
