@@ -1109,12 +1109,16 @@ app.get('/api/documents', authMiddleware, async (req: any, res: any) => {
 // Real Firestore tasks endpoints — global list is staff-only.
 // P0-4: admin/gc read all; a PM reads only tasks on assigned projects
 // (tasks read rule: isProjectScopedStaff(projectId)).
+// Builder 2 (Dec 23, 2026): these were the last global staff lists with
+// no org filter — admin/gc got every org's stamped tasks. Now dual-read
+// org-filtered like /api/projects, /api/search and /api/dashboard.
 app.get('/api/tasks', requireStaff, async (req: any, res: any) => {
   try {
     const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
-    const tasks = scope === 'all'
+    const rawTasks = scope === 'all'
       ? (await db.collection('tasks').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
       : await docsForProjects(db, 'tasks', scope);
+    const tasks = await orgFilterRowsForReq(req, rawTasks);
 
     console.log(`✅ Retrieved ${tasks.length} tasks from Firestore`);
     res.json(tasks);
@@ -1130,10 +1134,11 @@ app.get('/api/tasks', requireStaff, async (req: any, res: any) => {
 app.get('/api/tasks/all-active', requireStaff, async (req: any, res: any) => {
   try {
     const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
-    const tasks = scope === 'all'
+    const rawTasks = scope === 'all'
       ? (await db.collection('tasks').where('isActive', '==', true).get())
           .docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
       : await docsForProjects(db, 'tasks', scope, (q) => q.where('isActive', '==', true));
+    const tasks = await orgFilterRowsForReq(req, rawTasks);
 
     console.log(`✅ Retrieved ${tasks.length} active tasks from Firestore`);
     res.json(tasks);
