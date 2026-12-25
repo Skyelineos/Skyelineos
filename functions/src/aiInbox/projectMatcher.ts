@@ -9,6 +9,7 @@
 //      or backfill Claude's projectId when the model is unsure.
 
 import type { firestore as adminFirestore } from 'firebase-admin';
+import { filterDocsForOrg } from '../lib/tenantAuth';
 
 export interface ProjectIndexEntry {
   id: string;
@@ -23,10 +24,18 @@ const MAX_PROJECTS = 60;
 
 export async function loadProjectIndex(
   db: adminFirestore.Firestore,
+  // Builder 2 (Dec 24, 2026): dual-read org filter, same helper as the
+  // global staff lists. null = legacy mode (unstamped + skyeline only);
+  // another org's projects never enter the extraction prompt.
+  orgId: string | null = null,
 ): Promise<ProjectIndexEntry[]> {
   const snap = await db.collection('projects').limit(MAX_PROJECTS * 2).get();
+  const docs = filterDocsForOrg(
+    snap.docs.map((d) => ({ id: d.id, orgId: (d.data() || {}).orgId, doc: d })),
+    orgId,
+  ).map((r) => r.doc);
   const entries: ProjectIndexEntry[] = [];
-  for (const d of snap.docs) {
+  for (const d of docs) {
     const p: any = d.data() || {};
     // Skip clearly-archived/closed jobs to keep the index relevant.
     const status = String(p.status || '').toLowerCase();
