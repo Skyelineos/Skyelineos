@@ -90,6 +90,7 @@ export async function extractInboxItem(
   },
   opts: {
     extraHint?: string;
+    orgId?: string | null;
     projectIndex?: ProjectIndexEntry[];
     attachments?: ClaudeAttachment[];
   } = {},
@@ -99,7 +100,7 @@ export async function extractInboxItem(
 
   await checkBudget(db);
 
-  const projects = opts.projectIndex || (await loadProjectIndex(db));
+  const projects = opts.projectIndex || (await loadProjectIndex(db, opts.orgId ?? null));
   const knownProjectsBlock = renderKnownProjects(projects);
 
   let content = raw.content || '';

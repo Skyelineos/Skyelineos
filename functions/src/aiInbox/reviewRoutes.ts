@@ -239,10 +239,15 @@ export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Fir
       };
       // Re-feed any stored PDF/image attachments so reprocessing is faithful.
       const attachments = await rehydrateAttachments(item.attachments || []);
+      // Builder 2: scope the extraction project index to the item's org
+      // (falling back to the caller's singleton scope; null = legacy).
+      const itemOrgId = (typeof item.orgId === 'string' && item.orgId)
+        ? item.orgId
+        : await singletonScope(db as any, req.user.uid, requestedOrgIdFromReq(req));
       const result = await extractInboxItem(
         db,
         { source: item.source, sourceMeta, content: item.bodyText || '' },
-        { extraHint: req.body?.clarificationAnswer || undefined, attachments },
+        { extraHint: req.body?.clarificationAnswer || undefined, attachments, orgId: itemOrgId },
       );
       const x = result.extraction;
       const lane = resolveAiInboxLane({
