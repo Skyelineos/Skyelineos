@@ -70,3 +70,39 @@ describe('blacklistedVendorIndexes', () => {
     expect(blocked.size).toBe(0);
   });
 });
+
+// Night Dec 25-26, 2026 — Builder 2 isolation: the gate loaded EVERY
+// org's blacklisted/archived contacts and matched by email/phone
+// globally, so one builder's blacklist blocked another builder's bid
+// outreach to the same sub. Now scoped to the project's org
+// (dual-read: unstamped legacy contacts belong to skyeline only).
+describe('blacklist gate is org-scoped', () => {
+  const orgDb = fakeDb({
+    // Tyler's legacy (unstamped) blacklist — must keep blocking skyeline.
+    aaron: { email: 'aaron@trim.example', phone: '8012349308', blacklisted: true },
+    // Another builder's blacklist of a different sub.
+    b2sub: { email: 'sub@shared.example', phone: '8015550100', blacklisted: true, orgId: 'builder2' },
+    // Another builder archived a sub skyeline still uses.
+    b2arch: { email: 'arch@shared.example', archived: true, orgId: 'builder2' },
+  });
+  const vendors = [
+    { contactId: 'aaron', email: 'aaron@trim.example', phone: '8012349308' },
+    { contactId: 'b2sub', email: 'sub@shared.example', phone: '8015550100' },
+    { email: 'arch@shared.example' },
+  ];
+
+  test('legacy/skyeline scope: Tyler blacklist blocks, builder2 rows do not leak in', async () => {
+    expect([...await blacklistedVendorIndexes(orgDb, vendors, null)]).toEqual([0]);
+    expect([...await blacklistedVendorIndexes(orgDb, vendors, 'skyeline')]).toEqual([0]);
+  });
+
+  test('builder2 scope: its own blacklist+archived block, legacy skyeline row does not', async () => {
+    expect([...await blacklistedVendorIndexes(orgDb, vendors, 'builder2')]).toEqual([1, 2]);
+  });
+
+  test('email/phone-only match respects org too (no contactId)', async () => {
+    const v = [{ email: 'SUB@shared.example' }, { phone: '+1 801-555-0100' }];
+    expect((await blacklistedVendorIndexes(orgDb, v, 'skyeline')).size).toBe(0);
+    expect([...await blacklistedVendorIndexes(orgDb, v, 'builder2')]).toEqual([0, 1]);
+  });
+});

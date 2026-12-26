@@ -27,7 +27,7 @@ import { loadFlowFor, renderTemplate } from '../notifications/fireTrigger';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
 import { redactToken } from './bidTokenEndpoint';
 import { staffProjectAccess } from './pmAssignment';
-import { blacklistedVendorIndexes } from './blacklist';
+import { blacklistedVendorIndexes, blacklistOrgIdForProject } from './blacklist';
 import { resolveOrgIdForWrite, requestedOrgIdFromReq } from '../lib/tenantAuth';
 import { hashBearerToken } from '../lib/tokenHash';
 
@@ -589,7 +589,7 @@ export function registerBidRequestRoute(app: Express, db: admin.firestore.Firest
       // Sub blacklist (Tyler, Dec 17, 2026): blacklisted contacts never
       // receive bid invitations — dropped here, before any token is
       // minted or email/SMS sent, even if a stale client selected them.
-      const blockedIdx = await blacklistedVendorIndexes(db, data.vendors);
+      const blockedIdx = await blacklistedVendorIndexes(db, data.vendors, await blacklistOrgIdForProject(db, data.projectId));
       const blacklistedSkipped = data.vendors
         .filter((_, i) => blockedIdx.has(i))
         .map((v) => ({ vendorName: v.vendorName, contactId: v.contactId || null, skipped: true, reason: 'blacklisted' }));

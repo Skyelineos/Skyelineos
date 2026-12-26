@@ -35,7 +35,7 @@ import { toE164, isSmsOptedOut } from '../notifications/sms';
 import { loadFlowFor, renderTemplate } from '../notifications/fireTrigger';
 import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
 import { staffProjectAccess } from './pmAssignment';
-import { blacklistedVendorIndexes } from './blacklist';
+import { blacklistedVendorIndexes, blacklistOrgIdForProject } from './blacklist';
 import { resolveOrgIdForWrite, requestedOrgIdFromReq } from '../lib/tenantAuth';
 import { hashBearerToken } from '../lib/tokenHash';
 
@@ -394,6 +394,8 @@ export function registerBidPackageDispatchRoute(
       // docs until expiry (90 days).
       const tokenExpiresAt = Timestamp.fromDate(new Date(Date.now() + 90 * 86_400_000));
       const tokenOrgId = await resolveOrgIdForWrite(db as any, { projectId: data.projectId, uid: senderUid });
+      // Builder 2: only the project org's blacklist applies.
+      const blacklistOrgId = await blacklistOrgIdForProject(db, data.projectId);
       const tokenWrites: Promise<any>[] = [];
       const bundles = new Map<string, VendorBundle>();
       for (const doc of reqSnap.docs) {
@@ -404,7 +406,7 @@ export function registerBidPackageDispatchRoute(
         // Sub blacklist (Tyler, Dec 17, 2026): a sub blacklisted after
         // the package was drafted still gets nothing — no token, no
         // email, no SMS.
-        const blockedIdx = await blacklistedVendorIndexes(db, vendors);
+        const blockedIdx = await blacklistedVendorIndexes(db, vendors, blacklistOrgId);
         for (let i = 0; i < vendors.length; i++) {
           if (blockedIdx.has(i)) continue;
           const v = vendors[i];
