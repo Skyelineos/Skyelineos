@@ -10,6 +10,7 @@
  */
 import * as admin from 'firebase-admin';
 import { isArchivedContact } from '../contacts/archivedContact';
+import { filterDocsForOrg, effectiveOrgId } from '../lib/tenantAuth';
 
 export interface BlacklistCheckVendor {
   contactId?: string;
@@ -29,12 +30,36 @@ export const normalizePhone = (s: unknown): string => {
 };
 
 /**
+ * Org whose blacklist applies to a project's bid outreach: the
+ * project's own effective org (unstamped legacy project = skyeline).
+ * Missing project = null (legacy mode). The staff gate has already
+ * authorized the caller on this project, so the project stamp — not
+ * caller membership — decides whose do-not-use list applies.
+ */
+export async function blacklistOrgIdForProject(
+  db: admin.firestore.Firestore,
+  projectId: string,
+): Promise<string | null> {
+  if (!projectId) return null;
+  const snap = await db.collection('projects').doc(projectId).get();
+  return snap.exists ? effectiveOrgId((snap.data() as any)?.orgId) : null;
+}
+
+/**
  * Returns the set of vendor indexes that are blacklisted.
  * `db` is injectable for tests.
+ * Builder 2 (Dec 25, 2026): org-scoped via filterDocsForOrg, same
+ * dual-read helper as the global staff lists (PR #198) — one
+ * builder's blacklist/archived contact must not block another
+ * builder's outreach to the same sub (email/phone match). null =
+ * legacy mode (unstamped + skyeline only, Tyler's gate unchanged);
+ * another org sees only its own stamped rows, and unstamped legacy
+ * rows never apply outside skyeline.
  */
 export async function blacklistedVendorIndexes(
   db: admin.firestore.Firestore,
   vendors: BlacklistCheckVendor[],
+  orgId: string | null = null,
 ): Promise<Set<number>> {
   const blocked = new Set<number>();
   let ids: Set<string>;
@@ -51,14 +76,16 @@ export async function blacklistedVendorIndexes(
         ['archived', 'deactivated', 'disabled', 'inactive', 'suspended', 'deleted']).get(),
     ];
     const snaps = await Promise.all(queries);
-    const docs = snaps.flatMap((s) => s.docs)
-      .filter((d) => d.data()?.blacklisted === true || isArchivedContact(d.data()));
-    ids = new Set(docs.map((d) => d.id));
+    const rows: any[] = snaps.flatMap((s) => s.docs)
+      .map((d) => ({ ...(d.data() || {}), id: d.id }))
+      .filter((r: any) => r.blacklisted === true || isArchivedContact(r));
+    const docs = filterDocsForOrg(rows, orgId);
+    ids = new Set(docs.map((d: any) => d.id));
     emails = new Set(
-      docs.map((d) => normalizeEmail(d.data()?.email)).filter(Boolean),
+      docs.map((d: any) => normalizeEmail(d.email)).filter(Boolean),
     );
     phones = new Set(
-      docs.map((d) => normalizePhone(d.data()?.phone)).filter(Boolean),
+      docs.map((d: any) => normalizePhone(d.phone)).filter(Boolean),
     );
   } catch (e) {
     console.error('[blacklist] load failed — blocking all vendors:', e);
