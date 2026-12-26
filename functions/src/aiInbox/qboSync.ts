@@ -74,6 +74,7 @@ async function firstPaymentAccount(token: QboToken): Promise<string> {
 export async function syncApprovedItemToQbo(
   db: adminFirestore.Firestore,
   extraction: AiInboxExtraction,
+  scope?: string | null,
 ): Promise<QboSyncResult> {
   const entityType = qboEntityForCategory(extraction.category);
   if (entityType === 'none') {
@@ -84,7 +85,7 @@ export async function syncApprovedItemToQbo(
     return { entityType, skipped: true, reason: 'No positive amount to post' };
   }
 
-  const token = await getValidToken(db);
+  const token = await getValidToken(db, scope);
   const expenseAccountId = await resolveExpenseAccount(token, extraction.qboAccountSuggestion);
   const memo = [extraction.summary, extraction.invoiceNumber ? `Inv ${extraction.invoiceNumber}` : '', extraction.projectName || '']
     .filter(Boolean)

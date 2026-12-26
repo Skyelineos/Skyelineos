@@ -5,6 +5,7 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
+import { knownProgress, formatProgress, progressBarValue } from '@/lib/projectProgress';
 import {
   CheckCircle2, Clock, AlertTriangle, ChevronRight,
   Calendar, DollarSign, Home, Wrench, Palette, Sparkles,
@@ -109,7 +110,7 @@ export default function ClientDashboard({ projectId, project, onNavigate }: Clie
     .sort((a: any, b: any) => (a._start?.getTime() ?? 0) - (b._start?.getTime() ?? 0))
     .slice(0, 5);
 
-  const progress = project?.progress ?? 0;
+  const progress = knownProgress(project?.progress); // null = not set, never fake 0%
   const currentPhase = project?.currentPhase || 'Pre-Construction';
   const phaseIndex = PHASES.indexOf(currentPhase);
   const budget = project?.budget ?? 0;
@@ -175,7 +176,7 @@ export default function ClientDashboard({ projectId, project, onNavigate }: Clie
           <p className="font-heading text-2xl font-bold text-gray-900">
             {daysToCompletion !== null
               ? daysToCompletion < 0 ? 'Past est.' : `${daysToCompletion}d`
-              : progress > 0 ? `${progress}%`
+              : progress !== null ? `${progress}%`
               : '—'}
           </p>
           <p className="text-xs text-gray-500 mt-0.5">
@@ -270,9 +271,9 @@ export default function ClientDashboard({ projectId, project, onNavigate }: Clie
           <div className="space-y-2 mb-4">
             <div className="flex justify-between text-sm">
               <span className="text-gray-600 font-medium">Overall Progress</span>
-              <span className="font-semibold text-gray-900">{progress}%</span>
+              <span className="font-semibold text-gray-900">{formatProgress(progress)}</span>
             </div>
-            <Progress value={progress} className="h-3" />
+            <Progress value={progressBarValue(progress)} className="h-3" />
           </div>
 
           {/* Phase Timeline */}

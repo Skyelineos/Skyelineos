@@ -39,25 +39,9 @@ export const cacheKeys = {
   tasks: (projectId: string) => ['/api/projects', projectId, 'tasks'],
 };
 
-// Prefetch utility for frequently accessed data
-export function prefetchProjectData(queryClient: QueryClient, projectId: string) {
-  const projectDataQueries = [
-    cacheKeys.project(projectId),
-    cacheKeys.estimates(projectId),
-    cacheKeys.bids(projectId),
-    cacheKeys.photos(projectId),
-    cacheKeys.documents(projectId),
-    cacheKeys.tasks(projectId),
-  ];
-
-  // Prefetch all project-related data
-  projectDataQueries.forEach((queryKey) => {
-    queryClient.prefetchQuery({
-      queryKey,
-      staleTime: queryCache.dynamicData.staleTime,
-    });
-  });
-}
+// Wave33: prefetchProjectData retired — prefetchQuery without a
+// queryFn used queryKey[0] as the URL (GET /api/bids, no such route;
+// project list cached under a single-project key). Never called.
 
 // Cache invalidation utilities
 export const invalidateQueries = {

@@ -1,7 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import {
   collection,
-  addDoc,
   serverTimestamp,
   query,
   where,
@@ -17,7 +16,6 @@ import {
 import { db, storage, auth as firebaseAuth } from '@/lib/firebase';
 import { useAuth } from '@/hooks/use-auth';
 import { useToast } from '@/hooks/use-toast';
-import { fireTrigger } from '@/lib/notifications';
 import { apiRequest } from '@/lib/queryClient';
 import {
   Card,
@@ -63,6 +61,7 @@ import type {
   BidPricing,
 } from './types';
 import { computeBidPricing } from '@/lib/bidPricing';
+import { validateBidSubmission } from '@/lib/bidding/bidValidation';
 import { publishedAddendaForTrades } from '@/lib/ssot/addenda';
 import type { Addendum } from '@/lib/ssot/types';
 import { SsotFileBrowser } from './SsotFileBrowser';
@@ -73,6 +72,10 @@ interface AttachedMeasurement {
   label: string;
   value: number;
   unit: string;
+  takeoffId?: string;
+  planName?: string;
+  pageNumber?: number;
+  scaleVerified?: boolean;
 }
 
 const newId = () =>
@@ -342,12 +345,17 @@ export function SubBidSubmissionForm({
     }
     (async () => {
       try {
+        // Internal split (Dec 16 2026): subs have no direct selection
+        // read — fetch spec-only rows from the API and pick the attached
+        // ids. (A sub only receives inSsot rows; unpromoted attached
+        // selections simply don't display, same soft-fail as before.)
+        const { authFetch } = await import('@/lib/authFetch');
+        const res = await authFetch(`/api/projects/${request.projectId}/selections`);
+        const rows: any[] = res.ok ? await res.json() : [];
+        const byId = new Map(rows.map((r) => [r.id, r]));
         const fetches = ids.map(async (id) => {
-          const snap = await getDoc(
-            doc(db, 'projects', request.projectId, 'selections', id)
-          );
-          if (!snap.exists()) return null;
-          const d = snap.data() as any;
+          const d = byId.get(id);
+          if (!d) return null;
           const items: any[] = Array.isArray(d.items) ? d.items : [];
           const firstItem =
             items.find((i) => i && i.status !== 'removed') || items[0] || {};
@@ -559,28 +567,20 @@ export function SubBidSubmissionForm({
     }
   };
 
-  const validate = (): string | null => {
-    if (bidMode === 'lineItems') {
-      if (lines.length === 0 || lines.every((l) => !l.description.trim()))
-        return 'Add at least one line item';
-    } else {
-      if (!quoteFile) return 'Upload your quote PDF';
-      if (!quoteTotal || quoteTotal <= 0) return 'Enter the total bid amount';
-    }
-    if (!daysToComplete || daysToComplete <= 0)
-      return 'Enter estimated business days to complete';
-    if (!insurance.carrier.trim()) return 'Insurance carrier is required';
-    if (!insurance.policyNumber.trim())
-      return 'Insurance policy number is required';
-    if (!insurance.expiration) return 'Insurance expiration date is required';
-    if (!license.number.trim()) return 'Contractor license number is required';
-    if (!agreementAcknowledged)
-      return 'You must acknowledge the subcontractor agreement requirement';
-    if (addenda.length > 0 && !addendaAcknowledged) {
-      return 'Confirm your bid includes the listed changes to the plans';
-    }
-    return null;
-  };
+  // Insurance / W-9 / license are NOT validated here — paperwork is an
+  // award-time gate (Tyler Dec 16; server enforces it in awardBidRoute).
+  // The fields below stay as optional uploads for subs who have them handy.
+  const validate = (): string | null =>
+    validateBidSubmission({
+      bidMode,
+      lineDescriptions: lines.map((l) => l.description),
+      hasQuoteFile: !!quoteFile,
+      quoteTotal,
+      daysToComplete,
+      agreementAcknowledged,
+      addendaCount: addenda.length,
+      addendaAcknowledged,
+    });
 
   const handleSubmit = async () => {
     if (!user) return;
@@ -609,8 +609,11 @@ export function SubBidSubmissionForm({
         projectName: request.projectName || '',
         trade: request.trade,
         subContactId: subId,
-        // `subId` is queried by the sub portal's My Bids tab. Write it as the
-        // Firebase UID so onSnapshot(where('subId','==', effectiveUid)) resolves.
+        // `subUserId` is queried by the sub portal's My Bids tab
+        // (onSnapshot where('subUserId','==', effectiveUid)) and is the
+        // one authoritative owner the rules + award route trust. Write it
+        // as the Firebase UID. `subId` carries the same uid as the legacy
+        // owner field (the award route consults it after subUserId).
         subId: firebaseUid,
         // T0-3 DEPENDENCY: `user.id` is the Firebase Auth uid at runtime
         // (see client/src/hooks/use-auth.ts). Before the T0-3 fix this wrote
@@ -666,6 +669,15 @@ export function SubBidSubmissionForm({
       delete (apiPayload as any).submittedAt;
       delete (apiPayload as any).agreementAcknowledgedAt;
 
+      // SKY-003 round 8 (API-only submission, ChatGPT seventh review,
+      // Issue 1): bids are submitted ONLY through /api/bids/submit.
+      // The old fallback wrote the bid directly to Firestore when the
+      // API was unreachable or rejected the submission — and apiRequest
+      // throws on ANY non-2xx response, so an API 403 (unproven
+      // invitation) fell through to a direct write whose weaker
+      // invitedSubIds check then let the bid in. There is no direct
+      // fallback anymore: a failed submission shows an error and the
+      // form stays open for retry. Nothing is half-recorded.
       let serverWroteIt = false;
       try {
         if (firebaseAuth.currentUser) {
@@ -680,32 +692,13 @@ export function SubBidSubmissionForm({
           if (resp && (resp as any).ok) serverWroteIt = true;
         }
       } catch (apiErr) {
-        console.warn(
-          '[SubBidSubmissionForm] /api/bids/submit failed, falling back to direct Firestore:',
-          apiErr
-        );
+        console.warn('[SubBidSubmissionForm] /api/bids/submit failed:', apiErr);
       }
 
       if (!serverWroteIt) {
-        // Fallback path: original behavior. Loop closure on the bidRequest
-        // won't happen, but the bid is at least captured.
-        await addDoc(collection(db, 'bids'), bidPayload);
-
-        // Wave-2: route through fireTrigger — the GC who requested the bid
-        // is the pinned recipient.
-        await fireTrigger({
-          kind: 'bid_received',
-          projectId: request.projectId,
-          targetUserIds: [request.invitedByUserId],
-          payload: {
-            subName: user.name || 'Subcontractor',
-            trade: request.trade,
-            total: total.toLocaleString(),
-            projectName: '',
-            link: `/projects/${request.projectId}/bids`,
-            bidRequestId: request.id,
-          },
-        });
+        throw new Error(
+          'Bid could not be submitted — the server could not be reached or rejected the submission. Check your connection and try again. Your bid was not saved.',
+        );
       }
 
       toast({
@@ -1118,6 +1111,12 @@ export function SubBidSubmissionForm({
               projectId={request.projectId}
               projectName={request.projectName}
               scope={{ kind: 'sub', bidRequestId: request.id }}
+              seedPlans={[
+                ...(request.plans || []).map(p => ({ name: p.name, url: p.url })),
+                ...projectDocs
+                  .filter(d => /\.pdf($|\?)/i.test(d.name) || /\.pdf($|\?)/i.test(d.fileUrl))
+                  .map(d => ({ name: d.name, url: d.fileUrl })),
+              ].filter((p, i, arr) => p.url && arr.findIndex(x => x.url === p.url) === i)}
               onAttachToBid={(selected) => {
                 // De-dupe by id so attaching twice doesn't double-add.
                 setAttachedMeasurements((prev) => {
@@ -1373,7 +1372,7 @@ export function SubBidSubmissionForm({
                   Everything shows as one bid total to Skyeline — your rates
                   stay private.
                 </p>
-                <div className="grid grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 min-[480px]:grid-cols-3 gap-3">
                   <div>
                     <Label htmlFor="overhead-pct" className="text-xs">
                       Overhead %
@@ -1567,17 +1566,19 @@ export function SubBidSubmissionForm({
         <CardHeader className="pb-3">
           <CardTitle className="text-base flex items-center gap-2">
             <Shield className="w-4 h-4 text-blue-500" />
-            Insurance
+            Insurance <span className="text-xs font-normal text-muted-foreground">(optional now)</span>
           </CardTitle>
           <CardDescription className="text-xs">
-            Required for all submitted bids.
+            Not needed to submit a bid. Skyeline will ask for a current
+            Certificate of Insurance only if your bid is awarded — add it now
+            if you have it handy.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
           <div className="grid grid-cols-2 gap-3">
             <div>
               <Label htmlFor="ins-carrier">
-                Carrier <span className="text-red-500 font-bold">*</span>
+                Carrier
               </Label>
               <Input
                 id="ins-carrier"
@@ -1589,7 +1590,7 @@ export function SubBidSubmissionForm({
             </div>
             <div>
               <Label htmlFor="ins-policy">
-                Policy # <span className="text-red-500 font-bold">*</span>
+                Policy #
               </Label>
               <Input
                 id="ins-policy"
@@ -1601,7 +1602,7 @@ export function SubBidSubmissionForm({
             </div>
             <div>
               <Label htmlFor="ins-exp">
-                Expiration <span className="text-red-500 font-bold">*</span>
+                Expiration
               </Label>
               <Input
                 id="ins-exp"
@@ -1660,14 +1661,17 @@ export function SubBidSubmissionForm({
         <CardHeader className="pb-3">
           <CardTitle className="text-base flex items-center gap-2">
             <Building2 className="w-4 h-4 text-purple-500" />
-            Contractor License
+            Contractor License <span className="text-xs font-normal text-muted-foreground">(optional now)</span>
           </CardTitle>
+          <CardDescription className="text-xs">
+            Not needed to submit a bid — required before awarded work begins.
+          </CardDescription>
         </CardHeader>
         <CardContent>
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 min-[480px]:grid-cols-3 gap-3">
             <div className="col-span-1">
               <Label htmlFor="lic-num">
-                License # <span className="text-red-500 font-bold">*</span>
+                License #
               </Label>
               <Input
                 id="lic-num"
@@ -1679,7 +1683,7 @@ export function SubBidSubmissionForm({
             </div>
             <div className="col-span-1">
               <Label htmlFor="lic-state">
-                State <span className="text-red-500 font-bold">*</span>
+                State
               </Label>
               <Input
                 id="lic-state"

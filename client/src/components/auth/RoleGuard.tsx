@@ -4,36 +4,15 @@ import { PageLoader } from '@/components/common/PageLoader';
 import { useAdminView } from '@/contexts/AdminViewContext';
 import { Redirect } from 'wouter';
 import { getDefaultRouteForRole } from '@/utils/roleRedirects';
+import { toUiRole } from '@/lib/roleUi';
 
 export type UserRole = 'admin' | 'gc' | 'projectManager' | 'client' | 'subcontractor' | 'sub' | 'designer';
 
-// Role normalization function - same logic as useRoleAccess.
-// BUGFIX 2026-06: `gc` was being collapsed into `projectManager`, which
-// meant every PM had full GC access at the route-guard level. Keep them
-// distinct so financial routes can gate on ['admin', 'gc'] only.
-function getUserRole(userRole: string): UserRole {
-  const normalizedRole = (userRole || '').toLowerCase().replace(/_/g, '');
-
-  switch (normalizedRole) {
-    case 'admin':
-      return 'admin';
-    case 'gc':                  // Skyeline Team — full GC access (Tyler)
-      return 'gc';
-    case 'projectmanager':      // PM — operational delegate, NO financials
-    case 'pm':
-      return 'projectManager';
-    case 'client':
-    case 'homeowner':
-      return 'client';
-    case 'sub':                 // Subcontractor short form
-    case 'subcontractor':
-      return 'subcontractor';
-    case 'designer':
-      return 'designer';
-    default:
-      return 'client';
-  }
-}
+// Role normalization — the SAME function useRoleAccess uses (isolation
+// round P1, Dec 14 2026: the two used to be separate copies that disagreed
+// on 'projectManager'). gc and projectManager stay distinct so financial
+// routes can gate on ['admin', 'gc'] only.
+const getUserRole = (userRole: string): UserRole => toUiRole(userRole);
 
 interface RoleGuardProps {
   children: ReactNode;

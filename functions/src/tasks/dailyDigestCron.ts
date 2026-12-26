@@ -24,6 +24,7 @@ import type { Firestore } from 'firebase-admin/firestore';
 import { sendTaskReminder } from './taskNotifier';
 import { runOverdueCheck } from './overdueChecker';
 import type { ProjectTask } from './projectTaskEngine';
+import { isDeactivatedProfile } from '../middleware/authMiddleware';
 
 if (!admin.apps.length) admin.initializeApp();
 
@@ -128,7 +129,7 @@ export async function runDailyDigest(db: Firestore): Promise<void> {
     if (adminsSnap.empty) {
       console.warn('[dailyDigest] no admin users — morning summary not delivered');
     } else {
-      const writes = adminsSnap.docs.map((d) =>
+      const writes = adminsSnap.docs.filter((d) => !isDeactivatedProfile(d.data())).map((d) =>
         db.collection('notifications').add({
           userId: d.id,
           kind: 'daily_digest',
@@ -154,6 +155,7 @@ export async function runDailyDigest(db: Firestore): Promise<void> {
 export const dailyDigestSweep = onSchedule(
   {
     schedule: '30 7 * * *', // 7:30am MT daily
+    memory: '512MiB',
     timeZone: 'America/Denver',
     secrets: [TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER, APP_BASE_URL],
   },

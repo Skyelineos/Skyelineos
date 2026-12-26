@@ -3,6 +3,7 @@
 // together: invite/account status, what they've opened, what's waiting on
 // their decision, and a chronological activity feed.
 import { useEffect, useState } from 'react';
+import { loadContacts } from '@/lib/contacts/loadContacts';
 import {
   collection,
   doc,
@@ -101,9 +102,9 @@ export function PortalActivityPanel({ open, onClose, projectId, contactId, clien
       try {
         // Contact → linked account + claim/login timestamps.
         if (contactId) {
-          const cSnap = await getDoc(doc(db, 'contacts', contactId));
-          if (cSnap.exists()) {
-            const c = cSnap.data() as any;
+          const rows = await loadContacts();
+          const c = rows.find((x: any) => x.id === contactId);
+          if (c) {
             out.linkedUserId = c.linkedUserId || undefined;
             out.claimedAt = tsToDate(c.linkedAt);
             out.lastLogin = tsToDate(c.lastPortalLogin);

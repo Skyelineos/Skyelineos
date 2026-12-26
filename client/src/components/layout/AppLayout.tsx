@@ -45,10 +45,10 @@ export function AppLayout({ children, currentProject }: AppLayoutProps) {
             of the viewport. Bottom pad anchors to safe-area-inset-bottom +
             1.5rem so primary CTAs never hide under the iOS home indicator. */}
         <main
-          className="flex-1 overflow-y-auto px-4 lg:px-6 py-6 sm:py-8 md:py-12"
-          style={{ paddingBottom: 'max(1.5rem, calc(env(safe-area-inset-bottom) + 1rem))' }}
+          className="flex-1 overflow-y-auto overflow-x-clip px-3 sm:px-4 lg:px-6 py-4 sm:py-8 md:py-12 min-w-0 max-w-full"
+          style={{ paddingBottom: 'calc(10rem + env(safe-area-inset-bottom))' }}
         >
-          <div className="mx-auto max-w-7xl">
+          <div className="mx-auto max-w-7xl min-w-0 w-full">
             {children}
           </div>
         </main>

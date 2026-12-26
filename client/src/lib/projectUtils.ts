@@ -19,8 +19,9 @@ interface DatabaseProject {
   clientPhone?: string;
   address?: string;
   squareFootage?: number;
-  estimatedBudget?: number;
-  actualCost?: number;
+  estimatedBudget?: number | null;
+  actualCost?: number | null;
+  progress?: number | null;
   status?: string;
   startDate?: string | Date;
   targetCompletion?: string | Date;
@@ -38,9 +39,10 @@ export interface TransformedProject {
   clientPhone: string;
   address: string;
   status: string;
-  progress: number;
-  budget: number;
-  spent: number;
+  /** null = unknown/not set — never a fabricated 0% or $0. */
+  progress: number | null;
+  budget: number | null;
+  spent: number | null;
   startDate: string;
   targetCompletion: string;
   squareFootage: number;
@@ -102,10 +104,21 @@ function formatSafeDate(dateInput: string | Date | null | undefined | any): stri
   }
 }
 
-// Calculate project progress (TODO: Implement real calculation from tasks)
-export function calculateProjectProgress(projectId: string): number {
-  // Placeholder - should calculate from actual project tasks/milestones
-  return 0;
+// Wave27: the old calculateProjectProgress() placeholder returned a
+// fabricated 0 for every project, defeating the unknown-progress
+// rendering (knownProgress treats a numeric 0 as measured). Progress
+// here is only a stored, in-range value; live progress is computed by
+// calculateLiveProgress (progressUtils) where a surface needs it.
+function knownStoredProgress(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 100 ? v : null;
+}
+/** Budget: 0/null/missing = not set (creation writes targetBudget || 0). */
+function knownBudget(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
+}
+/** Spent: a recorded 0 is real; null/missing/negative is unknown. */
+function knownSpent(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
 }
 
 // Build a human-readable project code: LastName + MMDDYYYY (no separators).
@@ -148,9 +161,9 @@ export function transformDbProject(dbProject: DatabaseProject, projectManagers: 
     clientPhone: dbProject.clientPhone || '',
     address: dbProject.address || 'No address provided',
     status: dbProject.status || 'planning',
-    progress: calculateProjectProgress(dbProject.id),
-    budget: dbProject.estimatedBudget || 0,
-    spent: dbProject.actualCost || 0,
+    progress: knownStoredProgress(dbProject.progress),
+    budget: knownBudget(dbProject.estimatedBudget),
+    spent: knownSpent(dbProject.actualCost),
     startDate: dbProject.startDate ? formatSafeDate(dbProject.startDate) : formatSafeDate(new Date()),
     targetCompletion: dbProject.targetCompletion ? formatSafeDate(dbProject.targetCompletion) : '',
     squareFootage: dbProject.squareFootage || 0,
@@ -238,7 +251,7 @@ export interface ScheduleSlip {
 export function computeScheduleSlip(
   targetCompletion: string | null | undefined,
   status: string,
-  progress: number,
+  progress: number | null, // null = unknown; never treated as 0%
 ): ScheduleSlip | null {
   if (!targetCompletion) return null;
   const target = new Date(targetCompletion);
@@ -262,7 +275,7 @@ export function computeScheduleSlip(
   }
   // Time looks fine — flag if progress is lagging significantly behind elapsed time.
   // (We don't know start date here, so this is a soft "at risk" hint.)
-  if (progress > 0 && progress < 25 && days <= 30) {
+  if (progress !== null && progress > 0 && progress < 25 && days <= 30) {
     return { label: `${days}d left · at risk`, tone: 'amber', days };
   }
   return { label: `${days}d remaining`, tone: 'green', days };

@@ -10,10 +10,13 @@
 import { onDocumentCreated } from 'firebase-functions/v2/firestore';
 import { defineSecret } from 'firebase-functions/params';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { Resend } from 'resend';
 import twilio from 'twilio';
 import { toE164, isSmsOptedOut } from './sms';
 import { sendPushNotification } from './fcmService';
+import { isDeactivatedProfile } from '../middleware/authMiddleware';
+import { isUsableContact } from '../contacts/archivedContact';
 
 if (!admin.apps.length) admin.initializeApp();
 const db = admin.firestore();
@@ -94,6 +97,7 @@ function shouldSendPush(user: UserDoc, kind: string): boolean {
 export const dispatchNotification = onDocumentCreated(
   {
     document: 'notifications/{notificationId}',
+    memory: '512MiB', // startup OOM at 256MiB on Dec15 launch deploy
     secrets: [RESEND_API_KEY, TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER, APP_BASE_URL],
   },
   async (event) => {
@@ -120,12 +124,24 @@ export const dispatchNotification = onDocumentCreated(
         return;
       }
       const contact = contactSnap.data() as UserDoc;
-      await sendAll(contact, notif, errors, (sent) => {
+      // Wave17: archived/blacklisted contact receives nothing.
+      if (!isUsableContact(contactSnap.data())) {
+        errors.push('recipient contact archived/blacklisted — dispatch skipped');
+      } else await sendAll(contact, notif, errors, (sent) => {
         emailSent = sent.email; smsSent = sent.sms; pushSent = sent.push;
       });
     } else {
       const user = userSnap.data() as UserDoc;
-      await sendAll(user, notif, errors, (sent) => {
+      // Wave17: deactivated user (or archived linked contact) gets nothing.
+      let skip = isDeactivatedProfile(userSnap.data());
+      const linkedContactId = (userSnap.data() as any)?.linkedContactId;
+      if (!skip && typeof linkedContactId === 'string' && linkedContactId) {
+        const c = await db.collection('contacts').doc(linkedContactId).get();
+        if (c.exists && !isUsableContact(c.data())) skip = true;
+      }
+      if (skip) {
+        errors.push('recipient deactivated/archived — dispatch skipped');
+      } else await sendAll(user, notif, errors, (sent) => {
         emailSent = sent.email; smsSent = sent.sms; pushSent = sent.push;
       });
     }
@@ -136,8 +152,8 @@ export const dispatchNotification = onDocumentCreated(
         emailSent,
         smsSent,
         pushSent,
-        errors: errors.length ? errors : admin.firestore.FieldValue.delete(),
-        dispatchedAt: admin.firestore.FieldValue.serverTimestamp(),
+        errors: errors.length ? errors : FieldValue.delete(),
+        dispatchedAt: FieldValue.serverTimestamp(),
       });
     } catch (e) {
       console.error('[dispatch] failed to update notification', e);
@@ -204,7 +220,7 @@ async function sendAll(
       } else if (sid && token && fromNumber) {
         const client = twilio(sid, token);
         const link = notif.link
-          ? ` ${APP_BASE_URL.value() || 'https://skyelineos.web.app'}${notif.link}`
+          ? ` ${safeAppLink(APP_BASE_URL.value() || 'https://skyelineos.web.app', notif.link)}`
           : '';
         // Prefer the admin's rendered SMS template; the link is already baked
         // into the template when desired, so only append the deep link if the
@@ -232,9 +248,7 @@ async function sendAll(
   const pushAllowedByOrg = notif.channels?.push !== false;
   if (tokens.length > 0 && pushAllowedByOrg && shouldSendPush(recipient, notif.kind)) {
     try {
-      const link = notif.link
-        ? `${APP_BASE_URL.value() || 'https://skyelineos.web.app'}${notif.link}`
-        : `${APP_BASE_URL.value() || 'https://skyelineos.web.app'}/`;
+      const link = safeAppLink(APP_BASE_URL.value() || 'https://skyelineos.web.app', notif.link);
       const message = {
         tokens,
         notification: {
@@ -281,7 +295,7 @@ async function sendAll(
           const ref = userSnap.exists
             ? userRef
             : db.collection('contacts').doc(notif.userId);
-          await ref.update({ fcmTokens: admin.firestore.FieldValue.arrayRemove(...dead) });
+          await ref.update({ fcmTokens: FieldValue.arrayRemove(...dead) });
         } catch (e: any) {
           console.warn('[dispatch] pruning dead tokens failed', e?.message);
         }
@@ -300,9 +314,7 @@ async function sendAll(
   const pushAllowedByOrg2 = notif.channels?.push !== false;
   if (pushAllowedByOrg2 && shouldSendPush(recipient, notif.kind) && notif.userId) {
     try {
-      const link = notif.link
-        ? `${APP_BASE_URL.value() || 'https://skyelineos.web.app'}${notif.link}`
-        : `${APP_BASE_URL.value() || 'https://skyelineos.web.app'}/`;
+      const link = safeAppLink(APP_BASE_URL.value() || 'https://skyelineos.web.app', notif.link);
       await sendPushNotification(db, [notif.userId], {
         title: notif.title,
         body: notif.body || '',
@@ -321,20 +333,30 @@ async function sendAll(
   onResult({ email: emailSent, sms: smsSent, push: pushSent });
 }
 
+export function safeAppLink(base: string, link?: string): string {
+  const b = (base || 'https://skyelineos.web.app').replace(/\/$/, '');
+  // Only same-app absolute paths; '@evil'/'//evil' would change the host.
+  if (!link || !/^\/(?![/@\\])/.test(link)) return `${b}/`;
+  return `${b}${link}`;
+}
+export function escapeHtml(v: unknown): string {
+  return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
 function buildEmailHtml(notif: NotificationDoc, link?: string): string {
   const buttonHtml = link ? `
     <p style="margin:24px 0;">
-      <a href="${link}" style="background:#C9A96E;color:#141414;text-decoration:none;padding:12px 24px;border-radius:6px;font-weight:600;display:inline-block;">View in Skyeline OS</a>
+      <a href="${escapeHtml(link)}" style="background:#C9A96E;color:#141414;text-decoration:none;padding:12px 24px;border-radius:6px;font-weight:600;display:inline-block;">View in Skyeline OS</a>
     </p>` : '';
-  const fromLine = notif.fromUserName ? `<p style="color:#666;font-size:13px;margin:0 0 16px 0;">From: ${notif.fromUserName}</p>` : '';
+  const fromLine = notif.fromUserName ? `<p style="color:#666;font-size:13px;margin:0 0 16px 0;">From: ${escapeHtml(notif.fromUserName)}</p>` : '';
 
   return `
     <div style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px;">
       <div style="border-bottom: 3px solid #C9A96E; padding-bottom: 12px; margin-bottom: 20px;">
-        <h2 style="margin:0;color:#141414;font-size:18px;">${notif.title}</h2>
+        <h2 style="margin:0;color:#141414;font-size:18px;">${escapeHtml(notif.title)}</h2>
       </div>
       ${fromLine}
-      ${notif.body ? `<p style="color:#222;font-size:15px;line-height:1.5;">${notif.body}</p>` : ''}
+      ${notif.body ? `<p style="color:#222;font-size:15px;line-height:1.5;">${escapeHtml(notif.body)}</p>` : ''}
       ${buttonHtml}
       <hr style="border:none;border-top:1px solid #eee;margin:32px 0 12px 0;">
       <p style="font-size:11px;color:#999;text-align:center;margin:0;">Skyeline Homes · This is an automated notification.</p>

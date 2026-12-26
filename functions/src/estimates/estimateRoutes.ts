@@ -20,14 +20,17 @@
 // and functions/src/tasks/signoffRoute.ts (transactional update + audit row).
 
 /* eslint-disable import/namespace */
+import { requestedOrgIdFromReq } from '../lib/tenantAuth';
 // ^ firebase-admin's `admin.storage` / `admin.firestore` namespaces don't resolve
 //   under the root eslint import-plugin config (false positive); tsc validates them.
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { Resend } from 'resend';
 import { fireTriggerForMany } from '../notifications/fireTrigger';
 import { resolveClientOfProject } from '../notifications/audienceResolvers';
 import { requireProjectAccess } from '../middleware/requireProjectAccess';
+import { staffProjectAccess } from '../bids/pmAssignment';
 
 const STAFF_ROLES = new Set(['admin', 'gc', 'projectManager']);
 // Estimates carry internal cost/margin data, so the Firestore read rule is
@@ -126,7 +129,7 @@ export function registerEstimateRoutes(
         typeof body.pdfStoragePath === 'string'
           ? body.pdfStoragePath.trim()
           : '';
-      const pdfDownloadUrl =
+      let pdfDownloadUrl =
         typeof body.pdfDownloadUrl === 'string'
           ? body.pdfDownloadUrl.trim()
           : '';
@@ -139,6 +142,47 @@ export function registerEstimateRoutes(
         return res.status(404).json({ error: 'Estimate not found' });
       const estimate = estSnap.data() as any;
       const projectId: string = String(estimate.projectId || '');
+      // Wave33: PM must be assigned to the estimate's project (was any
+      // PM, any estimate, arbitrary recipient + arbitrary bucket file).
+      const access = await staffProjectAccess(db, uid, projectId, { requestedOrgId: requestedOrgIdFromReq(req) });
+      if (!access.allowed) {
+        return res.status(403).json({ error: 'Not assigned to this project' });
+      }
+      // Wave35: exact estimate PDF path only — any object under the
+      // project (sensitive folders included) could be attached and
+      // emailed to the client by an assigned PM.
+      const expectedPdfPath = `projects/${projectId}/estimates/${id}.pdf`;
+      if (pdfStoragePath && pdfStoragePath !== expectedPdfPath) {
+        return res.status(403).json({ error: "pdfStoragePath must be this estimate's PDF" });
+      }
+      // Download link must be the Firebase Storage URL of that same
+      // object — an arbitrary URL in Skyeline-sent mail is a phishing
+      // channel.
+      if (pdfDownloadUrl) {
+        // Exact bucket + exact object: a substring match let an
+        // assigned PM point Skyeline mail at an attacker bucket that
+        // merely contained the same path (phishing). Accept only the
+        // Firebase download-URL shapes for THIS project's bucket.
+        let okUrl = false;
+        try {
+          const u = new URL(pdfDownloadUrl);
+          const buckets = ['skyelineos.firebasestorage.app', 'skyelineos.appspot.com'];
+          const parts = u.pathname.split('/').filter(Boolean).map((x) => decodeURIComponent(x));
+          if (u.protocol === 'https:' && u.hostname === 'firebasestorage.googleapis.com') {
+            // /v0/b/<bucket>/o/<url-encoded object path>
+            okUrl = parts.length === 5 && parts[0] === 'v0' && parts[1] === 'b'
+              && buckets.includes(parts[2]) && parts[3] === 'o' && parts[4] === expectedPdfPath;
+          } else if (u.protocol === 'https:' && u.hostname === 'storage.googleapis.com') {
+            // /<bucket>/<object path...> (signed-URL shape)
+            okUrl = parts.length >= 2 && buckets.includes(parts[0])
+              && parts.slice(1).join('/') === expectedPdfPath;
+          }
+        } catch { okUrl = false; }
+        if (!okUrl) return res.status(400).json({ error: 'pdfDownloadUrl must be the storage URL of this estimate PDF' });
+        // Emit canonical href only — raw caller string could carry
+        // embedded newlines that inject lines into the text email.
+        pdfDownloadUrl = new URL(pdfDownloadUrl).href;
+      }
       const title: string = String(estimate.title || 'Estimate');
       const totalAmount: number = Number(estimate.totalAmount || 0);
 
@@ -154,8 +198,10 @@ export function registerEstimateRoutes(
 
       // Recipient resolution: explicit body.recipientEmail > project.clientEmail >
       // first project clientId -> contacts/{id}.email.
+      // Body recipient override is GC/admin only; a PM sends to the
+      // project's recorded client email.
       let recipientEmail =
-        typeof body.recipientEmail === 'string'
+        role !== 'projectManager' && typeof body.recipientEmail === 'string'
           ? body.recipientEmail.trim()
           : '';
       if (!recipientEmail && project?.clientEmail)
@@ -332,7 +378,7 @@ export function registerEstimateRoutes(
       }
 
       // Update estimate doc.
-      const now = admin.firestore.FieldValue.serverTimestamp();
+      const now = FieldValue.serverTimestamp();
       const update: Record<string, any> = {
         status: 'sent',
         sentAt: now,
@@ -467,11 +513,10 @@ export function registerEstimateRoutes(
           });
       }
 
-      // Verify caller is on this project's client audience (or is staff
-      // acting on behalf — staff also get the read pass to test the flow).
-      const role = normalizeRole(profile.role);
-      let allowed = STAFF_ROLES.has(role);
-      if (!allowed) {
+      // Wave33: NO staff bypass — staff approving here forges a client
+      // acceptance. Only the project's client audience may respond.
+      let allowed = false;
+      {
         try {
           const clientUids = await resolveClientOfProject(db, projectId);
           allowed = clientUids.includes(uid);
@@ -497,7 +542,7 @@ export function registerEstimateRoutes(
             ? 'rejected'
             : 'revised';
 
-      const now = admin.firestore.FieldValue.serverTimestamp();
+      const now = FieldValue.serverTimestamp();
       const update: Record<string, any> = {
         status: newStatus,
         clientResponseAt: now,

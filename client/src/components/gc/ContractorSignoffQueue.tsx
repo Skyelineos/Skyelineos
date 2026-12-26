@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { collection, getDocs, doc, updateDoc, serverTimestamp } from 'firebase/firestore';
+import { collection, getDocs, doc, getDoc, updateDoc, setDoc, serverTimestamp } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -54,7 +54,15 @@ export default function ContractorSignoffQueue({ projectId }: Props) {
     queryKey: ['signoff-queue', projectId],
     queryFn: async () => {
       const snap = await getDocs(collection(db, 'projects', projectId, 'selections'));
-      return snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
+      // Internal split: bids/costSignoff/acceptedBidId/gcApproved* live in
+      // selections/{id}/internal/data (staff-only) — merge for this GC view.
+      return Promise.all(snap.docs.map(async d => {
+        const internalSnap = await getDoc(
+          doc(db, 'projects', projectId, 'selections', d.id, 'internal', 'data'),
+        ).catch(() => null);
+        const internal = internalSnap?.exists() ? (internalSnap.data() as any) : {};
+        return { id: d.id, ...(d.data() as any), ...internal };
+      }));
     },
   });
 
@@ -77,18 +85,30 @@ export default function ContractorSignoffQueue({ projectId }: Props) {
       const wantsDesign = kind === 'design' || kind === 'both';
       const wantsCost = kind === 'cost' || kind === 'both';
       const update: any = { updatedAt: serverTimestamp() };
+      // Internal split: cost sign-off / accepted bid / gcApproved* go to
+      // internal/data; design sign-off + lifecycle stay on the main doc.
+      const internalUpdate: any = {};
       if (wantsDesign) update.designSignoff = sig;
-      if (wantsCost) update.costSignoff = sig;
-      if (bidId) update.acceptedBidId = bidId;
+      if (wantsCost) internalUpdate.costSignoff = sig;
+      if (bidId) internalUpdate.acceptedBidId = bidId;
       // If after this update both will be set, mark gcApproved
       const designOk = wantsDesign || !!existing?.designSignoff;
       const costOk = wantsCost || !!existing?.costSignoff;
       if (designOk && costOk) {
+        // gcApproved boolean stays on the main doc (client lifecycle signal);
+        // who/when are internal.
         update.gcApproved = true;
-        update.gcApprovedAt = serverTimestamp();
-        update.gcApprovedBy = user?.firebaseUid || 'unknown';
+        internalUpdate.gcApprovedAt = serverTimestamp();
+        internalUpdate.gcApprovedBy = user?.firebaseUid || 'unknown';
         update.lifecycle = 'GC-Approved';
         update.status = 'Selected';
+      }
+      if (Object.keys(internalUpdate).length > 0) {
+        await setDoc(
+          doc(db, 'projects', projectId, 'selections', selectionId, 'internal', 'data'),
+          internalUpdate,
+          { merge: true },
+        );
       }
       await updateDoc(ref, update);
     },

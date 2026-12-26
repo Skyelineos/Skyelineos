@@ -55,7 +55,8 @@ export function useProjectMetrics(projects: TransformedProject[]): ProjectMetric
 
     const totalBudget = projects.reduce((sum, p) => sum + (p.budget || 0), 0);
     const totalSpent = projects.reduce((sum, p) => sum + (p.spent || 0), 0);
-    const avgBudget = totalProjects > 0 ? totalBudget / totalProjects : 0;
+    const knownBudgetCount = projects.filter(p => p.budget != null).length;
+    const avgBudget = knownBudgetCount > 0 ? totalBudget / knownBudgetCount : 0;
 
     const completionRate = totalProjects > 0 ? (completedProjects / totalProjects) * 100 : 0;
     const activeRate = totalProjects > 0 ? (activeProjects / totalProjects) * 100 : 0;

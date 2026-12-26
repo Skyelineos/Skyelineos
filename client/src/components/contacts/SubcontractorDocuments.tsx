@@ -58,6 +58,10 @@ export default function SubcontractorDocuments({ contact, onUpdate }: Subcontrac
   // Query to get document status
   const { data: documentStatus, isLoading } = useQuery<any>({
     queryKey: ['/api/contacts', contact.id, 'documents'],
+    // Explicit queryFn: the default fetcher only reads queryKey[0], so
+    // it fetched '/api/contacts' (the whole directory) instead of this
+    // contact's documents.
+    queryFn: () => apiRequest(`/api/contacts/${contact.id}/documents`),
     select: (data: any) => ({
       w9Uploaded: data?.w9Uploaded || false,
       insuranceUploaded: data?.insuranceUploaded || false,
@@ -76,7 +80,7 @@ export default function SubcontractorDocuments({ contact, onUpdate }: Subcontrac
       formData.append('file', file);
       formData.append('documentType', type);
       
-      return await apiRequest(`/api/contacts/${contact.id}/documents`, 'POST', formData);
+      return await apiRequest(`/api/contacts/${contact.id}/documents`, { method: 'POST', body: formData });
     },
     onSuccess: (data, variables) => {
       toast({
@@ -107,7 +111,7 @@ export default function SubcontractorDocuments({ contact, onUpdate }: Subcontrac
   // Mutation to remove document
   const removeMutation = useMutation({
     mutationFn: async (type: DocumentType) => {
-      return await apiRequest(`/api/contacts/${contact.id}/documents/${type}`, 'DELETE');
+      return await apiRequest(`/api/contacts/${contact.id}/documents/${type}`, { method: 'DELETE' });
     },
     onSuccess: (data, type) => {
       toast({
@@ -303,7 +307,7 @@ export default function SubcontractorDocuments({ contact, onUpdate }: Subcontrac
                         <Button
                           variant="outline"
                           size="sm"
-                          onClick={() => window.open(documentUrl, '_blank')}
+                          onClick={() => window.open(documentUrl, '_blank', 'noopener,noreferrer')}
                           className="h-8 w-8 sm:h-9 sm:w-9 p-0"
                         >
                           <Eye className="h-3 w-3 sm:h-4 sm:w-4" />

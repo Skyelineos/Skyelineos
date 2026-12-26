@@ -18,6 +18,8 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
+import { timingSafeStringEqual } from '../lib/tokenHash';
 
 interface LeadIntakePayload {
   formResponseId?: string;
@@ -153,7 +155,7 @@ async function createLead(
   const baseTags = ['Lead Form', ...(sourceDetail ? [sourceDetail] : [])];
   const tags = Array.from(new Set([...baseTags, ...(p.tags || [])])).slice(0, 25);
 
-  const now = admin.firestore.FieldValue.serverTimestamp();
+  const now = FieldValue.serverTimestamp();
   const ref = await db.collection('clients').add({
     name: fullName,
     firstName,
@@ -197,7 +199,8 @@ export function registerLeadIntakeRoute(app: Express, db: admin.firestore.Firest
         console.error('[leadIntake] LEAD_INTAKE_SECRET not set — rejecting');
         return res.status(503).json({ error: 'Lead intake not configured' });
       }
-      if (req.get('x-skyeline-intake-secret') !== expected) {
+      // Constant-time compare (Wave34): `!==` leaks prefix length via timing.
+      if (!timingSafeStringEqual(req.get('x-skyeline-intake-secret'), expected)) {
         return res.status(401).json({ error: 'Unauthorized' });
       }
       const p = (req.body || {}) as LeadIntakePayload;

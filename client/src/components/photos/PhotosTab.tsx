@@ -14,6 +14,10 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { useToast } from '@/hooks/use-toast';
 import { fireTrigger } from '@/lib/notifications';
 import { apiRequest } from '@/lib/queryClient';
+import { useAuth } from '@/hooks/use-auth';
+import { canonicalRole } from '@shared/roleNormalize';
+import { ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage';
+import { storage } from '@/lib/firebase';
 import { 
   Camera, 
   Upload, 
@@ -54,11 +58,29 @@ interface PhotosTabProps {
   projectId: string;
 }
 
-// Mock current user for role-based functionality
-const getCurrentUser = () => ({
-  id: 1,
-  role: 'Admin' // This would come from auth context in real app
-});
+// Real signed-in user, mapped to this tab's legacy role labels.
+// (UX audit P0-2: this used to hardcode a mock Admin, so clients and subs
+// were shown Approve / Hide / Delete controls.)
+const LEGACY_ROLE_LABEL: Record<string, string> = {
+  admin: 'Admin',
+  gc: 'Admin',
+  projectManager: 'ProjectManager',
+  client: 'Client',
+  sub: 'Subcontractor',
+  designer: 'Designer',
+};
+
+function useCurrentPhotoUser() {
+  const { user } = useAuth();
+  const canonical = canonicalRole(user?.role);
+  return {
+    id: user?.firebaseUid || user?.id?.toString() || '',
+    role: LEGACY_ROLE_LABEL[canonical] || 'Client',
+    // Only staff moderate photos. Everyone else gets view/upload only.
+    isStaff: canonical === 'admin' || canonical === 'gc' || canonical === 'projectManager',
+    isClient: canonical === 'client',
+  };
+}
 
 const PHOTO_CATEGORIES = [
   'Progress',
@@ -84,7 +106,7 @@ export default function PhotosTab({ projectId }: PhotosTabProps) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const currentUser = getCurrentUser();
+  const currentUser = useCurrentPhotoUser();
 
   // State for upload form
   const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
@@ -112,14 +134,16 @@ export default function PhotosTab({ projectId }: PhotosTabProps) {
   // Upload photo mutation
   const uploadPhotoMutation = useMutation({
     mutationFn: async (formData: FormData) => {
-      const response = await fetch(`/api/projects/${projectId}/photos`, {
-        method: 'POST',
-        body: formData,
+      const file = formData.get('photo') as File;
+      const safe = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const path = `projects/${projectId}/photos/${Date.now()}-${safe}`;
+      const snap = await uploadBytes(storageRef(storage, path), file);
+      const url = await getDownloadURL(snap.ref);
+      return apiRequest(`/api/projects/${projectId}/photos`, 'POST', {
+        url, storagePath: path, caption: formData.get('caption'), category: formData.get('category'),
+        fileName: file.name, fileSize: file.size,
+        visibleToClient: formData.get('visibleToClient') !== 'false',
       });
-      if (!response.ok) {
-        throw new Error('Failed to upload photo');
-      }
-      return response.json();
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: [`/api/projects/${projectId}/photos`] });
@@ -242,15 +266,19 @@ export default function PhotosTab({ projectId }: PhotosTabProps) {
     formData.append('uploadedBy', currentUser.id.toString());
     
     // Only Admin/PM can set visibility, others default based on role
-    if (currentUser.role === 'Admin' || currentUser.role === 'ProjectManager') {
+    if (currentUser.isStaff) {
       formData.append('visibleToClient', visibleToClient.toString());
     }
 
     uploadPhotoMutation.mutate(formData);
   };
 
-  // Get filtered photos
-  const filteredPhotos = photos.filter((photo: ProjectPhoto) => {
+  // Get filtered photos. Clients only ever see client-visible photos, even
+  // if the API returns more (defense in depth — the API should scope too).
+  const visiblePhotos = currentUser.isClient
+    ? photos.filter((photo: ProjectPhoto) => photo.visibleToClient)
+    : photos;
+  const filteredPhotos = visiblePhotos.filter((photo: ProjectPhoto) => {
     const categoryMatch = filterCategory === 'all' || photo.category === filterCategory;
     const uploaderMatch = filterUploader === 'all' || photo.role === filterUploader;
     const statusMatch = filterStatus === 'all' || 
@@ -340,18 +368,9 @@ export default function PhotosTab({ projectId }: PhotosTabProps) {
     }
   };
 
-  const canEditPhoto = (photo: ProjectPhoto) => {
-    if (currentUser.role === 'Admin') return true;
-    if (currentUser.role === 'ProjectManager') return true;
-    if (currentUser.role === 'Subcontractor' && photo.uploadedBy === currentUser.id) return false; // Subs can't edit
-    return false;
-  };
+  const canEditPhoto = (_photo: ProjectPhoto) => currentUser.isStaff;
 
-  const canDeletePhoto = (photo: ProjectPhoto) => {
-    if (currentUser.role === 'Admin') return true;
-    if (currentUser.role === 'ProjectManager') return true;
-    return false;
-  };
+  const canDeletePhoto = (_photo: ProjectPhoto) => currentUser.isStaff;
 
   if (isLoading) {
     return (
@@ -467,7 +486,7 @@ export default function PhotosTab({ projectId }: PhotosTabProps) {
                 </div>
 
                 {/* Visibility checkbox for Admin/PM only */}
-                {(currentUser.role === 'Admin' || currentUser.role === 'ProjectManager') && (
+                {currentUser.isStaff && (
                   <div className="flex items-center space-x-2">
                     <Checkbox
                       id="visibleToClient"
@@ -526,6 +545,7 @@ export default function PhotosTab({ projectId }: PhotosTabProps) {
               </Select>
             </div>
 
+            {currentUser.isStaff && (
             <div>
               <Label>Uploaded By</Label>
               <Select value={filterUploader} onValueChange={setFilterUploader}>
@@ -541,7 +561,9 @@ export default function PhotosTab({ projectId }: PhotosTabProps) {
                 </SelectContent>
               </Select>
             </div>
+            )}
 
+            {currentUser.isStaff && (
             <div>
               <Label>Status</Label>
               <Select value={filterStatus} onValueChange={setFilterStatus}>
@@ -557,6 +579,7 @@ export default function PhotosTab({ projectId }: PhotosTabProps) {
                 </SelectContent>
               </Select>
             </div>
+            )}
 
             <div className="flex items-end">
               <Button 
@@ -579,7 +602,7 @@ export default function PhotosTab({ projectId }: PhotosTabProps) {
       <div className="space-y-4">
         <div className="flex items-center justify-between">
           <p className="text-sm text-muted-foreground">
-            Showing {filteredPhotos.length} of {photos.length} photos
+            Showing {filteredPhotos.length} of {visiblePhotos.length} photos
           </p>
         </div>
 
@@ -589,12 +612,12 @@ export default function PhotosTab({ projectId }: PhotosTabProps) {
               <Camera className="h-12 w-12 text-muted-foreground mb-4" />
               <h3 className="text-lg font-medium mb-2">No Photos Found</h3>
               <p className="text-muted-foreground text-center mb-4">
-                {photos.length === 0 
+                {visiblePhotos.length === 0 
                   ? "Upload your first project photo to get started."
                   : "No photos match your current filters."
                 }
               </p>
-              {photos.length === 0 && (
+              {visiblePhotos.length === 0 && (
                 <Button onClick={() => setUploadDialogOpen(true)}>
                   <Camera className="mr-2 h-4 w-4" />
                   Upload First Photo
@@ -623,7 +646,7 @@ export default function PhotosTab({ projectId }: PhotosTabProps) {
                       />
                       
                       {/* Admin/PM Controls Overlay */}
-                      {(currentUser.role === 'Admin' || currentUser.role === 'ProjectManager') && (
+                      {currentUser.isStaff && (
                         <div className="absolute top-2 right-2">
                           <DropdownMenu>
                             <DropdownMenuTrigger asChild>
@@ -683,13 +706,13 @@ export default function PhotosTab({ projectId }: PhotosTabProps) {
 
                       {/* Status Badges */}
                       <div className="absolute bottom-2 left-2 flex gap-1">
-                        {!photo.visibleToClient && (
+                        {currentUser.isStaff && !photo.visibleToClient && (
                           <Badge variant="secondary" className="text-xs">
                             <EyeOff className="mr-1 h-3 w-3" />
                             Hidden
                           </Badge>
                         )}
-                        {!photo.approvedByAdmin && photo.role === 'Subcontractor' && (
+                        {currentUser.isStaff && !photo.approvedByAdmin && photo.role === 'Subcontractor' && (
                           <Badge variant="outline" className="text-xs bg-yellow-50 text-yellow-700">
                             Pending
                           </Badge>
@@ -764,7 +787,7 @@ export default function PhotosTab({ projectId }: PhotosTabProps) {
                           </div>
                         </div>
 
-                        {(currentUser.role === 'Admin' || currentUser.role === 'ProjectManager') && (
+                        {currentUser.isStaff && (
                           <DropdownMenu>
                             <DropdownMenuTrigger asChild>
                               <Button variant="ghost" size="sm" className="h-8 w-8 p-0">
@@ -884,7 +907,7 @@ export default function PhotosTab({ projectId }: PhotosTabProps) {
                   </Button>
 
                   {/* Admin/PM specific actions */}
-                  {(currentUser.role === 'Admin' || currentUser.role === 'ProjectManager') && (
+                  {currentUser.isStaff && (
                     <>
                       {!expandedPhoto.approvedByAdmin && (
                         <Button

@@ -1,5 +1,8 @@
 import type { Express } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
+import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { Resend } from 'resend';
 import twilio from 'twilio';
 import { toE164, isSmsOptedOut } from '../notifications/sms';
@@ -18,7 +21,9 @@ import { toE164, isSmsOptedOut } from '../notifications/sms';
 const LOGO_URL =
   'https://skyelineos.web.app/logos/logo-transparent-cropped.png';
 
-const ALLOWED_ROLES = new Set(['admin', 'gc', 'projectManager']);
+// Wave33: GC/admin only (rules already deny PM invite minting; the
+// send route must not undo it with arbitrary token + recipient).
+const ALLOWED_ROLES = new Set(['admin', 'gc']);
 
 function escapeHtml(s: string): string {
   return s
@@ -50,8 +55,16 @@ export function registerSendPortalInviteRoute(
         return res.status(401).json({ error: 'No token provided' });
       }
       const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+      // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+      // inside this handler too — it verifies its own token, so it must
+      // not depend on the global /api middleware having run first. A
+      // pre-cutoff session is rejected with 401 before any role check
+      // or write.
+      if (!isSessionAfterCutoff(decoded)) {
+        return res.status(401).json({ error: 'Session expired — please sign in again' });
+      }
       const profile = await db.collection('users').doc(decoded.uid).get();
-      const role = profile.exists ? (profile.data() || {}).role : null;
+      const role = profile.exists ? effectiveRole(profile.data()) : null;
       if (!ALLOWED_ROLES.has(role)) {
         return res.status(403).json({ error: 'Not authorized to send invites' });
       }
@@ -67,6 +80,16 @@ export function registerSendPortalInviteRoute(
       }
       if (!templateId || typeof templateId !== 'string') {
         return res.status(400).json({ error: 'Missing templateId' });
+      }
+      // Token must be a real pending invite for this recipient.
+      const inviteQ = await db.collection('portalInvites').where('token', '==', token).limit(1).get();
+      if (inviteQ.empty) return res.status(400).json({ error: 'Invite token not found' });
+      const invite = inviteQ.docs[0].data() as any;
+      if (invite.status && invite.status !== 'pending') {
+        return res.status(409).json({ error: 'Invite is no longer pending' });
+      }
+      if (String(invite.email || '').trim().toLowerCase() !== to) {
+        return res.status(403).json({ error: 'Recipient does not match the invite' });
       }
 
       // 3. Load the chosen template (built-in or uploaded — same path).
@@ -121,7 +144,7 @@ export function registerSendPortalInviteRoute(
         if (!q.empty) {
           await q.docs[0].ref.set(
             {
-              emailSentAt: admin.firestore.FieldValue.serverTimestamp(),
+              emailSentAt: FieldValue.serverTimestamp(),
               emailTemplateId: templateId,
               emailSentBy: decoded.email || decoded.uid,
             },
@@ -153,8 +176,16 @@ export function registerSendPortalInviteRoute(
         return res.status(401).json({ error: 'No token provided' });
       }
       const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+      // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+      // inside this handler too — it verifies its own token, so it must
+      // not depend on the global /api middleware having run first. A
+      // pre-cutoff session is rejected with 401 before any role check
+      // or write.
+      if (!isSessionAfterCutoff(decoded)) {
+        return res.status(401).json({ error: 'Session expired — please sign in again' });
+      }
       const profile = await db.collection('users').doc(decoded.uid).get();
-      const role = profile.exists ? (profile.data() || {}).role : null;
+      const role = profile.exists ? effectiveRole(profile.data()) : null;
       if (!ALLOWED_ROLES.has(role)) {
         return res.status(403).json({ error: 'Not authorized to send invites' });
       }
@@ -170,6 +201,15 @@ export function registerSendPortalInviteRoute(
       }
       if (await isSmsOptedOut(db, toNumber)) {
         return res.status(409).json({ error: 'This number has opted out of texts (replied STOP)' });
+      }
+      const inviteQ = await db.collection('portalInvites').where('token', '==', token).limit(1).get();
+      if (inviteQ.empty) return res.status(400).json({ error: 'Invite token not found' });
+      const invite = inviteQ.docs[0].data() as any;
+      if (invite.status && invite.status !== 'pending') {
+        return res.status(409).json({ error: 'Invite is no longer pending' });
+      }
+      if (invite.phone && toE164(invite.phone) !== toNumber) {
+        return res.status(403).json({ error: 'Recipient does not match the invite' });
       }
 
       // 3. Twilio config.
@@ -202,7 +242,7 @@ export function registerSendPortalInviteRoute(
         if (!q.empty) {
           await q.docs[0].ref.set(
             {
-              smsSentAt: admin.firestore.FieldValue.serverTimestamp(),
+              smsSentAt: FieldValue.serverTimestamp(),
               smsSentBy: decoded.email || decoded.uid,
             },
             { merge: true },

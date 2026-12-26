@@ -28,8 +28,10 @@ export interface BidRequest {
   invitedSubIds: string[];   // contact IDs of subs invited
   invitedByUserId: string;
   invitedByName?: string;
-  status: 'open' | 'closed' | 'awarded';
+  status: 'open' | 'closed' | 'awarded' | 'selected_pending_paperwork';
   awardedBidId?: string;
+  selectedBidId?: string;
+  paperworkMissingItems?: string[];
   createdAt?: any;
   updatedAt?: any;
 }
@@ -87,6 +89,9 @@ export interface PortalBid {
   subUserId?: string;
   subName: string;
   subCompany?: string;
+  subCompanyAddress?: string;
+  scopeSummary?: string;
+  extraction?: { source: string; confidence?: string; fileName?: string };
   subEmail?: string;
   subPhone?: string;
   // Bid contents
@@ -101,13 +106,26 @@ export interface PortalBid {
   pricingSnapshot?: BidPricingSnapshot;
   notes?: string;
   attachments?: { name: string; url: string; storagePath: string }[];
+  // Takeoff measurements the sub attached to this bid (plan provenance incl.)
+  attachedMeasurements?: Array<{
+    id: string;
+    type: 'linear' | 'area' | 'count';
+    label: string;
+    value: number;
+    unit: string;
+    takeoffId?: string;
+    planName?: string;
+    pageNumber?: number;
+    scaleVerified?: boolean;
+  }>;
   // Compliance
   insurance: BidInsurance;
   contractorLicense?: ContractorLicense;
   agreementAcknowledged: boolean;
   agreementAcknowledgedAt?: any;
   // Lifecycle
-  status: 'received' | 'awarded' | 'declined' | 'expired';
+  status: 'received' | 'awarded' | 'declined' | 'expired' | 'selected_pending_paperwork';
+  paperworkMissingItems?: string[];
   submittedViaPortal: true;
   submittedAt: any;
   awardedAt?: any;

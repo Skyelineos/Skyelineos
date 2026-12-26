@@ -23,8 +23,20 @@
 // the source doc as `qboSyncError` so the UI can show a retry chip.
 
 import type { firestore as adminFirestore } from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 import { qboRequest } from './qboClient';
+import { effectiveOrgId, LEGACY_ORG_ID } from '../lib/tenantAuth';
+
+/** Builder2: QBO connection scope from the project's org (legacy = global). */
+async function qboScopeForProject(db: adminFirestore.Firestore, projectId: string, stampedOrgId?: unknown): Promise<string | null> {
+  let orgId = stampedOrgId;
+  if (!orgId) {
+    try { orgId = (await db.collection('projects').doc(projectId).get()).data()?.orgId; } catch { /* legacy */ }
+  }
+  const eff = effectiveOrgId(orgId);
+  return eff === LEGACY_ORG_ID ? null : eff;
+}
 
 // ── Types we only need shape from (mirrors expenseRoutes / drawRoutes) ──────
 
@@ -88,7 +100,7 @@ async function markExpenseSync(
       .set(
         {
           ...patch,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true },
       );
@@ -119,7 +131,7 @@ async function markDrawSync(
       .set(
         {
           ...patch,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true },
       );
@@ -180,7 +192,7 @@ export async function pushExpenseToQbo(
   };
 
   try {
-    const resp = await qboRequest(db, 'POST', 'purchase', body);
+    const resp = await qboRequest(db, 'POST', 'purchase', body, await qboScopeForProject(db, expense.projectId, (expense as any).orgId));
     const qboTransactionId: string | undefined = resp?.Purchase?.Id;
     if (!qboTransactionId) {
       throw new Error(
@@ -191,7 +203,7 @@ export async function pushExpenseToQbo(
       qboTransactionId,
       qboSynced: true,
       qboSyncError: null,
-      qboSyncedAt: admin.firestore.FieldValue.serverTimestamp(),
+      qboSyncedAt: FieldValue.serverTimestamp(),
     });
     return qboTransactionId;
   } catch (err: any) {
@@ -268,7 +280,7 @@ export async function pushDrawToQbo(
   }
 
   try {
-    const resp = await qboRequest(db, 'POST', 'invoice', body);
+    const resp = await qboRequest(db, 'POST', 'invoice', body, await qboScopeForProject(db, draw.projectId, (draw as any).orgId));
     const qboInvoiceId: string | undefined = resp?.Invoice?.Id;
     if (!qboInvoiceId) {
       throw new Error(
@@ -279,7 +291,7 @@ export async function pushDrawToQbo(
       qboInvoiceId,
       qboInvoiceSynced: true,
       qboInvoiceSyncError: null,
-      qboInvoiceSyncedAt: admin.firestore.FieldValue.serverTimestamp(),
+      qboInvoiceSyncedAt: FieldValue.serverTimestamp(),
     });
     return qboInvoiceId;
   } catch (err: any) {

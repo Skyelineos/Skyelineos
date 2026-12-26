@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { loadContacts, patchContact } from '@/lib/contacts/loadContacts';
 import {
   collection, doc, onSnapshot, query, serverTimestamp, updateDoc,
 } from 'firebase/firestore';
@@ -111,10 +112,9 @@ export function EditContactModal({ contact, open, onClose }: Props) {
   // Live contact list — used for the "Link existing contact as spouse" picker.
   useEffect(() => {
     if (!open) return;
-    const unsub = onSnapshot(query(collection(db, 'contacts')), snap => {
-      setAllContacts(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) })));
-    }, () => {});
-    return () => unsub();
+    let cancelled = false;
+    loadContacts().then(rows => { if (!cancelled) setAllContacts(rows); }).catch(() => {});
+    return () => { cancelled = true; };
   }, [open]);
 
   const isVendorish = role === 'subcontractor' || role === 'vendor';
@@ -183,14 +183,14 @@ export function EditContactModal({ contact, open, onClose }: Props) {
         }
       }
 
-      await updateDoc(doc(db, 'contacts', contact.id), updates);
+      await patchContact(contact.id, updates);
 
       // Mirror the spouse link both ways when an existing contact was linked.
       // (Inline spouse info doesn't need mirroring — it lives on this contact alone.)
       const previousSpouseId = String((contact as any).spouseContactId || '');
       if (spouseContactId && spouseContactId !== previousSpouseId) {
         try {
-          await updateDoc(doc(db, 'contacts', spouseContactId), {
+          await patchContact(spouseContactId, {
             spouseContactId: contact.id,
             updatedAt: serverTimestamp(),
           });
@@ -201,7 +201,7 @@ export function EditContactModal({ contact, open, onClose }: Props) {
       if (previousSpouseId && previousSpouseId !== spouseContactId) {
         // Clear the previous spouse's link if we switched or removed it.
         try {
-          await updateDoc(doc(db, 'contacts', previousSpouseId), {
+          await patchContact(previousSpouseId, {
             spouseContactId: '',
             updatedAt: serverTimestamp(),
           });

@@ -1,4 +1,6 @@
-import { useState, useEffect, useMemo } from 'react';
+import { Fragment, useState, useEffect, useMemo } from 'react';
+import { settingsDocId, filterRowsForActiveOrg, orgStamp } from '../lib/settingsDoc';
+import { patchContact, createContact } from '@/lib/contacts/loadContacts';
 import {
   collection,
   query,
@@ -13,11 +15,27 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { authFetch } from '@/lib/authFetch';
+import { canonicalRole } from '@shared/roleNormalize';
+import { isArchivedContact } from '@shared/contactArchive';
 import {
   findDuplicateContacts,
   computeMergeUpdates,
   type DuplicateMatch,
 } from '@/lib/contacts/duplicateDetection';
+import {
+  isBlacklisted,
+  matchesBlacklistFilter,
+  type BlacklistFilter,
+} from '@/lib/contacts/blacklist';
+import {
+  contactTrades,
+  primaryTrade,
+  primaryTradeKey,
+  sortContacts,
+  tradeGroupCounts as computeTradeGroupCounts,
+  type ContactSort,
+} from '@/lib/contacts/contactSort';
 import {
   DuplicateContactDialog,
   type DuplicateResolution,
@@ -60,6 +78,7 @@ import {
   MoreVertical,
   User,
   Star,
+  Ban,
 } from 'lucide-react';
 import { StarRating } from '@/components/common/StarRating';
 import PreferredCategoriesEditor from '@/components/contacts/PreferredCategoriesEditor';
@@ -81,18 +100,38 @@ import {
 interface Contact {
   id: string;
   name: string;
+  firstName?: string;
+  lastName?: string;
   email: string;
   phone?: string;
   company?: string;
   role: string;
   trade?: string;
+  trades?: string[];
   isActive: boolean;
   associatedProjects?: string[];
   createdAt?: string;
   notes?: string;
   rating?: number;
   tags?: string[];
+  // License / insurance (legacy flat fields + compliance uploads).
+  insuranceProvider?: string;
+  insurancePolicyNumber?: string;
+  insuranceExpirationDate?: string;
+  insuranceFileUrl?: string;
+  w9FileUrl?: string;
+  contractorLicenseNumber?: string;
+  licenseNumber?: string;
+  compliance?: Record<string, unknown>;
+  // Sub blacklist (do-not-use): excluded from bid outreach.
+  blacklisted?: boolean;
+  blacklistReason?: string;
+  blacklistedAt?: unknown;
+  blacklistedBy?: string;
 }
+
+// contactTrades / primaryTrade / sorting live in @/lib/contacts/contactSort
+// (unit-tested; grouping is case-insensitive).
 
 interface Trade {
   id: string;
@@ -129,6 +168,10 @@ export default function Contacts() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [roleFilter, setRoleFilter] = useState<string>('all');
   const [companyFilter, setCompanyFilter] = useState<string>('all');
+  const [tradeFilter, setTradeFilter] = useState<string>('all');
+  const [blacklistFilter, setBlacklistFilter] = useState<BlacklistFilter>('all');
+  const [archivedFilter, setArchivedFilter] = useState<'hide' | 'all' | 'only'>('hide');
+  const [sortBy, setSortBy] = useState<ContactSort>('name');
   const [selectedContact, setSelectedContact] = useState<Contact | null>(null);
   const [showContactDetail, setShowContactDetail] = useState(false);
   const [editingContact, setEditingContact] = useState<Contact | null>(null);
@@ -205,8 +248,20 @@ export default function Contacts() {
     resolve: (r: DuplicateResolution) => void;
   } | null>(null);
 
-  // Subscribe to contacts
+  // Subscribe to contacts. PM: assigned-project directory DTO via API
+  // (direct read would expose the whole directory + compliance fields).
+  const isPmContacts = canonicalRole(user?.role) === 'projectManager';
   useEffect(() => {
+    if (isPmContacts) {
+      let cancelled = false;
+      const load = () => authFetch('/api/contacts')
+        .then(async (res) => { if (!res.ok) throw new Error(String(res.status)); return res.json(); })
+        .then((rows) => { if (!cancelled) { setContacts(Array.isArray(rows) ? rows : []); setIsLoading(false); } })
+        .catch(() => { if (!cancelled) setIsLoading(false); });
+      load();
+      const t = setInterval(load, 60_000);
+      return () => { cancelled = true; clearInterval(t); };
+    }
     const q = query(collection(db, 'contacts'), orderBy('createdAt', 'desc'));
     const unsub = onSnapshot(
       q,
@@ -221,7 +276,7 @@ export default function Contacts() {
       }
     );
     return unsub;
-  }, []);
+  }, [isPmContacts]);
 
   // Subscribe to trades
   useEffect(() => {
@@ -229,7 +284,7 @@ export default function Contacts() {
     const unsub = onSnapshot(
       q,
       (snap) => {
-        setTrades(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Trade));
+        setTrades(filterRowsForActiveOrg(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Trade)));
         setIsLoadingTrades(false);
       },
       () => {
@@ -243,7 +298,7 @@ export default function Contacts() {
   useEffect(() => {
     (async () => {
       try {
-        const snap = await getDoc(doc(db, 'settings', 'pipeline'));
+        const snap = await getDoc(doc(db, 'settings', settingsDocId('pipeline')));
         const data = snap.exists() ? snap.data() : null;
         if (
           data?.stages &&
@@ -282,13 +337,45 @@ export default function Contacts() {
   // them for bid packages.
   const updateRating = async (id: string, rating: number) => {
     try {
-      await updateDoc(doc(db, 'contacts', id), { rating });
+      await patchContact(id, { rating });
     } catch (e: any) {
       toast({
         title: 'Could not update rating',
         description: e?.message,
         variant: 'destructive',
       });
+    }
+  };
+
+  // Blacklist toggle: blacklisted subs are do-not-use and excluded from
+  // bid outreach/candidate lists (enforced client + server).
+  const toggleBlacklist = async (contact: Contact) => {
+    const label = contact.company || contact.name;
+    try {
+      if (isBlacklisted(contact)) {
+        if (!confirm(`Remove ${label} from the blacklist? They can receive bid invitations again.`)) return;
+        await patchContact(contact.id, {
+          blacklisted: false,
+          blacklistReason: '',
+          blacklistedAt: null,
+          blacklistedBy: '',
+          updatedAt: serverTimestamp(),
+        });
+        toast({ title: 'Removed from blacklist', description: label });
+      } else {
+        if (!confirm(`Blacklist ${label}? They will be excluded from all bid invitations.`)) return;
+        const reason = prompt('Reason (optional):', '') ?? '';
+        await patchContact(contact.id, {
+          blacklisted: true,
+          blacklistReason: reason.trim(),
+          blacklistedAt: serverTimestamp(),
+          blacklistedBy: user?.email || (user as any)?.id || 'staff',
+          updatedAt: serverTimestamp(),
+        });
+        toast({ title: 'Blacklisted — do not use', description: label });
+      }
+    } catch (e: any) {
+      toast({ title: 'Could not update blacklist', description: e?.message, variant: 'destructive' });
     }
   };
 
@@ -361,10 +448,7 @@ export default function Contacts() {
       if (resolution.action === 'merge') {
         const updates = computeMergeUpdates(resolution.match.data, candidate);
         try {
-          await updateDoc(doc(db, 'contacts', resolution.match.id), {
-            ...updates,
-            updatedAt: serverTimestamp(),
-          });
+          await patchContact(resolution.match.id, { ...updates, updatedAt: serverTimestamp() });
           toast({
             title: 'Merged into existing contact',
             description: Object.keys(updates).length
@@ -490,7 +574,7 @@ export default function Contacts() {
       } else {
         const fullName =
           `${formSnapshot.firstName} ${formSnapshot.lastName}`.trim();
-        const newRef = await addDoc(collection(db, 'contacts'), {
+        const newRef = await createContact({
           firstName: formSnapshot.firstName,
           lastName: formSnapshot.lastName,
           name: fullName,
@@ -557,6 +641,7 @@ export default function Contacts() {
     try {
       await addDoc(collection(db, 'trades'), {
         ...tradeFormData,
+        ...orgStamp(),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -643,8 +728,8 @@ export default function Contacts() {
 
   const filteredContacts = useMemo(
     () =>
-      contacts
-        .filter((contact) => {
+      sortContacts(
+        contacts.filter((contact) => {
           const matchesSearch =
             searchTerm === '' ||
             contact.name?.toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -670,21 +755,39 @@ export default function Contacts() {
                 : contact.role?.toLowerCase() === roleFilter.toLowerCase();
           const matchesCompany =
             companyFilter === 'all' || contact.company === companyFilter;
-          return matchesSearch && matchesRole && matchesCompany;
-        })
-        .sort((a, b) => {
-          // Alphabetical by name — primary sort. Fall back to email if name is empty.
-          const aKey = String(a.name || a.email || '').toLowerCase();
-          const bKey = String(b.name || b.email || '').toLowerCase();
-          return aKey.localeCompare(bKey);
+          const matchesTrade =
+            tradeFilter === 'all' ||
+            contactTrades(contact).some(
+              (t) => t.toLowerCase() === tradeFilter.toLowerCase()
+            );
+          return (
+            matchesSearch &&
+            matchesRole &&
+            matchesCompany &&
+            matchesTrade &&
+            matchesBlacklistFilter(contact, blacklistFilter) &&
+            (archivedFilter === 'all'
+              || (archivedFilter === 'only' ? isArchivedContact(contact) : !isArchivedContact(contact)))
+          );
         }),
-    [contacts, searchTerm, roleFilter, companyFilter]
+        sortBy
+      ),
+    [contacts, searchTerm, roleFilter, companyFilter, tradeFilter, blacklistFilter, archivedFilter, sortBy]
+  );
+
+  // Trade group sizes for the grouped (sort-by-trade) section headers.
+  const tradeGroupCounts = useMemo(
+    () => computeTradeGroupCounts(filteredContacts),
+    [filteredContacts]
   );
 
   const uniqueRoles = Array.from(new Set(contacts.map((c) => c.role))).sort();
   const uniqueCompanies = Array.from(
     new Set(contacts.map((c) => c.company).filter(Boolean))
   ).sort();
+  const uniqueContactTrades = Array.from(
+    new Set(contacts.flatMap((c) => contactTrades(c)))
+  ).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
 
   const summaryStats = {
     total: contacts.length,
@@ -839,7 +942,7 @@ export default function Contacts() {
                   onClick={() => setShowImportModal(true)}
                 >
                   <Upload className="h-4 w-4 mr-2" />
-                  Import CSV/Excel
+                  Import CSV
                 </Button>
                 <Button
                   onClick={() => setShowAddModal(true)}
@@ -992,6 +1095,60 @@ export default function Contacts() {
                   ))}
                 </SelectContent>
               </Select>
+              <Select value={tradeFilter} onValueChange={setTradeFilter}>
+                <SelectTrigger className="w-44">
+                  <SelectValue placeholder="Filter by trade" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All Trades</SelectItem>
+                  {uniqueContactTrades.map((trade) => (
+                    <SelectItem key={trade} value={trade}>
+                      {trade}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <Select
+                value={blacklistFilter}
+                onValueChange={(value) => setBlacklistFilter(value as BlacklistFilter)}
+              >
+                <SelectTrigger className="w-44">
+                  <SelectValue placeholder="Blacklist" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All (incl. blacklisted)</SelectItem>
+                  <SelectItem value="hide">Hide blacklisted</SelectItem>
+                  <SelectItem value="only">Blacklisted only</SelectItem>
+                </SelectContent>
+              </Select>
+              <Select
+                value={archivedFilter}
+                onValueChange={(value) => setArchivedFilter(value as 'hide' | 'all' | 'only')}
+              >
+                <SelectTrigger className="w-44">
+                  <SelectValue placeholder="Archived" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="hide">Hide archived</SelectItem>
+                  <SelectItem value="all">All (incl. archived)</SelectItem>
+                  <SelectItem value="only">Archived only</SelectItem>
+                </SelectContent>
+              </Select>
+              <Select
+                value={sortBy}
+                onValueChange={(value) => setSortBy(value as ContactSort)}
+              >
+                <SelectTrigger className="w-48">
+                  <SelectValue placeholder="Sort contacts" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="name">Sort: Name</SelectItem>
+                  <SelectItem value="company">Sort: Company</SelectItem>
+                  <SelectItem value="trade">
+                    Sort: Trade (grouped)
+                  </SelectItem>
+                </SelectContent>
+              </Select>
             </div>
 
             {/* Contacts List */}
@@ -1006,7 +1163,7 @@ export default function Contacts() {
                     <p className="text-gray-600 mb-4">
                       {searchTerm
                         ? 'Try adjusting your search terms'
-                        : 'Get started by adding a contact or importing from CSV/Excel'}
+                        : 'Get started by adding a contact or importing from CSV'}
                     </p>
                     {!searchTerm && (
                       <div className="flex justify-center space-x-2">
@@ -1033,22 +1190,35 @@ export default function Contacts() {
                   </CardContent>
                 </Card>
               ) : (
-                filteredContacts.map((contact) => (
-                  <Card
-                    key={contact.id}
-                    className="hover:shadow-md transition-shadow cursor-pointer"
-                  >
+                filteredContacts.map((contact, index) => (
+                  <Fragment key={contact.id}>
+                    {sortBy === 'trade' &&
+                      (index === 0 ||
+                        primaryTradeKey(filteredContacts[index - 1]) !==
+                          primaryTradeKey(contact)) && (
+                        <div className="flex items-center gap-3 pt-4 first:pt-0">
+                          <Wrench className="h-4 w-4 text-[#C9A96E]" />
+                          <h3 className="font-semibold text-base">
+                            {primaryTrade(contact)}
+                          </h3>
+                          <Badge variant="secondary" className="text-xs">
+                            {tradeGroupCounts.get(primaryTradeKey(contact)) || 0}
+                          </Badge>
+                          <div className="flex-1 border-t border-gray-200" />
+                        </div>
+                      )}
+                    <Card className="hover:shadow-md transition-shadow cursor-pointer">
                     <CardContent className="p-4">
-                      <div className="flex items-center justify-between">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <div
-                          className="flex items-center space-x-4 flex-1 cursor-pointer"
+                          className="flex items-center space-x-4 flex-1 min-w-0 cursor-pointer"
                           onClick={() => handleContactClick(contact)}
                         >
                           <div
                             className={`w-1 h-12 rounded-full ${getRoleColor(contact.role).split(' ')[0]}`}
                           ></div>
-                          <div className="flex-1">
-                            <div className="flex items-center space-x-3">
+                          <div className="flex-1 min-w-0">
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                               <h3 className="font-semibold text-base">
                                 {contact.name}
                               </h3>
@@ -1058,6 +1228,17 @@ export default function Contacts() {
                               >
                                 {contact.role}
                               </Badge>
+                              {isBlacklisted(contact) && (
+                                <Badge
+                                  className="text-xs bg-red-100 text-red-800 border-red-300"
+                                  variant="secondary"
+                                  title={contact.blacklistReason || 'Blacklisted — do not use'}
+                                >
+                                  <Ban className="h-3 w-3 mr-1" />
+                                  Blacklisted — do not use
+                                  {contact.blacklistReason ? `: ${contact.blacklistReason}` : ''}
+                                </Badge>
+                              )}
                             </div>
                             <div className="flex items-center space-x-4 mt-1 text-sm text-gray-600">
                               {contact.company && (
@@ -1100,6 +1281,56 @@ export default function Contacts() {
                               })()}
                               <span>{contact.email}</span>
                               {contact.phone && <span>{contact.phone}</span>}
+                              {(() => {
+                                const license =
+                                  contact.contractorLicenseNumber ||
+                                  contact.licenseNumber ||
+                                  (contact.compliance?.contractorLicense
+                                    ? 'on file'
+                                    : '');
+                                const insurance =
+                                  contact.insuranceExpirationDate ||
+                                  contact.insuranceProvider ||
+                                  contact.insuranceFileUrl ||
+                                  (contact.compliance?.coi ? 'on file' : '');
+                                if (!license && !insurance) return null;
+                                return (
+                                  <>
+                                    {license && (
+                                      <Badge
+                                        variant="outline"
+                                        className="text-xs border-green-300 text-green-800"
+                                        title={`Contractor license: ${license}`}
+                                      >
+                                        License {license}
+                                      </Badge>
+                                    )}
+                                    {insurance && (
+                                      <Badge
+                                        variant="outline"
+                                        className={`text-xs ${
+                                          contact.insuranceExpirationDate &&
+                                          new Date(
+                                            contact.insuranceExpirationDate
+                                          ).getTime() < Date.now()
+                                            ? 'border-red-300 text-red-800'
+                                            : 'border-blue-300 text-blue-800'
+                                        }`}
+                                        title={
+                                          contact.insuranceExpirationDate
+                                            ? `Insurance expires ${contact.insuranceExpirationDate}`
+                                            : 'Insurance on file'
+                                        }
+                                      >
+                                        Insurance
+                                        {contact.insuranceExpirationDate
+                                          ? ` exp. ${contact.insuranceExpirationDate}`
+                                          : ' on file'}
+                                      </Badge>
+                                    )}
+                                  </>
+                                );
+                              })()}
                             </div>
                           </div>
                         </div>
@@ -1197,6 +1428,18 @@ export default function Contacts() {
                               <DropdownMenuItem
                                 onClick={(e) => {
                                   e.stopPropagation();
+                                  toggleBlacklist(contact);
+                                }}
+                                className="text-red-600 hover:text-red-700"
+                              >
+                                <Ban className="h-4 w-4 mr-2" />
+                                {isBlacklisted(contact)
+                                  ? 'Remove from blacklist'
+                                  : 'Blacklist — do not use'}
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                onClick={(e) => {
+                                  e.stopPropagation();
                                   if (
                                     confirm(
                                       'Are you sure you want to delete this contact?'
@@ -1214,8 +1457,9 @@ export default function Contacts() {
                           </DropdownMenu>
                         </div>
                       </div>
-                    </CardContent>
-                  </Card>
+                      </CardContent>
+                    </Card>
+                  </Fragment>
                 ))
               )}
             </div>

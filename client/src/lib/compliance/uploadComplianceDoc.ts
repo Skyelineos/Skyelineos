@@ -82,7 +82,13 @@ export async function uploadComplianceDoc(
   const ext = sanitizeExt(file.name);
   const storagePath = `projects/${projectId}/compliance/${subContactId}/${type}-${ts}.${ext}`;
   const ref = storageRef(storage, storagePath);
-  const task = uploadBytesResumable(ref, file, { contentType: file.type });
+  // uploaderUid: storage.rules (isolation round) make compliance/ staff-only
+  // to read, except the uploader re-reading their own object for the
+  // getDownloadURL below.
+  const task = uploadBytesResumable(ref, file, {
+    contentType: file.type,
+    customMetadata: { uploaderUid: user.uid },
+  });
   await new Promise<void>((resolve, reject) => {
     task.on(
       'state_changed',

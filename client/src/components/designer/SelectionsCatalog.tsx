@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { filterRowsForActiveOrg, orgStamp } from '@/lib/settingsDoc';
 import {
   collection, getDocs, orderBy, query as fsQuery,
   addDoc, serverTimestamp, deleteDoc, doc,
@@ -53,7 +54,7 @@ export default function SelectionsCatalog({ onAddToProject, allowManage }: Selec
         collection(db, 'selectionsCatalog'),
         orderBy('usedCount', 'desc'),
       ));
-      return snap.docs.map(d => ({ id: d.id, ...d.data() } as CatalogItem));
+      return filterRowsForActiveOrg(snap.docs.map(d => ({ id: d.id, ...d.data() } as CatalogItem)));
     },
   });
 

@@ -19,11 +19,13 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import type { Express } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
+import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { MASTER_TASK_SEED, SeedMasterTask } from './masterTasks.seed';
 
 type Db = FirebaseFirestore.Firestore;
-const FieldValue = admin.firestore.FieldValue;
 
 const GC_ROLES = new Set(['admin', 'gc', 'projectManager']);
 
@@ -46,8 +48,13 @@ async function resolveRole(req: any): Promise<{ uid: string; role: string } | nu
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   try {
     const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+    // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+    // here too — this helper verifies its own token, so it must not
+    // depend on the global /api middleware having run first. A
+    // pre-cutoff session fails closed (null → 401) before any role check.
+    if (!isSessionAfterCutoff(decoded)) return null;
     const profile = await admin.firestore().collection('users').doc(decoded.uid).get();
-    const role = profile.exists ? (profile.data() || {}).role : null;
+    const role = profile.exists ? effectiveRole(profile.data()) : null;
     return { uid: decoded.uid, role: role || 'client' };
   } catch {
     return null;

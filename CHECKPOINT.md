@@ -220,9 +220,9 @@ New top-level **Tools** section in the sidebar. First tool: Lumber Takeoff Calcu
 
 ## Test accounts (unchanged)
 
-- gc: `testgc@skyelineos.com` / `SkyeTest2024!`
-- designer: `testdesigner@skyelineos.com` / `SkyeTest2024!`
-- client: `testclient@skyelineos.com` / `SkyeTest2024!`
+- gc: `testgc@skyelineos.com` / (SMOKE_PASSWORD env)
+- designer: `testdesigner@skyelineos.com` / (SMOKE_PASSWORD env)
+- client: `testclient@skyelineos.com` / (SMOKE_PASSWORD env)
 - Tyler: `tyler@skyelinehomes.com` (admin)
 
 ---
@@ -402,9 +402,9 @@ The other Claude Code session in the terminal shipped 4 features in parallel age
 
 ## Test accounts (unchanged)
 
-- gc: testgc@skyelineos.com / SkyeTest2024!
-- designer: testdesigner@skyelineos.com / SkyeTest2024!
-- client: testclient@skyelineos.com / SkyeTest2024!
+- gc: testgc@skyelineos.com / (SMOKE_PASSWORD env)
+- designer: testdesigner@skyelineos.com / (SMOKE_PASSWORD env)
+- client: testclient@skyelineos.com / (SMOKE_PASSWORD env)
 - Tyler: tyler@skyelinehomes.com (admin)
 
 ## Known issues / cleanup items

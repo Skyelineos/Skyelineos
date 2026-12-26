@@ -13,15 +13,41 @@ service firebase.storage {
     // ── Predicates ────────────────────────────────────────────────────────────
     // Pulled from firestore.rules. Storage rules can't import, so re-declare.
 
-    function isSignedIn() { return request.auth != null; }
+    // P0 round 2 / P1: same EMERGENCY SESSION CUTOFF as firestore.rules
+    // isSignedIn() — sessions that started before the cutoff are refused on
+    // every signed-in branch (public-read assets are unaffected). Keep the
+    // constant identical to firestore.rules; remove both together.
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.token.auth_time > 1796582400;
+    }
+
+    // P0 round 2 / P1: customMetadata.uploaderUid grants the uploader
+    // re-read access (isUploader()) and is trusted by the compliance
+    // route, so it must never name anyone but the writer. Any write that
+    // carries uploaderUid must set it to request.auth.uid; deletes
+    // (request.resource == null) and writes without the key pass.
+    function uploaderUidBound() {
+      return request.resource == null
+        || request.resource.metadata == null
+        || request.resource.metadata.get('uploaderUid', request.auth.uid) == request.auth.uid;
+    }
 
     // users/{uid}.role lookup (Cloud Functions stamp this on first login).
     // Defensive: returns null if the user doc doesn't exist (which can happen
     // for a fresh sign-in race) — caller checks for that.
     function userRole() {
+      // Wave 11 revocation mirror of firestore.rules getUserRole().
       return firestore.exists(/databases/(default)/documents/users/$(request.auth.uid))
-        ? firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role
+        ? roleOf(firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data)
         : null;
+    }
+    function roleOf(u) {
+      let s = u.get('status', '');
+      return (u.get('active', true) == false
+        || u.get('isActive', true) == false
+        || u.get('archived', false) == true
+        || s in ['deactivated','disabled','inactive','suspended','archived']) ? 'deactivated' : u.role;
     }
 
     // Admin / GC / PM. Matches firestore.rules isStaff() (which folds in PM).
@@ -30,11 +56,8 @@ service firebase.storage {
     // normalizeRole(), so list every alias the codebase has written:
     //   admin / Admin / gc / GC / projectManager / project_manager / pm
     function isStaff() {
-      return isSignedIn() && (
-        userRole() == 'admin'
-        || userRole() == 'gc'
-        || userRole() == 'projectManager'
-      );
+      let r = userRole();
+      return isSignedIn() && (r == 'admin' || r == 'gc' || r == 'projectManager');
     }
 
     // Per-project membership. Mirrors firestore.rules patterns (isAssignedToProject
@@ -52,115 +75,345 @@ service firebase.storage {
     // the raw `in` check throws and the entire rule expression errors out — even
     // when isStaff() would have returned true on a defensive evaluation.
     // Adding the 'X in data' guards mirrors firestore.rules:75-77 + :110-112.
-    function isOnProject(projectId) {
-      return isStaff()
-        || (isSignedIn()
-            && 'assignedUserIds' in firestore.get(/databases/(default)/documents/projects/$(projectId)).data
-            && firestore.get(/databases/(default)/documents/projects/$(projectId)).data.assignedUserIds is list
-            && request.auth.uid in firestore.get(/databases/(default)/documents/projects/$(projectId)).data.assignedUserIds)
-        || (isSignedIn()
-            && 'clientId' in firestore.get(/databases/(default)/documents/projects/$(projectId)).data
-            && firestore.get(/databases/(default)/documents/projects/$(projectId)).data.clientId == request.auth.uid)
-        || (isSignedIn()
-            && 'clientIds' in firestore.get(/databases/(default)/documents/projects/$(projectId)).data
-            && firestore.get(/databases/(default)/documents/projects/$(projectId)).data.clientIds is list
-            && request.auth.uid in firestore.get(/databases/(default)/documents/projects/$(projectId)).data.clientIds);
+    // ── ISOLATION ROUND (Dec 14 2026) — project-scoped storage ──────────────
+    // The old isOnProject() admitted ANY staff role (so any PM read/wrote
+    // every project's files), and every project member — homeowner and
+    // competing subs included — could read AND write everything under
+    // projects/{id}/** and bids/{id}/**. Rules UNION across overlapping
+    // match blocks, so the legacy `site-logs/**`, `bills/**`,
+    // `subTakeoffs/**`, `communications/**` siblings opened those trees to
+    // any signed-in user regardless of the scoped rule.
+    //
+    // Cross-service budget: every rule below reads at most TWO distinct
+    // Firestore docs — users/{uid} (role + linkedContactId) and ONE of
+    // projects/{id} | communications/{threadId} | subTakeoffs/{id}.
+    // Repeated get()/exists() on the same path are cached per evaluation.
+
+    function project(projectId) {
+      return firestore.get(/databases/(default)/documents/projects/$(projectId)).data;
+    }
+    function projectExists(projectId) {
+      return firestore.exists(/databases/(default)/documents/projects/$(projectId));
+    }
+    function isGCOnly() {
+      return isSignedIn() && (userRole() == 'admin' || userRole() == 'gc');
+    }
+    function isProjectManager() {
+      return isSignedIn() && userRole() == 'projectManager';
+    }
+    // uid on projects/{id}.assignedUserIds (fails closed on a missing doc
+    // or field).
+    function isAssigned(projectId) {
+      return isSignedIn() && userRole() != 'deactivated'
+        && projectExists(projectId)
+        && request.auth.uid in project(projectId).get('assignedUserIds', []);
+    }
+    // admin/GC anywhere; a PM only on an assigned project. Mirrors
+    // firestore.rules isProjectScopedStaff().
+    function isProjectStaff(projectId) {
+      return isGCOnly() || (isProjectManager() && isAssigned(projectId));
+    }
+    // Assigned designer / sub (exact role) — mirrors isAssignedDesigner /
+    // isAssignedSub in firestore.rules.
+    function isAssignedDesigner(projectId) {
+      return userRole() == 'designer' && (isAssigned(projectId)
+        || (projectExists(projectId) && project(projectId).get('assignedDesignerId','') == request.auth.uid));
+    }
+    function isAssignedSub(projectId) {
+      return userRole() == 'sub' && isAssigned(projectId);
+    }
+    // The project's homeowner: legacy clientId == uid, or the contact id
+    // linked on users/{uid}.linkedContactId (same users doc as userRole() —
+    // no extra cross-service call) matching clientId / clientIds[].
+    // Mirrors firestore.rules clientOwns(). (The old storage check compared
+    // the auth uid against clientIds[], which holds CONTACT ids, so it never
+    // matched.)
+    function linkedContactId() {
+      return firestore.exists(/databases/(default)/documents/users/$(request.auth.uid))
+        ? firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.get('linkedContactId', '')
+        : '';
+    }
+    function isProjectClient(projectId) {
+      return isSignedIn()
+        && userRole() == 'client'
+        && projectExists(projectId)
+        && (project(projectId).get('clientId', '') == request.auth.uid
+            || (linkedContactId() != ''
+                && (project(projectId).get('clientId', '') == linkedContactId()
+                    || linkedContactId() in project(projectId).get('clientIds', []))));
+    }
+
+
+    // ── Wave34 size/type caps + delete-split ─────────────────────────────
+    // Every create/update is size-capped and content-type allowlisted so
+    // a compromised or careless account cannot park multi-GB or active
+    // content (HTML/SVG script) in the bucket — public-read trees in
+    // particular must never serve attacker HTML. Deletes are split out
+    // of `write` and narrowed per tree below: being able to upload to a
+    // shared folder no longer implies being able to delete everyone
+    // else's files in it.
+    // Wave35: MIME is case-insensitive when served — 'image/SVG+XML'
+    // must not evade the active-content block. All checks use ct().
+    function ct() {
+      return request.resource.contentType.lower();
+    }
+    function sizeUnderMB(mb) {
+      return request.resource.size < mb * 1024 * 1024;
+    }
+    function notActiveContent() {
+      // Prefix match: 'text/html; charset=utf-8' must not slip past
+      // an exact-equality check and be served as active content.
+      return !ct().matches('text/html.*|image/svg\\+xml.*|application/xhtml\\+xml.*');
+    }
+    // application/octet-stream is allowed alongside the typed forms:
+    // it is the SDK default when no type is set (compat put(), some
+    // blobs) and is served as a download, never rendered as active
+    // content. Content type is client-declared regardless — the cap's
+    // job is that nothing is ever SERVED as html/svg/script.
+    function isMedia() {
+      return notActiveContent()
+        && (ct().matches('image/.*|video/.*|audio/.*')
+            || ct() == 'application/octet-stream');
+    }
+    function isPdfOrImage() {
+      return notActiveContent()
+        && (ct() == 'application/pdf'
+            || ct() == 'application/octet-stream'
+            || ct().matches('image/.*'));
+    }
+    // Project files: media, PDFs, office docs, CSV/text, CAD (dwg/dxf
+    // arrive as octet-stream or vnd.*), zip plan sets.
+    function isProjectFile() {
+      return notActiveContent() && (isMedia()
+        || ct() in [
+          'application/pdf', 'application/octet-stream',
+          'application/msword',
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          'application/vnd.ms-excel',
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'application/vnd.dwg', 'application/acad', 'image/vnd.dwg',
+          'image/x-dwg', 'application/dxf', 'image/vnd.dxf',
+          'application/vnd.ms-powerpoint',
+          'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+          'application/rtf', 'application/vnd.oasis.opendocument.text',
+          'application/vnd.oasis.opendocument.spreadsheet',
+          'application/x-7z-compressed', 'application/vnd.rar',
+          'application/x-rar-compressed', 'message/rfc822',
+          'application/vnd.ms-outlook', 'application/x-dwg',
+          'drawing/x-dwg', 'image/x-dxf',
+          'text/csv', 'text/plain', 'application/zip',
+          'application/x-zip-compressed']
+        || ct().matches('text/(csv|plain|markdown).*|application/(pdf|json|rtf).*'));
     }
 
     // ── User-owned scratch space ──────────────────────────────────────────────
     match /users/{userId}/{allPaths=**} {
-      allow read, write: if isSignedIn() && request.auth.uid == userId;
+      allow read: if isSignedIn() && userRole() != 'deactivated' && request.auth.uid == userId;
+      allow create, update: if isSignedIn() && userRole() != 'deactivated' && request.auth.uid == userId
+        && uploaderUidBound() && sizeUnderMB(25)
+        && (isMedia() || ct() == 'application/pdf');
+      allow delete: if isSignedIn() && userRole() != 'deactivated' && request.auth.uid == userId;
     }
 
-    // ── Project files — gated to project members ──────────────────────────────
-    // Every project participant (assigned staff/designer/sub + the homeowner)
-    // can read AND write project files. Cross-project reads are blocked.
-    match /projects/{projectId}/{allPaths=**} {
-      allow read, write: if isOnProject(projectId);
+    // ── Project files ─────────────────────────────────────────────────────────
+    // Upload call sites (client/src survey, Dec 14 2026), by folder:
+    //   staff only:   plans, bid-packages, bid-submissions, bid-compare,
+    //                 estimate-imports, estimates, lumberTakeoffs, walkthroughs
+    //   + designer:   takeoffs, rfis (RFI attachments, design files, mood
+    //                 board images), channels
+    //   + sub:        rfis, channels, compliance, sub-invoices
+    //   + homeowner:  recommendationPhotos, channels
+    //
+    // READ: project staff; assigned designers/subs and the homeowner read the
+    // shared project folders but NOT the commercially sensitive ones (bid
+    // pricing, competitor bids, estimates, compliance docs, sub invoices,
+    // lumber pricing) — those are staff-only, except that the uploader of a
+    // compliance doc / sub invoice / bid-adjacent file can re-read their own
+    // object (customMetadata.uploaderUid) for the getDownloadURL call every
+    // upload helper makes right after uploading.
+    function sensitiveProjectFolder(folder) {
+      return folder.lower() in ['bid-packages', 'bid-submissions', 'bid-compare',
+                        'estimate-imports', 'estimates', 'lumberTakeoffs',
+                        'compliance', 'sub-invoices'];
+    }
+    function isUploader() {
+      return userRole() != 'deactivated' && resource != null
+        && resource.metadata != null
+        && resource.metadata.get('uploaderUid', '') == request.auth.uid;
+    }
+    // Uploader grant requires CURRENT project membership — removal
+    // from the project revokes read/overwrite/delete of own uploads.
+    function isProjectMember(projectId) {
+      // Lean on purpose: cross-service get() budget. Staff reach the
+      // uploader branch via isProjectStaff in each allow; here only
+      // assigned members (PM/designer/sub in assignedUserIds) and
+      // the project client count as current members.
+      return isAssigned(projectId) || isProjectClient(projectId);
+    }
+    // Single function with lets: repeated predicate calls in the
+    // create allow blew the cross-service get() budget (emulator
+    // denied the uploader's own overwrite).
+    function projectFolderCreateOk(projectId, folder) {
+      let staff = isProjectStaff(projectId);
+      let assigned = isAssigned(projectId);
+      let role = userRole();
+      let client = isProjectClient(projectId);
+      let overwriteOk = resource == null || staff
+        || ((assigned || client) && isUploader());
+      let folderOk = staff
+        || (folder in ['takeoffs', 'rfis', 'channels', 'documents']
+            && role == 'designer'
+            && (assigned || project(projectId).get('assignedDesignerId', '') == request.auth.uid))
+        || (folder in ['rfis', 'channels', 'compliance', 'sub-invoices']
+            && role == 'sub' && assigned)
+        || (folder in ['recommendationPhotos', 'channels'] && client);
+      return overwriteOk && folderOk;
+    }
+    match /projects/{projectId}/{folder}/{allPaths=**} {
+      allow read: if isProjectStaff(projectId)
+        || (!sensitiveProjectFolder(folder)
+            && (isAssignedDesigner(projectId)
+                || isAssignedSub(projectId)
+                || isProjectClient(projectId)))
+        || (isProjectMember(projectId) && isUploader());
+      // Storage `create` covers overwrite uploads too (`update` is
+      // metadata-only), so the overwrite guard lives here: replacing
+      // an existing object (resource != null) is staff/uploader only.
+      allow create: if uploaderUidBound() && sizeUnderMB(100) && isProjectFile()
+        && projectFolderCreateOk(projectId, folder);
+      // Wave35 overwrite-split: update (destroy/tamper existing) is
+      // staff or the object's uploader — folder scope alone let any
+      // assigned sub/designer/client overwrite anyone else's file.
+      allow update: if uploaderUidBound() && sizeUnderMB(100) && isProjectFile()
+        && (isProjectStaff(projectId) || (isProjectMember(projectId) && isUploader()));
+      // Delete-split: project staff, or the uploader of that object.
+      allow delete: if isProjectStaff(projectId)
+        || (isProjectMember(projectId) && isUploader());
     }
 
-    // ── Bid attachments — gated to project members ────────────────────────────
-    // Path: bids/{projectId}/{subId}/... (sub bid submissions). The bid sub is
-    // on the project's assignedUserIds the moment they're a candidate, so the
-    // existing isOnProject() membership rule covers them. Staff read freely.
-    match /bids/{projectId}/{allPaths=**} {
-      allow read, write: if isOnProject(projectId);
+    // ── Bid attachments — staff + the OWNING sub only ─────────────────────────
+    // Path (SubBidSubmissionForm, the only writer):
+    //   bids/{projectId}/{subUid}/{coi-|quote-|}{ts}-{name}
+    // where {subUid} is the submitting sub's Firebase Auth uid. The old rule
+    // let ANY project member (homeowner, competing subs) read every sub's
+    // quote/COI here. Invited subs are often NOT on assignedUserIds, so the
+    // owning-sub branch keys on the path uid, not project membership.
+    match /bids/{projectId}/{subId}/{allPaths=**} {
+      allow read: if isProjectStaff(projectId)
+        || (isSignedIn() && userRole() == 'sub' && request.auth.uid == subId);
+      // Wave38 bids-overwrite: this tree missed the Wave36 create
+      // guard — a sub could re-upload different bytes over their
+      // submitted quote/COI (or delete it) after submission/award,
+      // and an assigned PM could overwrite any sub's evidence.
+      // Create is new-object-only for sub/PM (the form already uses
+      // timestamped unique names); replacing/deleting bid evidence
+      // is GC/admin only.
+      allow create: if uploaderUidBound() && sizeUnderMB(25) && isPdfOrImage()
+        && (resource == null || isGCOnly())
+        && (isProjectStaff(projectId)
+        || (isSignedIn() && userRole() == 'sub' && request.auth.uid == subId));
+      allow update: if uploaderUidBound() && sizeUnderMB(25) && isPdfOrImage()
+        && isGCOnly();
+      allow delete: if isGCOnly();
     }
 
-    // ── Site-log media — gated to project members ─────────────────────────────
-    // Convention: paths begin with the projectId — site-logs/{projectId}/**.
+    // ── Site-log media ────────────────────────────────────────────────────────
+    // site-logs/{projectId}/{logId}/{entryId}.{ext} — written by staff
+    // (NewLogDialog) and the homeowner (ClientSiteLog). Subs/designers have
+    // no site-log surface. The legacy `site-logs/**` any-signed-in sibling is
+    // REMOVED: every current upload is project-prefixed; any legacy
+    // un-prefixed object now resolves {projectId} to a non-project name and
+    // is readable by admin/GC only (isGCOnly short-circuits).
     match /site-logs/{projectId}/{allPaths=**} {
-      allow read, write: if isOnProject(projectId);
-    }
-    // Legacy / un-prefixed site-log uploads (no projectId in path). Cannot scope
-    // these without rewriting upload call sites — leave gated on auth as a
-    // stop-gap and surface as a follow-up so the next pass can either migrate
-    // the paths or delete the un-scoped files.
-    // TODO Stream-1-followup: audit existing site-logs/** uploads (e.g. is
-    // SiteLogEntry.tsx writing site-logs/{projectId}/... in every call site?).
-    // Migrate any un-prefixed paths into a project subfolder, then drop this
-    // permissive sibling rule.
-    match /site-logs/{allPaths=**} {
-      allow read, write: if isSignedIn();
+      allow read: if isProjectStaff(projectId) || isProjectClient(projectId);
+      // 250MB: phone walkthrough video. Media only.
+      allow create: if uploaderUidBound() && sizeUnderMB(250) && isMedia()
+        && (resource == null || isProjectStaff(projectId))
+        && (isProjectStaff(projectId) || isProjectClient(projectId));
+      // Update matches delete: staff only (client creates, staff curate).
+      allow update: if uploaderUidBound() && sizeUnderMB(250) && isMedia()
+        && isProjectStaff(projectId);
+      allow delete: if isProjectStaff(projectId);
     }
 
-    // ── Vendor bills — gated to project members ───────────────────────────────
-    // Convention: bills/{projectId}/{billId}/{filename}. Firestore /bills rule
-    // gates which users can create the metadata; we mirror per-project membership
-    // for the binary itself so cross-project bill PDFs don't leak.
-    match /bills/{projectId}/{allPaths=**} {
-      allow read, write: if isOnProject(projectId);
-    }
-    // Legacy / un-prefixed bill uploads. Same caveat as site-logs above.
-    // TODO Stream-1-followup: confirm bill upload call sites all use
-    // bills/{projectId}/... and drop this fallback if so.
+    // ── Vendor bills — GC/admin only ──────────────────────────────────────────
+    // The only writer (Bills.tsx, admin/gc) uses bills/{YYYY-MM}/{file} — the
+    // month lands in the old {projectId} slot, so it only ever worked through
+    // the any-signed-in fallback, which let EVERY user read/write every bill.
+    // Bills are company financials (Firestore: financials is isGCOnly()).
     match /bills/{allPaths=**} {
-      allow read, write: if isSignedIn();
+      allow read: if isGCOnly();
+      allow create, update: if isGCOnly() && uploaderUidBound()
+        && sizeUnderMB(25) && isPdfOrImage();
+      allow delete: if isGCOnly();
     }
 
-    // ── Sub takeoff PDFs — gated to project members ───────────────────────────
-    // Convention: subTakeoffs/{projectId}/{takeoffId}/{filename}. Firestore rule
-    // controls per-doc visibility; Storage mirrors project membership.
-    match /subTakeoffs/{projectId}/{allPaths=**} {
-      allow read, write: if isOnProject(projectId);
-    }
-    // Legacy / un-prefixed sub takeoff uploads.
-    // TODO Stream-1-followup: same as bills — confirm path convention and drop
-    // this permissive sibling once verified.
+    // ── Sub takeoff PDFs — the owning sub + GC ────────────────────────────────
+    // subTakeoffs/{takeoffId}/{file} (TakeoffStudio for a sub). The bytes are
+    // uploaded BEFORE the Firestore doc subTakeoffs/{takeoffId} exists, so
+    // ownership is stamped in customMetadata.uploaderUid on the object
+    // itself (TakeoffStudio sets it); reads require the stored uploader or
+    // GC/admin. Firestore subTakeoffs reads are owner + GC as well.
     match /subTakeoffs/{allPaths=**} {
-      allow read, write: if isSignedIn();
+      allow read: if isGCOnly() || (isSignedIn() && isUploader());
+      allow create: if isSignedIn()
+        && (resource == null || isGCOnly() || isUploader())
+        && (userRole() == 'sub' || isGCOnly())
+        && sizeUnderMB(50)
+        && (ct() == 'application/pdf'
+            || ct() == 'application/octet-stream')
+        && request.resource.metadata != null
+        && request.resource.metadata.get('uploaderUid', '') == request.auth.uid;
+      allow update: if uploaderUidBound() && sizeUnderMB(50)
+        && (ct() == 'application/pdf'
+            || ct() == 'application/octet-stream')
+        && (isGCOnly() || (isSignedIn() && isUploader()
+        && request.resource.metadata.get('uploaderUid', '') == request.auth.uid));
+      allow delete: if isGCOnly() || (isSignedIn() && isUploader());
     }
 
-    // ── Content Studio media (project-scoped) ─────────────────────────────────
-    // Project-scoped paths: content/{projectId}/{mediaId}/{filename}. Cross-
-    // project reads previously leaked the full social-post pipeline.
-    match /content/{projectId}/{allPaths=**} {
-      allow read, write: if isOnProject(projectId);
-    }
-    // Global Content Studio media that isn't tied to a project (e.g. brand-level
-    // marketing posts). Staff-only write; reads stay auth-gated since these are
-    // not public marketing assets (the salesPitch / branding paths handle that).
-    // TODO Stream-1-followup: split this into project-scoped vs. company-scoped
-    // upload UIs so we can drop this catch-all and require explicit scoping.
+    // ── Content Studio media ──────────────────────────────────────────────────
+    // No client code writes content/** today (server reads via Admin SDK).
+    // Staff-only both ways; the project-scoped branch follows project staff.
     match /content/{allPaths=**} {
-      allow read: if isSignedIn();
-      allow write: if isStaff();
+      allow read: if isGCOnly();
+      allow create, update: if isGCOnly() && uploaderUidBound() && sizeUnderMB(250)
+        && (isMedia() || ct() == 'application/pdf');
+      allow delete: if isGCOnly();
     }
 
-    // ── Communication Center attachments — gated to project members ───────────
-    // Convention: communications/{projectId}/{threadId}/{filename}. Firestore
-    // /communications rule still enforces per-thread visibility; this gates the
-    // binary so other projects' attachments aren't enumerable via URL guess.
-    match /communications/{projectId}/{allPaths=**} {
-      allow read, write: if isOnProject(projectId);
+    // ── Communication Center attachments ─────────────────────────────────────
+    // communications/{threadId}/{ts}-{name} (lib/communications/upload.ts) —
+    // the old {projectId} slot actually held the THREAD id, so only the
+    // any-signed-in fallback made uploads work, and every attachment of
+    // every thread was readable by any signed-in user. Now mirrors the
+    // Firestore communications rule: staff (the Firestore rule admits
+    // isGC()) or a member of that thread (memberUids).
+    function commThread(threadId) {
+      return firestore.get(/databases/(default)/documents/communications/$(threadId)).data;
     }
-    // Cross-project / 1:1 thread attachments (no projectId in path — e.g. a
-    // GC-to-vendor thread not tied to a specific job).
-    // TODO Stream-1-followup: thread docs carry projectId in Firestore even when
-    // they aren't strictly project threads. Once the upload path adopts that id
-    // consistently, drop this fallback.
-    match /communications/{allPaths=**} {
-      allow read, write: if isSignedIn();
+    match /communications/{threadId}/{allPaths=**} {
+      // PM only when a thread member; GC/admin anywhere. Uploader
+      // overwrite/delete requires current membership.
+      function commMember() {
+        return isSignedIn() && userRole() != 'deactivated'
+          && firestore.exists(/databases/(default)/documents/communications/$(threadId))
+          && request.auth.uid in commThread(threadId).get('memberUids', []);
+      }
+      allow read: if isGCOnly() || commMember();
+      allow create: if uploaderUidBound() && sizeUnderMB(100) && isProjectFile()
+        && (isGCOnly() || (commMember() && (resource == null || isUploader())));
+      allow update: if uploaderUidBound() && sizeUnderMB(100) && isProjectFile()
+        && (isGCOnly() || (commMember() && isUploader()));
+      allow delete: if isGCOnly() || (commMember() && isUploader());
+    }
+
+    // ── Subcontractor documents (W-9 / insurance / agreement) ───────────────
+    // contact-documents/{org}/{contactId}/{type}-... written and read ONLY
+    // by Cloud Functions (Admin SDK bypasses rules; GET mints a 5-minute
+    // signed URL). No client access at all — a W-9 carries a tax ID.
+    match /contact-documents/{allPaths=**} {
+      allow read, write: if false;
     }
 
     // ── Global assets — public read, staff-only write ─────────────────────────
@@ -173,27 +426,42 @@ service firebase.storage {
 
     match /styleQuiz/{allPaths=**} {
       allow read: if true;
-      allow write: if isStaff();
+      // Wave33: GC/admin write (public-read assets; PM excluded).
+      allow create, update: if isGCOnly() && uploaderUidBound() && sizeUnderMB(100)
+        && (isMedia() || ct() == 'application/pdf');
+      allow delete: if isGCOnly();
     }
 
     match /styleLibrary/{allPaths=**} {
       allow read: if true;
-      allow write: if isStaff();
+      // Wave17: admin/GC only write/delete (PM excluded).
+      allow create, update: if isGCOnly() && uploaderUidBound() && sizeUnderMB(100)
+        && (isMedia() || ct() == 'application/pdf');
+      allow delete: if isGCOnly();
     }
 
     match /public/{allPaths=**} {
       allow read: if true;
-      allow write: if isStaff();
+      // Wave33: GC/admin write (public-read assets; PM excluded).
+      allow create, update: if isGCOnly() && uploaderUidBound() && sizeUnderMB(100)
+        && (isMedia() || ct() == 'application/pdf');
+      allow delete: if isGCOnly();
     }
 
     match /branding/{allPaths=**} {
       allow read: if true;
-      allow write: if isStaff();
+      // Wave33: GC/admin write (public-read assets; PM excluded).
+      allow create, update: if isGCOnly() && uploaderUidBound() && sizeUnderMB(100)
+        && (isMedia() || ct() == 'application/pdf');
+      allow delete: if isGCOnly();
     }
 
     match /salesPitch/{allPaths=**} {
       allow read: if true;
-      allow write: if isStaff();
+      // Wave33: GC/admin write (public-read assets; PM excluded).
+      allow create, update: if isGCOnly() && uploaderUidBound() && sizeUnderMB(100)
+        && (isMedia() || ct() == 'application/pdf');
+      allow delete: if isGCOnly();
     }
   }
 }

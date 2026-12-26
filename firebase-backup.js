@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// QUARANTINED wave4: legacy prod export with no dry-run. Use scripts/tenant-backup-rehearsal.mjs (Tyler-gated).
+console.error('Refusing: legacy backup quarantined. See scripts/tenant-backup-rehearsal.mjs');
+process.exit(2);
 
 /**
  * Firebase Backup Script for Skyelineos Construction Management

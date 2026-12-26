@@ -9,9 +9,13 @@
 // end-to-end test send through the same engine production uses.
 
 import type { Express } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
+import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { TRIGGER_CATALOG, AUDIENCES, defaultFlow, getTrigger, Audience } from './triggerCatalog';
-import { fireTrigger } from './fireTrigger';
+import { fireTrigger, notificationRulesDoc } from './fireTrigger';
+import { singletonScope, requestedOrgIdFromReq } from '../lib/tenantAuth';
 
 async function requireAdmin(req: any, res: any): Promise<string | null> {
   const authHeader = req.headers.authorization;
@@ -21,8 +25,18 @@ async function requireAdmin(req: any, res: any): Promise<string | null> {
   }
   try {
     const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+    // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+    // here too — this helper verifies its own token, so it must not
+    // depend on the global /api middleware having run first. A
+    // pre-cutoff session is rejected with 401 here (not just a null
+    // return — the callers return silently on null, so a bare null
+    // would leave the request hanging with no response).
+    if (!isSessionAfterCutoff(decoded)) {
+      res.status(401).json({ error: 'Session expired — please sign in again' });
+      return null;
+    }
     const snap = await admin.firestore().collection('users').doc(decoded.uid).get();
-    const role = snap.exists ? (snap.data() as any)?.role : null;
+    const role = snap.exists ? effectiveRole(snap.data()) : null;
     if (role !== 'admin' && role !== 'gc') {
       res.status(403).json({ error: 'Admin only' });
       return null;
@@ -76,7 +90,8 @@ export function registerNotificationRulesRoutes(app: Express, db: admin.firestor
   app.post('/api/notifications/rules/init', async (req: any, res: any) => {
     const uid = await requireAdmin(req, res);
     if (!uid) return;
-    const ref = db.doc('settings/notificationRules');
+    const scope = await singletonScope(db as any, uid, requestedOrgIdFromReq(req));
+    const ref = db.doc(notificationRulesDoc(scope));
     const snap = await ref.get();
     const existing = (snap.exists ? (snap.data() as any) : {})?.flows || {};
     const defaults = buildDefaults();
@@ -87,7 +102,7 @@ export function registerNotificationRulesRoutes(app: Express, db: admin.firestor
     }
     await ref.set({
       flows,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
       updatedBy: uid,
     }, { merge: true });
     return res.json({ ok: true, flows });

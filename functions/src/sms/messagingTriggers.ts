@@ -17,6 +17,7 @@
 // guide rules automatically (handled in messagingAgent.ts).
 
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import type { firestore as adminFirestore } from 'firebase-admin';
 import { generateOutbound } from './messagingAgent';
 import { sendSms, SMS_COLLECTIONS } from './smsService';
@@ -255,7 +256,7 @@ async function fanOut(
       projectName: job.projectName,
       recipients: result.recipients,
       meta,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
     });
   } catch (e) {
     console.warn('[sms-triggers] failed to write trigger event log', e);

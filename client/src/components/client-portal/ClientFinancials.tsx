@@ -8,9 +8,11 @@ import { CLIENT_PHASES as PHASES } from '@/lib/clientPhases';
 import { useAuth } from '@/hooks/use-auth';
 import { useToast } from '@/hooks/use-toast';
 import { getQboStatus, createDrawPaymentLink } from '@/lib/qbo';
+import ClientInvoicesPanel from './ClientInvoicesPanel';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
+import { knownProgress, formatProgress, progressBarValue } from '@/lib/projectProgress';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -378,19 +380,22 @@ export default function ClientFinancials({ projectId, userRole }: ClientFinancia
   // ─── Derived numbers ─────────────────────────────────────────────────────
 
   const contractAmount = project.contractAmount ?? 0;
+  // Credit COs store a positive amount; they subtract from the contract.
+  const signedCo = (co: ChangeOrder) =>
+    ((co as any).type === 'credit' ? -Math.abs(co.amount || 0) : (co.amount || 0));
   const approvedCOs = changeOrders
     .filter(co => co.status === 'approved')
-    .reduce((sum, co) => sum + (co.amount || 0), 0);
+    .reduce((sum, co) => sum + signedCo(co), 0);
   const pendingCOs = changeOrders
     .filter(co => co.status === 'pending')
-    .reduce((sum, co) => sum + (co.amount || 0), 0);
+    .reduce((sum, co) => sum + signedCo(co), 0);
   const currentContract = contractAmount + approvedCOs;
   const totalPaid = draws
     .filter(d => d.status === 'paid')
     .reduce((sum, d) => sum + (d.paidAmount ?? d.amount), 0);
   const remaining = currentContract - totalPaid;
   const overUnder = contractAmount > 0 ? approvedCOs : 0;
-  const progress = project.progress ?? 0;
+  const progress = knownProgress(project.progress); // null = not set, never fake 0%
   const phaseIndex = PHASES.indexOf(project.currentPhase || '');
   const days = daysRemaining(project.estimatedCompletion);
 
@@ -432,6 +437,9 @@ export default function ClientFinancials({ projectId, userRole }: ClientFinancia
 
   return (
     <div className="p-6 space-y-8">
+
+      {/* ── Your Invoices (payments core, homeowner-scoped) ──────── */}
+      <ClientInvoicesPanel projectId={projectId} />
 
       {/* ── Budget Summary ───────────────────────────────────────── */}
       <div>
@@ -618,8 +626,8 @@ export default function ClientFinancials({ projectId, userRole }: ClientFinancia
           <div>
             <div className="flex items-center justify-between mb-2">
               <div>
-                <span className="text-3xl font-bold" style={{ color: '#C9A96E' }}>{progress}%</span>
-                <span className="text-gray-500 text-sm ml-2">complete</span>
+                <span className="text-3xl font-bold" style={{ color: '#C9A96E' }}>{formatProgress(progress)}</span>
+                <span className="text-gray-500 text-sm ml-2">{progress === null ? '' : 'complete'}</span>
               </div>
               {project.currentPhase && (
                 <span className="text-sm font-medium px-3 py-1 rounded-full"
@@ -631,7 +639,7 @@ export default function ClientFinancials({ projectId, userRole }: ClientFinancia
             <div className="h-3 bg-gray-100 rounded-full overflow-hidden">
               <div
                 className="h-full rounded-full transition-all"
-                style={{ width: `${progress}%`, backgroundColor: '#C9A96E' }}
+                style={{ width: `${progressBarValue(progress)}%`, backgroundColor: '#C9A96E' }}
               />
             </div>
           </div>
@@ -779,8 +787,8 @@ export default function ClientFinancials({ projectId, userRole }: ClientFinancia
                     {co.description && <p className="text-xs text-gray-500 truncate">{co.description}</p>}
                   </div>
                   <div className="text-right flex-shrink-0">
-                    <p className={`text-sm font-bold ${co.amount > 0 ? 'text-amber-700' : 'text-green-700'}`}>
-                      {co.amount > 0 ? '+' : ''}{fmt(co.amount)}
+                    <p className={`text-sm font-bold ${signedCo(co) > 0 ? 'text-amber-700' : 'text-green-700'}`}>
+                      {signedCo(co) > 0 ? '+' : ''}{fmt(signedCo(co))}
                     </p>
                   </div>
                   {statusMap && (

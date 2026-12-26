@@ -8,6 +8,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import Anthropic from '@anthropic-ai/sdk';
 import { adminOnly } from './adminAuth';
 import { resolveLane, Lane } from './laneResolver';
@@ -183,7 +184,7 @@ export function registerBrainPass(app: Express, db: FirebaseFirestore.Firestore)
             clarificationQuestion: extract.clarificationQuestion || null,
             lane,
             reviewStatus: 'pending',
-            processedAt: admin.firestore.FieldValue.serverTimestamp(),
+            processedAt: FieldValue.serverTimestamp(),
             modelUsed: MODEL,
             inputTokens,
             outputTokens,
@@ -191,7 +192,7 @@ export function registerBrainPass(app: Express, db: FirebaseFirestore.Firestore)
           });
 
           await rawDoc.ref.update({
-            processedAt: admin.firestore.FieldValue.serverTimestamp(),
+            processedAt: FieldValue.serverTimestamp(),
             processedItemId: processedRef.id,
           });
           succeeded += 1;
@@ -205,7 +206,7 @@ export function registerBrainPass(app: Express, db: FirebaseFirestore.Firestore)
           // brainErrors view and let the operator decide what to do.
           try {
             await rawDoc.ref.update({
-              brainErrors: admin.firestore.FieldValue.arrayUnion(
+              brainErrors: FieldValue.arrayUnion(
                 `${new Date().toISOString()}: ${e?.message || 'unknown'}`,
               ),
             });
@@ -220,7 +221,7 @@ export function registerBrainPass(app: Express, db: FirebaseFirestore.Firestore)
         {
           spendDate: today,
           spendTodayUsd: spendEnd,
-          lastBrainPassAt: admin.firestore.FieldValue.serverTimestamp(),
+          lastBrainPassAt: FieldValue.serverTimestamp(),
         },
         { merge: true },
       );
@@ -293,7 +294,7 @@ async function writeBrainRun(
   },
 ): Promise<void> {
   const payload: any = {
-    triggeredAt: admin.firestore.Timestamp.fromMillis(data.triggeredAt),
+    triggeredAt: Timestamp.fromMillis(data.triggeredAt),
     triggeredByUid: data.triggeredByUid,
     itemsProcessed: data.itemsProcessed,
     itemsSucceeded: data.itemsSucceeded,

@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { collection, getDocs, query as fsQuery } from 'firebase/firestore';
+import { collection, getDocs, doc, getDoc, query as fsQuery } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -42,7 +42,15 @@ export default function PhaseTimelineView({ projectId, asOf = new Date(), phaseD
     queryKey: ['project-selections', projectId],
     queryFn: async () => {
       const snap = await getDocs(collection(db, 'projects', projectId, 'selections'));
-      return snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
+      // Internal split: actualCost lives in internal/data — merge for this
+      // designer/staff view (denied reads just leave it undefined).
+      return Promise.all(snap.docs.map(async d => {
+        const internalSnap = await getDoc(
+          doc(db, 'projects', projectId, 'selections', d.id, 'internal', 'data'),
+        ).catch(() => null);
+        const internal = internalSnap?.exists() ? (internalSnap.data() as any) : {};
+        return { id: d.id, ...(d.data() as any), ...internal };
+      }));
     },
   });
 

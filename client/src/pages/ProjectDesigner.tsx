@@ -71,7 +71,7 @@ export default function ProjectDesigner() {
   if (!hasPortalAccess(role)) {
     return (
       <ProjectLayout projectId={projectId} projectName="Designer Portal">
-        <div className="p-6">
+        <div className="p-3 sm:p-6 min-w-0 max-w-full overflow-x-clip">
           <ErrorState message="You don't have access to the Designer Portal for this project." />
         </div>
       </ProjectLayout>
@@ -80,7 +80,7 @@ export default function ProjectDesigner() {
   if (projectLoading) {
     return (
       <ProjectLayout projectId={projectId} projectName="Loading…">
-        <div className="p-6">
+        <div className="p-3 sm:p-6 min-w-0 max-w-full overflow-x-clip">
           <LoadingState label="Loading project…" />
         </div>
       </ProjectLayout>
@@ -89,7 +89,7 @@ export default function ProjectDesigner() {
   if (projectError || !project) {
     return (
       <ProjectLayout projectId={projectId} projectName="Designer Portal">
-        <div className="p-6">
+        <div className="p-3 sm:p-6 min-w-0 max-w-full overflow-x-clip">
           <ErrorState message={projectError || 'Project unavailable'} />
         </div>
       </ProjectLayout>

@@ -14,7 +14,7 @@ import {
 } from '@/components/ui/select';
 import {
   collection, query, where, onSnapshot, addDoc, updateDoc,
-  doc, getDocs, Timestamp, orderBy,
+  doc, Timestamp, orderBy,
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { useAuth } from '@/hooks/use-auth';
@@ -22,6 +22,7 @@ import {
   Plus, ChevronLeft, ChevronRight, Clock, Users,
 } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
+import { useScopedProjectList } from '@/hooks/useProjectScope';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -304,7 +305,7 @@ export default function Timesheet() {
   const [weekStart, setWeekStart] = useState<Date>(() => startOfWeek(new Date()));
   const [entries, setEntries] = useState<TimesheetEntry[]>([]);
   const [teamEntries, setTeamEntries] = useState<TimesheetEntry[]>([]);
-  const [projects, setProjects] = useState<Project[]>([]);
+  const projects = useScopedProjectList() as Project[];
   const [logOpen, setLogOpen] = useState(false);
   const [editEntry, setEditEntry] = useState<TimesheetEntry | null>(null);
   const [prefillDate, setPrefillDate] = useState<string | undefined>();
@@ -314,13 +315,6 @@ export default function Timesheet() {
 
   const weekDates = Array.from({ length: 7 }, (_, i) => toYMD(addDays(weekStart, i)));
   const weekEnd = addDays(weekStart, 6);
-
-  // Load projects
-  useEffect(() => {
-    getDocs(collection(db, 'projects')).then(snap => {
-      setProjects(snap.docs.map(d => ({ id: d.id, name: (d.data() as { name?: string }).name ?? d.id })));
-    }).catch(console.error);
-  }, []);
 
   // Load my entries
   useEffect(() => {

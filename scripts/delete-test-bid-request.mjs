@@ -12,7 +12,7 @@ if (!projectId || !requestId) {
 }
 
 const EMAIL = process.env.SMOKE_EMAIL    || 'testgc@skyelineos.com';
-const PASS  = process.env.SMOKE_PASSWORD || 'SkyeTest2024!';
+const PASS  = process.env.SMOKE_PASSWORD; if (!PASS) { console.error('SMOKE_PASSWORD env required'); process.exit(1); }
 const FS = 'https://firestore.googleapis.com/v1/projects/skyelineos/databases/(default)/documents';
 
 const browser = await chromium.launch({ headless: true });

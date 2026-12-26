@@ -1,13 +1,19 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import {
-  collection, query, orderBy, onSnapshot, addDoc, updateDoc,
-  doc, serverTimestamp
+  collection, orderBy, onSnapshot, addDoc, doc, getDoc,
+  serverTimestamp
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { checkContractForChangeOrder } from '@/lib/changeOrders/contractGuard';
+import { authFetch } from '@/lib/authFetch';
+import { listenScoped, tsMillis, type ProjectScope } from '@/lib/projectScope';
+import { useProjectScope, useScopedProjectList } from '@/hooks/useProjectScope';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
+import { StatusBadge } from '@/components/ui/StatusBadge';
+import { EmptyState } from '@/components/common/EmptyState';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
@@ -23,7 +29,9 @@ import {
   TrendingUp, Clock, DollarSign, Calendar
 } from 'lucide-react';
 
-type COStatus = 'pending' | 'approved' | 'rejected' | 'voided';
+// Canonical decision statuses are approved/declined/voided (server
+// decision endpoint); 'rejected' is legacy display-only.
+type COStatus = 'pending' | 'approved' | 'declined' | 'rejected' | 'voided';
 type COType = 'addition' | 'credit' | 'allowance';
 
 interface ChangeOrder {
@@ -38,6 +46,11 @@ interface ChangeOrder {
   status: COStatus;
   type: COType;
   reason?: string;
+  // Round 8 budget/draw link: tradeCategory is chosen at create;
+  // budgetTrade/drawPeriodLabel are stamped server-side at approval.
+  tradeCategory?: string;
+  budgetTrade?: string;
+  drawPeriodLabel?: string | null;
   createdAt?: string | Date | { toDate: () => Date };
   approvedAt?: unknown;
   approvedBy?: string;
@@ -63,6 +76,7 @@ type COFormData = {
   amount: string;
   type: COType;
   reason: string;
+  tradeCategory: string;
 };
 
 const defaultForm = (): COFormData => ({
@@ -74,17 +88,9 @@ const defaultForm = (): COFormData => ({
   clientName: '',
   amount: '',
   type: 'addition',
-  reason: ''
+  reason: '',
+  tradeCategory: ''
 });
-
-function statusBadge(status: COStatus): string {
-  switch (status) {
-    case 'pending': return 'bg-amber-100 text-amber-700 border-amber-200';
-    case 'approved': return 'bg-green-100 text-green-700 border-green-200';
-    case 'rejected': return 'bg-red-100 text-red-700 border-red-200';
-    case 'voided': return 'bg-gray-100 text-gray-600 border-gray-200';
-  }
-}
 
 function typeBadge(type: COType): string {
   switch (type) {
@@ -149,32 +155,129 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
   };
   const [formData, setFormData] = useState<COFormData>(defaultForm());
   const [isSaving, setIsSaving] = useState(false);
+  // QA wave 2C: contract total of the project picked in the New CO
+  // dialog, so a missing/invalid contract total warns before submit.
+  // The submit handler re-fetches fresh — this is display only.
+  const [dialogContract, setDialogContract] = useState<
+    { projectId: string; contractAmount: unknown } | 'loading' | 'error' | null
+  >(null);
+  useEffect(() => {
+    if (!dialogOpen || !formData.projectId) { setDialogContract(null); return; }
+    let cancelled = false;
+    setDialogContract('loading');
+    getDoc(doc(db, 'projects', formData.projectId))
+      .then(snap => {
+        if (cancelled) return;
+        setDialogContract(snap.exists()
+          ? { projectId: formData.projectId, contractAmount: (snap.data() as any).contractAmount }
+          : 'error');
+      })
+      .catch(() => { if (!cancelled) setDialogContract('error'); });
+    return () => { cancelled = true; };
+  }, [dialogOpen, formData.projectId]);
+  // Signed delta for the guard: a credit CO's amount is stored positive
+  // but subtracts (server signedChangeOrderDelta). Probe with the real
+  // signed amount so an oversized credit warns in the dialog; fall back
+  // to 1 while the amount field is empty/invalid so a missing contract
+  // total still warns before anything is typed.
+  const dialogSignedAmount = (() => {
+    const parsed = parseFloat(formData.amount);
+    if (!Number.isFinite(parsed) || parsed === 0) return 1;
+    return formData.type === 'credit' ? -Math.abs(parsed) : parsed;
+  })();
+  const contractProbe = (() => {
+    if (!dialogOpen) return null;
+    if (dialogContract && dialogContract !== 'loading' && dialogContract !== 'error'
+        && dialogContract.projectId === formData.projectId) {
+      return checkContractForChangeOrder({ contractAmount: dialogContract.contractAmount }, dialogSignedAmount);
+    }
+    return null;
+  })();
+  const contractWarning = (() => {
+    if (!dialogOpen) return null;
+    if (dialogContract === 'error') {
+      return 'Could not verify this project\'s contract total. A non-zero change order will not be created until it can be verified.';
+    }
+    return contractProbe && !contractProbe.ok ? contractProbe.message : null;
+  })();
+  // No other UI sets project.contractAmount (why 10/11 projects lack
+  // one) — let the builder record it right here instead of dead-ending
+  // the first change order (Claude check, Dec 17 2026).
+  const [contractTotalInput, setContractTotalInput] = useState('');
+  const [isSavingContract, setIsSavingContract] = useState(false);
+  // Only a missing/invalid total gets the record-it-here input; an
+  // oversized credit against a recorded total is fixed by reducing
+  // the credit, not by re-recording the total.
+  const canSetContractTotal = !!contractProbe && !contractProbe.ok
+    && (contractProbe.reason === 'missing' || contractProbe.reason === 'invalid')
+    && !!formData.projectId;
+  const handleSetContractTotal = async () => {
+    const value = parseFloat(contractTotalInput.replace(/[$,\s]/g, ''));
+    if (!formData.projectId || !Number.isFinite(value) || value <= 0) {
+      toast({ title: 'Enter the contract total', description: 'The contract total must be a number greater than $0.', variant: 'destructive' });
+      return;
+    }
+    setIsSavingContract(true);
+    try {
+      const resp = await authFetch(`/api/projects/${formData.projectId}/contract-amount`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contractAmount: value }),
+      });
+      if (!resp.ok) throw new Error((await resp.json().catch(() => ({})))?.error || 'Could not record contract total');
+      setDialogContract({ projectId: formData.projectId, contractAmount: value });
+      setContractTotalInput('');
+      toast({ title: 'Contract total recorded', description: 'You can create the change order now.' });
+    } catch (error: unknown) {
+      toast({
+        title: 'Could not record contract total',
+        description: error instanceof Error ? error.message : 'Try again, or ask an admin to record it.',
+        variant: 'destructive',
+      });
+    } finally {
+      setIsSavingContract(false);
+    }
+  };
 
   // Subscribe to changeOrders
+  // Isolation round (Dec 14 2026): changeOrders reads are project-scoped
+  // for PMs → per-project queries; admin/gc keep one listener.
+  const roleScope = useProjectScope();
+  const scope: ProjectScope = useMemo(
+    () => (scopedProjectId ? { kind: 'projects', projectIds: [scopedProjectId] } : roleScope),
+    [scopedProjectId, roleScope],
+  );
   useEffect(() => {
-    const q = query(collection(db, 'changeOrders'), orderBy('createdAt', 'desc'));
-    const unsub = onSnapshot(q, (snap) => {
-      setChangeOrders(snap.docs.map(d => ({ id: d.id, ...d.data() } as ChangeOrder)));
-      setIsLoading(false);
-    }, () => setIsLoading(false));
-    return unsub;
-  }, []);
-
-  // Subscribe to projects
-  useEffect(() => {
-    const unsub = onSnapshot(collection(db, 'projects'), (snap) => {
-      setProjects(snap.docs.map(d => ({ id: d.id, name: (d.data() as { name: string }).name })));
+    return listenScoped({
+      db,
+      collectionName: 'changeOrders',
+      scope,
+      allModeConstraints: [orderBy('createdAt', 'desc')],
+      onData: (docs) => {
+        const rows = docs.map(d => ({ id: d.id, ...d.data } as ChangeOrder));
+        rows.sort((a: any, b: any) => tsMillis(b.createdAt) - tsMillis(a.createdAt));
+        setChangeOrders(rows);
+        setIsLoading(false);
+      },
+      onError: () => setIsLoading(false),
     });
-    return unsub;
-  }, []);
+  }, [scope]);
 
-  // Subscribe to clients
+  // Projects the caller may list (assigned only for a PM).
+  const scopedProjects = useScopedProjectList();
+  useEffect(() => { setProjects(scopedProjects); }, [scopedProjects]);
+
+  // Subscribe to clients — the clients collection is GC/admin-only
+  // (isolation round: no PM access, there is no project linkage on client
+  // docs). PMs skip the listener; the picker then lists none and existing
+  // COs keep showing their denormalized clientName.
   useEffect(() => {
+    if (roleScope.kind !== 'all') { setClients([]); return; }
     const unsub = onSnapshot(collection(db, 'clients'), (snap) => {
       setClients(snap.docs.map(d => ({ id: d.id, name: (d.data() as { name: string }).name })));
-    });
+    }, () => {});
     return unsub;
-  }, []);
+  }, [roleScope]);
 
   const handleProjectChange = (projectId: string) => {
     const proj = projects.find(p => p.id === projectId);
@@ -191,6 +294,41 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
     if (!formData.title.trim()) return;
     setIsSaving(true);
     try {
+      // QA wave 2C contract-total guard: block creation (not just the
+      // later server-side approval) when the project has no recorded
+      // contract total. Unknown is not $0; fail closed if the project
+      // cannot be read to verify.
+      const amount = parseFloat(formData.amount);
+      let projectForGuard: { contractAmount?: unknown } | null = null;
+      if (formData.projectId) {
+        let snap;
+        try {
+          snap = await getDoc(doc(db, 'projects', formData.projectId));
+        } catch {
+          toast({
+            title: 'Change order not created',
+            description: 'Could not verify this project\'s contract total, so the change order was not created. Try again, or record the contract total on the project first.',
+            variant: 'destructive',
+          });
+          return;
+        }
+        if (!snap.exists()) {
+          toast({
+            title: 'Change order not created',
+            description: 'The selected project could not be found, so its contract total cannot be verified.',
+            variant: 'destructive',
+          });
+          return;
+        }
+        projectForGuard = { contractAmount: (snap.data() as any).contractAmount };
+      }
+      // Guard takes the signed delta: credit subtracts (see dialog probe).
+      const signedAmount = formData.type === 'credit' ? -Math.abs(amount) : amount;
+      const guard = checkContractForChangeOrder(projectForGuard, signedAmount);
+      if (!guard.ok) {
+        toast({ title: 'Change order not created', description: guard.message, variant: 'destructive' });
+        return;
+      }
       const coRef = await addDoc(collection(db, 'changeOrders'), {
         title: formData.title,
         description: formData.description,
@@ -198,10 +336,18 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
         projectName: formData.projectName,
         clientId: formData.clientId,
         clientName: formData.clientName,
-        amount: parseFloat(formData.amount) || 0,
+        amount,
         type: formData.type,
         reason: formData.reason,
+        // Budget line this CO moves when approved (server stamps
+        // budgetTrade + draw billing at approval). Omitted = the
+        // catch-all 'Change Orders' line.
+        ...(formData.tradeCategory.trim()
+          ? { tradeCategory: formData.tradeCategory.trim() }
+          : {}),
         status: 'pending' as COStatus,
+        origin: 'gc', // P0 round 5: builder-issued marker (direct create is GC/admin-only in rules)
+        contractAmountApplied: false, // round 7: server flips true when approval bumps contractAmount
         createdAt: serverTimestamp()
       });
       // Wave-2: fire change_order_created — server resolves the project's
@@ -212,7 +358,7 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
           projectId: formData.projectId,
           payload: {
             title: formData.title,
-            amount: (parseFloat(formData.amount) || 0).toLocaleString(),
+            amount: amount.toLocaleString(),
             projectName: formData.projectName || '',
             link: '/portal?tab=change-orders',
             changeOrderId: coRef.id,
@@ -233,12 +379,28 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
     }
   };
 
+  // P0 round 6: decisions go through the transactional server endpoint
+  // (canonical approved/declined/voided, contractAmount updated exactly
+  // once, decidedBy audit from auth). Direct updateDoc is denied in rules.
+  const decideCO = async (co: ChangeOrder, decision: 'approved' | 'declined' | 'voided') => {
+    if (!co.projectId) throw new Error('This change order has no project — assign one before deciding it');
+    const res = await authFetch(`/api/projects/${co.projectId}/change-orders/${co.id}/decision`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(body.error || `Decision failed (${res.status})`);
+    }
+    if (body.drawWarning) {
+      toast({ title: 'Draw billing warning', description: body.drawWarning, variant: 'destructive' });
+    }
+  };
+
   const handleApprove = async (co: ChangeOrder) => {
     try {
-      await updateDoc(doc(db, 'changeOrders', co.id), {
-        status: 'approved',
-        approvedAt: serverTimestamp()
-      });
+      await decideCO(co, 'approved');
       void logDecision({
         projectId: String(co.projectId || ''),
         kind: 'change_order',
@@ -267,14 +429,14 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
     });
     if (!ok) return;
     try {
-      await updateDoc(doc(db, 'changeOrders', co.id), { status: 'rejected' });
+      await decideCO(co, 'declined');
       void logDecision({
         projectId: String(co.projectId || ''),
         kind: 'change_order',
         title: `Change order rejected — ${co.title || 'Untitled CO'}`,
         summary: co.description ? String(co.description).slice(0, 300) : undefined,
         subjectRef: { collection: 'changeOrders', id: co.id, label: co.title },
-        context: { changeOrderId: co.id, amount: co.amount, previousStatus: co.status, newStatus: 'rejected' },
+        context: { changeOrderId: co.id, amount: co.amount, previousStatus: co.status, newStatus: 'declined' },
         visibility: 'client-visible',
       });
       toast({ title: 'Change order rejected' });
@@ -296,7 +458,7 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
     });
     if (!ok) return;
     try {
-      await updateDoc(doc(db, 'changeOrders', co.id), { status: 'voided' });
+      await decideCO(co, 'voided');
       toast({ title: 'Change order voided' });
     } catch (error: unknown) {
       toast({
@@ -434,7 +596,8 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
               <SelectItem value="all">All Statuses</SelectItem>
               <SelectItem value="pending">Pending</SelectItem>
               <SelectItem value="approved">Approved</SelectItem>
-              <SelectItem value="rejected">Rejected</SelectItem>
+              <SelectItem value="declined">Declined</SelectItem>
+              <SelectItem value="rejected">Rejected (legacy)</SelectItem>
               <SelectItem value="voided">Voided</SelectItem>
             </SelectContent>
           </Select>
@@ -469,16 +632,16 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
             ))}
           </div>
         ) : filtered.length === 0 ? (
-          <Card>
-            <CardContent className="p-12 text-center">
-              <FileText className="h-12 w-12 text-gray-400 mx-auto mb-4" />
-              <h3 className="text-lg font-medium mb-2">No change orders found</h3>
-              <p className="text-gray-600 mb-4">
-                {searchTerm || statusFilter !== 'all' || projectFilter !== 'all'
-                  ? 'Try adjusting your filters'
-                  : 'Create your first change order to get started'}
-              </p>
-              {!searchTerm && statusFilter === 'all' && projectFilter === 'all' && (
+          <EmptyState
+            icon={<FileText className="h-6 w-6" />}
+            title="No change orders found"
+            description={
+              searchTerm || statusFilter !== 'all' || projectFilter !== 'all'
+                ? 'Try adjusting your filters'
+                : 'Create your first change order to get started'
+            }
+            action={
+              !searchTerm && statusFilter === 'all' && projectFilter === 'all' ? (
                 <Button
                   onClick={() => { setFormData(seededForm()); setDialogOpen(true); }}
                   className="text-white"
@@ -487,9 +650,9 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
                   <Plus className="h-4 w-4 mr-2" />
                   New Change Order
                 </Button>
-              )}
-            </CardContent>
-          </Card>
+              ) : undefined
+            }
+          />
         ) : (
           <div className="space-y-2">
             {filtered.map(co => (
@@ -501,9 +664,7 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
                       <div className="flex items-center gap-2 flex-wrap mb-1">
                         <span className="font-medium truncate">{co.title}</span>
                         <Badge className={`text-xs ${typeBadge(co.type)}`}>{co.type}</Badge>
-                        <Badge className={`text-xs border ${statusBadge(co.status)}`}>
-                          {co.status}
-                        </Badge>
+                        <StatusBadge status={co.status} className="text-xs" />
                       </div>
                       <div className="flex items-center gap-4 text-sm text-gray-500 flex-wrap">
                         {co.projectName && (
@@ -514,6 +675,16 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
                         )}
                         {co.clientName && (
                           <span>{co.clientName}</span>
+                        )}
+                        {(co.budgetTrade || co.tradeCategory) && (
+                          <span>Budget: {co.budgetTrade || co.tradeCategory}</span>
+                        )}
+                        {co.status === 'approved' && (
+                          <span>
+                            {co.drawPeriodLabel
+                              ? `Bills in ${co.drawPeriodLabel} draw`
+                              : 'Bills in next open draw'}
+                          </span>
                         )}
                         {co.createdAt && (
                           <span className="flex items-center gap-1">
@@ -578,6 +749,28 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
               <DialogDescription>Create a new change order for a project</DialogDescription>
             </DialogHeader>
             <form onSubmit={handleSubmit} className="space-y-4">
+              {contractWarning && (
+                <div role="alert" className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 space-y-2">
+                  <p>{contractWarning}</p>
+                  {canSetContractTotal && (
+                    <div className="flex gap-2">
+                      <Input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        placeholder="Contract total ($)"
+                        aria-label="Contract total in dollars"
+                        value={contractTotalInput}
+                        onChange={e => setContractTotalInput(e.target.value)}
+                        className="bg-white"
+                      />
+                      <Button type="button" variant="outline" disabled={isSavingContract} onClick={handleSetContractTotal}>
+                        {isSavingContract ? 'Saving...' : 'Record contract total'}
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )}
               <div>
                 <Label htmlFor="co-title">Title *</Label>
                 <Input
@@ -658,6 +851,20 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
                 </div>
               </div>
               <div>
+                <Label htmlFor="co-trade">Trade / budget line (optional)</Label>
+                <Input
+                  id="co-trade"
+                  value={formData.tradeCategory}
+                  onChange={e => setFormData(prev => ({ ...prev, tradeCategory: e.target.value }))}
+                  placeholder="e.g. Framing — blank uses the Change Orders line"
+                />
+                <p className="text-xs text-gray-500 mt-1">
+                  When approved, this change order updates the contract and that
+                  budget line, and bills in the next open draw. Don&apos;t also
+                  record the same work as a draw expense.
+                </p>
+              </div>
+              <div>
                 <Label htmlFor="co-reason">Reason</Label>
                 <Textarea
                   id="co-reason"
@@ -691,7 +898,7 @@ export function ChangeOrdersContent({ projectId: scopedProjectId }: { projectId?
             {selectedCO && (
               <div className="space-y-4">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <Badge className={`border ${statusBadge(selectedCO.status)}`}>{selectedCO.status}</Badge>
+                  <StatusBadge status={selectedCO.status} />
                   <Badge className={typeBadge(selectedCO.type)}>{selectedCO.type}</Badge>
                 </div>
                 <div>

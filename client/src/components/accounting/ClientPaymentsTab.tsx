@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { downloadCsv } from '@/lib/exportCsv';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -16,15 +17,15 @@ import {
 } from 'lucide-react';
 
 interface ClientPayment {
-  id: number;
-  projectId: number;
+  id: string;
+  projectId: string;
   amount: number;
   paymentDate: string;
   paymentMethod: string;
   checkNumber?: string;
   description?: string;
   notes?: string;
-  createdBy: number;
+  createdBy?: string | number | null;
   projectName?: string;
   clientName?: string;
 }
@@ -50,7 +51,7 @@ export function ClientPaymentsTab() {
   });
 
   // Fetch data
-  const { data: clientPayments = [], isLoading } = useQuery<any>({
+  const { data: clientPayments = [], isLoading, isError, refetch } = useQuery<any>({
     queryKey: ['/api/client-payments'],
   });
 
@@ -106,7 +107,7 @@ export function ClientPaymentsTab() {
 
   // Delete payment mutation
   const deletePaymentMutation = useMutation({
-    mutationFn: async (paymentId: number) => {
+    mutationFn: async (paymentId: string) => {
       return await apiRequest('DELETE', `/api/client-payments/${paymentId}`);
     },
     onSuccess: () => {
@@ -151,9 +152,8 @@ export function ClientPaymentsTab() {
 
     const paymentData = {
       ...paymentForm,
-      projectId: parseInt(paymentForm.projectId),
+      projectId: paymentForm.projectId,
       amount: parseFloat(paymentForm.amount),
-      createdBy: 1
     };
 
     createPaymentMutation.mutate(paymentData);
@@ -162,7 +162,7 @@ export function ClientPaymentsTab() {
   const handleEdit = (payment: ClientPayment) => {
     setSelectedPayment(payment);
     setPaymentForm({
-      projectId: payment.projectId.toString(),
+      projectId: String(payment.projectId ?? ''),
       amount: payment.amount.toString(),
       paymentDate: payment.paymentDate.split('T')[0],
       paymentMethod: payment.paymentMethod,
@@ -181,7 +181,7 @@ export function ClientPaymentsTab() {
     const updateData = {
       id: selectedPayment.id,
       ...paymentForm,
-      projectId: parseInt(paymentForm.projectId),
+      projectId: paymentForm.projectId,
       amount: parseFloat(paymentForm.amount),
     };
 
@@ -190,7 +190,7 @@ export function ClientPaymentsTab() {
 
   // Enhanced payments with project information
   const enhancedPayments = (clientPayments as any[] || []).map((payment: any) => {
-    const project = (projects as any[] || []).find((p: any) => p.id === payment.projectId);
+    const project = (projects as any[] || []).find((p: any) => String(p.id) === String(payment.projectId));
     return {
       ...payment,
       projectName: project?.name || 'Unknown Project',
@@ -200,7 +200,7 @@ export function ClientPaymentsTab() {
 
   // Filter payments
   const filteredPayments = enhancedPayments.filter((payment: any) => {
-    const matchesProject = filterProject === 'all' || payment.projectId.toString() === filterProject;
+    const matchesProject = filterProject === 'all' || String(payment.projectId ?? '') === filterProject;
     const matchesSearch = searchTerm === '' || 
       payment.projectName?.toLowerCase().includes(searchTerm.toLowerCase()) ||
       payment.clientName?.toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -248,12 +248,20 @@ export function ClientPaymentsTab() {
             <Plus className="w-4 h-4" />
             Add Payment
           </Button>
-          <Button variant="outline" size="sm">
+          <Button variant="outline" size="sm" disabled={!filteredPayments.length}
+            onClick={() => downloadCsv('client-payments.csv', filteredPayments as any)}>
             <Download className="w-4 h-4 mr-2" />
             Export
           </Button>
         </div>
       </div>
+
+      {isError && (
+        <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800 flex items-center justify-between gap-3">
+          <span>Couldn't load these records — totals below are unknown, not $0.</span>
+          <Button variant="outline" size="sm" onClick={() => refetch()}>Retry</Button>
+        </div>
+      )}
 
       {/* Summary Cards */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">

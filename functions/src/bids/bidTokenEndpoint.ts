@@ -15,6 +15,11 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { Timestamp } from 'firebase-admin/firestore';
+import { parseExpiryMs } from '../lib/expiry';
+import { isBidsWriteSuspended } from '../lib/maintenance';
+import { hashBearerToken } from '../lib/tokenHash';
+import { sameVendorIdentity } from './vendorTx';
 
 interface PublicBidPlan {
   name: string;
@@ -25,11 +30,22 @@ interface PublicBidPlan {
   size?: number;
 }
 
+// Redact a bearer token for logging: first/last 4 chars + length. The
+// middle — the entropy that makes the token a capability — is never
+// written to logs. (SKY-003 round 11, small item.) Exported so other
+// routes that mint invite tokens (sendBidRequestRoute) redact the same
+// way instead of growing a second copy — round-13 follow-up (F1).
+export function redactToken(token: string): string {
+  if (typeof token !== 'string' || token.length === 0) return '(empty)';
+  if (token.length <= 8) return '…' + token.length + ' chars';
+  return token.slice(0, 4) + '…' + token.slice(-4) + ' (len=' + token.length + ')';
+}
+
 // Mint a short-lived (1 hour) signed read URL for a plan so a leaked link
 // stops working within the hour instead of granting permanent file access.
 // Best-effort: if signing fails (missing file / IAM), we fall back to the
 // caller-provided long-lived URL so the sub can still see their plans.
-async function signPlanUrl(storagePath: string, fallbackUrl: string): Promise<string> {
+async function signPlanUrl(storagePath: string): Promise<string | null> {
   try {
     const file = admin.storage().bucket().file(storagePath);
     const [url] = await file.getSignedUrl({
@@ -40,7 +56,7 @@ async function signPlanUrl(storagePath: string, fallbackUrl: string): Promise<st
     return url;
   } catch (e: any) {
     console.warn('[bidToken] signed URL failed for', storagePath, e?.message || e);
-    return fallbackUrl;
+    return null; // never fall back to a long-lived stored URL
   }
 }
 
@@ -102,12 +118,41 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
         return res.status(400).json({ error: 'Invalid token format' });
       }
 
-      // O(1) token lookup. Log enough to diagnose if a real link 404s — print
-      // the full token to Cloud Function logs (only visible to project staff)
-      // so we can cross-reference against bidInviteTokens directly.
-      const tokenSnap = await db.collection('bidInviteTokens').doc(token).get();
-      if (!tokenSnap.exists) {
-        console.warn('[bidToken] No bidInviteTokens entry for token=' + token);
+      // O(1) token lookup. Log only a REDACTED fingerprint — never the
+      // full token: the token IS the auth for this view, so printing it
+      // would write a bearer capability into Cloud Function logs. The
+      // first/last 4 chars + length are enough to cross-reference a
+      // 404/410 against bidInviteTokens with staff help.
+      // Wave34 hash-at-rest: new docs are keyed by sha256(token).
+      // Dual-read the legacy plaintext doc so already-emailed links
+      // keep working, and migrate it on use (copy hashed, delete
+      // plaintext) so the capability leaves storage. Best-effort:
+      // a migration failure never blocks the sub's view.
+      const tokenHash = hashBearerToken(token);
+      let tokenSnap = await db.collection('bidInviteTokens').doc(tokenHash).get();
+      // Wave35: a hashed doc must prove it is the hash doc (tokenHash
+      // field matches). Otherwise a leaked doc-id (the hash itself)
+      // supplied as the token would fall through to the legacy branch
+      // and redeem — hash-at-rest must neutralize a Firestore leak.
+      if (tokenSnap.exists && (tokenSnap.data() as any)?.tokenHash !== tokenHash) {
+        tokenSnap = null as any;
+      }
+      let legacyRef: any = null;
+      if ((!tokenSnap || !tokenSnap.exists) && tokenHash !== token) {
+        const candidateRef = db.collection('bidInviteTokens').doc(token);
+        const legacySnap = await candidateRef.get();
+        // Legacy means plaintext doc: token field equals the supplied
+        // token and no tokenHash stamp. A hashed doc (tokenHash set,
+        // no plaintext) is never redeemable via this branch.
+        if (legacySnap.exists
+          && (legacySnap.data() as any)?.token === token
+          && !(legacySnap.data() as any)?.tokenHash) {
+          legacyRef = candidateRef;
+          tokenSnap = legacySnap;
+        }
+      }
+      if (!tokenSnap || !tokenSnap.exists) {
+        console.warn('[bidToken] No bidInviteTokens entry for token=' + redactToken(token));
         return res.status(404).json({
           error: 'This bid invitation is no longer valid. It may have been withdrawn by Skyeline Homes, sent before our portal was live, or the link is from a different project. Contact Skyeline if you believe this is wrong.',
         });
@@ -115,8 +160,91 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
       const tokenData = tokenSnap.data()!;
       const { projectId, bidRequestId, vendorIndex, expiresAt } = tokenData;
 
-      const now = admin.firestore.Timestamp.now();
-      const tokenExpired = expiresAt && expiresAt.toMillis() < now.toMillis();
+      // SKY-003 round 10 (F1): a token doc WITHOUT a valid expiry
+      // cannot be redeemed — the old check (`expiresAt &&
+      // expiresAt.toMillis() < now`) treated a missing expiry as live,
+      // so legacy no-expiry tokens were non-expiring invitations, and
+      // a non-Timestamp expiry threw and became a 500. A missing,
+      // empty, or unparseable expiry now fails closed with 410 Gone:
+      // the link is dead, not merely expired — staff reissue the
+      // invitation. A present, parseable expiry in the past keeps the
+      // existing behavior (the context below carries tokenExpired:
+      // true, which BidRespond renders as the "invitation has expired"
+      // card).
+      const expiryMs = parseExpiryMs(expiresAt);
+      if (expiryMs === null) {
+        // SKY-003 round 11 (small item, ChatGPT tenth review): the old
+        // warn printed the full token — a bearer capability — into the
+        // logs. Log the redacted fingerprint only.
+        console.warn('[bidToken] Token has no valid expiry — refusing to redeem: token=' + redactToken(token));
+        return res.status(410).json({
+          error: 'This bid invitation has no valid expiry and can no longer be used. Contact Skyeline Homes to have the invitation reissued.',
+        });
+      }
+      const now = Timestamp.now();
+      const tokenExpired = expiryMs < now.toMillis();
+      // Revoked tokens (status stamped, or doc deleted by the delete
+      // route) never resolve and are never migrated back to life.
+      if ((tokenData as any).status === 'revoked') {
+        return res.status(404).json({ error: 'This bid invitation is no longer valid.' });
+      }
+      // Migrate legacy plaintext -> hashed ONLY for a live token, and
+      // atomically: the transaction re-reads the legacy doc, so a
+      // revoke/delete landing between the first read and now cannot
+      // be resurrected by the migration write. Expired/no-expiry
+      // tokens are left untouched (410/expired card above/below).
+      // ROLLBACK: pre-Wave34 code reads plaintext doc ids only, so
+      // rolling back past this change breaks hashed-only links
+      // (new + already-migrated); unmigrated legacy links keep
+      // working. A rollback must keep this dual-read or reissue.
+      if (legacyRef && !tokenExpired) {
+        // Wave35: transaction outcome gates serving — if the token was
+        // revoked/deleted/expired between first read and now, do not
+        // serve the stale snapshot. A concurrent dispatch refresh of
+        // the hashed doc is never clobbered; legacy plaintext is
+        // still deleted.
+        let migrationVerdict = 'ok' as 'ok' | 'gone';
+        try {
+          await db.runTransaction(async (tx: any) => {
+            const hashedRef = db.collection('bidInviteTokens').doc(tokenHash);
+            const fresh = await tx.get(legacyRef);
+            const hashed = await tx.get(hashedRef);
+            if (!fresh.exists) { migrationVerdict = hashed.exists ? 'ok' : 'gone'; return; }
+            const { token: _plaintext, ...rest } = (fresh.data() || {}) as any;
+            const freshExpiry = parseExpiryMs(rest.expiresAt);
+            if (rest.status === 'revoked' || freshExpiry === null || freshExpiry < Date.now()) {
+              migrationVerdict = 'gone';
+              return;
+            }
+            if (hashed.exists) {
+              // A hashed doc already exists for this token: it is the
+              // authority. Revoked/expired/mismatched hashed doc must
+              // not be bypassed by serving (or deleting into) legacy.
+              const hd = (hashed.data() || {}) as any;
+              const hashedExpiry = parseExpiryMs(hd.expiresAt);
+              if (hd.tokenHash !== tokenHash || hd.status === 'revoked'
+                || hashedExpiry === null || hashedExpiry < Date.now()
+                || hd.projectId !== rest.projectId
+                || hd.bidRequestId !== rest.bidRequestId
+                || hd.vendorIndex !== rest.vendorIndex) {
+                migrationVerdict = 'gone';
+                return;
+              }
+            } else {
+              tx.set(hashedRef, { ...rest, tokenHash });
+            }
+            tx.delete(legacyRef);
+          });
+        } catch (e: any) {
+          // Fail closed: a failed migration tx means we cannot prove
+          // the token was not revoked/expired after the first read.
+          console.warn('[bidToken] legacy token migration failed:', e?.message || e);
+          migrationVerdict = 'gone';
+        }
+        if ((migrationVerdict as string) === 'gone') {
+          return res.status(404).json({ error: 'This bid invitation is no longer valid.' });
+        }
+      }
 
       // Load the bid request
       const bidRequestRef = db
@@ -154,28 +282,76 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
       // element — Firestore rejects the whole update if you try. Since we're
       // already inside a Cloud Function (Google's clock), Timestamp.now() is
       // the correct workaround and has the same semantic for our audit needs.
-      if (vendor.bidStatus === 'pending' && !tokenExpired) {
-        const vendorsArr = [...(br.vendors as any[])];
-        vendorsArr[vendorIndex] = {
-          ...vendor,
-          bidStatus: 'viewed',
-          viewedAt: admin.firestore.Timestamp.now(),
-        };
-        await bidRequestRef.update({ vendors: vendorsArr });
+      //
+      // SKY-003 round 13 (Fix 4): production write suspension. The
+      // viewed flip is a WRITE to the bid request's vendors[] — during
+      // the migration window it could be lost when the migration
+      // rebuilds vendors[], so it is skipped while the flag is on.
+      // The GET itself still serves the invitation (a read); only the
+      // flip is suspended. A skipped flip is harmless — the vendor
+      // still sees 'pending' and the next unsuspended view flips it.
+      if (tokenExpired) {
+        // Expired link: minimal stub only. Returning scope/plans/
+        // selections + minting fresh signed URLs made expiry cosmetic.
+        return res.json({
+          bidRequestId, projectId, projectName,
+          trade: br.trade || undefined,
+          vendor: { vendorName: vendor.vendorName, bidStatus: vendor.bidStatus, alreadyResponded: !!vendor.bidResponseId },
+          tokenExpired: true,
+        });
+      }
+      const suspended = await isBidsWriteSuspended(db);
+      if (vendor.bidStatus === 'pending' && !tokenExpired && !suspended) {
+        // Wave38 bids-overwrite: this flip wrote the WHOLE vendors[]
+        // back from the stale read — a concurrent submit/manual
+        // recording between read and update was overwritten (row
+        // restored to pending, bidResponseId lost). Re-read inside
+        // a transaction, re-prove row identity + still-pending on
+        // the FRESH array, flip only that row.
+        await db.runTransaction(async (tx: any) => {
+          const freshSnap = await tx.get(bidRequestRef);
+          if (!freshSnap.exists) return;
+          const fresh = freshSnap.data() || {};
+          const vendorsArr = Array.isArray(fresh.vendors) ? [...fresh.vendors] : [];
+          const row = vendorsArr[vendorIndex];
+          if (!row || row.bidStatus !== 'pending'
+            || !sameVendorIdentity(row, vendor)) return;
+          vendorsArr[vendorIndex] = {
+            ...row,
+            bidStatus: 'viewed',
+            viewedAt: Timestamp.now(),
+          };
+          tx.update(bidRequestRef, { vendors: vendorsArr });
+        });
       }
 
       // Sanitize plans into a minimal public shape — drop storage-internal
       // refs the sub doesn't need, keep download url + filename + size for the
       // UI listing.
       const rawPlans = Array.isArray(br.plans) ? (br.plans as any[]) : [];
-      const publicPlans: PublicBidPlan[] = await Promise.all(
+      const planPrefix = `projects/${projectId}/`;
+      const publicPlans: PublicBidPlan[] = (await Promise.all(
         rawPlans
           .filter(p => p && typeof p.url === 'string' && p.url)
           .map(async p => {
             const storagePath = typeof p.storagePath === 'string' ? p.storagePath : undefined;
-            const url = storagePath
-              ? await signPlanUrl(storagePath, String(p.url))
-              : String(p.url);
+            // Only sign objects under THIS project — a stored plan
+            // pointing at another project's file must not mint a URL.
+            if (storagePath && !storagePath.startsWith(planPrefix)) return null;
+            let url: string | null;
+            if (storagePath) {
+              url = await signPlanUrl(storagePath);
+            } else {
+              // Legacy plan without storagePath: only Google Storage
+              // https URLs, never an arbitrary stored link.
+              try {
+                const u = new URL(String(p.url));
+                url = u.protocol === 'https:'
+                  && (u.hostname === 'firebasestorage.googleapis.com' || u.hostname === 'storage.googleapis.com')
+                  ? u.href : null;
+              } catch { url = null; }
+            }
+            if (!url) return null;
             return {
               name: typeof p.name === 'string' && p.name ? p.name : 'Plan',
               url,
@@ -183,7 +359,7 @@ export function registerBidTokenEndpoint(app: Express, db: admin.firestore.Fires
               size: typeof p.size === 'number' ? p.size : undefined,
             };
           }),
-      );
+      )).filter(Boolean) as PublicBidPlan[];
 
       // Resolve attached selection IDs into public-safe records. The token IS
       // the auth for this view — any sub holding a valid invite token to this

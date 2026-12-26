@@ -3,12 +3,16 @@ import { collection, query, where, getDocs, doc, getDoc } from 'firebase/firesto
 import { db } from './firebase';
 
 export interface ProgressCalculation {
-  completionPercentage: number;
+  // Wave 25-B: null = unknown (no approved estimate items and no
+  // schedule tasks to measure, or the read failed). Unknown must
+  // render as not-set, never as a fabricated 0%. A real 0 means work
+  // is tracked and none of it is complete.
+  completionPercentage: number | null;
   completedTasks: number;
   totalTasks: number;
-  timelineProgress: number;
-  estimateProgress: number;
-  budgetUtilization: number;
+  timelineProgress: number | null;
+  estimateProgress: number | null;
+  budgetUtilization: number | null;
   details: {
     completedMilestones: string[];
     upcomingMilestones: string[];
@@ -87,13 +91,8 @@ export async function calculateLiveProgress(projectId: string | number): Promise
       if (projSnap.exists()) project = projSnap.data();
     } catch { /* non-fatal */ }
 
-    if (!approvedEstimates || !Array.isArray(approvedEstimates)) {
-      console.warn('No approved estimates found for progress calculation');
-      return getDefaultProgress();
-    }
-
-    if (!scheduleTasks || !Array.isArray(scheduleTasks)) {
-      console.warn('No schedule tasks found for progress calculation');
+    // No basis to measure from: progress is unknown, not 0%.
+    if (approvedEstimates.length === 0 && scheduleTasks.length === 0) {
       return getDefaultProgress();
     }
 
@@ -141,20 +140,24 @@ export async function calculateLiveProgress(projectId: string | number): Promise
       }
     });
     
-    const estimateProgress = totalDuration > 0 ? (completedDuration / totalDuration) * 100 : 0;
-    
+    const estimateProgress = totalDuration > 0 ? (completedDuration / totalDuration) * 100 : null;
+
     // Calculate timeline progress (simple task count)
-    const timelineProgress = totalTasks.length > 0 ? (completedTasks.length / totalTasks.length) * 100 : 0;
-    
-    // Overall completion is weighted average of estimate progress (70%) and timeline progress (30%)
-    const completionPercentage = Math.round((estimateProgress * 0.7) + (timelineProgress * 0.3));
+    const timelineProgress = totalTasks.length > 0 ? (completedTasks.length / totalTasks.length) * 100 : null;
+
+    // Overall completion is the weighted average of whichever bases
+    // exist (estimate 70% / timeline 30% when both do). At least one
+    // basis exists here (the both-empty case returned above).
+    const completionPercentage = estimateProgress !== null && timelineProgress !== null
+      ? Math.round((estimateProgress * 0.7) + (timelineProgress * 0.3))
+      : Math.round((estimateProgress ?? timelineProgress) as number);
     
     // Development logging removed
 
     // Calculate budget utilization (still use cost-based calculation for budget)
     const totalBudget = project?.budget || 0;
     const actualSpent = project?.actualCost || 0;
-    const budgetUtilization = totalBudget > 0 ? (actualSpent / totalBudget) * 100 : 0;
+    const budgetUtilization = totalBudget > 0 ? (actualSpent / totalBudget) * 100 : null;
 
     // Identify upcoming milestones (tasks starting within next 7 days)
     const upcomingDate = new Date();
@@ -187,9 +190,9 @@ export async function calculateLiveProgress(projectId: string | number): Promise
       completionPercentage: Math.max(0, Math.min(100, completionPercentage)),
       completedTasks: completedTasks.length,
       totalTasks: totalTasks.length,
-      timelineProgress: Math.round(timelineProgress),
-      estimateProgress: Math.round(estimateProgress),
-      budgetUtilization: Math.round(budgetUtilization),
+      timelineProgress: timelineProgress === null ? null : Math.round(timelineProgress),
+      estimateProgress: estimateProgress === null ? null : Math.round(estimateProgress),
+      budgetUtilization: budgetUtilization === null ? null : Math.round(budgetUtilization),
       details: {
         completedMilestones: completedTasks.map(task => task.title),
         upcomingMilestones,
@@ -208,12 +211,12 @@ export async function calculateLiveProgress(projectId: string | number): Promise
 
 function getDefaultProgress(): ProgressCalculation {
   return {
-    completionPercentage: 0,
+    completionPercentage: null,
     completedTasks: 0,
     totalTasks: 0,
-    timelineProgress: 0,
-    estimateProgress: 0,
-    budgetUtilization: 0,
+    timelineProgress: null,
+    estimateProgress: null,
+    budgetUtilization: null,
     details: {
       completedMilestones: [],
       upcomingMilestones: [],
@@ -226,9 +229,11 @@ function getDefaultProgress(): ProgressCalculation {
  * Get progress description based on current status
  */
 export function getProgressDescription(progress: ProgressCalculation): string {
-  const { completionPercentage, details } = progress;
-  
-  if (completionPercentage === 0) {
+  const { completionPercentage } = progress;
+
+  if (completionPercentage === null) {
+    return "Progress not set yet — add schedule tasks or an approved estimate to track completion";
+  } else if (completionPercentage === 0) {
     return "Project planning phase";
   } else if (completionPercentage < 25) {
     return "Early construction phase";

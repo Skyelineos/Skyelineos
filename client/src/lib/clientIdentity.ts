@@ -71,11 +71,15 @@ export async function resolveClientIdentity(args: ResolveArgs): Promise<ClientId
   const contactIds = new Set<string>();
   if (args.impersonatedContactId) contactIds.add(args.impersonatedContactId);
 
+  // Wave15 C1: separate tries — a denied linkedUserId query must not
+  // kill the email fallback.
   try {
     if (uid) {
       const s = await getDocs(query(collection(db, 'contacts'), where('linkedUserId', '==', uid)));
       s.docs.forEach(d => contactIds.add(d.id));
     }
+  } catch (e) { console.warn('[clientIdentity] linked resolve failed', e); }
+  try {
     if (email) {
       const s = await getDocs(query(collection(db, 'contacts'), where('email', '==', email)));
       s.docs.forEach(d => contactIds.add(d.id));

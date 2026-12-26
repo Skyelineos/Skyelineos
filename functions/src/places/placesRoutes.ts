@@ -20,6 +20,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 
 const AUTOCOMPLETE_URL = 'https://places.googleapis.com/v1/places:autocomplete';
 const DETAILS_URL = (placeId: string) =>
@@ -34,7 +35,16 @@ async function requireSignedIn(req: any, res: any, next: any): Promise<void> {
     return;
   }
   try {
-    req.user = await admin.auth().verifyIdToken(authHeader.substring(7));
+    const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+    // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+    // here too — this middleware verifies its own token, so it must not
+    // depend on the global /api middleware having run first. A
+    // pre-cutoff session is rejected before the request proceeds.
+    if (!isSessionAfterCutoff(decoded)) {
+      res.status(401).json({ error: 'Session expired — please sign in again' });
+      return;
+    }
+    req.user = decoded;
     next();
   } catch {
     res.status(401).json({ error: 'Invalid token' });

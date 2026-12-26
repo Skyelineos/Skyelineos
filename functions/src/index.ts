@@ -3,6 +3,7 @@ const express = require("express");
 const cors = require("cors");
 const admin = require("firebase-admin");
 import { registerIngestionLabOAuth } from './ingestionLab/oauthHandlers';
+import { FieldValue } from 'firebase-admin/firestore';
 import { registerGmailIngester } from './ingestionLab/gmailIngester';
 import { registerDriveIngester } from './ingestionLab/driveIngester';
 import { registerUploadEndpoint } from './ingestionLab/uploadEndpoint';
@@ -16,9 +17,6 @@ import { registerDailyWorkflowRoutes } from './tasks/dailyWorkflowRoute';
 import { registerEstimateRoutes }   from './estimates/estimateRoutes';
 import { registerExpenseRoutes }    from './expenses/expenseRoutes';
 import { registerDrawRoutes }       from './expenses/drawRoutes';
-import { registerApPublicRoutes }   from './ap/apRoutes';
-import { registerProjectFinance } from './projectFinance/routes';
-export { refreshProjectReceivables } from './projectFinance/routes';
 import { registerApRoutes }         from './ap/apRoutes';
 
 // Security middleware — added 2026-07-05 to close IDOR + RBAC gaps flagged in
@@ -31,11 +29,56 @@ import {
   requireAdmin,
   requireFinance,
   requireBidsStaff,
+  requireRole,
 } from './middleware/rbac';
 import {
   requireProjectAccess,
   requireExpenseProjectAccess,
+  requirePoProjectAccess,
 } from './middleware/requireProjectAccess';
+// P0 isolation round 2 — role/row scoping for Admin SDK routes (mirrors
+// firestore.rules read predicates) + the PM project-field allowlist.
+import {
+  isGcOrAdmin,
+  filterTasksForRole,
+  filterSelectionsForRole,
+  filterPurchaseOrdersForRole,
+  isPoSigner,
+  splitProjectUpdate,
+  changedRejectedProjectFields,
+  // P0-4 / P0-5 (isolation round 2b)
+  accessibleProjectIds,
+  docsForProjects,
+  projectsByIds,
+  checkStaffProjectWrite,
+  changedProtectedContactFields,
+  requireAuthorizedStoragePath,
+} from './middleware/projectScope';
+// Aliased so they cannot collide with any later declaration in this file.
+import { normalizeRole as normalizeRoleP0 } from './middleware/rbac';
+import { callerCanAccessProject as callerCanAccessProjectP0 } from './middleware/requireProjectAccess';
+import { loadProjectContacts } from './contacts/projectContacts';
+// P0 round 3 — PM project DTO, contact scoping, social publish routes.
+import { sanitizeProjectForRole } from './projects/projectDto';
+import { resolveOrgIdForWrite, resolveCallerOrgId, filterDocsForOrg, filterFinancialRowsForOrg, requestedOrgIdFromReq, TenantAuthError, callerStaffOrgOk, singletonScope } from './lib/tenantAuth';
+import { isUsableContact } from './contacts/archivedContact';
+import { qboConnectionDocId } from './qbo/client';
+import { sanitizeSelectionForRole } from './projects/selectionDto';
+import {
+  splitSelectionInternal, mergeSelectionInternal, selectionInternalRef,
+} from './projects/selectionInternal';
+import { searchContactsForCaller, callerCanAccessContact } from './contacts/contactScope';
+import { registerContactDirectoryRoutes, registerContactCreateRoute } from './contacts/contactRoutes';
+// P0 round 4 — selection approve (Blocker C) + portal-invite resolve (Blocker A).
+import { registerSelectionApproveRoute } from './projects/selectionApproveRoute';
+import { registerSelectionEsignRoutes } from './projects/selectionEsignRoute';
+import { registerSelectionPurchaseRoute } from './projects/selectionPurchaseRoute';
+import { registerMoodBoardItemReviewRoute } from './projects/moodBoardItemReviewRoute';
+import { registerChangeOrderRoutes } from './projects/changeOrderRoutes';
+import { registerTradeBudgetRoutes } from './budget/tradeBudgetRoutes';
+import { registerPoBudgetRoutes } from './budget/poBudget';
+import { registerPortalInviteResolveRoute } from './auth/portalInviteResolveRoute';
+import { registerInstagramRoutes } from './social/instagramRoutes';
 
 // Initialize Firebase Admin
 admin.initializeApp();
@@ -44,6 +87,58 @@ const db = admin.firestore();
 const app = express();
 
 app.use(cors({ origin: true }));
+// Wave35: rate limiting mounts BEFORE the 30mb body parser — an
+// unauthenticated flood must be rejected before we parse/retain up
+// to 30MB of JSON per request.
+import { rateLimitMiddleware } from './middleware/rateLimit';
+import { hashBearerToken, timingSafeStringEqual } from './lib/tokenHash';
+import {
+  validateQboCallback, isSingleString,
+  oauthBindCookie, oauthBindClearCookie, readOauthBindCookie,
+} from './lib/oauthValidation';
+import { effectiveRole } from './middleware/authMiddleware';
+app.use(rateLimitMiddleware);
+// ── Auth middleware helper ────────────────────────────────────────────────────
+// Verifies the caller's Firebase ID token and populates req.user + req.userProfile.
+// Declared up here (rather than inline at first use) so that `app.use('/api', authMiddleware)`
+// below can gate the legacy Express routes wholesale. Closes the unauthed
+// /api/** exposure called out in docs/Security_Exposure_Assessment.md.
+// SKY-003 round 6 (P4): the implementation lives in
+// ./middleware/authMiddleware so the cutoff + profile resolution are
+// regression-testable without importing this file (which boots the
+// whole app at import time). The middleware also enforces the
+// emergency session cutoff (auth_time > 1796582400, same as
+// firestore.rules:18) — a pre-cutoff session is rejected with 401.
+import { createAuthMiddleware } from './middleware/authMiddleware';
+const authMiddleware = createAuthMiddleware(db);
+
+// Wave37: auth BEFORE the 30mb parser for non-allowlisted /api paths
+// (unauthenticated flood must not be parsed/retained first), and a
+// small body cap for public allowlisted posts.
+import { normalizeRatePath } from './middleware/rateLimit';
+const PUBLIC_API_PATHS = [
+  /^\/api\/health$/, /^\/api\/contact$/, /^\/api\/feedback\/guest$/,
+  /^\/api\/sms\/(inbound|webhook)$/, /^\/api\/voice\//,
+  /^\/api\/bid-requests\/by-token\//, /^\/api\/proposals\/sign\//,
+  /^\/api\/leads\/(intake|public-intake)$/,
+  /^\/api\/portal-invites\/resolve$/,
+  /^\/api\/(qbo|stripe)\/webhook$/,
+  /^\/api\/ingestionlab\/oauth\/(gmail|drive|calendar)\/callback$/,
+];
+app.use((req: any, res: any, next: any) => {
+  const path = normalizeRatePath(String(req.path || req.url || ''));
+  const isPublic = PUBLIC_API_PATHS.some((re) => re.test(path));
+  if (isPublic && req.method === 'POST') {
+    const len = Number(req.headers?.['content-length'] || 0);
+    if (len > 256 * 1024) return res.status(413).json({ error: 'Request body too large' });
+    return next();
+  }
+  if (path.startsWith('/api/') && !isPublic && req.method !== 'OPTIONS') {
+    return authMiddleware(req, res, next);
+  }
+  return next();
+});
+
 // Raised from the 100kb default so the AI Inbox ingest route can accept
 // base64-encoded invoice PDFs / receipt images inline (a ~20MB PDF is ~27MB
 // base64). Other routes are unaffected — this is just an upper bound.
@@ -61,23 +156,7 @@ app.use(express.json({
 // Twilio inbound webhooks (STOP/HELP) post application/x-www-form-urlencoded.
 app.use(express.urlencoded({ extended: false }));
 
-// ── Auth middleware helper ────────────────────────────────────────────────────
-// Verifies the caller's Firebase ID token and populates req.user + req.userProfile.
-// Declared up here (rather than inline at first use) so that `app.use('/api', authMiddleware)`
-// below can gate the legacy Express routes wholesale. Closes the unauthed
-// /api/** exposure called out in docs/Security_Exposure_Assessment.md.
-async function authMiddleware(req: any, res: any, next: any) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
-  try {
-    const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
-    req.user = decoded;
-    req.userProfile = await resolveUserProfile(decoded);
-    next();
-  } catch {
-    return res.status(401).json({ error: 'Invalid token' });
-  }
-}
+
 
 // ── Public route allowlist ────────────────────────────────────────────────────
 // These MUST be registered BEFORE `app.use('/api', authMiddleware)` so they
@@ -89,6 +168,7 @@ async function authMiddleware(req: any, res: any, next: any) {
 //   GET  /api/bid-requests/by-token/:token        Magic-link landing (token is auth)
 //   POST /api/leads/intake                        LEAD_INTAKE_SECRET shared secret
 //   POST /api/leads/public-intake                 Honeypot + strict validation
+//   POST /api/portal-invites/resolve              Invite token is the capability (minimal prefill, generic 404)
 //   GET  /api/ingestionLab/oauth/{gmail|drive}/callback   Google redirect (state nonce gates)
 //   GET  /api/health                              Liveness probe
 //
@@ -100,9 +180,11 @@ import { registerSmsInboundRoute }      from './notifications/smsInboundRoute';
 import { registerBidTokenEndpoint }     from './bids/bidTokenEndpoint';
 import { registerLeadIntakeRoute }      from './leads/intakeRoute';
 // QBO → Skyeline Customer/Job sync. The webhook POST is a public Intuit
-// callback (HMAC-signed) and the GET /sync-customers manual trigger verifies
-// its own Firebase ID token inside the handler, so both live with the other
-// public routes ahead of the `/api` auth gate.
+// callback (HMAC-signed) and the staff routes (GET /sync-customers, GET
+// /customers, POST /import-customers) verify their own Firebase ID token
+// inside the handlers — including the emergency session cutoff via the
+// shared isSessionAfterCutoff() helper (SKY-003 round 7, P3) — so they
+// live with the other public routes ahead of the `/api` auth gate.
 import { registerQboWebhookRoutes }     from './qbo/webhookRoute';
 // Skyeline Homes SMS Agent (Phase 1). The webhook is signed by Twilio so it
 // lives in the public allowlist alongside /api/sms/inbound. The staff routes
@@ -119,9 +201,22 @@ registerSmsInboundRoute(app, admin.firestore());
 registerSmsWebhookRoute(app, admin.firestore());
 registerVoiceRoutes(app, admin.firestore());
 registerBidTokenEndpoint(app, admin.firestore());
+// Proposal e-sign (feat/70-ai): public token view/sign — token is the auth,
+// hashed at rest, single-use. Staff link issue/revoke register after gate.
+import { registerProposalSignPublicRoutes, registerProposalSignStaffRoutes } from './estimates/proposalSignRoutes';
+registerProposalSignPublicRoutes(app, admin.firestore()); // GET/POST /api/proposals/sign/:token
 registerLeadIntakeRoute(app, admin.firestore());
 registerQboWebhookRoutes(app, admin.firestore()); // POST /api/qbo/webhook + GET /api/qbo/sync-customers
-registerApPublicRoutes(app, admin.firestore()); // POST /api/ap/telegram-callback (no auth)
+// Stripe ACH webhook (build-only): HMAC signature is the auth, so it mounts
+// before the /api gate like the QBO webhook. Rejects 503 until
+// STRIPE_WEBHOOK_SECRET exists. See payments/stripeAch.ts.
+import { registerStripeWebhookRoute } from './payments/paymentRoutes';
+registerStripeWebhookRoute(app, admin.firestore()); // POST /api/stripe/webhook
+// P0 round 4 (Blocker A): POST /api/portal-invites/resolve — public (the
+// visitor has no account yet). Exact token lookup, pending + unexpired only,
+// minimal prefill fields, generic 404 otherwise. Replaces the world-readable
+// portalInvites Firestore rule.
+registerPortalInviteResolveRoute(app, admin.firestore());
 
 // /api/health stays public (liveness probe).
 app.get('/api/health', async (_req: any, res: any) => {
@@ -137,6 +232,7 @@ app.get('/api/health', async (_req: any, res: any) => {
       services: { firestore: 'connected', functions: 'operational', api: 'all_endpoints_active' },
     });
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Health check error:', error);
     res.status(500).json({ status: 'ERROR', timestamp: new Date().toISOString(), error: 'Firestore connection failed' });
   }
@@ -159,6 +255,10 @@ app.use('/api', (req: any, res: any, next: any) => {
   if (API_AUTH_ALLOWLIST.some((re) => re.test(req.path))) return next();
   return authMiddleware(req, res, next);
 });
+// Paid-AI/Places buckets key on the VERIFIED uid — mount after the
+// auth gate (public/IP buckets run pre-parser above).
+import { authenticatedRateLimitMiddleware } from './middleware/rateLimit';
+app.use(authenticatedRateLimitMiddleware);
 
 // Ingestion Lab — registered early so the routes sit alongside other /api/**
 // routes and resolve before the catch-all 404 below.
@@ -186,6 +286,8 @@ registerCommunicationAiRoutes(app, db); // /api/communications/threads/:id/{anal
 
 import { registerDesignerAiActionsRoute } from './designer/aiActionsRoute';
 registerDesignerAiActionsRoute(app, db); // POST /api/designer/ai/:action
+import { registerMarketingAiDraftRoute } from './marketing/aiDraftRoute';
+registerMarketingAiDraftRoute(app); // POST /api/marketing/ai-draft (GC/admin, drafts only)
 
 // Google Places proxy — address autocomplete for the jobsite "Set pin" flow.
 // Key stays server-side (Secret Manager); see places/placesRoutes.ts.
@@ -202,166 +304,195 @@ registerDailyWorkflowRoutes(app, db); // /api/projects/:id/daily-workflow, /api/
 registerEstimateRoutes(app, db);     // POST /api/estimates/:id/{send-to-client,client-response}
 registerExpenseRoutes(app, db);      // /api/expenses/{capture,:id,:id/reconcile} + /api/projects/:id/expenses
 registerDrawRoutes(app, db);
+import { registerPaymentRoutes } from './payments/paymentRoutes';
+registerPaymentRoutes(app, db); // /api/projects/:id/client-invoices/* (incl. ACH intent, 503 until configured)
+import { registerInvoiceBuilderRoutes } from './payments/invoiceBuilderRoutes';
+registerInvoiceBuilderRoutes(app, db); // /api/projects/:id/invoice-build{,/select,/submit}
 registerFeedbackRoutes(app);         // POST /api/feedback (authenticated, with optional screenshot upload)
-registerProjectFinance(app, db);
 registerApRoutes(app, db);          // /api/ap/{scan,invoices,:id,summary}
+import { registerInvoiceReviewRoutes } from './ap/invoiceReviewQueue';
+registerInvoiceReviewRoutes(app, db); // /api/ap/review-queue{,/:id,/approve,/reject} — extraction→human review→AP invoice
+registerProposalSignStaffRoutes(app, db); // POST /api/estimates/:id/sign-link{,/revoke}
+import { registerCostLedgerRoutes } from './financial/costLedgerRoutes';
+registerCostLedgerRoutes(app, db);  // GET /api/financial/cost-ledger + /api/projects/:id/cost-ledger (finance, read-only)
+import { registerProjectFinance } from './projectFinance/routes';
+export { refreshProjectReceivables } from './projectFinance/routes';
+registerProjectFinance(app, db);
+import { registerCashflowForecastRoutes } from './financial/cashflowRoutes';
+registerCashflowForecastRoutes(app, db);  // GET /api/financial/cashflow-forecast (finance, read-only)
+import { registerQbExportRoutes } from './qbo/exportRoutes';
+registerQbExportRoutes(app, db);  // GET /api/financial/qb-export/preview + POST /api/financial/qb-export (finance; stamps exported docs)
 
 // Real Firestore API endpoints
 // Global project list — staff only. Clients/subs use per-project endpoints.
+// P0-4 (isolation round 2b): was company-wide for any staff role. admin/gc
+// still get every project; a PM gets ONLY assigned projects (projects read
+// rule: isGCOnly() || pmInList()).
+// Wave 7 tenant scan filter: dual-read org filter for whole-collection
+// server scans. No memberships = legacy unchanged; skyeline org = skyeline
+// + legacy (no-orgId) docs; any other org = only its own docs, legacy
+// excluded (filterDocsForOrg legacyOrgId='skyeline'); multi-org without
+// selection throws (fail closed 500).
+async function orgFilterRows<T extends { orgId?: unknown }>(uid: string, rows: T[], requestedOrgId?: unknown): Promise<T[]> {
+  const orgId = await resolveCallerOrgId(db as any, uid, requestedOrgId);
+  return filterDocsForOrg(rows, orgId);
+}
+// Wave17: X-Org-Id selection threaded from the request (header only).
+async function orgFilterRowsForReq<T extends { orgId?: unknown }>(req: any, rows: T[]): Promise<T[]> {
+  return orgFilterRows(req.user.uid, rows, requestedOrgIdFromReq(req));
+}
+// Wave38: in-memory createdAt sort (Timestamp | Date | ISO | epoch);
+// missing/malformed sorts last, never throws.
+function createdAtMs(row: any): number {
+  const v = row?.createdAt;
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (v && typeof v.toMillis === 'function') {
+    const ms = v.toMillis();
+    return typeof ms === 'number' && Number.isFinite(ms) ? ms : 0;
+  }
+  if (v instanceof Date) return v.getTime();
+  if (typeof v === 'string') {
+    const ms = Date.parse(v);
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  return 0;
+}
+async function orgFilterFinancialForReq<T extends { orgId?: unknown; projectId?: unknown }>(req: any, rows: T[]): Promise<T[]> {
+  return orgFilterFinancial(req.user.uid, rows, requestedOrgIdFromReq(req));
+}
+// Wave 9/15 financial shadow filter: project-org inheritance; legacy-null
+// keeps unstamped/legacy rows, drops other-org stamped/inherited rows.
+async function orgFilterFinancial<T extends { orgId?: unknown; projectId?: unknown }>(uid: string, rows: T[], requestedOrgId?: unknown): Promise<T[]> {
+  const orgId = await resolveCallerOrgId(db as any, uid, requestedOrgId);
+  const projSnap = await db.collection('projects').select('orgId').get();
+  const map = new Map<string, string | null>(projSnap.docs.map((d: any) => [d.id, typeof d.data()?.orgId === 'string' ? d.data().orgId : null]));
+  return filterFinancialRowsForOrg(rows, orgId, map);
+}
+
 app.get('/api/projects', requireStaff, async (req: any, res: any) => {
   try {
-    const projectsSnapshot = await db.collection('projects').get();
-    const projects = projectsSnapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    }));
-    
+    const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
+    const rawRows = scope === 'all'
+      ? (await db.collection('projects').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
+      : await projectsByIds(db, scope);
+    const rows = await orgFilterRowsForReq(req, rawRows);
+    // P0 round 3 (Blocker 1): a PM gets the operational allowlist only.
+    const projects = rows.map((p: any) => sanitizeProjectForRole(req.userProfile?.role, p));
+
     console.log(`📊 Firebase Functions: Retrieved ${projects.length} projects from Firestore`);
     res.json(projects);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Firebase Functions get projects error:', error);
     res.status(500).json({ error: 'Failed to fetch projects' });
   }
 });
 
-// Real Firestore contacts endpoints with normalization — staff-only view of the CRM.
-app.get('/api/contacts', requireStaff, async (req: any, res: any) => {
-  try {
-    console.log('🔍 Firebase Functions: Fetching contacts from Firestore...');
-    const contactsSnapshot = await db.collection('contacts').get();
-    const contacts = contactsSnapshot.docs.map(doc => {
-      const data = doc.data();
-      // Normalize role/type fields for frontend compatibility
-      const normalizedContact = {
-        id: doc.id,
-        ...data,
-        // Ensure both role and type fields exist
-        role: data.role || data.type || 'client',
-        type: data.type || data.role || 'client',
-        // Normalize array fields
-        associatedProjects: Array.isArray(data.associatedProjects) 
-          ? data.associatedProjects 
-          : (data.associatedProjects ? [data.associatedProjects] : []),
-        tags: Array.isArray(data.tags) 
-          ? data.tags 
-          : (data.tags ? [data.tags] : []),
-        trades: Array.isArray(data.trades) 
-          ? data.trades 
-          : (data.trade ? [data.trade] : [])
-      };
-      return normalizedContact;
-    });
-    
-    console.log(`📋 Firebase Functions: Retrieved ${contacts.length} contacts from Firestore`);
-    console.log('📋 Contact names:', contacts.map(c => c.name));
-    console.log('📋 Client contacts:', contacts.filter(c => c.type === 'client').map(c => c.name));
-    
-    // If no contacts in Firestore, return some default contacts
-    if (contacts.length === 0) {
-      console.log('📋 No contacts found in Firestore, returning default contacts');
-      const defaultContacts = [
-        {
-          id: "1",
-          name: "ABC Construction",
-          type: "subcontractor",
-          role: "subcontractor",
-          trade: "Electrical",
-          email: "contact@abcconstruction.com",
-          phone: "(555) 123-4567",
-          associatedProjects: [],
-          tags: [],
-          trades: ["Electrical"]
-        },
-        {
-          id: "2", 
-          name: "Johnson Family",
-          type: "client",
-          role: "client",
-          email: "johnsons@email.com",
-          phone: "(555) 987-6543",
-          associatedProjects: [],
-          tags: [],
-          trades: []
-        }
-      ];
-      res.json(defaultContacts);
-    } else {
-      res.json(contacts);
-    }
-  } catch (error) {
-    console.error('❌ Firebase Functions get contacts error:', error);
-    res.status(500).json({ error: 'Failed to fetch contacts' });
-  }
-});
+// Contacts directory — GET /api/contacts + POST /api/contacts/list-unclaimed-subs.
+// P0 round 3 (Blocker 5): moved to contacts/contactRoutes.ts. GC/admin keep
+// the full directory; a PM gets only contacts on assigned projects (directory
+// DTO); list-unclaimed-subs is an exact verified-email match for non-GC.
+// Client/sub/designer are 403 on GET /api/contacts via requireStaff.
+registerContactDirectoryRoutes(app, db, authMiddleware);
 
 // Project contacts list — anyone with project access can see who's on the team.
+// Isolation round (Dec 14 2026, P0 #3): this used to return the WHOLE
+// contacts collection (every sub/vendor/client in the company, full docs)
+// to any project member, homeowners and subs included. It now returns only
+// the contacts linked to THIS project, stripped to directory fields — see
+// contacts/projectContacts.ts.
 app.get('/api/contacts/project/:projectId', requireProjectAccess, async (req: any, res: any) => {
   try {
-    const projectId = req.params.projectId;
-    
-    console.log(`📋 Firebase Functions: Fetching contacts for project ${projectId}`);
-    
-    // Get all contacts from Firestore
-    const contactsSnapshot = await db.collection('contacts').get();
-    const contacts = contactsSnapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    }));
-    
-    console.log(`✅ Successfully retrieved ${contacts.length} project contacts from Firestore`);
+    const projectId = String(req.params.projectId);
+    const projectData = (req as any).project?.data || {};
+    const contacts = await loadProjectContacts(db, projectId, projectData);
     res.json(contacts);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Firebase Functions get project contacts error:', error);
     res.status(500).json({ error: 'Failed to fetch project contacts' });
   }
 });
 
-app.get('/api/project-managers', (req: any, res: any) => {
-  res.json([
-    {
-      id: 1,
-      name: "David Wilson",
-      role: "Senior Project Manager",
-      email: "david.wilson@skylinehomes.com",
-      phone: "(555) 111-2222",
-      projects: ["Modern Lakehouse", "Suburban Estate"]
-    },
-    {
-      id: 2,
-      name: "Lisa Martinez",
-      role: "Project Manager", 
-      email: "lisa.martinez@skylinehomes.com",
-      phone: "(555) 333-4444",
-      projects: ["Downtown Condo"]
-    },
-    {
-      id: 3,
-      name: "Tom Anderson",
-      role: "Junior Project Manager",
-      email: "tom.anderson@skylinehomes.com",
-      phone: "(555) 555-6666", 
-      projects: []
+// Minimum-data client lookup (isolation round, Dec 14 2026, P0 #1). The
+// `clients` collection is GC/admin-only in firestore.rules (client docs have
+// no project linkage, so a PM cannot be scoped there). Project screens a PM
+// may open (ProjectOverview) still need the homeowner's name/email/phone:
+// this returns exactly those three fields for THIS project's sales client,
+// to staff who pass requireProjectAccess (admin/gc anywhere, PM only on an
+// assigned project). Never the client doc itself.
+app.get('/api/projects/:projectId/client-summary', requireStaff, requireProjectAccess, async (req: any, res: any) => {
+  try {
+    const projectData = (req as any).project?.data || {};
+    const salesClientId = projectData.salesClientId ? String(projectData.salesClientId) : '';
+    if (!salesClientId) {
+      res.json(null);
+      return;
     }
-  ]);
+    const snap = await db.collection('clients').doc(salesClientId).get();
+    if (!snap.exists) {
+      res.json(null);
+      return;
+    }
+    const d = snap.data() || {};
+    // P0 round 3 (Blocker 1): client contact info (email/phone) is GC/admin
+    // only. A PM gets the homeowner's display name; email/phone are blank.
+    const gcView = isGcOrAdmin(req.userProfile?.role);
+    res.json({
+      name: typeof d.name === 'string' ? d.name : '',
+      email: gcView && typeof d.email === 'string' ? d.email : '',
+      phone: gcView && typeof d.phone === 'string' ? d.phone : '',
+    });
+  } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
+    console.error('[client-summary] error:', error);
+    res.status(500).json({ error: 'Failed to load client summary' });
+  }
 });
 
-app.get('/api/notifications', (req: any, res: any) => {
-  res.json([
-    {
-      id: 1,
-      message: "Welcome to your Firebase-deployed app!",
-      type: "info",
-      timestamp: new Date().toISOString(),
-      read: false
-    },
-    {
-      id: 2,
-      message: "Project 'Modern Lakehouse' updated",
-      type: "update", 
-      timestamp: new Date(Date.now() - 3600000).toISOString(),
-      read: true
-    }
-  ]);
+// Wave33: was a stub returning [] — every project list resolved its PM
+// to "Unassigned". Return staff users + PM-tagged contacts (the two id
+// spaces assignedProjectManager can hold), name/email/role only.
+app.get('/api/project-managers', requireStaff, async (req: any, res: any) => {
+  try {
+    const pmRole = (v: any) => ['projectmanager', 'pm', 'gc', 'admin', 'team', 'employee']
+      .includes(String(v || '').toLowerCase().replace(/_/g, ''));
+    const [usersSnap, contactsSnap] = await Promise.all([
+      db.collection('users').get(),
+      db.collection('contacts').get(),
+    ]);
+    const byId = new Map<string, any>();
+    const add = (id: string, d: any) => {
+      if (!byId.has(id)) byId.set(id, {
+        id, name: d.name || d.displayName || d.email || 'Unnamed',
+        email: d.email || '', role: d.role || d.type || '',
+        ...(d.orgId ? { orgId: d.orgId } : {}),
+      });
+    };
+    usersSnap.docs.forEach((d: any) => { const v = d.data(); if (pmRole(v.role) && v.isActive !== false) add(d.id, v); });
+    contactsSnap.docs.forEach((d: any) => { const v = d.data(); if ((pmRole(v.role) || pmRole(v.type)) && isUsableContact(v)) add(d.id, v); });
+    res.json(await orgFilterRowsForReq(req, Array.from(byId.values())));
+  } catch (e) {
+    if (e instanceof TenantAuthError) return res.status(403).json({ error: e.message });
+    console.error('[project-managers] error:', e);
+    res.status(500).json({ error: 'Failed to load project managers' });
+  }
+});
+
+// Wave33: was a stub returning [] for every caller. Return the
+// caller's own notifications (same collection the real center reads).
+app.get('/api/notifications', async (req: any, res: any) => {
+  try {
+    const snap = await db.collection('notifications')
+      .where('userId', '==', req.user.uid)
+      .orderBy('createdAt', 'desc')
+      .limit(50)
+      .get();
+    res.json(snap.docs.map((d: any) => ({ id: d.id, ...d.data() })));
+  } catch (e) {
+    console.error('[notifications] error:', e);
+    res.status(500).json({ error: 'Failed to load notifications' });
+  }
 });
 
 // Individual project endpoints
@@ -381,22 +512,40 @@ app.get('/api/projects/:id', requireProjectAccess, async (req: any, res: any) =>
       return res.status(404).json({ error: 'Project not found' });
     }
     
-    const project = {
+    // P0 round 3 (Blocker 1): a PM gets the operational allowlist only.
+    const project = sanitizeProjectForRole(req.userProfile?.role, {
       id: projectDoc.id,
       ...projectDoc.data()
-    };
-    
+    });
+
     console.log(`✅ Successfully retrieved project ${projectId} from Firestore`);
     res.json(project);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Firebase Functions get project error:', error);
     res.status(500).json({ error: 'Failed to fetch project' });
   }
 });
 
 // Archive is a project mutation — staff only + project ownership.
-app.patch('/api/projects/:id/archive', requireStaff, requireProjectAccess, (req: any, res: any) => {
-  res.json({ success: true, message: 'Project archived successfully' });
+app.patch('/api/projects/:id/archive', requireStaff, requireProjectAccess, async (req: any, res: any) => {
+  // Wave33: was a no-op fake success — reload resurrected the project.
+  try {
+    const ref = db.collection('projects').doc(req.params.id);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Project not found' });
+    await ref.update({
+      status: 'archived',
+      isArchived: true,
+      archivedAt: FieldValue.serverTimestamp(),
+      archivedBy: req.user.uid,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    res.json({ success: true, message: 'Project archived successfully' });
+  } catch (e) {
+    console.error('[archive project] error:', e);
+    res.status(500).json({ error: 'Failed to archive project' });
+  }
 });
 
 // DELETE endpoint for projects - FIXED FOR PRODUCTION
@@ -464,6 +613,7 @@ app.delete('/api/projects/:id', requireGcOnly, requireProjectAccess, async (req:
       deletedId: parseInt(projectId)
     });
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Firebase Functions delete error:', error);
     res.status(500).json({ 
       success: false, 
@@ -473,45 +623,55 @@ app.delete('/api/projects/:id', requireGcOnly, requireProjectAccess, async (req:
 });
 
 // Real Firestore project tasks endpoints
-// Any project member (client/sub/designer/staff) can read tasks for a project they have access to.
+// Any project member (client/sub/designer/staff) can reach this route, but
+// the ROWS are filtered by role exactly like the `tasks` read rule (P0-2):
+// client → visibleToClient only; sub → only tasks assigned to them.
+// NOTE: registerDailyWorkflowRoutes() (tasks/dailyWorkflowRoute.ts) registers
+// the same path EARLIER, so that handler is the one Express actually runs;
+// it applies the same filter. This one stays filtered as defense-in-depth.
 app.get('/api/projects/:id/tasks', requireProjectAccess, async (req: any, res: any) => {
   try {
     const projectId = req.params.id;
     const tasksSnapshot = await db.collection('tasks')
       .where('projectId', '==', projectId)
       .get();
-    
-    const tasks = tasksSnapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    }));
-    
+
+    const tasks = filterTasksForRole(
+      req.projectRole,
+      req.user.uid,
+      tasksSnapshot.docs.map((doc: any) => ({ id: doc.id, ...doc.data() })),
+    );
+
     console.log(`📋 Retrieved ${tasks.length} tasks for project ${projectId}`);
     res.json(tasks);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get project tasks error:', error);
     res.status(500).json({ error: 'Failed to fetch project tasks' });
   }
 });
 
+// Same rows as /tasks → same role filter as the `tasks` read rule (P0-2).
 app.get('/api/projects/:id/schedule', requireProjectAccess, async (req: any, res: any) => {
   try {
     const projectId = req.params.id;
     const tasksSnapshot = await db.collection('tasks')
       .where('projectId', '==', projectId)
       .get();
-    
-    const tasks = tasksSnapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    }));
-    
+
+    const tasks = filterTasksForRole(
+      req.projectRole,
+      req.user.uid,
+      tasksSnapshot.docs.map((doc: any) => ({ id: doc.id, ...doc.data() })),
+    );
+
     res.json({
       projectId: projectId,
       tasks: tasks,
       dependencies: []
     });
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get project schedule error:', error);
     res.status(500).json({ error: 'Failed to fetch project schedule' });
   }
@@ -519,7 +679,9 @@ app.get('/api/projects/:id/schedule', requireProjectAccess, async (req: any, res
 
 // Schedule regeneration mutates project data — staff only.
 app.post('/api/projects/:id/schedule/generate', requireStaff, requireProjectAccess, (req: any, res: any) => {
-  res.json({ success: true, message: 'Schedule generated successfully' });
+  // Wave33: was fake success generating nothing. No client caller;
+  // honest 501 until a real generator exists.
+  res.status(501).json({ error: 'Schedule generation is not implemented' });
 });
 
 app.get('/api/projects/:id/dependencies', requireProjectAccess, async (req: any, res: any) => {
@@ -536,8 +698,9 @@ app.get('/api/projects/:id/dependencies', requireProjectAccess, async (req: any,
     
     res.json(dependencies);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get project dependencies error:', error);
-    res.json([]); // Graceful fallback
+    res.status(500).json({ error: 'Failed to load records' }); // wave33: error is not empty
   }
 });
 
@@ -548,38 +711,95 @@ app.get('/api/projects/:id/photos', requireProjectAccess, async (req: any, res: 
       .where('projectId', '==', projectId)
       .get();
     
-    const photos = photosSnapshot.docs.map(doc => ({
+    let photos = photosSnapshot.docs.map(doc => ({
       id: doc.id,
       ...doc.data()
-    }));
-    
+    })) as any[];
+    if (req.projectRole === 'client') photos = photos.filter((x:any)=>x.visibleToClient===true && x.approvedByAdmin!==false);
     res.json(photos);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get project photos error:', error);
-    res.json([]); // Graceful fallback
+    res.status(500).json({ error: 'Failed to load records' }); // wave33: error is not empty
   }
+});
+app.post('/api/projects/:id/photos', requireProjectAccess, async (req:any,res:any)=>{
+  try{
+    const {url,storagePath,caption,category,fileName,fileSize,visibleToClient}=req.body||{};
+    if(typeof url!=='string'||!url.includes('firebasestorage.googleapis.com')&&!url.includes('storage.googleapis.com')) return res.status(400).json({error:'Photo url must be Firebase Storage'});
+    if(typeof storagePath!=='string'||!storagePath.startsWith(`projects/${req.params.id}/photos/`)) return res.status(400).json({error:'Photo storagePath mismatch'});
+    const staff=['admin','gc','projectManager'].includes(req.projectRole);
+    const orgId=await resolveOrgIdForWrite(db as any,{uid:req.user?.uid,projectId:req.params.id});
+    const ref=await db.collection('photos').add({projectId:req.params.id,url,storagePath:typeof storagePath==='string'?storagePath:null,caption:String(caption||'').slice(0,500),category:String(category||'Progress').slice(0,80),fileName:String(fileName||'photo').slice(0,200),fileSize:Number(fileSize)||0,visibleToClient:staff?visibleToClient!==false:false,approvedByAdmin:staff,uploadedBy:req.user?.uid||null,role:req.projectRole||null,...(orgId?{orgId}:{}),createdAt:FieldValue.serverTimestamp(),updatedAt:FieldValue.serverTimestamp()});
+    res.status(201).json({id:ref.id});
+  }catch(e){res.status(500).json({error:'Failed to save photo'});}
+});
+async function photoStaffGate(req:any,res:any){
+  const snap=await db.collection('photos').doc(req.params.id).get();
+  if(!snap.exists){res.status(404).json({error:'Photo not found'});return null;}
+  const role=req.userProfile?.role;
+  if(!['admin','gc','projectManager'].includes(role)){res.status(403).json({error:'Staff only'});return null;}
+  if(role==='projectManager'){
+    const proj=await db.collection('projects').doc(String(snap.data()?.projectId||'')).get();
+    const assigned=proj.exists?(proj.data()?.assignedUserIds||[]):[];
+    if(!assigned.includes(req.user?.uid)){res.status(403).json({error:'Not assigned to this project'});return null;}
+  }
+  return snap;
+}
+app.patch('/api/photos/:id/visibility', async(req:any,res:any)=>{const s=await photoStaffGate(req,res);if(!s)return;await s.ref.update({visibleToClient:req.body?.visibleToClient===true,updatedAt:FieldValue.serverTimestamp()});res.json({success:true});});
+app.patch('/api/photos/:id/approve', async(req:any,res:any)=>{const s=await photoStaffGate(req,res);if(!s)return;await s.ref.update({approvedByAdmin:true,approvedBy:req.user?.uid||null,updatedAt:FieldValue.serverTimestamp()});res.json({success:true});});
+app.delete('/api/photos/:id', async(req:any,res:any)=>{const s=await photoStaffGate(req,res);if(!s)return;await s.ref.delete();res.json({success:true});});
+app.post('/api/bids/request-revision', requireGcOnly, async(req:any,res:any)=>{
+  const bidId=req.body?.bidId; if(!bidId) return res.status(400).json({error:'Missing bidId'});
+  const ref=db.collection('bids').doc(String(bidId)); const snap=await ref.get();
+  if(!snap.exists) return res.status(404).json({error:'Bid not found'});
+  if(req.body?.projectId && snap.data()?.projectId!==req.body.projectId) return res.status(400).json({error:'Project mismatch'});
+  if(['awarded','selected_pending_paperwork'].includes(snap.data()?.status)) return res.status(409).json({error:'Awarded bid cannot request revision; deselect first'});
+  await ref.update({status:'revision_requested',revisionRequestedAt:FieldValue.serverTimestamp(),revisionRequestedBy:req.user?.uid||null,updatedAt:FieldValue.serverTimestamp()});
+  res.json({ok:true});
 });
 
 // Real Firestore estimates endpoints
-// Global estimate list reveals contract pricing across all projects — staff only.
-app.get('/api/estimates', requireStaff, async (req: any, res: any) => {
+// Global estimate list reveals contract pricing across all projects.
+// P0-4 (isolation round 2b): was requireStaff (any PM read every estimate
+// company-wide). The estimates read rule is isGCOnly() (+ the owning client,
+// who has per-project routes), so this is now admin/gc only.
+// TODO(P0-4): any PM-reachable screen still calling GET /api/estimates now
+// gets 403 — intended per D-001 (PMs don't see financials), same call as
+// /api/estimates/approved in P0-2.
+app.get('/api/estimates', requireGcOnly, async (req: any, res: any) => {
   try {
     const estimatesSnapshot = await db.collection('estimates').get();
-    const estimates = estimatesSnapshot.docs.map(doc => ({
+    const estimates = await orgFilterFinancialForReq(req, estimatesSnapshot.docs.map(doc => ({
       id: doc.id,
       ...doc.data()
-    }));
+    })));
     
     console.log(`📊 Retrieved ${estimates.length} estimates from Firestore`);
     res.json(estimates);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get estimates error:', error);
     res.status(500).json({ error: 'Failed to fetch estimates' });
   }
 });
 
-// Approved estimates reveal contract pricing — project members only.
+// Approved estimates reveal contract pricing. Mirrors the `estimates` read
+// rule (P0-2): admin/gc, or the client who owns the project
+// (requireProjectAccess already proved ownership). PM/sub/designer → 403
+// (D-001: PMs don't see financials).
+// TODO(P0-2): DocumentsTab / PurchaseOrdersSection also call
+// /api/estimates/approved on the GC documents page, which PMs can open —
+// a PM now gets 403 there (the approved-estimate panel renders empty).
+// Intended per D-001; revisit if PMs need a price-stripped view.
+function canReadApprovedEstimates(req: any): boolean {
+  return isGcOrAdmin(req.projectRole) || req.projectRole === 'client';
+}
+
 app.get('/api/projects/:id/estimates/approved', requireProjectAccess, async (req: any, res: any) => {
+  if (!canReadApprovedEstimates(req)) {
+    return res.status(403).json({ error: 'Insufficient permissions' });
+  }
   try {
     const projectId = req.params.id;
     const estimatesSnapshot = await db.collection('estimates')
@@ -594,13 +814,17 @@ app.get('/api/projects/:id/estimates/approved', requireProjectAccess, async (req
     
     res.json(estimates);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get approved estimates error:', error);
-    res.json([]);
+    res.status(500).json({ error: 'Failed to load records' }); // wave33: error is not empty
   }
 });
 
 // Duplicate of the above with :projectId param — same gate.
 app.get('/api/estimates/approved/:projectId', requireProjectAccess, async (req: any, res: any) => {
+  if (!canReadApprovedEstimates(req)) {
+    return res.status(403).json({ error: 'Insufficient permissions' });
+  }
   try {
     const projectId = req.params.projectId;
     const estimatesSnapshot = await db.collection('estimates')
@@ -615,14 +839,24 @@ app.get('/api/estimates/approved/:projectId', requireProjectAccess, async (req: 
     
     res.json(estimates);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get approved estimates error:', error);
-    res.json([]);
+    res.status(500).json({ error: 'Failed to load records' }); // wave33: error is not empty
   }
 });
 
 // Real Firestore bids endpoints
 // Bids reveal competitive sub pricing — restrict to staff on this project.
-app.get('/api/bids/:projectId', requireBidsStaff, requireProjectAccess, async (req: any, res: any) => {
+// Static GET /api/bids/* routes registered later (my-invite-projects in
+// sendBidRequestRoute, trades in bidSolicitationRoutes) must not be
+// captured as a projectId here — requireBidsStaff 403'd Sam's
+// my-invite-projects call, breaking first-invite visibility for subs
+// who are not yet project members (2026-12-21 role audit).
+const RESERVED_BID_SEGMENTS = new Set(['my-invite-projects', 'trades', 'solicitations']);
+app.get('/api/bids/:projectId', (req: any, res: any, next: any) => {
+  if (RESERVED_BID_SEGMENTS.has(req.params.projectId)) return next('route');
+  return next();
+}, requireBidsStaff, requireProjectAccess, async (req: any, res: any) => {
   try {
     const projectId = req.params.projectId;
     const bidsSnapshot = await db.collection('bids')
@@ -636,17 +870,21 @@ app.get('/api/bids/:projectId', requireBidsStaff, requireProjectAccess, async (r
     
     res.json(bids);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get bids error:', error);
-    res.json([]);
+    res.status(500).json({ error: 'Failed to load records' }); // wave33: error is not empty
   }
 });
 
 // Real Firestore trades endpoints
-app.get('/api/trades', async (req: any, res: any) => {
+app.get('/api/trades', requireRole('admin','gc','projectManager','designer'), async (req: any, res: any) => {
   try {
     const tradesSnapshot = await db.collection('trades').get();
-    
-    if (tradesSnapshot.empty) {
+    // Builder2: mixed-org list — caller sees only own-org (+legacy for
+    // the legacy org) trades; another org's taxonomy never leaks.
+    const visibleTrades = await orgFilterRowsForReq(req, tradesSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+
+    if (visibleTrades.length === 0) {
       // Return default trades if none exist
       console.log('📋 No trades found, returning default trades');
       const defaultTrades = [
@@ -658,12 +896,14 @@ app.get('/api/trades', async (req: any, res: any) => {
       ];
       
       // Optionally seed the database
+      const seedOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user?.uid, requestedOrgId: requestedOrgIdFromReq(req) });
       const batch = db.batch();
       defaultTrades.forEach(trade => {
         const tradeRef = db.collection('trades').doc();
         batch.set(tradeRef, {
           ...trade,
-          createdAt: admin.firestore.FieldValue.serverTimestamp()
+          ...(seedOrgId ? { orgId: seedOrgId } : {}),
+          createdAt: FieldValue.serverTimestamp()
         });
       });
       await batch.commit();
@@ -671,14 +911,12 @@ app.get('/api/trades', async (req: any, res: any) => {
       return res.json(defaultTrades);
     }
     
-    const trades = tradesSnapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    }));
+    const trades = visibleTrades;
     
     console.log(`🔧 Retrieved ${trades.length} trades from Firestore`);
     res.json(trades);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get trades error:', error);
     res.status(500).json({ error: 'Failed to fetch trades' });
   }
@@ -693,11 +931,14 @@ app.post('/api/trades', requireStaff, async (req: any, res: any) => {
       return res.status(400).json({ error: 'Trade name is required' });
     }
     
+    const { orgId: _tOrgId, ...safeTradeData } = tradeData || {};
+    const tradeOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user?.uid, requestedOrgId: requestedOrgIdFromReq(req) });
     const docRef = await db.collection('trades').add({
-      ...tradeData,
+      ...safeTradeData,
+      ...(tradeOrgId ? { orgId: tradeOrgId } : {}),
       isActive: tradeData.isActive !== false,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp()
     });
     
     const tradeDoc = await docRef.get();
@@ -709,6 +950,7 @@ app.post('/api/trades', requireStaff, async (req: any, res: any) => {
     console.log(`✅ Created trade: ${trade.name}`);
     res.status(201).json(trade);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Create trade error:', error);
     res.status(500).json({ error: 'Failed to create trade' });
   }
@@ -717,16 +959,21 @@ app.post('/api/trades', requireStaff, async (req: any, res: any) => {
 app.patch('/api/trades/:id', requireStaff, async (req: any, res: any) => {
   try {
     const tradeId = req.params.id;
-    const tradeData = req.body;
-    
+    const { orgId: _tpOrg, ...tradeData } = req.body || {};
+    const tradeSnap = await db.collection('trades').doc(tradeId).get();
+    if (!tradeSnap.exists) return res.status(404).json({ error: 'Trade not found' });
+    if (!(await callerStaffOrgOk(db as any, req.user.uid, (tradeSnap.data() as any)?.orgId, { requestedOrgId: requestedOrgIdFromReq(req), denyLegacyCallerStampedOther: true }))) {
+      return res.status(403).json({ error: 'Trade belongs to another organization' });
+    }
     await db.collection('trades').doc(tradeId).update({
       ...tradeData,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      updatedAt: FieldValue.serverTimestamp()
     });
     
     console.log(`✅ Updated trade: ${tradeId}`);
     res.json({ success: true, message: 'Trade updated successfully' });
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Update trade error:', error);
     res.status(500).json({ error: 'Failed to update trade' });
   }
@@ -736,89 +983,79 @@ app.patch('/api/trades/:id', requireStaff, async (req: any, res: any) => {
 app.delete('/api/trades/:id', requireGcOnly, async (req: any, res: any) => {
   try {
     const tradeId = req.params.id;
-    
+    const tradeSnap = await db.collection('trades').doc(tradeId).get();
+    if (!tradeSnap.exists) return res.status(404).json({ error: 'Trade not found' });
+    if (!(await callerStaffOrgOk(db as any, req.user.uid, (tradeSnap.data() as any)?.orgId, { requestedOrgId: requestedOrgIdFromReq(req), denyLegacyCallerStampedOther: true }))) {
+      return res.status(403).json({ error: 'Trade belongs to another organization' });
+    }
     await db.collection('trades').doc(tradeId).delete();
     
     console.log(`✅ Deleted trade: ${tradeId}`);
     res.json({ success: true, message: 'Trade deleted successfully' });
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Delete trade error:', error);
     res.status(500).json({ error: 'Failed to delete trade' });
   }
 });
 
-// Contacts endpoints with full CRUD — staff only (contacts are the sub/vendor CRM).
-app.post('/api/contacts', requireStaff, async (req: any, res: any) => {
-  try {
-    console.log('🔍 Firebase Functions: Received contact creation request v2');
-    console.log('📋 Request headers:', req.headers);
-    console.log('📋 Request body type:', typeof req.body);
-    console.log('📋 Request body:', JSON.stringify(req.body, null, 2));
-    
-    const contactData = req.body;
-    
-    // Validate that we received actual data
-    if (!contactData || typeof contactData !== 'object') {
-      console.error('❌ Invalid request body - not an object:', contactData);
-      return res.status(400).json({ error: 'Invalid request body - expected JSON object' });
-    }
-    
-    // Ensure we have required fields
-    if (!contactData.name || typeof contactData.name !== 'string' || contactData.name.trim() === '') {
-      console.error('❌ Missing or invalid name field:', contactData.name);
-      return res.status(400).json({ error: 'Name is required and must be a non-empty string' });
-    }
-    
-    // Ensure type field exists, map from role if needed
-    if (!contactData.type && contactData.role) {
-      contactData.type = contactData.role;
-      console.log('🔄 Mapped role to type:', contactData.role, '→', contactData.type);
-    }
-    
-    // Default type if none provided
-    if (!contactData.type) {
-      contactData.type = 'client';
-      console.log('🔄 Set default type: client');
-    }
-    
-    console.log('📋 Final contact data before save:', JSON.stringify(contactData, null, 2));
-    
-    // Add contact to Firestore
-    const docRef = await db.collection('contacts').add({
-      ...contactData,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
-    });
-    
-    // Get the created contact
-    const contactDoc = await docRef.get();
-    const contact = {
-      id: contactDoc.id,
-      ...contactDoc.data()
-    };
-    
-    console.log(`✅ Successfully created contact "${contact.name}" with ID: ${contact.id} and type: ${contact.type}`);
-    res.status(201).json(contact);
-  } catch (error) {
-    console.error('❌ Firebase Functions create contact error:', error);
-    console.error('❌ Error stack:', (error as Error).stack);
-    res.status(500).json({ error: 'Failed to create contact', details: (error as Error).message });
-  }
-});
+// Contacts create — staff only (contacts are the sub/vendor CRM).
+// P0 round 4 (Blocker E): moved to contacts/contactRoutes.ts. The inline
+// handler logged req.headers (the caller's bearer token) and the full body.
+registerContactCreateRoute(app, db);
+// Wave 25-B: POST /api/contacts/import (CSV, GC/admin) — the Import
+// Contacts modal called this route before it existed.
+import { registerContactImportRoute } from './contacts/contactImportRoute';
+registerContactImportRoute(app, db);
+// Wave 26-A: subcontractor W-9/insurance/agreement documents
+// (SubcontractorDocuments.tsx) — admin/gc only, private Storage paths,
+// short signed URLs on read. Registered before PATCH /api/contacts/:id
+// (distinct paths, no shadowing either way).
+import { registerSubcontractorDocumentsRoutes } from './contacts/subcontractorDocumentsRoute';
+registerSubcontractorDocumentsRoutes(app, db);
 
+// P0-4 (isolation round 2b): the body used to be spread wholesale, so any
+// PM could rewrite a contact's linkedUserId / linkedVia (the bid-ownership
+// proof), role/type (first-sign-in portal role), email, or compliance (the
+// award gate). Contacts stay staff-editable (rules: update isGC()), but a
+// PM may not CHANGE CONTACT_PROTECTED_FIELDS (an unchanged echo from the
+// full-form editor is fine); admin/gc may. id/createdAt are never written.
 app.patch('/api/contacts/:id', requireStaff, async (req: any, res: any) => {
   try {
-    const contactId = req.params.id;
-    const updateData = req.body;
-    
-    await db.collection('contacts').doc(contactId).update({
+    const contactId = String(req.params.id || '');
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : null;
+    if (!body) return res.status(400).json({ error: 'Invalid request body' });
+
+    const ref = db.collection('contacts').doc(contactId);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Contact not found' });
+    // Wave 5: PM may patch only contacts on assigned projects.
+    if (!(await callerCanAccessContact(db, req.user.uid, req.userProfile?.role, contactId, snap.data() || {}, requestedOrgIdFromReq(req)))) {
+      return res.status(403).json({ error: 'Contact is not on an assigned project' });
+    }
+    if (!isGcOrAdmin(req.userProfile?.role)) {
+      const denied = changedProtectedContactFields(body, snap.data() || {});
+      if (denied.length > 0) {
+        return res.status(403).json({
+          error: 'Insufficient permissions to change these contact fields',
+          fields: denied,
+        });
+      }
+    }
+    const updateData: Record<string, unknown> = { ...body };
+    delete updateData.id;
+    delete updateData.createdAt;
+    delete updateData.orgId; // tenancy: orgId immutable, body never trusted
+
+    await ref.update({
       ...updateData,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      updatedAt: FieldValue.serverTimestamp()
     });
     
     console.log(`✅ Updated contact: ${contactId}`);
     res.json({ success: true, message: 'Contact updated successfully' });
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Update contact error:', error);
     res.status(500).json({ error: 'Failed to update contact' });
   }
@@ -834,106 +1071,129 @@ app.delete('/api/contacts/:id', requireAdmin, async (req: any, res: any) => {
     console.log(`✅ Deleted contact: ${contactId}`);
     res.json({ success: true, message: 'Contact deleted successfully' });
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Delete contact error:', error);
     res.status(500).json({ error: 'Failed to delete contact' });
   }
 });
 
 // Real Firestore documents endpoints — staff only for the global view.
-app.get('/api/documents', requireStaff, async (req: any, res: any) => {
+// P0-4: admin/gc read all; a PM reads only documents on assigned projects
+// (documents read rule: isProjectScopedStaff(projectId)). Documents with no
+// projectId are GC-only, as in the rules.
+app.get('/api/documents', authMiddleware, async (req: any, res: any) => {
   try {
-    const documentsSnapshot = await db.collection('documents').get();
-    const documents = documentsSnapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    }));
-    
-    console.log(`📄 Retrieved ${documents.length} documents from Firestore`);
-    res.json(documents);
+    // Wave 5 designer scope: staff + assigned designer only; client/sub 403.
+    const docRole = normalizeRoleP0(req.userProfile?.role);
+    if (!['admin','gc','projectManager','designer'].includes(docRole)) {
+      return res.status(403).json({ error: 'Insufficient permissions' });
+    }
+    const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
+    const wantedPid = req.query.projectId ? String(req.query.projectId) : '';
+    if (wantedPid && scope !== 'all' && !scope.includes(wantedPid)) {
+      return res.status(403).json({ error: 'Not assigned to this project' });
+    }
+    const documents = wantedPid
+      ? await docsForProjects(db, 'documents', [wantedPid])
+      : scope === 'all'
+        ? (await db.collection('documents').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
+        : await docsForProjects(db, 'documents', scope);
+
+    const orgDocuments = await orgFilterRowsForReq(req, documents);
+    console.log(`📄 Retrieved ${orgDocuments.length} documents from Firestore`);
+    res.json(orgDocuments);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get documents error:', error);
-    res.json([]);
+    res.status(500).json({ error: 'Failed to load records' }); // wave33: error is not empty
   }
 });
 
 // Real Firestore tasks endpoints — global list is staff-only.
+// P0-4: admin/gc read all; a PM reads only tasks on assigned projects
+// (tasks read rule: isProjectScopedStaff(projectId)).
+// Builder 2 (Dec 23, 2026): these were the last global staff lists with
+// no org filter — admin/gc got every org's stamped tasks. Now dual-read
+// org-filtered like /api/projects, /api/search and /api/dashboard.
 app.get('/api/tasks', requireStaff, async (req: any, res: any) => {
   try {
-    const tasksSnapshot = await db.collection('tasks').get();
-    const tasks = tasksSnapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    }));
-    
+    const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
+    const rawTasks = scope === 'all'
+      ? (await db.collection('tasks').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
+      : await docsForProjects(db, 'tasks', scope);
+    const tasks = await orgFilterRowsForReq(req, rawTasks);
+
     console.log(`✅ Retrieved ${tasks.length} tasks from Firestore`);
     res.json(tasks);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get tasks error:', error);
-    res.json([]);
+    res.status(500).json({ error: 'Failed to load records' }); // wave33: error is not empty
   }
 });
 
+// P0-4: same scoping as GET /api/tasks. (projectId == + isActive == is an
+// equality-only query, served by the single-field indexes — no composite.)
 app.get('/api/tasks/all-active', requireStaff, async (req: any, res: any) => {
   try {
-    const tasksSnapshot = await db.collection('tasks')
-      .where('isActive', '==', true)
-      .get();
-    
-    const tasks = tasksSnapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    }));
-    
+    const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
+    const rawTasks = scope === 'all'
+      ? (await db.collection('tasks').where('isActive', '==', true).get())
+          .docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
+      : await docsForProjects(db, 'tasks', scope, (q) => q.where('isActive', '==', true));
+    const tasks = await orgFilterRowsForReq(req, rawTasks);
+
     console.log(`✅ Retrieved ${tasks.length} active tasks from Firestore`);
     res.json(tasks);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Get active tasks error:', error);
-    res.json([]);
+    res.status(500).json({ error: 'Failed to load records' }); // wave33: error is not empty
   }
 });
 
 // Real Firestore search endpoint — staff-only cross-project search.
+// P0-4: projects + tasks are scoped like GET /api/projects and /api/tasks
+// (PM → assigned projects only). P0 round 3: contacts follow GET
+// /api/contacts (PM → assigned-project contacts, directory DTO).
 app.get('/api/search', requireStaff, async (req: any, res: any) => {
   try {
     const query = req.query.q?.toString().toLowerCase() || '';
-    
+
     if (!query || query.length < 2) {
       return res.json([]);
     }
 
+    const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
+
     // Search across projects, contacts, and tasks
-    const searchResults = [];
-    
+    const searchResults: any[] = [];
+
     // Search projects
-    const projectsSnapshot = await db.collection('projects').get();
-    const projects = projectsSnapshot.docs.map(doc => ({
-      id: doc.id,
+    const projectRows: any[] = await orgFilterRowsForReq(req, scope === 'all'
+      ? (await db.collection('projects').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
+      : await projectsByIds(db, scope));
+    // P0 round 3 (Blocker 1): PM project hits carry the operational allowlist only.
+    const projects = projectRows.map((p: any) => ({
       type: 'project',
-      ...doc.data()
-    })).filter(item => 
+      ...sanitizeProjectForRole(req.userProfile?.role, p),
+    })).filter((item: any) =>
       item.name?.toLowerCase().includes(query) ||
       item.clientName?.toLowerCase().includes(query)
     );
-    
-    // Search contacts
-    const contactsSnapshot = await db.collection('contacts').get();
-    const contacts = contactsSnapshot.docs.map(doc => ({
-      id: doc.id,
-      type: 'contact',
-      ...doc.data()
-    })).filter(item => 
-      item.name?.toLowerCase().includes(query) ||
-      item.email?.toLowerCase().includes(query) ||
-      item.company?.toLowerCase().includes(query)
-    );
+
+    // Search contacts — P0 round 3 (Blocker 5): GC/admin search the whole
+    // directory; a PM only contacts on assigned projects (directory DTO).
+    const contacts = await searchContactsForCaller(db, req.user.uid, req.userProfile?.role, query, requestedOrgIdFromReq(req));
     
     // Search tasks
-    const tasksSnapshot = await db.collection('tasks').get();
-    const tasks = tasksSnapshot.docs.map(doc => ({
-      id: doc.id,
+    const taskRows: any[] = await orgFilterRowsForReq(req, scope === 'all'
+      ? (await db.collection('tasks').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
+      : await docsForProjects(db, 'tasks', scope));
+    const tasks = taskRows.map((t: any) => ({
       type: 'task',
-      ...doc.data()
-    })).filter(item => 
+      ...t,
+    })).filter((item: any) =>
       item.title?.toLowerCase().includes(query) ||
       item.description?.toLowerCase().includes(query)
     );
@@ -943,22 +1203,19 @@ app.get('/api/search', requireStaff, async (req: any, res: any) => {
     console.log(`🔍 Search for "${query}" returned ${searchResults.length} results`);
     res.json(searchResults.slice(0, 20)); // Limit to 20 results
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Search error:', error);
-    res.json([]);
+    res.status(500).json({ error: 'Failed to load records' }); // wave33: error is not empty
   }
 });
 
-// Branding endpoint
-app.get('/api/branding', (req: any, res: any) => {
-  res.json({
-    companyName: "Skyeline Homes",
-    logo: "/assets/skyeline-logo.png",
-    primaryColor: "#2563eb",
-    secondaryColor: "#10b981",
-    accentColor: "#f59e0b",
-    theme: "light"
-  });
-});
+// Branding + default subcontractor agreement (wave 25-B): real
+// Firestore/Storage-backed endpoints in settings/companySettingsRoutes.ts.
+// This replaces a hardcoded GET /api/branding whose logo path did not
+// exist, and gives the Settings logo upload/remove and the default-
+// agreement upload/view/remove the routes they always called.
+import { registerCompanySettingsRoutes } from './settings/companySettingsRoutes';
+registerCompanySettingsRoutes(app, db);
 
 // (Comprehensive health check endpoint moved above the /api auth gate so it
 // remains a public liveness probe.)
@@ -975,10 +1232,15 @@ app.post('/api/projects', requireGcOnly, async (req: any, res: any) => {
       return res.status(400).json({ error: 'Project name is required' });
     }
     
+    // Tenancy prep: body orgId is never trusted (forge hole); stamp only
+    // the caller's provable org, else omit (legacy dual-read shape).
+    const { orgId: _forgedOrgId, ...safeProjectData } = projectData || {};
+    const projectOrgId = await resolveOrgIdForWrite(db as any, { uid: (req as any).user?.uid , requestedOrgId: requestedOrgIdFromReq(req) });
     const docRef = await db.collection('projects').add({
-      ...projectData,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      ...safeProjectData,
+      ...(projectOrgId ? { orgId: projectOrgId } : {}),
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp()
     });
     
     const projectDoc = await docRef.get();
@@ -990,32 +1252,54 @@ app.post('/api/projects', requireGcOnly, async (req: any, res: any) => {
     console.log(`✅ Created project: ${project.name}`);
     res.status(201).json(project);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Create project error:', error);
     res.status(500).json({ error: 'Failed to create project' });
   }
 });
 
 // Project update — staff (admin/gc/pm) AND assigned to the project.
+// P0-1 (isolation round 2): the body is NO LONGER spread wholesale. A PM may
+// only change PM_PROJECT_UPDATE_FIELDS (projectScope.ts — same list as the
+// projects update rule in firestore.rules); membership / client / designer /
+// financial / ownership fields are GC/admin only. An unchanged echo of a
+// GC-only field (the edit form sends the whole doc) is dropped silently; an
+// actual change is a 403. id/createdAt/createdBy are never patchable.
 app.patch('/api/projects/:id', requireStaff, requireProjectAccess, async (req: any, res: any) => {
   try {
     const projectId = req.params.id;
-    const updateData = req.body;
-    
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const { allowed, rejected } = splitProjectUpdate(req.projectRole, body);
+    const denied = changedRejectedProjectFields(rejected, body, req.project?.data || {});
+    if (denied.length > 0) {
+      return res.status(403).json({
+        error: 'Insufficient permissions to change these project fields',
+        fields: denied,
+      });
+    }
+
     await db.collection('projects').doc(projectId).update({
-      ...updateData,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      ...allowed,
+      updatedAt: FieldValue.serverTimestamp()
     });
     
     console.log(`✅ Updated project: ${projectId}`);
     res.json({ success: true, message: 'Project updated successfully' });
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Update project error:', error);
     res.status(500).json({ error: 'Failed to update project' });
   }
 });
 
-// Estimate create — staff only (has cost/margin data).
-app.post('/api/estimates', requireStaff, async (req: any, res: any) => {
+// Estimate create (has cost/margin data).
+// P0-4 (isolation round 2b): was requireStaff with no project check — any
+// PM could create an estimate on ANY project. The estimates write rule is
+// isGCOnly(), so create / update / delete are now admin/gc only.
+// TODO(P0-4): if a PM-facing estimate builder writes through these routes
+// it now gets 403 — intended per D-001 (direct Firestore writes were
+// already denied to PMs by the rules, so the API was the only bypass).
+app.post('/api/estimates', requireGcOnly, async (req: any, res: any) => {
   try {
     const estimateData = req.body;
     
@@ -1023,10 +1307,13 @@ app.post('/api/estimates', requireStaff, async (req: any, res: any) => {
       return res.status(400).json({ error: 'Project ID and name are required' });
     }
     
+    const { orgId: _eOrg, ...safeEstimate } = estimateData || {};
+    const estimateOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user?.uid, projectId: estimateData.projectId });
     const docRef = await db.collection('estimates').add({
-      ...estimateData,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      ...safeEstimate,
+      ...(estimateOrgId ? { orgId: estimateOrgId } : {}),
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp()
     });
     
     const estimateDoc = await docRef.get();
@@ -1038,13 +1325,14 @@ app.post('/api/estimates', requireStaff, async (req: any, res: any) => {
     console.log(`✅ Created estimate: ${estimate.name}`);
     res.status(201).json(estimate);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Create estimate error:', error);
     res.status(500).json({ error: 'Failed to create estimate' });
   }
 });
 
-// Delete an estimate — staff only.
-app.delete('/api/estimates/:id', requireStaff, async (req: any, res: any) => {
+// Delete an estimate — admin/gc only (P0-4: rules write isGCOnly()).
+app.delete('/api/estimates/:id', requireGcOnly, async (req: any, res: any) => {
   try {
     const estimateId = req.params.id;
     
@@ -1068,16 +1356,18 @@ app.delete('/api/estimates/:id', requireStaff, async (req: any, res: any) => {
     console.log(`✅ Successfully deleted estimate ${estimateId}`);
     res.json({ message: 'Estimate deleted successfully' });
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Delete estimate error:', error);
     res.status(500).json({ error: 'Failed to delete estimate' });
   }
 });
 
-// Update (partial merge) an estimate — staff only.
+// Update (partial merge) an estimate — admin/gc only (P0-4: was any staff
+// role on any project; rules write isGCOnly()).
 // Accepts any subset of: name, status, lineItems, totalCost, totalSubCost,
 // markup, notes. Merges into the existing Firestore doc so callers only need
 // to send changed fields.
-app.put('/api/estimates/:id', requireStaff, async (req: any, res: any) => {
+app.put('/api/estimates/:id', requireGcOnly, async (req: any, res: any) => {
   try {
     const estimateId = String(req.params.id || '').trim();
     if (!estimateId) {
@@ -1117,7 +1407,7 @@ app.put('/api/estimates/:id', requireStaff, async (req: any, res: any) => {
       });
     }
 
-    updateData.updatedAt = admin.firestore.FieldValue.serverTimestamp();
+    updateData.updatedAt = FieldValue.serverTimestamp();
 
     await estRef.update(updateData);
 
@@ -1131,18 +1421,42 @@ app.put('/api/estimates/:id', requireStaff, async (req: any, res: any) => {
 });
 
 // Task create — staff only.
+// P0-4 (isolation round 2b): was any staff role on any project. Mirrors the
+// tasks create rule isProjectScopedStaff(projectId): admin/gc anywhere
+// (projectId optional); a PM must name a project they are assigned to.
 app.post('/api/tasks', requireStaff, async (req: any, res: any) => {
   try {
-    const taskData = req.body;
-    
+    const taskData = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+
     if (!taskData.title) {
       return res.status(400).json({ error: 'Task title is required' });
     }
-    
+
+    const scope = await checkStaffProjectWrite(db, req.user.uid, req.userProfile?.role, taskData.projectId);
+    if (!scope.ok) {
+      const denied = scope as { status: number; error: string };
+      return res.status(denied.status).json({ error: denied.error });
+    }
+
+    // createdBy/createdAt are server-stamped from the verified token —
+    // a body-supplied creator (legacy ScheduleEditor sent createdBy: 1)
+    // is never trusted. Sign-off trail fields are server-only too.
+    const {
+      orgId: _tOrg, createdBy: _tCreatedBy, createdById: _tCreatedById, createdByName: _tCreatedByName, createdAt: _tCreatedAt,
+      signedOffBy: _tS1, signedOffByName: _tS2, signedOffAt: _tS3, signoffNote: _tS4,
+      rejectedBy: _tR1, rejectedByName: _tR2, rejectedAt: _tR3, rejectionNote: _tR4,
+      submittedForSignoffAt: _tSub1, submittedForSignoffBy: _tSub2,
+      ...safeTask
+    } = taskData;
+    const taskOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user.uid, projectId: taskData.projectId });
     const docRef = await db.collection('tasks').add({
-      ...taskData,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      ...safeTask,
+      ...(taskOrgId ? { orgId: taskOrgId } : {}),
+      createdBy: req.user.uid,
+      createdById: req.user.uid,
+      createdByName: req.userProfile?.name || req.userProfile?.displayName || req.user?.email || null,
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp()
     });
     
     const taskDoc = await docRef.get();
@@ -1154,31 +1468,52 @@ app.post('/api/tasks', requireStaff, async (req: any, res: any) => {
     console.log(`✅ Created task: ${task.title}`);
     res.status(201).json(task);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Create task error:', error);
     res.status(500).json({ error: 'Failed to create task' });
   }
 });
 
 // Dashboard endpoint with real Firestore data
+// P0-4 (isolation round 2b): this had NO role gate — any authenticated
+// user (homeowner, sub, designer, pending_gc) got company-wide project +
+// task stats, the 5 most recent full project docs, and company revenue.
+// Now every role is scoped to the projects it can access (same membership
+// as requireProjectAccess / the projects read rule), tasks are row-filtered
+// like the tasks read rule, and totalRevenue is admin/gc only (null for
+// everyone else — financial per D-001). pending_gc / unknown roles get an
+// empty dashboard. Kept open to all roles (scoped) rather than 403'd so a
+// portal screen that calls it degrades to "your projects" instead of
+// erroring.
 app.get('/api/dashboard', async (req: any, res: any) => {
   try {
+    const uid: string = req.user.uid;
+    const role = req.userProfile?.role;
+    const scope = await accessibleProjectIds(db, uid, role);
+    const isGc = scope === 'all';
+
     // Get project statistics
-    const projectsSnapshot = await db.collection('projects').get();
-    const projects = projectsSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-    
-    const activeProjects = projects.filter(p => p.status === 'in_progress' || p.status === 'active');
-    const completedProjects = projects.filter(p => p.status === 'completed');
-    
-    // Calculate total revenue from completed projects
-    const totalRevenue = completedProjects.reduce((sum, project) => {
-      return sum + (project.actualCost || project.estimatedBudget || 0);
-    }, 0);
-    
-    // Get task statistics  
-    const tasksSnapshot = await db.collection('tasks').get();
-    const tasks = tasksSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-    const completedTasks = tasks.filter(t => t.status === 'completed');
-    const overdueTasks = tasks.filter(t => t.status !== 'completed' && new Date(t.dueDate) < new Date());
+    const projects: any[] = await orgFilterRowsForReq(req, isGc
+      ? (await db.collection('projects').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
+      : await projectsByIds(db, scope));
+
+    const activeProjects = projects.filter((p: any) => p.status === 'in_progress' || p.status === 'active');
+    const completedProjects = projects.filter((p: any) => p.status === 'completed');
+
+    // Calculate total revenue from completed projects (admin/gc only)
+    const totalRevenue = isGc
+      ? completedProjects.reduce((sum: number, project: any) => {
+          return sum + (project.actualCost || project.estimatedBudget || 0);
+        }, 0)
+      : null;
+
+    // Get task statistics
+    const rawTasks: any[] = await orgFilterRowsForReq(req, isGc
+      ? (await db.collection('tasks').get()).docs.map((doc: any) => ({ id: doc.id, ...doc.data() }))
+      : await docsForProjects(db, 'tasks', scope));
+    const tasks = filterTasksForRole(role, uid, rawTasks);
+    const completedTasks = tasks.filter((t: any) => t.status === 'completed');
+    const overdueTasks = tasks.filter((t: any) => t.status !== 'completed' && new Date(t.dueDate) < new Date());
     
     const dashboardData = {
       totalProjects: projects.length,
@@ -1189,205 +1524,73 @@ app.get('/api/dashboard', async (req: any, res: any) => {
       totalTasks: tasks.length,
       completedTasks: completedTasks.length,
       overdueTasks: overdueTasks.length,
-      recentProjects: projects.slice(0, 5),
+      // P0 round 3 (Blocker 1): PM gets the operational allowlist only.
+      recentProjects: projects.slice(0, 5).map((p: any) => sanitizeProjectForRole(role, p)),
       upcomingTasks: tasks.filter(t => t.status !== 'completed').slice(0, 5)
     };
     
     console.log(`📊 Dashboard data compiled: ${projects.length} projects, ${tasks.length} tasks`);
     res.json(dashboardData);
   } catch (error) {
+    if (error instanceof TenantAuthError) return res.status(403).json({ error: error.message });
     console.error('❌ Dashboard error:', error);
     res.status(500).json({ error: 'Failed to fetch dashboard data' });
   }
 });
 
-// Shared helper: resolve user profile from Firestore, fallback to token claims
-async function resolveUserProfile(decodedToken: any): Promise<any> {
-  const uid = decodedToken.uid;
-  try {
-    const userDoc = await db.collection('users').doc(uid).get();
-    if (userDoc.exists) {
-      const data = userDoc.data();
-      return {
-        id: uid,
-        email: data.email || decodedToken.email,
-        role: data.role || 'client',
-        name: data.name || decodedToken.name || decodedToken.email,
-        permissions: data.permissions || (data.role === 'admin' ? ['all'] : ['read']),
-        firebaseUid: uid,
-      };
-    }
-  } catch (e) {
-    console.warn('⚠️ Could not read users collection, using token claims');
-  }
-  // No Firestore profile yet — treat as client with minimal permissions
-  return {
-    id: uid,
-    email: decodedToken.email,
-    role: 'client',
-    name: decodedToken.name || decodedToken.email,
-    permissions: ['read'],
-    firebaseUid: uid,
-  };
-}
+// Authentication endpoints — extracted modules (SKY-003 round-9
+// follow-up, F2): the handlers verify their own Firebase token and
+// live in importable modules so they can be regression-tested without
+// importing index.ts (which boots the whole app at import time).
+// No behavior change — same routes, same checks, same order.
+import { registerAuthExchangeRoutes } from './auth/authExchangeRoute';
+registerAuthExchangeRoutes(app, db);
 
-// Authentication endpoints
-app.post('/api/auth/firebase-exchange', async (req: any, res: any) => {
-  try {
-    const { firebaseToken } = req.body;
-    if (!firebaseToken) {
-      return res.status(400).json({ error: 'Firebase token required' });
-    }
-    const decodedToken = await admin.auth().verifyIdToken(firebaseToken);
-    const user = await resolveUserProfile(decodedToken);
-    console.log(`✅ Firebase token exchange for: ${user.email} (role: ${user.role})`);
-    res.json({ user, token: firebaseToken });
-  } catch (error) {
-    console.error('❌ Firebase token exchange failed:', error);
-    res.status(401).json({ error: 'Invalid Firebase token' });
-  }
-});
-
-// GET /api/auth/me and /api/auth/profile both return the current user
-async function handleGetUser(req: any, res: any) {
-  try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return res.status(401).json({ error: 'No token provided' });
-    }
-    const token = authHeader.substring(7);
-    const decodedToken = await admin.auth().verifyIdToken(token);
-    const user = await resolveUserProfile(decodedToken);
-    res.json({ user });
-  } catch (error) {
-    console.error('❌ Auth verification failed:', error);
-    res.status(401).json({ error: 'Invalid token' });
-  }
-}
-
-app.get('/api/auth/me', handleGetUser);
-app.get('/api/auth/profile', handleGetUser);
-
-// Create or update user profile in Firestore (called after first login)
-app.post('/api/auth/profile', async (req: any, res: any) => {
-  try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return res.status(401).json({ error: 'No token provided' });
-    }
-    const token = authHeader.substring(7);
-    const decodedToken = await admin.auth().verifyIdToken(token);
-    const uid = decodedToken.uid;
-    const { name, role } = req.body;
-
-    const userRef = db.collection('users').doc(uid);
-    const existing = await userRef.get();
-    if (!existing.exists) {
-      await userRef.set({
-        email: decodedToken.email,
-        name: name || decodedToken.name || decodedToken.email,
-        role: role || 'client',
-        permissions: role === 'admin' ? ['all'] : ['read'],
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-    }
-    const updated = await resolveUserProfile(decodedToken);
-    res.json({ user: updated });
-  } catch (error) {
-    console.error('❌ Profile update failed:', error);
-    res.status(500).json({ error: 'Failed to update profile' });
-  }
-});
+// Create or update user profile in Firestore (called after first login).
+// SKY-003 round 6 (P1): the handler lives in ./auth/profileRoute — the
+// old inline version accepted `role` from the request body and wrote it
+// with the Admin SDK, bypassing every Firestore rule. The module creates
+// ONLY a plain client profile and never reads a role from the body.
+import { registerProfileRoute } from './auth/profileRoute';
+registerProfileRoute(app, db);
 
 app.post('/api/auth/logout', (_req: any, res: any) => {
   res.json({ success: true, message: 'Logged out successfully' });
 });
 
-// GET /api/admin/users — list all users from Firestore
-app.get('/api/admin/users', async (req: any, res: any) => {
-  try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
-    const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
-    const caller = await resolveUserProfile(decoded);
-    // Per docs/decisions.md §D-001: projectManager is GC's delegate for project-operational work
-    // including sub management. Listing users (for assignment to projects, contracts, etc.) is operational.
-    if (caller.role !== 'admin' && caller.role !== 'gc' && caller.role !== 'projectManager') {
-      return res.status(403).json({ error: 'Forbidden' });
-    }
-    const snapshot = await db.collection('users').get();
-    const users = snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data(),
-      createdAt: doc.data().createdAt?.toDate?.()?.toISOString() || null,
-      updatedAt: doc.data().updatedAt?.toDate?.()?.toISOString() || null,
-    }));
-    res.json(users);
-  } catch (error) {
-    console.error('❌ admin/users error:', error);
-    res.status(500).json({ error: 'Failed to fetch users' });
-  }
-});
-
-// PATCH /api/admin/users/:uid/role — update a user's role (approve pending_gc → gc, etc.)
-app.patch('/api/admin/users/:uid/role', async (req: any, res: any) => {
-  try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
-    const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
-    const caller = await resolveUserProfile(decoded);
-    if (caller.role !== 'admin') {
-      return res.status(403).json({ error: 'Only admins can change roles' });
-    }
-    const { uid } = req.params;
-    const { role } = req.body;
-    const allowed = ['admin', 'gc', 'projectManager', 'client', 'sub', 'designer', 'pending_gc'];
-    if (!allowed.includes(role)) return res.status(400).json({ error: 'Invalid role' });
-    // PM is GC's project-operational delegate (docs/decisions.md §D-001). It gets
-    // read+write like gc; the billing/settings/contract carve-outs are enforced
-    // at the data layer by isGCOnly() in firestore.rules, not by this string.
-    const permissions = role === 'admin'
-      ? ['all']
-      : (role === 'gc' || role === 'projectManager') ? ['read', 'write']
-      : ['read'];
-    await db.collection('users').doc(uid).update({
-      role,
-      permissions,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
-    res.json({ success: true, uid, role });
-  } catch (error) {
-    console.error('❌ admin/users role update error:', error);
-    res.status(500).json({ error: 'Failed to update role' });
-  }
-});
-
-// DELETE /api/admin/users/:uid — delete user from Auth + Firestore (admin only)
-app.delete('/api/admin/users/:uid', async (req: any, res: any) => {
-  try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader?.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
-    const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
-    const caller = await resolveUserProfile(decoded);
-    if (caller.role !== 'admin') return res.status(403).json({ error: 'Only admins can delete users' });
-    const { uid } = req.params;
-    await admin.auth().deleteUser(uid);
-    await db.collection('users').doc(uid).delete();
-    res.json({ success: true, uid });
-  } catch (error) {
-    console.error('❌ admin/users delete error:', error);
-    res.status(500).json({ error: 'Failed to delete user' });
-  }
-});
+// Admin user-management endpoints — extracted module (SKY-003 round-9
+// follow-up, F2): same reason as above, no behavior change.
+import { registerAdminUsersRoutes } from './auth/adminUsersRoute';
+registerAdminUsersRoutes(app, db);
 
 // ── Selections ────────────────────────────────────────────────────────────────
 
 // Selections — any project member can read (client sees their own to pick).
+// P0-2: rows filtered like the selections read rule — an assigned sub sees
+// only selections promoted into the SSOT (inSsot == true).
+// Hotfix Dec 16 2026: rows are also FIELD-stripped per role — a sub gets
+// spec only (no allowance/cost/bids), a client gets spec + client-facing
+// money (no bids/actualCost/internal links). See projects/selectionDto.ts.
 app.get('/api/projects/:projectId/selections', requireProjectAccess, async (req: any, res: any) => {
   try {
     const { projectId } = req.params;
     const snap = await db.collection('projects').doc(projectId).collection('selections').orderBy('createdAt', 'asc').get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data(), createdAt: d.data().createdAt?.toDate?.()?.toISOString() || null })));
+    let docs = snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
+    // Internal split (Dec 16 overnight): vendor/internal fields live in
+    // selections/{id}/internal/data. Only staff/designer get them merged
+    // back; client/sub payloads never touch the internal doc (and the DTO
+    // below strips regardless — defense in depth).
+    const role = normalizeRoleP0(req.projectRole);
+    if (['admin', 'gc', 'projectManager', 'designer'].includes(role) && docs.length > 0) {
+      const internalSnaps = await db.getAll(
+        ...docs.map((d: any) => selectionInternalRef(db, projectId, d.id)),
+      );
+      docs = docs.map((d: any, i: number) =>
+        mergeSelectionInternal(d, internalSnaps[i].exists ? internalSnaps[i].data() : null));
+    }
+    const rows = filterSelectionsForRole(req.projectRole, docs)
+      .map((r: any) => sanitizeSelectionForRole(req.projectRole, r));
+    res.json(rows.map((r: any) => ({ ...r, createdAt: r.createdAt?.toDate?.()?.toISOString() || null })));
   } catch (e) { res.status(500).json({ error: 'Failed to fetch selections' }); }
 });
 
@@ -1395,19 +1598,27 @@ app.get('/api/projects/:projectId/selections', requireProjectAccess, async (req:
 app.post('/api/projects/:projectId/selections', requireStaff, requireProjectAccess, async (req: any, res: any) => {
   try {
     const { projectId } = req.params;
+    // Internal fields in the body go to internal/data, never the main doc.
+    const { main: rawMain, internal } = splitSelectionInternal(req.body || {});
+    const { orgId: _sOrg, ...main } = rawMain as any;
+    const selectionOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user?.uid, projectId });
     const ref = await db.collection('projects').doc(projectId).collection('selections').add({
-      ...req.body,
+      ...main,
+      ...(selectionOrgId ? { orgId: selectionOrgId } : {}),
       options: req.body.options || [],
       selectedOptionId: null,
       approvedBy: null,
       approvedAt: null,
       changeOrderId: null,
       status: 'pending_selection',
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
+    if (Object.keys(internal).length > 0) {
+      await selectionInternalRef(db, projectId, ref.id).set(internal, { merge: true });
+    }
     const doc = await ref.get();
-    res.status(201).json({ id: doc.id, ...doc.data() });
+    res.status(201).json(mergeSelectionInternal({ id: doc.id, ...doc.data() }, internal));
   } catch (e) { res.status(500).json({ error: 'Failed to create selection' }); }
 });
 
@@ -1416,177 +1627,63 @@ app.patch('/api/projects/:projectId/selections/:selectionId', requireStaff, requ
   try {
     const { projectId, selectionId } = req.params;
     const ref = db.collection('projects').doc(projectId).collection('selections').doc(selectionId);
-    await ref.update({ ...req.body, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
-    const doc = await ref.get();
-    res.json({ id: doc.id, ...doc.data() });
+    const { main, internal } = splitSelectionInternal(req.body || {});
+    await ref.update({ ...main, updatedAt: FieldValue.serverTimestamp() });
+    if (Object.keys(internal).length > 0) {
+      await selectionInternalRef(db, projectId, selectionId).set(internal, { merge: true });
+    }
+    const [doc, internalSnap] = await Promise.all([
+      ref.get(), selectionInternalRef(db, projectId, selectionId).get(),
+    ]);
+    res.json(mergeSelectionInternal(
+      { id: doc.id, ...doc.data() },
+      internalSnap.exists ? internalSnap.data() : null,
+    ));
   } catch (e) { res.status(500).json({ error: 'Failed to update selection' }); }
 });
 
-// Client approves a selection option — auto-creates change order if over allowance
-// Any project member (client picks their own; staff can approve on the client's behalf for the offline flow).
-app.post('/api/projects/:projectId/selections/:selectionId/approve', requireProjectAccess, async (req: any, res: any) => {
-  try {
-    const { projectId, selectionId } = req.params;
-    const { optionId, approvedBy } = req.body;
-    const selRef = db.collection('projects').doc(projectId).collection('selections').doc(selectionId);
-    const selDoc = await selRef.get();
-    if (!selDoc.exists) return res.status(404).json({ error: 'Selection not found' });
-    const sel = selDoc.data() as any;
-    const option = sel.options?.find((o: any) => o.id === optionId);
-    if (!option) return res.status(404).json({ error: 'Option not found' });
+// Client approves a selection option — auto-creates change order if over allowance.
+// P0 round 4 (Blocker C): moved to projects/selectionApproveRoute.ts. Owning
+// client or GC/admin only (was any project member incl. PM/sub/designer);
+// approver identity from the auth uid (body approvedBy ignored); one
+// transaction + deterministic CO id so a double approve creates ONE CO.
+registerSelectionApproveRoute(app, db);
 
-    let changeOrderId: string | null = null;
-    const overage = (option.totalCost || 0) - (sel.allowanceAmount || 0);
+// Grouped selection proposal e-sign (Dec 20 2026): staff/designer batch
+// proposals, owning-client signed approve/reject/comment with per-item
+// exceptions. Over-allowance selections fail closed to the single
+// approve route above (which owns overage CO minting); approval never
+// authorizes purchase. See projects/selectionEsignRoute.ts.
+registerSelectionEsignRoutes(app, db);
 
-    if (overage > 0) {
-      // SOURCE OF TRUTH: top-level `changeOrders/{coId}` keyed by projectId field.
-      // Pre-migration this wrote to projects/{projectId}/changeOrders/ — the
-      // subcollection nobody reads, so selection-overage COs created here were
-      // silently invisible to the client portal. Mirrors T0-4 decision-route fix.
-      const coRef = await db.collection('changeOrders').add({
-        projectId,
-        title: `${sel.category} Selection Overage`,
-        description: `Approved selection "${option.name}" exceeds the $${sel.allowanceAmount?.toLocaleString()} allowance by $${overage.toLocaleString()}.`,
-        amount: overage,
-        status: 'pending',
-        sourceSelectionId: selectionId,
-        initiatedBy: approvedBy,
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-      changeOrderId = coRef.id;
-    }
+// Purchase authorization (staff only, server-guarded vendor/price/
+// changed-since-approval; rules deny direct client stamps).
+registerSelectionPurchaseRoute(app, db);
 
-    await selRef.update({
-      selectedOptionId: optionId,
-      approvedBy,
-      approvedAt: admin.firestore.FieldValue.serverTimestamp(),
-      status: changeOrderId ? 'pending_change_order' : 'approved',
-      changeOrderId,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
-    const updated = await selRef.get();
-    res.json({ id: updated.id, ...updated.data(), changeOrderId });
-  } catch (e) { console.error(e); res.status(500).json({ error: 'Failed to approve selection' }); }
-});
+// Mood board item review (wave26): approvalStatus-only server path —
+// rules deny direct client items writes (array contents can't be
+// diffed in rules, so the wave25 same-size allowlist let a client
+// rewrite item title/price/vendor). See projects/moodBoardItemReviewRoute.ts.
+registerMoodBoardItemReviewRoute(app, db);
 
 // ── Change Orders ─────────────────────────────────────────────────────────────
+// P0 round 5: moved to projects/changeOrderRoutes.ts. Client decisions are
+// origin-gated (gc/server only), decidedBy from auth, transitions validated.
+registerChangeOrderRoutes(app, db);
 
-// Change orders are read by clients (to decide) and staff (to manage).
-app.get('/api/projects/:projectId/change-orders', requireProjectAccess, async (req: any, res: any) => {
-  try {
-    const { projectId } = req.params;
-    // SOURCE OF TRUTH: top-level `changeOrders/` filtered by projectId field
-    // (audit Workflow 7 / Section 6.3). Pre-migration this read from the
-    // subcollection — missing all top-level COs that client.tsx writes.
-    const snap = await db.collection('changeOrders')
-      .where('projectId', '==', projectId)
-      .orderBy('createdAt', 'desc')
-      .get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data(), createdAt: d.data().createdAt?.toDate?.()?.toISOString() || null })));
-  } catch (e) { res.status(500).json({ error: 'Failed to fetch change orders' }); }
-});
-
-// Change order create — finance-adjacent staff (admin/gc/pm).
-app.post('/api/projects/:projectId/change-orders', requireFinance, requireProjectAccess, async (req: any, res: any) => {
-  try {
-    const { projectId } = req.params;
-    // SOURCE OF TRUTH: top-level `changeOrders/` keyed by projectId field.
-    // Pre-migration this wrote to projects/{projectId}/changeOrders/ —
-    // the subcollection nobody reads. Mirrors T0-4 decision-route fix.
-    // projectId stamped AFTER ...req.body so callers can't spoof it.
-    const ref = await db.collection('changeOrders').add({
-      ...req.body,
-      projectId,
-      status: 'pending',
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
-    const doc = await ref.get();
-    res.status(201).json({ id: doc.id, ...doc.data() });
-  } catch (e) { res.status(500).json({ error: 'Failed to create change order' }); }
-});
-
-// Change-order approve/decline: allow anyone on the project team.
-// The client legitimately owns this decision on their own project; staff can
-// mirror it. IDOR fix ensures they can't do this on someone else's project.
-app.patch('/api/projects/:projectId/change-orders/:coId/decision', requireProjectAccess, async (req: any, res: any) => {
-  try {
-    const { projectId, coId } = req.params;
-    const { decision, decidedBy } = req.body; // decision: 'approved' | 'declined'
-    if (!['approved', 'declined'].includes(decision)) return res.status(400).json({ error: 'Invalid decision' });
-
-    // SOURCE OF TRUTH: top-level `changeOrders/{coId}` (audit Workflow 7 / Section 6.3).
-    // The old code wrote to the subcollection `projects/{projectId}/changeOrders/{coId}`,
-    // which nobody reads — so approvals silently no-op'd from the user's perspective.
-    const coRef = db.collection('changeOrders').doc(coId);
-    const projectRef = db.collection('projects').doc(projectId);
-
-    // Run inside a transaction so two simultaneous approvals can't both add
-    // the CO amount to contractAmount (causing double-counting). Firestore
-    // requires ALL reads to happen before ANY writes inside a transaction,
-    // so we read the CO + (conditionally) the project first, then issue
-    // every tx.update at the end.
-    const result = await db.runTransaction(async (tx) => {
-      const coSnap = await tx.get(coRef);
-      if (!coSnap.exists) throw new Error('CO_NOT_FOUND');
-      const co = coSnap.data() as any;
-      // Verify the CO actually belongs to the project in the URL — otherwise a
-      // caller authorised on project A could mutate a CO on project B by id.
-      if (co.projectId && co.projectId !== projectId) throw new Error('CO_PROJECT_MISMATCH');
-
-      const shouldBumpContract = decision === 'approved' && co.status !== 'approved';
-      // Read project doc up front (before any writes) so we satisfy the
-      // Firestore read-before-write constraint.
-      let projSnap: any = null;
-      if (shouldBumpContract) {
-        projSnap = await tx.get(projectRef);
-      }
-
-      // ── writes from here down ────────────────────────────────────────────
-      tx.update(coRef, {
-        status: decision,
-        decidedBy,
-        decidedAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-
-      // On approve, atomically bump the project's contractAmount so the
-      // budget cards (ProjectFinancialsCard, ClientFinancials) reflect the
-      // new contract value immediately. Idempotency note: if this route is
-      // somehow called twice on an already-approved CO, the second call
-      // sees status === 'approved' and skips the bump.
-      if (shouldBumpContract && projSnap && projSnap.exists) {
-        const proj = projSnap.data() as any;
-        const base = Number(proj.contractAmount ?? proj.budget ?? 0) || 0;
-        const delta = Number(co.totalAmount ?? co.amount ?? 0) || 0;
-        tx.update(projectRef, {
-          contractAmount: base + delta,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        });
-      }
-      return { sourceSelectionId: co.sourceSelectionId || null };
-    });
-
-    // Selection bookkeeping happens outside the transaction (different doc tree).
-    if (decision === 'approved' && result.sourceSelectionId) {
-      await db.collection('projects').doc(projectId).collection('selections').doc(result.sourceSelectionId).update({
-        status: 'approved',
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-    }
-    res.json({ success: true, decision });
-  } catch (e: any) {
-    if (e?.message === 'CO_NOT_FOUND') return res.status(404).json({ error: 'Change order not found' });
-    if (e?.message === 'CO_PROJECT_MISMATCH') return res.status(400).json({ error: 'Change order does not belong to this project' });
-    console.error('CO decision failed', e);
-    res.status(500).json({ error: 'Failed to process decision' });
-  }
-});
+// ── Internal Budget Baseline (first slice) ─────────────────────────────
+// Staff-only per-trade placeholder slots (integer cents, never billable,
+// never a client allowance). PM see-not-edit on assigned projects;
+// designer/client/sub none; writes GC/admin only. See
+// budget/tradeBudgetRoutes.ts + docs/internal-budget-baseline.md.
+registerTradeBudgetRoutes(app, db);
+// POs tied to budget: committed vs actual vs remaining per trade line
+// (staff-only; vendor pricing). See budget/poBudget.ts.
+registerPoBudgetRoutes(app, db);
 
 // ── AI Rendering ──────────────────────────────────────────────────────────────
 
-app.post('/api/ai/render', async (req: any, res: any) => {
+app.post('/api/ai/render', requireRole('admin','gc','projectManager','designer'), async (req: any, res: any) => {
   try {
     const { selections, roomType, style, projectName, provider = 'dalle' } = req.body;
     const openaiKey = process.env.OPENAI_API_KEY;
@@ -1635,93 +1732,109 @@ app.post('/api/ai/render', async (req: any, res: any) => {
 // public IAM, so the claim flow lives as Express routes on the existing api
 // function instead of as standalone callables.
 
-// List the signed-in user's matched contacts (linkedUserId or email match).
-app.post('/api/contacts/list-mine', authMiddleware, async (req: any, res: any) => {
-  try {
-    const uid: string = req.user.uid;
-    const email: string = ((req.user.email || '') as string).toLowerCase().trim();
-    const out = new Map<string, any>();
-    const byLink = await db.collection('contacts').where('linkedUserId', '==', uid).limit(50).get();
-    byLink.docs.forEach((d: any) => out.set(d.id, { id: d.id, ...d.data() }));
-    if (email) {
-      const byEmail = await db.collection('contacts').where('email', '==', email).limit(50).get();
-      byEmail.docs.forEach((d: any) => out.set(d.id, { id: d.id, ...d.data() }));
-      try {
-        const byExtra = await db.collection('contacts').where('additionalEmails', 'array-contains', email).limit(50).get();
-        byExtra.docs.forEach((d: any) => out.set(d.id, { id: d.id, ...d.data() }));
-      } catch { /* index may not exist — ignore */ }
-    }
-    res.json({ contacts: Array.from(out.values()) });
-  } catch (e: any) {
-    console.error('[contacts/list-mine]', e);
-    res.status(500).json({ error: e.message || String(e) });
-  }
-});
+// (POST /api/contacts/list-mine — P0 round 4 (Blocker B): moved to
+// contacts/contactRoutes.ts + contactScope.listMineForCaller, registered with
+// GET /api/contacts above. Email matches now require a VERIFIED token email,
+// contacts linked to another uid are excluded, and rows are a minimal DTO.)
 
-// List every sub-type contact with no linkedUserId yet (claim candidates).
-app.post('/api/contacts/list-unclaimed-subs', authMiddleware, async (_req: any, res: any) => {
-  try {
-    // Match any sub-like contact case-insensitively across both role and type
-    // (the old exact where('role','==','subcontractor') queries missed
-    // 'Subcontractor', 'vendor', and type-only records). Single-tenant, so a
-    // full scan + in-memory filter is cheap and far more reliable.
-    const SUB_ROLES = new Set(['sub', 'subcontractor', 'vendor']);
-    const snap = await db.collection('contacts').limit(2000).get();
-    const out: any[] = [];
-    snap.docs.forEach((d: any) => {
-      const data = d.data();
-      if (data.linkedUserId) return; // already claimed/linked
-      const role = String(data.role || '').toLowerCase().trim();
-      const type = String(data.type || '').toLowerCase().trim();
-      if (SUB_ROLES.has(role) || SUB_ROLES.has(type)) out.push({ id: d.id, ...data });
-    });
-    res.json({ contacts: out });
-  } catch (e: any) {
-    console.error('[contacts/list-unclaimed-subs]', e);
-    res.status(500).json({ error: e.message || String(e) });
-  }
-});
+// (POST /api/contacts/list-unclaimed-subs — P0 round 3: moved to
+// contacts/contactRoutes.ts, registered with GET /api/contacts above.)
 
 // Claim a contact with one of three modes: claim | replace | add.
+//
+// SKY-003 round 5 (Finding 3) — SECURE CLAIMING. The old endpoint linked
+// ANY unlinked contact to the caller on their say-so (and 'replace'/'add'
+// overwrote the contact's email), with no email check, no verification,
+// and no role check — and /api/bids/submit treated the linkedUserId stamp
+// as vendor identity, so sub A could claim sub B's contact and bid against
+// B's invitation. Now there are exactly two outcomes:
+//   * VERIFIED-EMAIL MATCH → link immediately (claim). The caller's auth
+//     email is verified AND equals the contact's email. linkedVia is
+//     stamped 'verified_email' — the provenance /api/bids/submit trusts.
+//   * ANYTHING ELSE (unverified, or a different email) → the claim is
+//     QUEUED for staff review (linkReviewQueue, source 'contact_claim',
+//     202). No link is made and the contact's email is never overwritten
+//     by a caller. Staff resolve it in AdminLinkQueue, which stamps
+//     linkedVia 'staff_approved'.
+// The 'replace'/'add' modes are kept as REQUESTED intent (recorded on the
+// queue entry) — the email reconciliation itself happens only through the
+// staff decision. Only subs may claim (the dialog is sub-portal only);
+// staff link contacts directly from the Contacts UI / link review queue.
 app.post('/api/contacts/claim', authMiddleware, async (req: any, res: any) => {
   try {
     const uid: string = req.user.uid;
     const email: string = ((req.user.email || '') as string).toLowerCase().trim();
+    const emailVerified = req.user.email_verified === true;
+    const callerRole = String(req.userProfile?.role || 'client');
     const { contactId, mode } = req.body || {};
     if (!contactId) return res.status(400).json({ error: 'contactId required' });
     if (!['claim', 'replace', 'add'].includes(mode)) {
       return res.status(400).json({ error: "mode must be 'claim', 'replace', or 'add'" });
     }
     if (!email) return res.status(400).json({ error: 'Auth account has no email' });
+    if (!['sub', 'subcontractor'].includes(callerRole)) {
+      return res.status(403).json({ error: 'Only subcontractors can claim a contact' });
+    }
 
     const ref = db.collection('contacts').doc(contactId);
     const snap = await ref.get();
     if (!snap.exists) return res.status(404).json({ error: 'Contact not found' });
     const data: any = snap.data();
 
+    // Wave17: archived/blacklisted contacts are do-not-use — never claimable.
+    if (!isUsableContact(data)) {
+      return res.status(409).json({ error: 'This contact is archived or blacklisted and cannot be claimed.' });
+    }
     if (data.linkedUserId && data.linkedUserId !== uid) {
       return res.status(409).json({
         error: 'This contact is already linked to another user. Ask the GC to reset it if this is a mistake.',
       });
     }
-
-    const updates: Record<string, any> = {
-      linkedUserId: uid,
-      linkedAt: admin.firestore.FieldValue.serverTimestamp(),
-      claimedBy: email,
-    };
-    if (mode === 'replace') {
-      if (data.email && data.email.toLowerCase() !== email) {
-        updates.previousEmails = admin.firestore.FieldValue.arrayUnion(data.email);
-      }
-      updates.email = email;
-    } else if (mode === 'add') {
-      if (data.email && data.email.toLowerCase() !== email) {
-        updates.additionalEmails = admin.firestore.FieldValue.arrayUnion(email);
-      }
+    if (data.linkedUserId === uid) {
+      return res.json({ ok: true, contactId, outcome: 'already_linked' });
     }
-    await ref.update(updates);
-    res.json({ ok: true, contactId, mode, updatedFields: Object.keys(updates) });
+
+    const contactEmail = String(data.email || '').toLowerCase().trim();
+    if (emailVerified && contactEmail && contactEmail === email) {
+      await ref.update({
+        linkedUserId: uid,
+        linkedAt: FieldValue.serverTimestamp(),
+        linkedVia: 'verified_email',
+        claimedBy: email,
+      });
+      return res.json({ ok: true, contactId, mode: 'claim', outcome: 'linked' });
+    }
+
+    // Different email (or unverified): queue for staff review. No link,
+    // no email overwrite.
+    const queueDoc = await db.collection('linkReviewQueue').add({
+      userId: uid,
+      userEmail: email || null,
+      userVendorName: data.name || null,
+      userPhone: (req.body || {}).phone || null,
+      userCompany: data.company || null,
+      candidates: [{
+        contactId,
+        vendorName: data.name || '(no name)',
+        email: data.email || null,
+        phone: data.phone || null,
+        company: data.company || null,
+        matchScore: 1,
+        matchReasons: ['explicit claim request (contact email differs from sign-in email or is unverified)'],
+      }],
+      status: 'pending',
+      source: 'contact_claim',
+      requestedContactId: contactId,
+      requestedMode: mode,
+      createdAt: FieldValue.serverTimestamp(),
+    });
+    return res.status(202).json({
+      ok: true,
+      contactId,
+      outcome: 'queued_for_review',
+      linkReviewQueueId: queueDoc.id,
+      message: 'Your claim needs staff review because the contact email differs from your sign-in email. Skyeline will review it shortly.',
+    });
   } catch (e: any) {
     console.error('[contacts/claim]', e);
     res.status(500).json({ error: e.message || String(e) });
@@ -1732,9 +1845,17 @@ app.post('/api/contacts/claim', authMiddleware, async (req: any, res: any) => {
 // Routed through the api Express app (instead of standalone callable) to avoid
 // Cloud Run IAM 'allUsers' which is blocked by org policy.
 
-app.post('/api/analyze-bill', authMiddleware, async (req: any, res: any) => {
+// P0-5 (isolation round 2b): storagePath was read verbatim with the Admin
+// SDK, so ANY signed-in user could have the server download ANY object in
+// the bucket (bid packages, compliance docs, another project's files) and
+// get its contents back as extracted text. requireAuthorizedStoragePath
+// ('bill') now requires admin/gc AND a normalized path under bills/
+// (Bills page uploads bills/{YYYY-MM}/{file}); the handler only ever reads
+// req.authorizedStoragePath.
+app.post('/api/analyze-bill', authMiddleware, requireAuthorizedStoragePath('bill'), async (req: any, res: any) => {
   try {
-    const { storagePath, mimeType } = req.body || {};
+    const { mimeType } = req.body || {};
+    const storagePath: string = req.authorizedStoragePath;
     if (!storagePath) return res.status(400).json({ error: 'storagePath required' });
 
     const Anthropic = require('@anthropic-ai/sdk');
@@ -1801,9 +1922,16 @@ Rules:
 
 // ── Content Studio: Claude Vision analyzes media for caption + tags ────────
 
-app.post('/api/content/analyze-media', authMiddleware, async (req: any, res: any) => {
+// P0-5 (isolation round 2b): same arbitrary-path read as analyze-bill.
+// requireAuthorizedStoragePath('contentMedia'): admin/gc may analyze
+// content/**; admin/gc or an ASSIGNED PM may analyze a non-sensitive
+// projects/{pid}/** or site-logs/{pid}/** object of a project they can
+// access. Sensitive project folders (bid packages, compliance, estimates,
+// sub invoices, …) and every other prefix are refused.
+app.post('/api/content/analyze-media', authMiddleware, requireAuthorizedStoragePath('contentMedia'), async (req: any, res: any) => {
   try {
-    const { storagePath, mimeType, projectName, projectPhase } = req.body || {};
+    const { mimeType, projectName, projectPhase } = req.body || {};
+    const storagePath: string = req.authorizedStoragePath;
     if (!storagePath) return res.status(400).json({ error: 'storagePath required' });
 
     const Anthropic = require('@anthropic-ai/sdk');
@@ -1885,8 +2013,14 @@ Rules:
 
 app.post('/api/designer/request-access', authMiddleware, async (req: any, res: any) => {
   try {
-    const { projectId, projectName, clientName, designerId, designerName, designerEmail } = req.body;
+    const { projectId, projectName, clientName, designerName } = req.body;
     if (!projectId) return res.status(400).json({ error: 'projectId required' });
+    // Wave15 B6: identity from token/profile only, designer role required.
+    if (normalizeRoleP0(req.userProfile?.role) !== 'designer') {
+      return res.status(403).json({ error: 'Only designers can request designer access' });
+    }
+    const designerId = req.user.uid;
+    const designerEmail = req.user.email || req.userProfile?.email || '';
 
     // Prevent duplicate pending requests
     const existing = await db.collection('accessRequests')
@@ -1908,7 +2042,7 @@ app.post('/api/designer/request-access', authMiddleware, async (req: any, res: a
       designerName,
       designerEmail,
       status: 'pending',
-      requestedAt: admin.firestore.FieldValue.serverTimestamp(),
+      requestedAt: FieldValue.serverTimestamp(),
     });
 
     res.status(201).json({ id: docRef.id });
@@ -1918,7 +2052,7 @@ app.post('/api/designer/request-access', authMiddleware, async (req: any, res: a
 app.get('/api/designer/access-requests', authMiddleware, async (req: any, res: any) => {
   try {
     // Admin/gc can see all; designer sees only their own
-    const role = req.user.role;
+    const role = normalizeRoleP0(req.userProfile?.role);
     let q;
     if (role === 'admin' || role === 'gc') {
       q = db.collection('accessRequests').orderBy('requestedAt', 'desc');
@@ -1928,34 +2062,74 @@ app.get('/api/designer/access-requests', authMiddleware, async (req: any, res: a
         .orderBy('requestedAt', 'desc');
     }
     const snap = await q.get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-  } catch (e: any) { res.status(500).json({ error: e.message }); }
+    const rows = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    // Builder2: GC list was unfiltered mixed-org; scope by the request's
+    // org stamp, else its project's org (financial shadow filter).
+    res.json(role === 'admin' || role === 'gc' ? await orgFilterFinancialForReq(req, rows) : rows);
+  } catch (e: any) { if (e instanceof TenantAuthError) return res.status(403).json({ error: e.message }); res.status(500).json({ error: e.message }); }
 });
 
+// P0-4 (isolation round 2b): the role came from req.user.role (a token
+// custom claim, not the users/{uid} SSOT every other gate uses) and a PM
+// could resolve a request for ANY project — including approving, which
+// writes assignedDesignerId (designer-of-record membership: GC/admin only
+// per the projects update rule / PM_PROJECT_UPDATE_FIELDS, P0-1). Now:
+//   admin/gc → approve or deny any request
+//   PM       → DENY only, and only for a project they are assigned to
+//   others   → 403
+// A request with no projectId fails closed.
+// TODO(P0-4): the old comment intended PMs to APPROVE designer access too.
+// That is a membership change, which P0-1 made GC/admin-only; a PM's
+// approve click now gets 403. If PM approval is wanted, route it through a
+// GC confirmation (like pendingSubAssignments) rather than reopening this.
 app.patch('/api/designer/access-requests/:reqId', authMiddleware, async (req: any, res: any) => {
   try {
-    const { status } = req.body; // 'approved' | 'denied'
-    const role = req.user.role;
-    // PM is GC's delegate for project-operational work — approving a designer's access to a project qualifies.
-    if (role !== 'admin' && role !== 'gc' && role !== 'projectManager') return res.status(403).json({ error: 'Admin only' });
+    const { status } = req.body || {}; // 'approved' | 'denied'
+    const role = normalizeRoleP0(req.userProfile?.role);
+    const isGc = isGcOrAdmin(role);
+    if (!isGc && role !== 'projectManager') return res.status(403).json({ error: 'Insufficient permissions' });
     if (!['approved', 'denied'].includes(status)) return res.status(400).json({ error: 'Invalid status' });
+    if (!isGc && status === 'approved') {
+      return res.status(403).json({ error: 'Only admin/GC can approve designer access (changes project membership)' });
+    }
 
     const reqDoc = await db.collection('accessRequests').doc(req.params.reqId).get();
     if (!reqDoc.exists) return res.status(404).json({ error: 'Request not found' });
     const data = reqDoc.data()!;
+    const targetProjectId = data.projectId != null ? String(data.projectId).trim() : '';
+    if (!targetProjectId) return res.status(400).json({ error: 'Access request has no projectId' });
+    const projSnap = await db.collection('projects').doc(targetProjectId).get();
+    if (!projSnap.exists) return res.status(404).json({ error: 'Project not found' });
+    if (!(await callerCanAccessProjectP0(db, req.user.uid, role, projSnap.data() || {}, undefined, { requestedOrgId: requestedOrgIdFromReq(req) }))) {
+      return res.status(403).json({ error: 'Not assigned to this project' });
+    }
 
     await db.collection('accessRequests').doc(req.params.reqId).update({
       status,
       resolvedBy: req.user.uid,
-      resolvedAt: admin.firestore.FieldValue.serverTimestamp(),
+      resolvedAt: FieldValue.serverTimestamp(),
     });
 
-    // If approved, assign designer to the project
+    // Wave15 B4: approve replaces previous designer (strip membership);
+    // deny of a previously-approved request revokes designer-of-record.
+    const proj = projSnap.data() || {};
+    const prevDesigner = proj.assignedDesignerId;
     if (status === 'approved') {
-      await db.collection('projects').doc(data.projectId.toString()).update({
+      const upd: any = {
         assignedDesignerId: data.designerId,
         assignedDesignerName: data.designerName,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      };
+      if (prevDesigner && prevDesigner !== data.designerId) {
+        upd.assignedUserIds = FieldValue.arrayRemove(prevDesigner);
+      }
+      await db.collection('projects').doc(targetProjectId).update(upd);
+    } else if (status === 'denied' && data.status === 'approved' && prevDesigner === data.designerId) {
+      await db.collection('projects').doc(targetProjectId).update({
+        assignedDesignerId: null,
+        assignedDesignerName: null,
+        assignedUserIds: FieldValue.arrayRemove(data.designerId),
+        updatedAt: FieldValue.serverTimestamp(),
       });
     }
 
@@ -1965,23 +2139,27 @@ app.patch('/api/designer/access-requests/:reqId', authMiddleware, async (req: an
 
 // ── Selections Catalog ────────────────────────────────────────────────────────
 
-app.get('/api/catalog', authMiddleware, async (req: any, res: any) => {
+app.get('/api/catalog', authMiddleware, requireRole('admin','gc','projectManager','designer'), async (req: any, res: any) => {
   try {
     const snap = await db.collection('selectionsCatalog')
       .orderBy('usedCount', 'desc')
       .get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    // Builder2: mixed-org list filtered to caller's org.
+    res.json(await orgFilterRowsForReq(req, snap.docs.map(d => ({ id: d.id, ...d.data() }))));
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
-app.post('/api/catalog', authMiddleware, async (req: any, res: any) => {
+app.post('/api/catalog', authMiddleware, requireRole('admin','gc','projectManager','designer'), async (req: any, res: any) => {
   try {
     const { item } = req.body;
     if (!item) return res.status(400).json({ error: 'item required' });
+    const { orgId: _cOrg, ...safeItem } = item;
+    const catalogOrgId = await resolveOrgIdForWrite(db as any, { uid: req.user.uid , requestedOrgId: requestedOrgIdFromReq(req) });
     const docRef = await db.collection('selectionsCatalog').add({
-      ...item,
+      ...safeItem,
+      ...(catalogOrgId ? { orgId: catalogOrgId } : {}),
       savedBy: req.user.uid,
-      savedAt: admin.firestore.FieldValue.serverTimestamp(),
+      savedAt: FieldValue.serverTimestamp(),
       usedCount: item.usedCount ?? 1,
       projectNames: item.projectNames ?? [],
       tags: item.tags ?? [],
@@ -1990,204 +2168,29 @@ app.post('/api/catalog', authMiddleware, async (req: any, res: any) => {
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
-app.delete('/api/catalog/:itemId', authMiddleware, async (req: any, res: any) => {
+app.delete('/api/catalog/:itemId', authMiddleware, requireRole('admin','gc','projectManager','designer'), async (req: any, res: any) => {
   try {
-    await db.collection('selectionsCatalog').doc(req.params.itemId).delete();
+    const ref = db.collection('selectionsCatalog').doc(req.params.itemId);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Catalog item not found' });
+    const role = String(req.userProfile?.role || '');
+    if (!isGcOrAdmin(role) && snap.data()?.savedBy !== req.user.uid) {
+      return res.status(403).json({ error: 'Only the saver or admin/GC can delete a catalog item' });
+    }
+    if (!(await callerStaffOrgOk(db as any, req.user.uid, (snap.data() as any)?.orgId, { requestedOrgId: requestedOrgIdFromReq(req), denyLegacyCallerStampedOther: isGcOrAdmin(role) }))) {
+      return res.status(403).json({ error: 'Catalog item belongs to another organization' });
+    }
+    await ref.delete();
     res.json({ success: true });
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
 // ── Instagram Graph API ───────────────────────────────────────────────────────
-// Posts to @skyelinehomes via Meta Graph API v25.0. Uses non-expiring Page Access
-// Token + IG Business Account ID from Secret Manager. Storage objects are exposed
-// to IG via short-lived signed URLs (1h) so Graph API can fetch them.
-
-const FB_GRAPH = 'https://graph.facebook.com/v25.0';
-
-async function igCreds() {
-  // .trim() — Secret Manager values set via stdin can have trailing newlines that
-  // corrupt URLs (Graph API returns "string did not match the expected pattern").
-  const igUserId = (process.env.META_IG_BUSINESS_ID || '').trim();
-  const accessToken = (process.env.META_PAGE_ACCESS_TOKEN || '').trim();
-  if (!igUserId || !accessToken) throw new Error('Meta credentials not configured');
-  return { igUserId, accessToken };
-}
-
-async function signedUrlFor(storagePath: string): Promise<string> {
-  const file = admin.storage().bucket().file(storagePath);
-  const [exists] = await file.exists();
-  if (!exists) throw new Error(`File not found at ${storagePath}`);
-  const [url] = await file.getSignedUrl({
-    action: 'read',
-    expires: Date.now() + 60 * 60 * 1000, // 1h — IG fetches within seconds
-    version: 'v4',
-  });
-  return url;
-}
-
-// Poll a Reel/video container until status_code === FINISHED (or fail/timeout)
-async function waitForContainer(containerId: string, accessToken: string, timeoutMs = 5 * 60 * 1000): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const r = await fetch(`${FB_GRAPH}/${containerId}?fields=status_code,status&access_token=${accessToken}`);
-    const j: any = await r.json();
-    if (j.status_code === 'FINISHED') return;
-    if (j.status_code === 'ERROR' || j.status_code === 'EXPIRED') {
-      throw new Error(`Container ${containerId} failed: ${j.status || j.status_code}`);
-    }
-    await new Promise(rs => setTimeout(rs, 3000));
-  }
-  throw new Error(`Container ${containerId} timed out`);
-}
-
-// GET account info — confirms Meta wiring works, surfaces follower count
-app.get('/api/instagram/account', authMiddleware, async (_req: any, res: any) => {
-  try {
-    const { igUserId, accessToken } = await igCreds();
-    const r = await fetch(`${FB_GRAPH}/${igUserId}?fields=username,name,followers_count,media_count,profile_picture_url,biography&access_token=${accessToken}`);
-    const data: any = await r.json();
-    if (!r.ok) return res.status(500).json({ error: data.error?.message || 'Graph API error' });
-    res.json(data);
-  } catch (e: any) { res.status(500).json({ error: e.message }); }
-});
-
-// Publish a single-image post
-app.post('/api/instagram/publish-photo', authMiddleware, async (req: any, res: any) => {
-  try {
-    const { storagePath, caption } = req.body || {};
-    if (!storagePath) return res.status(400).json({ error: 'storagePath required' });
-    const { igUserId, accessToken } = await igCreds();
-    const imageUrl = await signedUrlFor(storagePath);
-
-    const createParams = new URLSearchParams({ image_url: imageUrl, access_token: accessToken });
-    if (caption) createParams.set('caption', caption);
-    const createRes = await fetch(`${FB_GRAPH}/${igUserId}/media`, { method: 'POST', body: createParams });
-    const createJson: any = await createRes.json();
-    if (!createRes.ok) return res.status(500).json({ error: createJson.error?.message || 'IG create failed', details: createJson });
-
-    const publishRes = await fetch(`${FB_GRAPH}/${igUserId}/media_publish`, {
-      method: 'POST',
-      body: new URLSearchParams({ creation_id: createJson.id, access_token: accessToken }),
-    });
-    const publishJson: any = await publishRes.json();
-    if (!publishRes.ok) return res.status(500).json({ error: publishJson.error?.message || 'IG publish failed', details: publishJson });
-
-    res.json({ mediaId: publishJson.id, permalink: `https://www.instagram.com/p/${publishJson.id}` });
-  } catch (e: any) {
-    console.error('[ig publish-photo] error:', e);
-    res.status(500).json({ error: e.message });
-  }
-});
-
-// Publish a Reel (video). Polls container until FINISHED before publishing.
-app.post('/api/instagram/publish-reel', authMiddleware, async (req: any, res: any) => {
-  try {
-    const { storagePath, caption, shareToFeed } = req.body || {};
-    if (!storagePath) return res.status(400).json({ error: 'storagePath required' });
-    const { igUserId, accessToken } = await igCreds();
-    const videoUrl = await signedUrlFor(storagePath);
-
-    const createParams = new URLSearchParams({
-      media_type: 'REELS',
-      video_url: videoUrl,
-      access_token: accessToken,
-      share_to_feed: shareToFeed === false ? 'false' : 'true',
-    });
-    if (caption) createParams.set('caption', caption);
-
-    const createRes = await fetch(`${FB_GRAPH}/${igUserId}/media`, { method: 'POST', body: createParams });
-    const createJson: any = await createRes.json();
-    if (!createRes.ok) return res.status(500).json({ error: createJson.error?.message || 'IG reel create failed', details: createJson });
-
-    await waitForContainer(createJson.id, accessToken);
-
-    const publishRes = await fetch(`${FB_GRAPH}/${igUserId}/media_publish`, {
-      method: 'POST',
-      body: new URLSearchParams({ creation_id: createJson.id, access_token: accessToken }),
-    });
-    const publishJson: any = await publishRes.json();
-    if (!publishRes.ok) return res.status(500).json({ error: publishJson.error?.message || 'IG reel publish failed', details: publishJson });
-
-    res.json({ mediaId: publishJson.id });
-  } catch (e: any) {
-    console.error('[ig publish-reel] error:', e);
-    res.status(500).json({ error: e.message });
-  }
-});
-
-// Publish a carousel (2-10 images)
-app.post('/api/instagram/publish-carousel', authMiddleware, async (req: any, res: any) => {
-  try {
-    const { storagePaths, caption } = req.body || {};
-    if (!Array.isArray(storagePaths) || storagePaths.length < 2 || storagePaths.length > 10) {
-      return res.status(400).json({ error: 'storagePaths must be array of 2-10 images' });
-    }
-    const { igUserId, accessToken } = await igCreds();
-
-    // Step 1: create child containers
-    const childIds: string[] = [];
-    for (const path of storagePaths) {
-      const imageUrl = await signedUrlFor(path);
-      const r = await fetch(`${FB_GRAPH}/${igUserId}/media`, {
-        method: 'POST',
-        body: new URLSearchParams({ image_url: imageUrl, is_carousel_item: 'true', access_token: accessToken }),
-      });
-      const j: any = await r.json();
-      if (!r.ok) return res.status(500).json({ error: j.error?.message || 'Carousel child failed', details: j });
-      childIds.push(j.id);
-    }
-
-    // Step 2: create carousel container
-    const carouselParams = new URLSearchParams({
-      media_type: 'CAROUSEL',
-      children: childIds.join(','),
-      access_token: accessToken,
-    });
-    if (caption) carouselParams.set('caption', caption);
-    const carouselRes = await fetch(`${FB_GRAPH}/${igUserId}/media`, { method: 'POST', body: carouselParams });
-    const carouselJson: any = await carouselRes.json();
-    if (!carouselRes.ok) return res.status(500).json({ error: carouselJson.error?.message || 'Carousel create failed', details: carouselJson });
-
-    // Step 3: publish
-    const publishRes = await fetch(`${FB_GRAPH}/${igUserId}/media_publish`, {
-      method: 'POST',
-      body: new URLSearchParams({ creation_id: carouselJson.id, access_token: accessToken }),
-    });
-    const publishJson: any = await publishRes.json();
-    if (!publishRes.ok) return res.status(500).json({ error: publishJson.error?.message || 'Carousel publish failed', details: publishJson });
-
-    res.json({ mediaId: publishJson.id });
-  } catch (e: any) {
-    console.error('[ig publish-carousel] error:', e);
-    res.status(500).json({ error: e.message });
-  }
-});
-
-// List recent IG media (for Reels analyzer + history view)
-app.get('/api/instagram/recent-media', authMiddleware, async (req: any, res: any) => {
-  try {
-    const { igUserId, accessToken } = await igCreds();
-    const limit = req.query.limit || 25;
-    const fields = 'id,caption,media_type,media_url,thumbnail_url,permalink,timestamp,like_count,comments_count';
-    const r = await fetch(`${FB_GRAPH}/${igUserId}/media?fields=${fields}&limit=${limit}&access_token=${accessToken}`);
-    const data: any = await r.json();
-    if (!r.ok) return res.status(500).json({ error: data.error?.message || 'Graph API error' });
-    res.json(data);
-  } catch (e: any) { res.status(500).json({ error: e.message }); }
-});
-
-// Per-post insights (impressions, reach, etc.)
-app.get('/api/instagram/insights/:mediaId', authMiddleware, async (req: any, res: any) => {
-  try {
-    const { accessToken } = await igCreds();
-    // Different metrics for Reels vs feed posts; request superset, IG drops what doesn't apply
-    const metrics = 'reach,likes,comments,shares,saved,plays,total_interactions';
-    const r = await fetch(`${FB_GRAPH}/${req.params.mediaId}/insights?metric=${metrics}&access_token=${accessToken}`);
-    const data: any = await r.json();
-    if (!r.ok) return res.status(500).json({ error: data.error?.message || 'Graph API error' });
-    res.json(data);
-  } catch (e: any) { res.status(500).json({ error: e.message }); }
-});
+// P0 round 3 (Blocker 4): moved to social/instagramRoutes.ts. Every route is
+// admin/gc only (was auth-only), and publish paths must be existing image /
+// video objects under the social directory content/** (was: any path in the
+// bucket, signed with the Admin SDK). Response shapes unchanged.
+registerInstagramRoutes(app, authMiddleware);
 
 // ─── QuickBooks Online OAuth routes (folded into api function) ──────────────
 // Org IAM blocks new public Cloud Functions, so the OAuth flow piggybacks on
@@ -2196,33 +2199,38 @@ app.get('/api/instagram/insights/:mediaId', authMiddleware, async (req: any, res
 const QBO_REDIRECT_URI = 'https://skyelineos.web.app/qbo/oauth/callback';
 const QBO_APP_BASE     = 'https://skyelineos.web.app';
 
-app.get('/api/qbo/connection', requireGcOnly, async (_req: any, res: any) => {
-  try {
-    const doc = await db.collection('qboConnections').doc('global').get();
-    const conn = doc.data() || {};
-    res.set('Cache-Control', 'no-store').json({
-      connected: !!conn.refreshToken, realmId: conn.realmId, env: conn.env,
-      scope: conn.scope, refreshTokenExpiresAt: conn.refreshTokenExpiresAt,
-    });
-  } catch { res.status(503).json({ error: 'Could not read QuickBooks settings.' }); }
-});
-app.post('/api/qbo/disconnect', requireAdmin, async (_req: any, res: any) => {
-  try {
-    await db.collection('qboConnections').doc('global').set({
-      refreshToken: '', accessToken: '', disconnectedAt: admin.firestore.FieldValue.serverTimestamp(),
-    }, { merge: true });
-    res.json({ ok: true });
-  } catch { res.status(503).json({ error: 'Could not disconnect QuickBooks.' }); }
+// Wave33 CRITICAL: start was public — anyone could mint a state,
+// authorize their own Intuit company, and overwrite the company QBO
+// connection. Now admin-only POST (Bearer) returning the authorize
+// URL, mirroring ingestionLab; state is crypto-random, bound to the
+// admin uid, and expires in 10 minutes (checked in callback).
+app.get('/qbo/oauth/start', (_req: any, res: any) => {
+  res.status(410).send('Start the QuickBooks connection from Skyeline OS Settings.');
 });
 app.post('/api/qbo/oauth/start', requireAdmin, async (req: any, res: any) => {
   try {
+    // Wave38: validate config + env allowlist at start; bind env,
+    // org, and the browser nonce into the state so the callback
+    // cannot be relabeled or completed from another browser.
+    const env = (process.env.QBO_ENV || 'sandbox').trim();
+    if (!(process.env.QBO_CLIENT_ID || '').trim()
+      || !(process.env.QBO_CLIENT_SECRET || '').trim()
+      || !['sandbox', 'production'].includes(env)) {
+      return res.status(503).json({ error: 'QuickBooks connection is not configured' });
+    }
     const state = require('crypto').randomBytes(32).toString('hex');
-    await db.collection('qboOAuthStates').doc(state).set({
-      authorizedBy: req.user.uid,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    const bindNonce = require('crypto').randomBytes(32).toString('hex');
+    // Builder2: scope from memberships, never the profile orgId field.
+    const qboScope = await singletonScope(db as any, req.user.uid, requestedOrgIdFromReq(req));
+    await db.collection('qboOAuthStates').doc(hashBearerToken(state)).set({ stateHash: hashBearerToken(state),
+      bindHash: hashBearerToken(bindNonce),
+      adminUid: req.user.uid,
+      orgId: qboScope,
+      env,
+      createdAt: FieldValue.serverTimestamp(),
+      expiresAtMs: Date.now() + 10 * 60 * 1000,
     });
-    // .trim() — Secret Manager values often have a trailing \n that breaks
-    // both the authorize URL and the token exchange Basic auth header.
+    res.set('Set-Cookie', oauthBindCookie(bindNonce));
     const params = new URLSearchParams({
       client_id: (process.env.QBO_CLIENT_ID || '').trim(),
       response_type: 'code',
@@ -2233,33 +2241,63 @@ app.post('/api/qbo/oauth/start', requireAdmin, async (req: any, res: any) => {
     res.json({ url: `https://appcenter.intuit.com/connect/oauth2?${params.toString()}` });
   } catch (e: any) {
     console.error('[qbo/oauth/start] failed:', e);
-    res.status(500).send(`Start failed: ${e?.message || 'unknown'}`);
+    res.status(500).json({ error: 'Failed to start QuickBooks connection' });
   }
 });
 
 app.get('/qbo/oauth/callback', async (req: any, res: any) => {
   const { code, state, realmId, error: oauthError, error_description } = req.query;
+  const escHtml = (v: any) => String(v ?? '').replace(/[<>&"']/g, (c: string) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[c] as string));
+  res.set('Set-Cookie', oauthBindClearCookie());
   if (oauthError) {
-    return res.status(400).send('Connection cancelled. Return to Financial Settings to try again.');
+    if (isSingleString(state)) {
+      await db.collection('qboOAuthStates').doc(hashBearerToken(state)).delete().catch(() => undefined);
+    }
+    return res.status(400).send(`<h2>Connection cancelled</h2><p>${escHtml(oauthError)}: ${escHtml(error_description || '')}</p><p><a href="${QBO_APP_BASE}/financials">Back to Skyeline OS</a></p>`);
   }
-  if (typeof code !== 'string' || typeof state !== 'string' || !/^[a-f0-9]{64}$/.test(state) || typeof realmId !== 'string' || !/^\d+$/.test(realmId)) {
+  if (!isSingleString(code) || !isSingleString(state) || !isSingleString(realmId)) {
     return res.status(400).send('Missing code / state / realmId');
   }
   try {
-    const stateRef = db.collection('qboOAuthStates').doc(state);
-    const valid = await db.runTransaction(async (tx: any) => {
-      const doc = await tx.get(stateRef);
-      if (!doc.exists) return false;
+    // Wave35: consume state atomically — get-then-delete let two
+    // concurrent callbacks with the same state both pass.
+    const stateRef = db.collection('qboOAuthStates').doc(hashBearerToken(state));
+    const stateData: any = await db.runTransaction(async (tx: any) => {
+      const snap = await tx.get(stateRef);
+      if (!snap.exists) return null;
       tx.delete(stateRef);
-      return !!doc.get('authorizedBy') && doc.get('createdAt')?.toMillis() >= Date.now() - 600_000;
+      return snap.data() || {};
     });
-    if (!valid) return res.status(400).send('Connection request expired. Restart from Financial Settings.');
-    const qboClientId = (process.env.QBO_CLIENT_ID || '').trim();
-    const qboClientSecret = (process.env.QBO_CLIENT_SECRET || '').trim();
+    if (!stateData) {
+      return res.status(400).send('Invalid state token. Restart the connection from Skyeline OS.');
+    }
+    if (!stateData.adminUid || typeof stateData.expiresAtMs !== 'number' || stateData.expiresAtMs < Date.now()) {
+      return res.status(400).send('Expired state token. Restart the connection from Skyeline OS.');
+    }
+    const bindNonce = readOauthBindCookie(req.headers?.cookie);
+    if (!bindNonce || !stateData.bindHash
+      || !timingSafeStringEqual(hashBearerToken(bindNonce), stateData.bindHash)) {
+      return res.status(400).send('Connection must be completed in the browser that started it. Restart the connection from Skyeline OS.');
+    }
+    const adminProfile = await db.collection('users').doc(stateData.adminUid).get();
+    if (!adminProfile.exists || effectiveRole(adminProfile.data()) !== 'admin') {
+      return res.status(403).send('Admin access required. Restart the connection from Skyeline OS.');
+    }
+
+    const rawCid = process.env.QBO_CLIENT_ID || '';
+    const rawSec = process.env.QBO_CLIENT_SECRET || '';
+    const qboClientId = rawCid.trim();
+    const qboClientSecret = rawSec.trim();
+    // Diagnostic: lengths only. P0 round 4 (Blocker E): this used to log the
+    // first/last characters of the client id AND the client SECRET — any
+    // part of a secret in Cloud Logging is a leak. Lengths are enough to
+    // spot a whitespace/truncation problem.
+    console.log('[qbo/oauth/callback] cid raw len:', rawCid.length, 'trim len:', qboClientId.length);
+    console.log('[qbo/oauth/callback] sec raw len:', rawSec.length, 'trim len:', qboClientSecret.length);
     const basic = Buffer.from(`${qboClientId}:${qboClientSecret}`).toString('base64');
     const body = new URLSearchParams({
       grant_type: 'authorization_code',
-      code: String(code),
+      code,
       redirect_uri: QBO_REDIRECT_URI,
     });
     const tokenRes = await fetch('https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer', {
@@ -2272,22 +2310,33 @@ app.get('/qbo/oauth/callback', async (req: any, res: any) => {
       body: body.toString(),
     });
     if (!tokenRes.ok) {
-      console.error('[qbo/oauth/callback] token exchange failed:', tokenRes.status);
-      return res.status(502).send('QuickBooks authorization failed. Restart from Financial Settings.');
+      const text = await tokenRes.text();
+      console.error('[qbo/oauth/callback] token exchange failed:', tokenRes.status, text);
+      return res.status(500).send(`Token exchange failed: ${tokenRes.status}`);
     }
     const tokens: any = await tokenRes.json();
+    // Wave38: validate BEFORE overwriting the connection — a
+    // malformed token response or crafted realmId must never
+    // replace a good connection.
+    const validated = validateQboCallback(req.query, tokens);
+    if (validated.ok === false) {
+      return res.status(400).send(`${escHtml(validated.error)}. Restart the connection from Skyeline OS.`);
+    }
+    const env = ['sandbox', 'production'].includes(stateData.env) ? stateData.env : 'sandbox';
 
-    await db.collection('qboConnections').doc('global').set({
-      realmId: String(realmId),
-      accessToken: tokens.access_token,
-      refreshToken: tokens.refresh_token,
-      accessTokenExpiresAt: Date.now() + (tokens.expires_in * 1000),
-      refreshTokenExpiresAt: Date.now() + (tokens.x_refresh_token_expires_in * 1000),
-      tokenType: tokens.token_type,
-      env: process.env.QBO_ENV || 'sandbox',
+    await db.collection('qboConnections').doc(qboConnectionDocId(stateData.orgId ?? null)).set({
+      realmId: validated.realmId,
+      accessToken: validated.tokens.accessToken,
+      refreshToken: validated.tokens.refreshToken,
+      accessTokenExpiresAt: Date.now() + (validated.tokens.expiresIn * 1000),
+      refreshTokenExpiresAt: Date.now() + (validated.tokens.refreshExpiresIn * 1000),
+      tokenType: validated.tokens.tokenType,
+      env,
+      orgId: stateData.orgId ?? null,
       scope: 'com.intuit.quickbooks.accounting',
-      connectedAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      connectedAt: FieldValue.serverTimestamp(),
+      connectedByUid: stateData.adminUid,
+      updatedAt: FieldValue.serverTimestamp(),
     });
 
     res.send(`
@@ -2302,13 +2351,13 @@ app.get('/qbo/oauth/callback', async (req: any, res: any) => {
       </head><body>
         <div class="check">✓</div>
         <h2>QuickBooks connected</h2>
-        <p>Skyeline OS is linked to your QuickBooks <strong>${process.env.QBO_ENV || 'sandbox'}</strong> company (realm <code>${realmId}</code>).</p>
+        <p>Skyeline OS is linked to your QuickBooks <strong>${escHtml(env)}</strong> company (realm <code>${escHtml(validated.realmId)}</code>).</p>
         <a href="${QBO_APP_BASE}/financials">Back to Skyeline OS</a>
       </body></html>
     `);
   } catch (e: any) {
     console.error('[qbo/oauth/callback] failed:', e);
-    res.status(500).send(`Callback failed: ${e?.message || 'unknown'}`);
+    res.status(500).send('Callback failed. Restart the connection from Skyeline OS.');
   }
 });
 
@@ -2362,6 +2411,12 @@ registerDeleteBidRequestRoute(app, admin.firestore());
 // Route: POST /api/bids/award
 import { registerAwardBidRoute } from './bids/awardBidRoute';
 registerAwardBidRoute(app, admin.firestore());
+
+// Bid deselect / un-award — inverse of award; releases the
+// pending-paperwork hold, voids unsigned POs, unwinds budget sync.
+// Route: POST /api/bids/deselect
+import { registerDeselectBidRoute } from './bids/deselectBidRoute';
+registerDeselectBidRoute(app, admin.firestore());
 import { registerPoRoutes } from './bids/generatePoRoute';
 registerPoRoutes(app, admin.firestore());
 
@@ -2371,6 +2426,14 @@ registerPoRoutes(app, admin.firestore());
 // Route: POST /api/bids/submit
 import { registerSubmitBidRoute } from './bids/submitBidRoute';
 registerSubmitBidRoute(app, admin.firestore());
+
+// Manual bid recording — the GC records an emailed PDF quote through the
+// server (SKY-003 round 11, Fix 1) so ownership provenance is validated
+// once, server-side, instead of the modal stamping ownerDisputed: false
+// on a direct write.
+// Route: POST /api/bids/record-manual
+import { registerRecordManualBidRoute } from './bids/recordManualBidRoute';
+registerRecordManualBidRoute(app, admin.firestore());
 
 // Bid summary — per-project at-a-glance of every bid package + vendor
 // status (INVITED → VIEWED → SUBMITTED → ANALYZED → AWARDED).
@@ -2465,165 +2528,171 @@ registerSmsStaffRoutes(app, admin.firestore());
 import { registerVoiceAgentRoutes } from './voice/voiceAgentRoute';
 registerVoiceAgentRoutes(app, admin.firestore());
 
-// ── Financial API routes (P1 stubs — return Firestore data or empty arrays) ─
-// These routes are called by CompanyFinancialDashboard, CashFlowForecastTab,
-// SubcontractorPaymentsTab, PerProjectAccountingTab, EnhancedFinancialDashboard, etc.
-// Full implementations can be layered in later; stubs stop the 404 cascade.
+// ── Financial API routes ────────────────────────────────────────────────────
+// Honest sums of records already in Firestore only. The old stub routes
+// (profitability-trends, cash-flow-analysis, cash-flow-forecasts,
+// company-summary, budget-variances) returned empty/fake data and were
+// removed Dec 16, 2026 along with the dead Financials tabs that called
+// them. Unknowns are null, never zero.
 
+// Math lives in financial/enhancedSummary.ts (unit-tested): contract
+// value covers contracted projects only, costs cover all projects, so
+// contractValueMinusRecordedCosts is null while any project is missing
+// a contract amount — the two sides must cover the same projects.
+import { computeEnhancedSummary } from './financial/enhancedSummary';
 app.get('/api/financial/enhanced-summary', requireFinance, async (req: any, res: any) => {
   try {
-    const [projectsSnap, estimatesSnap, expensesSnap, purchaseOrdersSnap] = await Promise.all([
+    const [projectsSnap, expensesSnap, purchaseOrdersSnap] = await Promise.all([
       db.collection('projects').get(),
-      db.collection('estimates').get(),
-      // expenses live as subcollections: projects/{projectId}/expenses/{id}
       db.collectionGroup('expenses').get(),
       db.collection('purchaseOrders').get(),
     ]);
-
-    const projects = projectsSnap.docs.map(d => d.data());
-    const estimates = estimatesSnap.docs.map(d => d.data());
-
-    // Revenue = sum of project contract values (actualCost takes precedence over estimate)
-    const totalRevenue = projects.reduce((s: number, p: any) => s + (p.contractValue || p.actualCost || p.estimatedBudget || 0), 0);
-
-    // Costs = sum of actual recorded expenses + approved purchase orders
-    const totalExpenses = expensesSnap.docs.reduce((s: number, d: any) => {
-      const data = d.data();
-      return s + (typeof data.amount === 'number' ? data.amount : 0);
-    }, 0);
-
-    const totalPOs = purchaseOrdersSnap.docs.reduce((s: number, d: any) => {
-      const data = d.data();
-      // Only count approved/issued POs as committed costs
-      if (!['approved', 'issued', 'received', 'paid'].includes(data.status)) return s;
-      return s + (typeof data.totalAmount === 'number' ? data.totalAmount :
-                  typeof data.amount === 'number' ? data.amount : 0);
-    }, 0);
-
-    const totalCosts = totalExpenses + totalPOs;
-    // True only if at least one expense or PO record was found
-    const hasCostData = expensesSnap.size > 0 || purchaseOrdersSnap.size > 0;
-
-    // Derived metrics — only meaningful when we have cost data
-    const grossProfit = hasCostData ? totalRevenue - totalCosts : null;
-    const profitMargin = (hasCostData && totalRevenue > 0)
-      ? ((totalRevenue - totalCosts) / totalRevenue)
-      : null;
-    // Cash flow: revenue collected minus costs paid out (best approximation without a proper A/R ledger)
-    const cashFlow = hasCostData ? grossProfit : null;
-
-    res.json({
-      totalRevenue,
-      totalCosts,
-      grossProfit,
-      profitMargin,       // decimal (e.g. 0.22 = 22%) or null when no cost data
-      cashFlow,           // null when no cost data
-      hasCostData,        // boolean — frontend uses this to show "No cost data" vs a computed value
-      activeProjects: projects.filter((p: any) => p.status === 'active' || p.status === 'in_progress').length,
-      completedProjects: projects.filter((p: any) => p.status === 'completed').length,
-      totalEstimatesValue: estimates.reduce((s: number, e: any) => s + (e.totalCost || e.totalAmount || 0), 0),
-      cashPosition: 0,  // reserved for future bank-balance integration
-    });
-  } catch (e) { res.json({}); }
+    const projects = await orgFilterRowsForReq(req, projectsSnap.docs.map(d => ({ id: d.id, ...d.data() })));
+    const expenses = await orgFilterFinancialForReq(req, expensesSnap.docs.filter(d => d.ref.path.startsWith('projects/')).map(d => ({ ...d.data(), projectId: d.ref.parent.parent?.id || '' })));
+    const pos = await orgFilterFinancialForReq(req, purchaseOrdersSnap.docs.map(d => d.data()));
+    res.json(computeEnhancedSummary(projects, expenses, pos));
+  } catch (e) { res.status(500).json({ error: 'Failed to load financial summary' }); }
 });
 
-app.get('/api/financial/budget-variances', requireFinance, async (req: any, res: any) => {
+// Cross-job cash/WIP first slice: per-project contract / billed /
+// collected / balance due / AP unpaid / overdue, from client invoices
+// (payments core), legacy draws without an invoice, and ap_invoices
+// attributed by exact job name. Math + honesty rules (unknown = null,
+// never zero; invoice claims its draw so nothing double-counts) live in
+// financial/cashWip.ts (unit-tested). Finance-gated like the summary
+// above: admin/gc only, PM/client/sub/designer get 403 (D-001).
+import { computeCashWip } from './financial/cashWip';
+import { validateClientPayment, validateInvoicePayment } from './financial/paymentRecordValidation';
+import { todayYmd } from './payments/clientInvoice';
+app.get('/api/financial/cash-wip', requireFinance, async (req: any, res: any) => {
   try {
-    const snap = await db.collection('projects').get();
-    const variances = snap.docs.map(d => {
-      const p = d.data();
-      return {
-        projectId: d.id,
-        projectName: p.name || 'Unknown',
-        budgeted: p.estimatedBudget || 0,
-        actual: p.actualCost || 0,
-        variance: (p.estimatedBudget || 0) - (p.actualCost || 0),
-      };
+    const [projectsSnap, invoicesSnap, drawsSnap, apSnap] = await Promise.all([
+      db.collection('projects').get(),
+      // Subcollections: projectId comes from the doc path, not the body,
+      // so a stale/missing projectId field can never misattribute money.
+      db.collectionGroup('clientInvoices').get(),
+      db.collectionGroup('drawPeriods').get(),
+      db.collection('ap_invoices').get(),
+    ]);
+    // id/projectId AFTER the spread: stored fields can never override the
+    // doc id or the path-derived project. Collection-group queries match
+    // same-named subcollections anywhere, so only projects/{id}/... docs
+    // count — anything else is dropped, never misattributed.
+    const withProjectId = (d: any) => ({
+      ...d.data(),
+      id: d.id,
+      projectId: d.ref.parent.parent?.id || '',
     });
-    res.json(variances);
-  } catch (e) { res.json([]); }
-});
-
-app.get('/api/financial/profitability-trends', requireFinance, async (_req: any, res: any) => {
-  // Return empty array — frontend expects an array and calls .map() on this response
-  res.json([]);
-});
-
-app.get('/api/financial/cash-flow-analysis/:projectId', requireFinance, async (req: any, res: any) => {
-  res.json({ inflows: [], outflows: [], netCashFlow: 0, projectId: req.params.projectId });
-});
-
-app.get('/api/financial/cash-flow-analysis', requireFinance, async (_req: any, res: any) => {
-  // Return empty array — frontend expects an array and calls .map() on this response
-  res.json([]);
-});
-
-app.post('/api/financial/cash-flow-forecasts', requireFinance, async (_req: any, res: any) => {
-  res.status(201).json({ id: 'stub', message: 'Cash flow forecast saved' });
-});
-
-app.get('/api/financial/cash-flow-forecasts/:projectId', requireFinance, async (req: any, res: any) => {
-  res.json([]);
-});
-
-app.get('/api/financial/company-summary', requireFinance, async (_req: any, res: any) => {
-  try {
-    const snap = await db.collection('projects').get();
-    const projects = snap.docs.map(d => d.data());
-    res.json({
-      totalRevenue: projects.reduce((s: number, p: any) => s + (p.actualCost || p.estimatedBudget || 0), 0),
-      activeProjects: projects.filter((p: any) => p.status === 'active' || p.status === 'in_progress').length,
-      pendingPayments: 0,
-      overdueInvoices: 0,
-    });
-  } catch (e) { res.json({}); }
+    const underProjects = (d: any) => d.ref.path.startsWith('projects/');
+    res.json(computeCashWip(
+      await orgFilterRowsForReq(req, projectsSnap.docs.map(d => ({ ...d.data(), id: d.id }))),
+      await orgFilterFinancialForReq(req, invoicesSnap.docs.filter(underProjects).map(withProjectId)),
+      await orgFilterFinancialForReq(req, drawsSnap.docs.filter(underProjects).map(withProjectId)),
+      await orgFilterFinancialForReq(req, apSnap.docs.map(d => ({ ...d.data(), id: d.id }))),
+      todayYmd(),
+    ));
+  } catch (e) {
+    console.error('[financial/cash-wip] error:', e);
+    res.status(500).json({ error: 'Failed to load cash/WIP summary' });
+  }
 });
 
 // ── Invoices (sub-contractor invoice stub) ───────────────────────────────────
 // The sub-invoice flow uses /financials in Firestore; these stubs satisfy the
 // frontend queries until a dedicated invoice collection is implemented.
 
-app.get('/api/invoices', requireFinance, async (_req: any, res: any) => {
+app.get('/api/invoices', requireFinance, async (req: any, res: any) => {
   try {
+    // Wave38 documents-500: orderBy('createdAt') needed a composite
+    // index that was never declared — on any project without a
+    // console-created index this threw FAILED_PRECONDITION → 500
+    // (Documents tab invoices, Budget, PaymentDashboard). Indexes
+    // are now declared, but sort in memory so the route can never
+    // 500 again during an index build.
     const snap = await db.collection('financials')
       .where('type', '==', 'invoice')
-      .orderBy('createdAt', 'desc')
       .get();
     const invoices = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    res.json(invoices);
-  } catch (e) { res.json([]); }
+    invoices.sort((a: any, b: any) => createdAtMs(b) - createdAtMs(a));
+    res.json(await orgFilterFinancialForReq(req, invoices));
+  } catch (e) { console.error('[money list] error:', e); res.status(500).json({ error: 'Failed to load records' }); }
 });
 
+// P0-2: `financials` read rule is isGCOnly() — PM/client/sub/designer → 403
+// even when they belong to the project. Only caller is the GC budget page.
 app.get('/api/invoices/project/:projectId', requireProjectAccess, async (req: any, res: any) => {
+  if (!isGcOrAdmin(req.projectRole)) {
+    return res.status(403).json({ error: 'Insufficient permissions' });
+  }
   try {
     const snap = await db.collection('financials')
       .where('projectId', '==', req.params.projectId)
       .where('type', '==', 'invoice')
-      .orderBy('createdAt', 'desc')
       .get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-  } catch (e) { res.json([]); }
+    const rows = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    rows.sort((a: any, b: any) => createdAtMs(b) - createdAtMs(a));
+    res.json(rows);
+  } catch (e) { console.error('[money list] error:', e); res.status(500).json({ error: 'Failed to load records' }); }
 });
 
 app.post('/api/invoices/:id/payments', requireFinance, async (req: any, res: any) => {
   try {
+    const validated = validateInvoicePayment(req.body);
+    if (validated.ok === false) return res.status(400).json({ error: validated.error });
     const invoiceRef = db.collection('financials').doc(req.params.id);
     const invoiceSnap = await invoiceRef.get();
     if (!invoiceSnap.exists) return res.status(404).json({ error: 'Invoice not found' });
-    const payment = { ...req.body, recordedAt: admin.firestore.FieldValue.serverTimestamp() };
+    // Only invoice/bill records take payments — never append a payment
+    // array onto a client-payment or other financials doc by id.
+    const docType = String((invoiceSnap.data() as any)?.type || '');
+    if (!['invoice', 'bill'].includes(docType)) {
+      return res.status(409).json({ error: 'Record is not an invoice' });
+    }
+    const payment = {
+      ...validated.record,
+      recordedByUid: req.user?.uid || null,
+      // ISO string, not FieldValue.serverTimestamp(): Firestore rejects
+      // server-timestamp sentinels inside arrayUnion elements, so the
+      // old shape failed every payment append. The ms timestamp also
+      // keeps two otherwise-identical payments from arrayUnion-deduping
+      // into one.
+      recordedAt: new Date().toISOString(),
+    };
     await invoiceRef.update({
-      payments: admin.firestore.FieldValue.arrayUnion(payment),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      payments: FieldValue.arrayUnion(payment),
+      updatedAt: FieldValue.serverTimestamp(),
     });
-    res.status(201).json({ success: true, payment });
+    res.status(201).json({ success: true, payment: validated.record });
   } catch (e) { res.status(500).json({ error: 'Failed to record payment' }); }
 });
 
 app.post('/api/invoices/:id/link-po/:poId', requireFinance, async (req: any, res: any) => {
   try {
-    await db.collection('financials').doc(req.params.id).update({
+    const invoiceRef = db.collection('financials').doc(req.params.id);
+    const invoiceSnap = await invoiceRef.get();
+    if (!invoiceSnap.exists) return res.status(404).json({ error: 'Invoice not found' });
+    const invoice = invoiceSnap.data() as any;
+    if (!['invoice', 'bill'].includes(String(invoice?.type || ''))) {
+      return res.status(409).json({ error: 'Record is not an invoice' });
+    }
+    // PO must exist (root collection, or the invoice project's
+    // subcollection) and, when both name a project, be the same project.
+    let po: any = null;
+    const rootPo = await db.collection('purchaseOrders').doc(req.params.poId).get();
+    if (rootPo.exists) po = rootPo.data();
+    else if (invoice.projectId) {
+      const subPo = await db.collection('projects').doc(String(invoice.projectId))
+        .collection('purchaseOrders').doc(req.params.poId).get();
+      if (subPo.exists) po = { ...subPo.data(), projectId: String(invoice.projectId) };
+    }
+    if (!po) return res.status(404).json({ error: 'Purchase order not found' });
+    if (invoice.projectId && po.projectId
+      && String(invoice.projectId) !== String(po.projectId)) {
+      return res.status(409).json({ error: 'Purchase order belongs to a different project' });
+    }
+    await invoiceRef.update({
       linkedPoId: req.params.poId,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ error: 'Failed to link PO' }); }
@@ -2631,31 +2700,53 @@ app.post('/api/invoices/:id/link-po/:poId', requireFinance, async (req: any, res
 
 // ── Purchase Orders ──────────────────────────────────────────────────────────
 
-app.get('/api/purchase-orders', requireStaff, async (_req: any, res: any) => {
+app.get('/api/purchase-orders', requireStaff, async (req: any, res: any) => {
   try {
-    const snap = await db.collection('purchaseOrders').orderBy('createdAt', 'desc').get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-  } catch (e) { res.json([]); }
+    // Wave 6: PM only assigned-project POs (was every PO).
+    const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
+    const rows = scope === 'all'
+      ? (await db.collection('purchaseOrders').orderBy('createdAt', 'desc').get()).docs.map(d => ({ id: d.id, ...d.data() }))
+      : await docsForProjects(db, 'purchaseOrders', scope);
+    res.json(await orgFilterFinancialForReq(req, rows));
+  } catch (e) { console.error('[money list] error:', e); res.status(500).json({ error: 'Failed to load records' }); }
 });
 
+// P0-2: both PO list routes mirror the `purchaseOrders` read rule —
+// admin/gc and an assigned PM (requireProjectAccess proved assignment) read
+// every PO on the project; a sub reads only POs naming them as vendor;
+// client/designer → 403 (no PO access in the rules).
 app.get('/api/purchase-orders/project/:projectId', requireProjectAccess, async (req: any, res: any) => {
+  if (filterPurchaseOrdersForRole(req.projectRole, req.user.uid, []) === null) {
+    return res.status(403).json({ error: 'Insufficient permissions' });
+  }
   try {
     const snap = await db.collection('purchaseOrders')
       .where('projectId', '==', req.params.projectId)
       .orderBy('createdAt', 'desc')
       .get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-  } catch (e) { res.json([]); }
+    res.json(filterPurchaseOrdersForRole(
+      req.projectRole,
+      req.user.uid,
+      snap.docs.map((d: any) => ({ id: d.id, ...d.data() })),
+    ) || []);
+  } catch (e) { console.error('[money list] error:', e); res.status(500).json({ error: 'Failed to load records' }); }
 });
 
 app.get('/api/purchase-orders/available/:projectId', requireProjectAccess, async (req: any, res: any) => {
+  if (filterPurchaseOrdersForRole(req.projectRole, req.user.uid, []) === null) {
+    return res.status(403).json({ error: 'Insufficient permissions' });
+  }
   try {
     const snap = await db.collection('purchaseOrders')
       .where('projectId', '==', req.params.projectId)
       .where('status', 'in', ['draft', 'sent'])
       .get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-  } catch (e) { res.json([]); }
+    res.json(filterPurchaseOrdersForRole(
+      req.projectRole,
+      req.user.uid,
+      snap.docs.map((d: any) => ({ id: d.id, ...d.data() })),
+    ) || []);
+  } catch (e) { console.error('[money list] error:', e); res.status(500).json({ error: 'Failed to load records' }); }
 });
 
 app.get('/api/purchase-orders/subcontractor/:subId', requireStaff, async (req: any, res: any) => {
@@ -2664,27 +2755,67 @@ app.get('/api/purchase-orders/subcontractor/:subId', requireStaff, async (req: a
       .where('subId', '==', req.params.subId)
       .orderBy('createdAt', 'desc')
       .get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-  } catch (e) { res.json([]); }
+    // Wave33: PM sees only assigned-project POs.
+    const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
+    const rows = snap.docs.map(d => ({ id: d.id, ...d.data() } as any))
+      .filter((r: any) => scope === 'all' || scope.includes(String(r.projectId || '')));
+    res.json(await orgFilterFinancialForReq(req, rows));
+  } catch (e) { console.error('[money list] error:', e); res.status(500).json({ error: 'Failed to load records' }); }
 });
 
 app.post('/api/purchase-orders/:poId/send', requireStaff, async (req: any, res: any) => {
   try {
-    await db.collection('purchaseOrders').doc(req.params.poId).update({
+    // Wave33: PM only on assigned projects (derive project from PO).
+    const poSnap = await db.collection('purchaseOrders').doc(req.params.poId).get();
+    if (!poSnap.exists) return res.status(404).json({ error: 'Purchase order not found' });
+    const scope = await accessibleProjectIds(db, req.user.uid, req.userProfile?.role);
+    if (scope !== 'all' && !scope.includes(String((poSnap.data() as any).projectId || ''))) {
+      return res.status(403).json({ error: 'Not assigned to this project' });
+    }
+    await poSnap.ref.update({
       status: 'sent',
-      sentAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      sentAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ error: 'Failed to send PO' }); }
 });
 
-app.post('/api/purchase-orders/:poId/sign', requireProjectAccess, async (req: any, res: any) => {
+// P0-3 (isolation round 2): was an IDOR — requireProjectAccess resolved the
+// project from a caller-supplied body/query projectId (the path only has
+// :poId), then ANY PO id was signed. Now requirePoProjectAccess derives the
+// project from the PO doc itself (a mismatching hint is a 403), and only the
+// intended signer may sign:
+//   * the sub/vendor named on the PO (isPoSigner: subId/subUserId/vendorId/
+//     vendorUid == caller uid), or
+//   * admin/gc recording a signature on the vendor's behalf (the GC
+//     documents page Sign button) — stamped signedOnBehalf: true.
+// PM / client / designer / any other sub → 403.
+// TODO(P0-3): PurchaseOrdersSection renders a Sign button in the CLIENT
+// portal (SkyelineClientPortal → DocumentsTab); clients are not a PO party
+// and now get 403 — hide the button there. A vendor named on the PO but not
+// on the project's assignedUserIds is also denied by requireProjectAccess;
+// if suppliers need to sign without project assignment, relax that here.
+app.post('/api/purchase-orders/:poId/sign', requirePoProjectAccess, async (req: any, res: any) => {
   try {
-    await db.collection('purchaseOrders').doc(req.params.poId).update({
+    const uid: string = req.user.uid;
+    const po = req.po?.data || {};
+    const isSigner = isPoSigner(po, uid);
+    const onBehalf = !isSigner && isGcOrAdmin(req.projectRole);
+    if (!isSigner && !onBehalf) {
+      return res.status(403).json({ error: 'Only the vendor on this purchase order may sign it' });
+    }
+    const status = String(po.status || '');
+    if (status === 'signed') return res.status(409).json({ error: 'Purchase order already signed' });
+    if (['cancelled', 'canceled', 'void', 'voided'].includes(status)) {
+      return res.status(409).json({ error: `Purchase order is ${status}` });
+    }
+    await db.collection('purchaseOrders').doc(req.po.id).update({
       status: 'signed',
-      signedAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      signedAt: FieldValue.serverTimestamp(),
+      signedBy: uid,
+      signedOnBehalf: onBehalf,
+      updatedAt: FieldValue.serverTimestamp(),
     });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ error: 'Failed to sign PO' }); }
@@ -2692,23 +2823,31 @@ app.post('/api/purchase-orders/:poId/sign', requireProjectAccess, async (req: an
 
 // ── Client Payments ──────────────────────────────────────────────────────────
 
-app.get('/api/client-payments', requireFinance, async (_req: any, res: any) => {
+app.get('/api/client-payments', requireFinance, async (req: any, res: any) => {
   try {
     const snap = await db.collection('financials')
       .where('type', '==', 'client-payment')
       .orderBy('createdAt', 'desc')
       .get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-  } catch (e) { res.json([]); }
+    res.json(await orgFilterFinancialForReq(req, snap.docs.map(d => ({ id: d.id, ...d.data() }))));
+  } catch (e) { console.error('[money list] error:', e); res.status(500).json({ error: 'Failed to load records' }); }
 });
 
 app.post('/api/client-payments', requireFinance, async (req: any, res: any) => {
   try {
+    const validated = validateClientPayment(req.body);
+    if (validated.ok === false) return res.status(400).json({ error: validated.error });
+    const paymentOrgId = await resolveOrgIdForWrite(db as any, {
+      uid: req.user?.uid,
+      projectId: String(validated.record.projectId),
+    });
     const ref = await db.collection('financials').add({
-      ...req.body,
+      ...validated.record,
+      ...(paymentOrgId ? { orgId: paymentOrgId } : {}),
       type: 'client-payment',
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdBy: req.user?.uid || null,
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
     const doc = await ref.get();
     res.status(201).json({ id: doc.id, ...doc.data() });
@@ -2717,9 +2856,20 @@ app.post('/api/client-payments', requireFinance, async (req: any, res: any) => {
 
 app.put('/api/client-payments/:id', requireFinance, async (req: any, res: any) => {
   try {
-    await db.collection('financials').doc(req.params.id).update({
-      ...req.body,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    const validated = validateClientPayment(req.body);
+    if (validated.ok === false) return res.status(400).json({ error: validated.error });
+    const ref = db.collection('financials').doc(req.params.id);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Payment not found' });
+    // Type is immutable here: an update can never turn a client payment
+    // into an invoice/bill (or edit some other financials doc by id).
+    if (String((snap.data() as any)?.type || '') !== 'client-payment') {
+      return res.status(409).json({ error: 'Record is not a client payment' });
+    }
+    await ref.update({
+      ...validated.record,
+      updatedBy: req.user?.uid || null,
+      updatedAt: FieldValue.serverTimestamp(),
     });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ error: 'Failed to update payment' }); }
@@ -2727,21 +2877,28 @@ app.put('/api/client-payments/:id', requireFinance, async (req: any, res: any) =
 
 app.delete('/api/client-payments/:id', requireFinance, async (req: any, res: any) => {
   try {
-    await db.collection('financials').doc(req.params.id).delete();
+    const ref = db.collection('financials').doc(req.params.id);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Payment not found' });
+    if (String((snap.data() as any)?.type || '') !== 'client-payment') {
+      return res.status(409).json({ error: 'Record is not a client payment' });
+    }
+    await ref.delete();
     res.json({ success: true });
   } catch (e) { res.status(500).json({ error: 'Failed to delete payment' }); }
 });
 
 // ── Estimates: approved (top-level, not project-scoped) ──────────────────────
 
-app.get('/api/estimates/approved', requireStaff, async (_req: any, res: any) => {
+// Wave33: requireFinance — PM read all approved pricing company-wide.
+app.get('/api/estimates/approved', requireFinance, async (req: any, res: any) => {
   try {
     const snap = await db.collection('estimates')
       .where('status', '==', 'approved')
       .orderBy('updatedAt', 'desc')
       .get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-  } catch (e) { res.json([]); }
+    res.json(await orgFilterFinancialForReq(req, snap.docs.map(d => ({ id: d.id, ...d.data() }))));
+  } catch (e) { console.error('[money list] error:', e); res.status(500).json({ error: 'Failed to load records' }); }
 });
 
 // ── Deprecated legacy chat endpoints ─────────────────────────────────────────
@@ -2810,9 +2967,14 @@ exports.api = onRequest(
       // and the shared bearer the workflow uses to post results back.
       'GH_DISPATCH_TOKEN',
       'QA_REPORT_TOKEN',
-      // Feedback system — immediate Telegram pings to Tyler on new submissions.
-      'TELEGRAM_BOT_TOKEN',
-      'TELEGRAM_CHAT_ID',
+      // Stripe ACH (payments/stripeAch.ts) is disabled by default and NOT
+      // bound yet: binding a secret that does not exist in Secret Manager
+      // breaks the deploy. Tyler's exact go-live steps (create secrets in
+      // test mode first, THEN uncomment these names, flip the flag last):
+      // docs/STRIPE_ACH_GO_LIVE.md. Staff checklist: Settings →
+      // Integrations (GET /api/stripe/ach/checklist, admin/gc only).
+      //   'STRIPE_SECRET_KEY', 'STRIPE_PUBLISHABLE_KEY',
+      //   'STRIPE_WEBHOOK_SECRET', 'STRIPE_ACH_ENABLED',
     ],
     memory: '512MiB',
     timeoutSeconds: 540, // Reels can take 30-90s to process
@@ -2879,9 +3041,23 @@ export { oneShotPhaseMigration } from './projects/phaseMigration';
 //    the designers throughout. (Clients can't write projectTasks directly.)
 export { recommendationTaskBridge } from './projects/recommendationTaskBridge';
 
+// ── Selection internal-field guard: moves vendor/internal fields off the
+//    client-readable main selection doc into selections/{id}/internal/data.
+export { selectionInternalGuard } from './projects/selectionInternalGuard';
+
+// ── One-shot selection-internal sweep: REMOVED Dec 17, 2026. The sweep
+//    completed clean in prod (marker _admin/selectionInternalMigration:
+//    scanned=1, moved=0, errors=0), so the 5-minute scheduled function
+//    no longer needs to exist — selectionInternalGuard above remains
+//    the permanent backstop for any future stray internal field.
+//    The marker doc is deliberately left in Firestore as the record
+//    of the completed run; do not delete it. Deploying this removal
+//    deletes the deployed function + its scheduler job (firebase
+//    deploy --only functions prompts / needs --force non-interactively).
+
 // ── AP Invoice Scanner: scheduled every 30 minutes ────────────────────────────
 // Scans Gmail for invoice emails, classifies with Claude Haiku, stores in
-// ap_invoices Firestore collection, and sends Telegram review prompts.
+// ap_invoices Firestore collection, and emails review prompts (in-app approve/reject).
 // scheduledApScan removed — OpenClaw cron handles the 30-min trigger instead (no IAM issues)
 
 

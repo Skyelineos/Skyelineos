@@ -1,6 +1,10 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import "./index.css";
+import { installApiOrgFetch } from "@/lib/orgHeader";
+
+// Raw fetch('/api/...') call sites get X-Org-Id too (see orgHeader.ts).
+installApiOrgFetch();
 
 const container = document.getElementById("root")!;
 const root = createRoot(container);

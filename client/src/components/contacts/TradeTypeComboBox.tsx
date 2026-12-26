@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { filterRowsForActiveOrg, orgStamp } from '@/lib/settingsDoc';
 import { useEffect, useState } from 'react';
 import { collection, addDoc, onSnapshot, orderBy, query, serverTimestamp } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
@@ -30,7 +31,7 @@ export function TradeTypeComboBox({ value, onValueChange, className }: Props) {
     const unsub = onSnapshot(
       q,
       snap => {
-        setTrades(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) })));
+        setTrades(filterRowsForActiveOrg(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }))));
         setLoading(false);
       },
       () => setLoading(false),
@@ -53,6 +54,7 @@ export function TradeTypeComboBox({ value, onValueChange, className }: Props) {
     if (!exists) {
       try {
         await addDoc(collection(db, 'trades'), {
+          ...orgStamp(),
           name: trimmed,
           description: 'Added from contact form',
           category: 'Construction',

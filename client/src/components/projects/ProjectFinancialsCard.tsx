@@ -14,8 +14,8 @@ import {
 interface Props {
   projectId: string;
   projectName?: string;
-  // Actuals from the project doc — falls back to 0 if missing.
-  spent?: number;
+  // Actuals from the project doc — null/undefined = unknown, never $0.
+  spent?: number | null;
 }
 
 interface EstimateRow {
@@ -59,7 +59,7 @@ interface CORow {
 const fmt = (n: number) =>
   `$${(n || 0).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
 
-export function ProjectFinancialsCard({ projectId, projectName, spent = 0 }: Props) {
+export function ProjectFinancialsCard({ projectId, projectName, spent = null }: Props) {
   const [, setLocation] = useLocation();
   const [estimate, setEstimate] = useState<EstimateRow | null>(null);
   const [allEstimates, setAllEstimates] = useState<EstimateRow[]>([]);
@@ -277,12 +277,12 @@ export function ProjectFinancialsCard({ projectId, projectName, spent = 0 }: Pro
             <div className="border rounded-lg p-3 bg-gray-50">
               <div className="flex items-center justify-between text-sm">
                 <span className="text-gray-600">Spent to date</span>
-                <span className="font-mono font-medium">{fmt(spent)}</span>
+                <span className="font-mono font-medium">{spent == null ? 'Unknown' : fmt(spent)}</span>
               </div>
               {(() => {
                 const denom = contractAmount > 0 ? contractAmount : estimateTotal;
-                const pct = denom > 0 ? Math.min(100, (spent / denom) * 100) : 0;
-                const over = denom > 0 && spent > denom;
+                const pct = spent != null && denom > 0 ? Math.min(100, (spent / denom) * 100) : 0;
+                const over = spent != null && denom > 0 && spent > denom;
                 return (
                   <div className="h-2 bg-gray-200 rounded mt-2 overflow-hidden">
                     <div
@@ -293,11 +293,13 @@ export function ProjectFinancialsCard({ projectId, projectName, spent = 0 }: Pro
                 );
               })()}
               <p className="text-[11px] text-gray-500 mt-1">
-                {contractAmount > 0
-                  ? `${((spent / contractAmount) * 100).toFixed(0)}% of contract`
-                  : estimateTotal > 0
-                    ? `${((spent / estimateTotal) * 100).toFixed(0)}% of estimate (contract not signed yet)`
-                    : 'No contract or estimate to compare against'}
+                {spent == null
+                  ? 'Spent is not recorded on this project yet'
+                  : contractAmount > 0
+                    ? `${((spent / contractAmount) * 100).toFixed(0)}% of contract`
+                    : estimateTotal > 0
+                      ? `${((spent / estimateTotal) * 100).toFixed(0)}% of estimate (contract not signed yet)`
+                      : 'No contract or estimate to compare against'}
               </p>
             </div>
 

@@ -54,6 +54,7 @@ interface Solicitation {
   tradeLabel?: string;
   contractorName: string;
   contractorEmail: string;
+  emailIsPlaceholder?: boolean;
   contractorPhone?: string;
   contractorCity?: string;
   status: SolicitationStatus;
@@ -144,8 +145,9 @@ export function BidSolicitationPanel({ projectId, projectName }: BidSolicitation
 
   // Counts for the top-of-panel summary line.
   const counts = useMemo(() => {
-    const c = { total: solicitations.length, queued: 0, sent: 0, responded: 0, declined: 0 };
+    const c = { total: solicitations.length, queued: 0, placeholder: 0, sent: 0, responded: 0, declined: 0 };
     for (const s of solicitations) {
+      if (s.emailIsPlaceholder) c.placeholder += 1;
       if (s.status === 'queued') c.queued += 1;
       else if (s.status === 'sent' || s.status === 'opened') c.sent += 1;
       else if (s.status === 'responded') c.responded += 1;
@@ -210,10 +212,11 @@ export function BidSolicitationPanel({ projectId, projectName }: BidSolicitation
       });
       const results = Array.isArray(result?.results) ? result.results : [];
       const sent = results.filter((r: any) => r.sent).length;
-      const failed = results.length - sent;
+      const skippedPlaceholder = results.filter((r: any) => r.skippedReason === 'placeholder_email').length;
+      const failed = results.length - sent - skippedPlaceholder;
       toast({
         title: 'Batch send complete',
-        description: `Sent: ${sent}${failed ? ` · Failed: ${failed}` : ''}`,
+        description: `Sent: ${sent}${skippedPlaceholder ? ` · Skipped placeholder emails: ${skippedPlaceholder} (replace with real emails first)` : ''}${failed ? ` · Failed: ${failed}` : ''}`,
         variant: failed > 0 ? 'destructive' : undefined,
       });
       await refreshSolicitations();
@@ -413,6 +416,11 @@ export function BidSolicitationPanel({ projectId, projectName }: BidSolicitation
                             {row.contractorEmail}
                             {row.contractorCity ? ` · ${row.contractorCity}` : ''}
                           </div>
+                          {row.emailIsPlaceholder && (
+                            <Badge variant="outline" className="mt-1 bg-amber-50 text-amber-800 border-amber-300">
+                              Placeholder email — replace before sending
+                            </Badge>
+                          )}
                         </div>
                         <StatusBadge status={row.status} />
                         <div className="flex gap-1">
@@ -421,7 +429,7 @@ export function BidSolicitationPanel({ projectId, projectName }: BidSolicitation
                               size="sm"
                               variant="outline"
                               onClick={() => rowAction(row.id, 'send')}
-                              disabled={busy}
+                              disabled={busy || !!row.emailIsPlaceholder}
                               data-testid={`button-send-${row.id}`}
                             >
                               {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
@@ -433,7 +441,7 @@ export function BidSolicitationPanel({ projectId, projectName }: BidSolicitation
                               size="sm"
                               variant="outline"
                               onClick={() => rowAction(row.id, 'remind')}
-                              disabled={busy}
+                              disabled={busy || !!row.emailIsPlaceholder}
                               data-testid={`button-remind-${row.id}`}
                             >
                               {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Bell className="h-3.5 w-3.5" />}
@@ -445,7 +453,7 @@ export function BidSolicitationPanel({ projectId, projectName }: BidSolicitation
                               size="sm"
                               variant="outline"
                               onClick={() => rowAction(row.id, 'send')}
-                              disabled={busy}
+                              disabled={busy || !!row.emailIsPlaceholder}
                               data-testid={`button-resend-${row.id}`}
                             >
                               <RefreshCw className="h-3.5 w-3.5" />

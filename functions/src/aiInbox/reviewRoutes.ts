@@ -12,6 +12,7 @@
 
 import type { Express, Request, Response } from 'express';
 import type { firestore as adminFirestore } from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 import { adminOnly } from '../ingestionLab/adminAuth';
 import { extractInboxItem } from './extract';
@@ -19,13 +20,28 @@ import { resolveAiInboxLane, AiInboxExtraction, IntakeMailbox, MAX_INTAKE_MAILBO
 import { syncApprovedItemToQbo } from './qboSync';
 import { qboConnectionStatus } from '../qbo/client';
 import { rehydrateAttachments } from './attachments';
+import { singletonScope, requestedOrgIdFromReq, callerStaffOrgOk, TenantAuthError } from '../lib/tenantAuth';
 
 function itemsRef(db: adminFirestore.Firestore) {
   return db.collection('ai_inbox_items');
 }
 
-function configRef(db: adminFirestore.Firestore) {
-  return db.collection('ai_inbox_config').doc('global');
+function configRef(db: adminFirestore.Firestore, scope?: string | null) {
+  // Builder2 singleton: legacy keeps 'global', other orgs own doc.
+  return db.collection('ai_inbox_config').doc(scope || 'global');
+}
+
+async function itemOrgGate(db: adminFirestore.Firestore, req: any, item: any): Promise<boolean> {
+  let orgId = typeof item?.orgId === 'string' && item.orgId ? item.orgId : undefined;
+  const projectId = item?.extraction?.projectId || item?.projectId;
+  if (!orgId && projectId) {
+    const proj = await db.collection('projects').doc(String(projectId)).get();
+    orgId = proj.exists ? (proj.data() as any)?.orgId : undefined;
+  }
+  return callerStaffOrgOk(db as any, req.user?.uid, orgId, {
+    requestedOrgId: requestedOrgIdFromReq(req),
+    denyLegacyCallerStampedOther: true,
+  });
 }
 
 // Validate + normalize the up-to-3 intake mailboxes from the request body.
@@ -80,8 +96,8 @@ function applyCorrection(base: AiInboxExtraction, correction: any): AiInboxExtra
 
 export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Firestore): void {
   // Connection/status probe so the UI can show whether QBO is linked.
-  app.get('/api/ai-inbox/status', adminOnly, async (_req: Request, res: Response) => {
-    const qbo = await qboConnectionStatus(db);
+  app.get('/api/ai-inbox/status', adminOnly, async (req: any, res: Response) => {
+    const qbo = await qboConnectionStatus(db, await singletonScope(db as any, req.user.uid, requestedOrgIdFromReq(req)));
     res.json({ qboConnected: qbo.connected, qboEnv: qbo.env });
   });
 
@@ -91,10 +107,11 @@ export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Fir
   app.post('/api/ai-inbox/mailboxes', adminOnly, async (req: any, res: Response) => {
     try {
       const mailboxes = normalizeMailboxes(req.body?.mailboxes);
-      await configRef(db).set(
+      const scope = await singletonScope(db as any, req.user.uid, requestedOrgIdFromReq(req));
+      await configRef(db, scope).set(
         {
           mailboxes,
-          mailboxesUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          mailboxesUpdatedAt: FieldValue.serverTimestamp(),
           mailboxesUpdatedByUid: req.user.uid,
         },
         { merge: true },
@@ -114,6 +131,7 @@ export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Fir
       const snap = await ref.get();
       if (!snap.exists) return res.status(404).json({ error: 'Item not found' });
       const item: any = snap.data();
+      if (!(await itemOrgGate(db, req, item))) return res.status(403).json({ error: 'Item belongs to another organization' });
 
       const baseExtraction: AiInboxExtraction = item.extraction || {};
       const correction = req.body?.correction;
@@ -124,7 +142,7 @@ export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Fir
       if (item.qboSyncStatus === 'synced' && item.qboEntityId) {
         await ref.set({
           reviewStatus: wasCorrected ? 'corrected' : 'approved',
-          reviewedAt: admin.firestore.FieldValue.serverTimestamp(),
+          reviewedAt: FieldValue.serverTimestamp(),
           reviewedByUid: req.user.uid,
           ...(wasCorrected ? { correction, extraction: finalExtraction } : {}),
         }, { merge: true });
@@ -135,7 +153,7 @@ export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Fir
       let syncResult: any = null;
       let syncError: string | null = null;
       try {
-        const result = await syncApprovedItemToQbo(db, finalExtraction);
+        const result = await syncApprovedItemToQbo(db, finalExtraction, await singletonScope(db as any, req.user.uid, requestedOrgIdFromReq(req)));
         if (result.skipped) {
           syncStatus = 'skipped';
         } else {
@@ -150,14 +168,14 @@ export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Fir
 
       await ref.set({
         reviewStatus: wasCorrected ? 'corrected' : 'approved',
-        reviewedAt: admin.firestore.FieldValue.serverTimestamp(),
+        reviewedAt: FieldValue.serverTimestamp(),
         reviewedByUid: req.user.uid,
         ...(wasCorrected ? { correction, extraction: finalExtraction, category: finalExtraction.category, projectId: finalExtraction.projectId, amountUsd: finalExtraction.amountUsd } : {}),
         qboSyncStatus: syncStatus,
         ...(syncResult?.entityType ? { qboEntityType: syncResult.entityType } : {}),
         ...(syncResult?.entityId ? { qboEntityId: syncResult.entityId } : {}),
-        ...(syncStatus === 'synced' ? { qboSyncedAt: admin.firestore.FieldValue.serverTimestamp() } : {}),
-        ...(syncError ? { qboSyncError: syncError } : { qboSyncError: admin.firestore.FieldValue.delete() }),
+        ...(syncStatus === 'synced' ? { qboSyncedAt: FieldValue.serverTimestamp() } : {}),
+        ...(syncError ? { qboSyncError: syncError } : { qboSyncError: FieldValue.delete() }),
       }, { merge: true });
 
       if (syncStatus === 'error') {
@@ -171,6 +189,7 @@ export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Fir
         skippedReason: syncResult?.reason,
       });
     } catch (e: any) {
+      if (e instanceof TenantAuthError) return res.status(403).json({ error: e.message });
       console.error('[ai-inbox/approve] failed:', e);
       return res.status(500).json({ error: e?.message || 'unknown' });
     }
@@ -182,14 +201,16 @@ export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Fir
       const ref = itemsRef(db).doc(req.params.id);
       const snap = await ref.get();
       if (!snap.exists) return res.status(404).json({ error: 'Item not found' });
+      if (!(await itemOrgGate(db, req, snap.data()))) return res.status(403).json({ error: 'Item belongs to another organization' });
       await ref.set({
         reviewStatus: 'rejected',
-        reviewedAt: admin.firestore.FieldValue.serverTimestamp(),
+        reviewedAt: FieldValue.serverTimestamp(),
         reviewedByUid: req.user.uid,
         ...(req.body?.reason ? { rejectReason: String(req.body.reason).slice(0, 500) } : {}),
       }, { merge: true });
       return res.json({ ok: true });
     } catch (e: any) {
+      if (e instanceof TenantAuthError) return res.status(403).json({ error: e.message });
       console.error('[ai-inbox/reject] failed:', e);
       return res.status(500).json({ error: e?.message || 'unknown' });
     }
@@ -202,6 +223,7 @@ export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Fir
       const snap = await ref.get();
       if (!snap.exists) return res.status(404).json({ error: 'Item not found' });
       const item: any = snap.data();
+      if (!(await itemOrgGate(db, req, item))) return res.status(403).json({ error: 'Item belongs to another organization' });
       if (item.qboSyncStatus === 'synced') {
         return res.status(409).json({ error: 'Already synced to QuickBooks — cannot reprocess.' });
       }
@@ -217,10 +239,15 @@ export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Fir
       };
       // Re-feed any stored PDF/image attachments so reprocessing is faithful.
       const attachments = await rehydrateAttachments(item.attachments || []);
+      // Builder 2: scope the extraction project index to the item's org
+      // (falling back to the caller's singleton scope; null = legacy).
+      const itemOrgId = (typeof item.orgId === 'string' && item.orgId)
+        ? item.orgId
+        : await singletonScope(db as any, req.user.uid, requestedOrgIdFromReq(req));
       const result = await extractInboxItem(
         db,
         { source: item.source, sourceMeta, content: item.bodyText || '' },
-        { extraHint: req.body?.clarificationAnswer || undefined, attachments },
+        { extraHint: req.body?.clarificationAnswer || undefined, attachments, orgId: itemOrgId },
       );
       const x = result.extraction;
       const lane = resolveAiInboxLane({
@@ -246,12 +273,13 @@ export function registerAiInboxReviewRoutes(app: Express, db: adminFirestore.Fir
         inputTokens: result.inputTokens,
         outputTokens: result.outputTokens,
         costUsd: result.costUsd,
-        processedAt: admin.firestore.FieldValue.serverTimestamp(),
-        processingError: admin.firestore.FieldValue.delete(),
+        processedAt: FieldValue.serverTimestamp(),
+        processingError: FieldValue.delete(),
         ...(req.body?.clarificationAnswer ? { clarificationAnswer: String(req.body.clarificationAnswer).slice(0, 1000) } : {}),
       }, { merge: true });
       return res.json({ ok: true, lane, category: x.category, projectId: x.projectId });
     } catch (e: any) {
+      if (e instanceof TenantAuthError) return res.status(403).json({ error: e.message });
       console.error('[ai-inbox/reprocess] failed:', e);
       return res.status(500).json({ error: e?.message || 'unknown' });
     }

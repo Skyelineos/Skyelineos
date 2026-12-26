@@ -52,6 +52,7 @@ export async function seedStandardSelectionsTemplate(createdByEmail: string): Pr
     items: rows,
     isStarter: true,
     isDefault: !anyDefault,
+    status: 'published', // standard seed is usable immediately (wave23 draft gate)
     createdBy: createdByEmail || null,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),

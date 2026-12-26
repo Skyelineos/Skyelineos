@@ -4,7 +4,7 @@ import {
   collection, query, where, onSnapshot, doc, getDoc, getDocs, orderBy,
   updateDoc, serverTimestamp,
 } from 'firebase/firestore';
-import { createNotification } from '@/lib/notifications';
+import { authFetch } from '@/lib/authFetch';
 import { db } from '@/lib/firebase';
 import { useAuth } from '@/hooks/use-auth';
 import { SubcontractorLayout } from '@/components/layout/SubcontractorLayout';
@@ -47,13 +47,16 @@ interface FSProject {
 
 interface FSTask {
   id: string;
-  name: string;
+  name?: string;
+  title?: string;
   projectId?: string;
   projectName?: string;
   status: 'todo' | 'in_progress' | 'awaiting_signoff' | 'done' | 'blocked';
   dueDate?: string;
   priority?: string;
   submittedForSignoffAt?: any; // Firestore Timestamp once sub submits ready-for-review
+  rejectionNote?: string;
+  rejectedAt?: any;
 }
 
 interface FSBid {
@@ -187,6 +190,7 @@ export default function SubcontractorPortal() {
   const [rfiProjectId, setRfiProjectId] = useState<string>('');
   const [msgProjectId, setMsgProjectId] = useState<string>('');
   const [acknowledgingPoId, setAcknowledgingPoId] = useState<string | null>(null);
+  const [submittingTaskId, setSubmittingTaskId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!effectiveUid) { setLoading(false); return; }
@@ -200,7 +204,10 @@ export default function SubcontractorPortal() {
     );
     unsubs.push(onSnapshot(qProjects, snap => {
       setProjects(snap.docs.map(d => ({ id: d.id, ...d.data() } as FSProject)));
-    }, () => {}));
+    }, (err) => {
+      console.error('[sub-portal] Projects listener failed:', err);
+      toast({ title: 'Could not load your projects', description: 'Pull to refresh or sign out and back in.', variant: 'destructive' });
+    }));
 
     // Tasks
     const qTasks = query(
@@ -209,19 +216,58 @@ export default function SubcontractorPortal() {
     );
     unsubs.push(onSnapshot(qTasks, snap => {
       setTasks(snap.docs.map(d => ({ id: d.id, ...d.data() } as FSTask)));
-    }, () => {}));
+    }, (err) => {
+      console.error('[sub-portal] Tasks listener failed:', err);
+      toast({ title: 'Could not load your tasks', description: 'Pull to refresh or sign out and back in.', variant: 'destructive' });
+    }));
 
-    // Bids by subId
-    const qBids = query(collection(db, 'bids'), where('subId', '==', effectiveUid));
+    // Bids by subUserId — the ONE authoritative owner (SKY-003 round 4,
+    // P0-3; round 5, Finding 7). The old query used the legacy `subId`
+    // field, but the bids read rule authorizes by `subUserId` — so the
+    // listener was denied and My Bids came back empty, silently: the
+    // error callback was empty. The callback now logs and surfaces the
+    // failure instead of swallowing it. (Historical bids that lack
+    // subUserId are unreadable to their sub until the SKY-006 backfill
+    // stamps it — see the round-5 report.)
+    // SKY-003 round 10 (C2): the sub read rule also requires
+    // ownerDisputed != true, so the query must carry the explicit
+    // ownerDisputed == false filter — a query that cannot satisfy the
+    // rule is denied as a whole, and My Bids came back empty again.
+    // Disputed bids are staff-only until reconciled; they never
+    // appear in a sub's list.
+    const qBids = query(
+      collection(db, 'bids'),
+      where('subUserId', '==', effectiveUid),
+      where('ownerDisputed', '==', false),
+    );
     unsubs.push(onSnapshot(qBids, snap => {
       setBids(snap.docs.map(d => ({ id: d.id, ...d.data() } as FSBid)));
-    }, () => {}));
+    }, (err) => {
+      console.error('[sub-portal] My Bids listener failed:', err);
+      toast({
+        title: 'Could not load your bids',
+        description: 'Your bids did not load. Pull to refresh or sign out and back in — if it keeps happening, tell Tyler.',
+        variant: 'destructive',
+      });
+    }));
 
     // Invoices
+    // (SKY-003 round-5 follow-up: the invoices read rule never
+    // authorized subs, so this listener was denied and the tab showed
+    // "No invoices yet" forever, silently — same class as the Finding 7
+    // My Bids regression. The rule now has a sub branch; the callback
+    // logs and surfaces the failure like the bids tab does.)
     const qInvoices = query(collection(db, 'invoices'), where('subId', '==', effectiveUid));
     unsubs.push(onSnapshot(qInvoices, snap => {
       setInvoices(snap.docs.map(d => ({ id: d.id, ...d.data() } as FSInvoice)));
-    }, () => {}));
+    }, (err) => {
+      console.error('[sub-portal] Invoices listener failed:', err);
+      toast({
+        title: 'Could not load your invoices',
+        description: 'Your invoices did not load. Pull to refresh or sign out and back in — if it keeps happening, tell Tyler.',
+        variant: 'destructive',
+      });
+    }));
 
     // Purchase orders
     const qPOs = query(collection(db, 'purchaseOrders'), where('subId', '==', effectiveUid));
@@ -405,7 +451,7 @@ export default function SubcontractorPortal() {
                 {upcomingTasks.map(t => (
                   <div key={t.id} className="flex items-center justify-between py-2 border-b last:border-0">
                     <div>
-                      <p className="text-sm font-medium text-gray-800">{t.name}</p>
+                      <p className="text-sm font-medium text-gray-800">{t.title || t.name || 'Task'}</p>
                       {t.projectName && <p className="text-xs text-gray-400">{t.projectName}</p>}
                     </div>
                     <div className="flex items-center gap-2">
@@ -518,41 +564,23 @@ export default function SubcontractorPortal() {
   //
   // Sub cannot undo from their side — only GC/PM can approve or reject.
   async function handleSubmitForSignoff(task: FSTask) {
+    // Admin "view as sub" is read-only for sign-off: submitting would stamp
+    // the viewed sub as the submitter while the admin is the real actor.
+    if (isAdminView) {
+      toast({ title: 'Read-only in admin view', description: 'Sign in as the subcontractor to submit work for sign-off.', variant: 'destructive' });
+      return;
+    }
+    if (submittingTaskId) return;
+    setSubmittingTaskId(task.id);
     try {
-      await updateDoc(doc(db, 'tasks', task.id), {
-        status: 'awaiting_signoff',
-        submittedForSignoffAt: serverTimestamp(),
-        submittedForSignoffBy: effectiveUid,
-        updatedAt: serverTimestamp(),
-      });
-      // Notify the project owners. Fetch the project doc once to get assignedUserIds.
-      // TODO Dispatch 6: switch to fireTrigger with kind 'task_awaiting_signoff'
-      //   once feat/notifications-engine lands; that branch's catalog will own
-      //   the email/SMS fan-out. Until then, in-app notifications cover it.
-      try {
-        if (task.projectId) {
-          const projSnap = await getDoc(doc(db, 'projects', task.projectId));
-          const assigned: string[] = (projSnap.data() as any)?.assignedUserIds || [];
-          for (const uid of assigned) {
-            if (uid === effectiveUid) continue; // don't notify self
-            await createNotification({
-              userId: uid,
-              kind: 'task_completed', // existing kind — Dispatch 6 will introduce 'task_awaiting_signoff'
-              title: 'Task awaiting sign-off',
-              body: `${userName} submitted "${task.name}" for your review.`,
-              link: `/projects/${task.projectId}/tasks`,
-              projectId: task.projectId,
-              refType: 'task',
-              refId: task.id,
-              fromUserId: effectiveUid,
-              fromUserName: userName,
-            });
-          }
-        }
-      } catch { /* notifications are best-effort */ }
+      const res = await authFetch(`/api/tasks/${encodeURIComponent(task.id)}/submit-signoff`, { method: 'POST' });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || `HTTP ${res.status}`);
+      }
       toast({
         title: 'Submitted for review',
-        description: `"${task.name}" is now waiting on the GC's sign-off.`,
+                     description: `"${task.title || task.name || 'Task'}" is now waiting on the GC's sign-off.`,
       });
     } catch (e: any) {
       toast({
@@ -560,6 +588,8 @@ export default function SubcontractorPortal() {
         description: e?.message || 'Try again in a moment.',
         variant: 'destructive',
       });
+    } finally {
+      setSubmittingTaskId(null);
     }
   }
 
@@ -585,7 +615,7 @@ export default function SubcontractorPortal() {
               <CardContent className="p-4">
                 <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
                   <div className="min-w-0">
-                    <p className="font-semibold text-gray-900 truncate">{task.name}</p>
+                    <p className="font-semibold text-gray-900 truncate">{task.title || task.name || 'Task'}</p>
                     {task.projectName && <p className="text-sm text-gray-500 truncate">{task.projectName}</p>}
                     {task.status === 'awaiting_signoff' && task.submittedForSignoffAt ? (
                       <p className="text-xs text-amber-700 mt-1">
@@ -596,6 +626,9 @@ export default function SubcontractorPortal() {
                           return new Date(ms).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
                         })()}
                       </p>
+                    ) : null}
+                    {task.status === 'in_progress' && task.rejectionNote ? (
+                      <p className="text-xs text-red-700 mt-1">Sent back: {task.rejectionNote}</p>
                     ) : null}
                   </div>
                   <div className="flex items-center gap-3">
@@ -614,10 +647,11 @@ export default function SubcontractorPortal() {
                     {(task.status === 'todo' || task.status === 'in_progress') && (
                       <Button
                         size="sm"
+                        disabled={isAdminView || submittingTaskId !== null}
                         onClick={() => handleSubmitForSignoff(task)}
                         className="bg-[#C9A96E] hover:bg-[#b59459] text-white min-h-[44px] md:min-h-0"
                       >
-                        Mark Ready for Review
+                        {submittingTaskId === task.id ? 'Submitting…' : 'Mark Ready for Review'}
                       </Button>
                     )}
                   </div>

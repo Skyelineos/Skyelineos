@@ -43,9 +43,10 @@ export function QuickExpenseFAB() {
         type="button"
         aria-label="Capture expense"
         onClick={() => setOpen(true)}
-        className="fixed bottom-6 right-6 z-50 bg-[#C9A96E] hover:bg-[#A8864A] text-white rounded-full w-14 h-14 shadow-lg flex items-center justify-center transition-colors focus:outline-none focus:ring-2 focus:ring-[#C9A96E] focus:ring-offset-2"
+        className="fixed right-4 sm:right-6 z-50 bg-[#C9A96E] hover:bg-[#A8864A] text-white rounded-full w-12 h-12 sm:w-14 sm:h-14 shadow-lg flex items-center justify-center transition-colors focus:outline-none focus:ring-2 focus:ring-[#C9A96E] focus:ring-offset-2"
+        style={{ bottom: 'calc(1rem + env(safe-area-inset-bottom))' }}
       >
-        <Camera className="w-6 h-6" />
+        <Camera className="w-5 h-5 sm:w-6 sm:h-6" />
       </button>
       <QuickExpenseCapture open={open} onOpenChange={setOpen} />
     </>

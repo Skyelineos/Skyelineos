@@ -37,8 +37,8 @@ interface TopNavbarProps {
 
 export function TopNavbar({ onMenuToggle, currentProject }: TopNavbarProps) {
   const [location] = useLocation();
-  const { user, logout } = useAuth();
-  const { logoUrl } = useBranding();
+  const { user, logout, memberships, activeOrgId, orgStatus, switchOrg } = useAuth();
+  const { logoUrl, companyName } = useBranding();
   const { darkMode, toggleDarkMode } = useTheme();
   const [searchOpen, setSearchOpen] = useState(false);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
@@ -51,27 +51,27 @@ export function TopNavbar({ onMenuToggle, currentProject }: TopNavbarProps) {
 
   const getPageTitle = () => {
     // Always show company name on mobile/smaller views
-    return 'Skyeline Homes';
+    return companyName;
   };
 
   const getDesktopPageTitle = () => {
     // Always show company name in top ribbon on desktop
-    return 'Skyeline Homes';
+    return companyName;
   };
 
 
 
   return (
     <header className="sticky top-0 z-30 safe-top" style={{ background: 'rgba(250,250,246,0.95)', backdropFilter: 'blur(12px)', borderBottom: '1px solid rgba(201,169,110,0.2)' }}>
-      <div className="flex h-16 md:h-20 items-center justify-between px-4 md:px-6">
+      <div className="flex h-14 md:h-20 items-center justify-between px-2 sm:px-4 md:px-6 min-w-0 max-w-full">
         {/* Left section */}
-        <div className="flex items-center">
+        <div className="flex items-center min-w-0">
           {/* Mobile menu button */}
           <Button
             variant="ghost"
             size="icon"
             onClick={onMenuToggle}
-            className="lg:hidden mr-2 text-brand-dark-gray-blue hover:bg-brand-light-gray-blue touch-target"
+            className="md:hidden mr-2 text-brand-dark-gray-blue hover:bg-brand-light-gray-blue touch-target"
           >
             <Menu className="h-5 w-5" />
             <span className="sr-only">Open navigation menu</span>
@@ -80,8 +80,8 @@ export function TopNavbar({ onMenuToggle, currentProject }: TopNavbarProps) {
           {/* Desktop logo — clickable, returns to role-aware home */}
           <Link href={homeRoute} className="hidden lg:block cursor-pointer transition-opacity hover:opacity-80" aria-label="Go to dashboard">
             <img
-              src="/logos/logo-transparent-cropped.png"
-              alt="Skyeline Homes"
+              src={logoUrl || "/logos/logo-transparent-cropped.png"}
+              alt={companyName}
               className="w-auto object-contain"
               style={{ height: '80px', maxWidth: '360px' }}
             />
@@ -90,10 +90,10 @@ export function TopNavbar({ onMenuToggle, currentProject }: TopNavbarProps) {
           {/* Mobile logo — clickable, returns to role-aware home */}
           <Link href={homeRoute} className="lg:hidden min-w-0 cursor-pointer transition-opacity hover:opacity-80" aria-label="Go to dashboard">
             <img
-              src="/logos/logo-transparent-cropped.png"
-              alt="Skyeline Homes"
+              src={logoUrl || "/logos/logo-transparent-cropped.png"}
+              alt={companyName}
               className="w-auto object-contain"
-              style={{ height: '60px', maxWidth: '260px' }}
+              style={{ height: '40px', maxWidth: '150px' }}
             />
           </Link>
 
@@ -128,6 +128,21 @@ export function TopNavbar({ onMenuToggle, currentProject }: TopNavbarProps) {
           >
             {darkMode ? <Sun className="h-5 w-5 text-amber-400" /> : <Moon className="h-5 w-5 text-slate-600" />}
           </Button>
+
+          {/* Wave15 org switcher: only when >1 membership or selection needed */}
+          {(memberships.length > 1 || orgStatus === 'needs-selection') && (
+            <select
+              aria-label="Active organization"
+              className="h-9 max-w-[140px] rounded-md border bg-transparent px-2 text-xs"
+              value={activeOrgId || ''}
+              onChange={(e) => { if (switchOrg(e.target.value)) window.location.reload(); }}
+            >
+              <option value="" disabled>Select org</option>
+              {memberships.filter((m) => m.status === 'active').map((m) => (
+                <option key={m.orgId} value={m.orgId}>{m.orgId}</option>
+              ))}
+            </select>
+          )}
 
           {/* Notifications */}
           <NotificationCenter />

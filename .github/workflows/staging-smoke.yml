@@ -1,0 +1,41 @@
+name: Staging Smoke (read-only)
+
+# Wave25-C/Wave27: read-only GETs against the STAGING site only
+# (skyelineos-staging.web.app): SPA deep-link shells + hashed JS/CSS,
+# /api/health, and anonymous/bogus-token 401s across representative
+# role-gated APIs (staff/gc/finance/admin/AP). Anon 401 proves the
+# outer gate only — signed-in facets need a live TEST login.
+# scripts/staging-smoke.mjs hard-refuses any project/host other than
+# skyelineos-staging, so this can never probe production.
+#
+# No deploy, no sign-in, no writes, no secrets, no cloud auth — the job
+# needs nothing but outbound HTTPS. Runs on a daily schedule (catches a
+# broken staging deploy / expired function even when nobody is looking)
+# and on manual dispatch. It does NOT run on push/PR: staging content
+# only changes via the manual deploy-staging-hosting workflow, so a
+# per-PR run would test someone else's deploy, not the PR.
+on:
+  workflow_dispatch:
+  schedule:
+    # Daily 14:17 UTC (morning US Mountain). Off-the-hour to avoid the
+    # top-of-hour Actions queue.
+    - cron: '17 14 * * *'
+permissions:
+  contents: read
+
+jobs:
+  staging-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Staging smoke (skyelineos-staging only, read-only)
+        env:
+          STAGING_SMOKE_PROJECT: skyelineos-staging
+        run: node scripts/staging-smoke.mjs

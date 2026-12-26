@@ -12,6 +12,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { google } from 'googleapis';
 import { adminOnly } from './adminAuth';
 import { getAuthorizedClient } from './googleClient';
@@ -123,7 +124,7 @@ export function registerGmailIngester(app: Express, db: FirebaseFirestore.Firest
             content: body,
             contentMime: 'text/plain',
             attachmentRefs,
-            ingestedAt: admin.firestore.FieldValue.serverTimestamp(),
+            ingestedAt: FieldValue.serverTimestamp(),
             ingestedByUid: req.user.uid,
             processedAt: null,
             processedItemId: null,
@@ -141,7 +142,7 @@ export function registerGmailIngester(app: Express, db: FirebaseFirestore.Firest
       }
 
       await configRef(db).set(
-        { lastGmailIngestAt: admin.firestore.FieldValue.serverTimestamp() },
+        { lastGmailIngestAt: FieldValue.serverTimestamp() },
         { merge: true },
       );
 

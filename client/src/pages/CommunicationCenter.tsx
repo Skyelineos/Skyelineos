@@ -7,7 +7,7 @@
 // docs/communication-center-schema.md "Search").
 
 import { useMemo } from 'react';
-import { useSearch } from 'wouter';
+import { Link, useSearch } from 'wouter';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { CommunicationPanel } from '@/components/communications/CommunicationPanel';
 
@@ -19,9 +19,28 @@ export default function CommunicationCenter() {
   return (
     <AppLayout>
       <div className="h-full">
-        <div className="mb-4">
-          <h1 className="text-3xl font-bold font-heading text-brand-black">Communication Center</h1>
-          <p className="text-brand-dark-gray-blue">Every conversation — lead to warranty — in one place.</p>
+        <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h1 className="text-3xl font-bold font-heading text-brand-black">Communication</h1>
+            <p className="text-brand-dark-gray-blue">Every conversation — lead to warranty — in one place.</p>
+          </div>
+          {/* Contextual shortcuts (Slice C): Communication is the one
+              sidebar door; project chat channels and the comms log are
+              reached from here. Routes unchanged. */}
+          <div className="flex gap-2">
+            <Link
+              href="/messages"
+              className="rounded-md border border-brand-light-gray-blue bg-brand-cream px-3 py-1.5 text-sm font-sans font-medium text-brand-black hover:bg-brand-beige transition-colors"
+            >
+              Project messages
+            </Link>
+            <Link
+              href="/comms-log"
+              className="rounded-md border border-brand-light-gray-blue bg-brand-cream px-3 py-1.5 text-sm font-sans font-medium text-brand-black hover:bg-brand-beige transition-colors"
+            >
+              Comms log
+            </Link>
+          </div>
         </div>
         <CommunicationPanel initialThreadId={initialThreadId} />
       </div>

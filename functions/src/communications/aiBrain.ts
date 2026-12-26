@@ -4,6 +4,7 @@
 // daily spend cap in communications_ai_config/global, mirroring the AI Inbox.
 
 import type { firestore as adminFirestore } from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 import Anthropic from '@anthropic-ai/sdk';
 import {
@@ -20,8 +21,13 @@ const INPUT_USD_PER_TOKEN = 3 / 1_000_000;
 const OUTPUT_USD_PER_TOKEN = 15 / 1_000_000;
 const DEFAULT_DAILY_BUDGET_USD = 5;
 
-function configRef(db: adminFirestore.Firestore) {
-  return db.collection('communications_ai_config').doc('global');
+function configRef(db: adminFirestore.Firestore, scope?: string | null) {
+  // Builder2 singleton: legacy keeps 'global'; other orgs own spend cap.
+  return db.collection('communications_ai_config').doc(scope || 'global');
+}
+
+function scopeForOrg(orgId: unknown): string | null {
+  return typeof orgId === 'string' && orgId && orgId !== 'skyeline' ? orgId : null;
 }
 
 export class BudgetExceededError extends Error {
@@ -30,24 +36,24 @@ export class BudgetExceededError extends Error {
   }
 }
 
-async function checkBudget(db: adminFirestore.Firestore): Promise<void> {
+async function checkBudget(db: adminFirestore.Firestore, scope?: string | null): Promise<void> {
   const today = new Date().toISOString().slice(0, 10);
-  const cfg: any = (await configRef(db).get()).data() || {};
+  const cfg: any = (await configRef(db, scope).get()).data() || {};
   const dailyBudgetUsd = typeof cfg.dailyBudgetUsd === 'number' ? cfg.dailyBudgetUsd : DEFAULT_DAILY_BUDGET_USD;
   const sameDay = cfg.spendDate === today;
   const spendStart = sameDay ? Number(cfg.spendTodayUsd || 0) : 0;
   if (!sameDay) {
-    await configRef(db).set({ spendDate: today, spendTodayUsd: 0, dailyBudgetUsd }, { merge: true });
+    await configRef(db, scope).set({ spendDate: today, spendTodayUsd: 0, dailyBudgetUsd }, { merge: true });
   }
   if (spendStart >= dailyBudgetUsd) throw new BudgetExceededError(spendStart, dailyBudgetUsd);
 }
 
-async function recordSpend(db: adminFirestore.Firestore, costUsd: number): Promise<void> {
-  await configRef(db).set(
+async function recordSpend(db: adminFirestore.Firestore, costUsd: number, scope?: string | null): Promise<void> {
+  await configRef(db, scope).set(
     {
       spendDate: new Date().toISOString().slice(0, 10),
-      spendTodayUsd: admin.firestore.FieldValue.increment(costUsd),
-      lastRunAt: admin.firestore.FieldValue.serverTimestamp(),
+      spendTodayUsd: FieldValue.increment(costUsd),
+      lastRunAt: FieldValue.serverTimestamp(),
     },
     { merge: true },
   );
@@ -95,9 +101,10 @@ export async function analyzeThread(
   threadId: string,
   byUid: string,
 ): Promise<AnalyzeResult> {
-  await checkBudget(db);
   const loaded = await loadThreadContext(db, threadId);
   if (!loaded) throw new Error('Thread not found');
+  const budgetScope = scopeForOrg((loaded.data as any)?.orgId);
+  await checkBudget(db, budgetScope);
   const { ctx, data } = loaded;
   if (ctx.messages.length === 0) return { created: 0, skipped: 0, costUsd: 0 };
 
@@ -109,7 +116,7 @@ export async function analyzeThread(
     tool_choice: { type: 'tool', name: 'extract_communications' } as any,
     messages: buildExtractMessages(ctx),
   });
-  await recordSpend(db, cost(resp.usage));
+  await recordSpend(db, cost(resp.usage), budgetScope);
 
   const toolUse = (resp.content || []).find((b: any) => b.type === 'tool_use');
   const items: any[] = (toolUse?.input?.items) || [];
@@ -150,7 +157,7 @@ export async function analyzeThread(
       status: 'open',          // open → linked | dismissed (staff action)
       createdViaAi: true,
       modelUsed: MODEL,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
       createdByUid: byUid,
     });
     seen.add(summary.toLowerCase());
@@ -162,14 +169,14 @@ export async function analyzeThread(
 
 // ── Summarization ────────────────────────────────────────────────────────────
 
-async function summarize(db: adminFirestore.Firestore, ctx: ThreadContext, scope: 'thread' | 'project'): Promise<string> {
-  await checkBudget(db);
+async function summarize(db: adminFirestore.Firestore, ctx: ThreadContext, scope: 'thread' | 'project', budgetScope?: string | null): Promise<string> {
+  await checkBudget(db, budgetScope);
   const resp: any = await client().messages.create({
     model: MODEL,
     max_tokens: 1024,
     messages: buildSummaryMessages(ctx, scope),
   });
-  await recordSpend(db, cost(resp.usage));
+  await recordSpend(db, cost(resp.usage), budgetScope);
   const text = (resp.content || []).filter((b: any) => b.type === 'text').map((b: any) => b.text).join('\n').trim();
   return text;
 }
@@ -178,10 +185,10 @@ export async function summarizeThread(db: adminFirestore.Firestore, threadId: st
   const loaded = await loadThreadContext(db, threadId);
   if (!loaded) throw new Error('Thread not found');
   if (loaded.ctx.messages.length === 0) return '';
-  const summary = await summarize(db, loaded.ctx, 'thread');
+  const summary = await summarize(db, loaded.ctx, 'thread', scopeForOrg((loaded.data as any)?.orgId));
   // Persist as the thread's latest AI summary (internal-only display field).
   await db.collection('communications').doc(threadId).set(
-    { aiSummary: summary, aiSummaryAt: admin.firestore.FieldValue.serverTimestamp() },
+    { aiSummary: summary, aiSummaryAt: FieldValue.serverTimestamp() },
     { merge: true },
   );
   return summary;
@@ -203,5 +210,6 @@ export async function summarizeProject(db: adminFirestore.Firestore, projectId: 
     });
   }
   if (messages.length === 0) return '';
-  return summarize(db, { title: 'Project communication', category: 'project', messages }, 'project');
+  const projSnap = await db.collection('projects').doc(projectId).get();
+  return summarize(db, { title: 'Project communication', category: 'project', messages }, 'project', scopeForOrg(projSnap.exists ? (projSnap.data() as any)?.orgId : undefined));
 }

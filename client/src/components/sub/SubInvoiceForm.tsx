@@ -5,7 +5,8 @@
 // Submit. submitSubInvoice() handles Storage + server. On success the form
 // resets and the parent's "recent submissions" list refreshes.
 
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { apiRequest } from '@/lib/queryClient';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -47,6 +48,16 @@ export function SubInvoiceForm(props: SubInvoiceFormProps) {
   const [attachment, setAttachment] = useState<File | null>(null);
   const [progress, setProgress] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [pos, setPos] = useState<any[]>([]);
+  const [poId, setPoId] = useState('');
+  const [waiverName, setWaiverName] = useState('');
+  const [waiverType, setWaiverType] = useState('conditional');
+  useEffect(() => {
+    if (!projectId) return;
+    apiRequest('GET', `/api/projects/${projectId}/purchase-orders`)
+      .then(async (r) => { if (r.ok) { const j = await r.json(); setPos(Array.isArray(j) ? j : j.purchaseOrders || []); } })
+      .catch(() => setPos([]));
+  }, [projectId]);
 
   function handleFile(file: File) {
     if (!isSubInvoiceAttachmentAllowed(file)) {
@@ -108,11 +119,14 @@ export function SubInvoiceForm(props: SubInvoiceFormProps) {
         percentComplete: pct,
         description,
         attachment: attachment || undefined,
+        poId: poId || undefined,
+        lienWaiverSignedName: waiverName.trim() || undefined,
+        lienWaiverType: waiverType,
         onProgress: setProgress,
       });
       toast({
         title: 'Invoice submitted',
-        description: `#${res.invoiceNumber} for $${res.amount.toLocaleString()} is in the GC's queue.`,
+        description: res.builderReady ? `#${res.invoiceNumber} — PO verified + lien waiver signed.` : `#${res.invoiceNumber} submitted. Still needed: ${(res.missing || []).join(', ')}.`,
       });
       reset();
       onSubmitted?.();
@@ -199,6 +213,36 @@ export function SubInvoiceForm(props: SubInvoiceFormProps) {
             className="w-full"
             disabled={busy}
           />
+        </div>
+
+        <div>
+          <Label className="text-xs">Purchase order *</Label>
+          <Select value={poId} onValueChange={setPoId} disabled={busy}>
+            <SelectTrigger><SelectValue placeholder="Pick your PO for this job" /></SelectTrigger>
+            <SelectContent>
+              {pos.map((po: any) => (
+                <SelectItem key={po.id} value={po.id}>
+                  {po.trade || po.title || 'PO'} — ${Number(po.amount ?? (po.amountCents || 0) / 100).toLocaleString()}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          {pos.length === 0 && <p className="text-xs text-amber-700 mt-1">No PO found for this job yet — ask Skyeline to issue one; without it this invoice can't enter the client invoice.</p>}
+        </div>
+
+        <div className="border rounded-lg p-3 space-y-2">
+          <Label className="text-xs">Signed lien waiver *</Label>
+          <p className="text-xs text-gray-500">By typing your name you sign a {waiverType} lien waiver for this invoice amount on this job.</p>
+          <div className="grid grid-cols-2 gap-2">
+            <Input value={waiverName} onChange={e => setWaiverName(e.target.value)} placeholder="Type full name to sign" disabled={busy} />
+            <Select value={waiverType} onValueChange={setWaiverType} disabled={busy}>
+              <SelectTrigger><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="conditional">Conditional</SelectItem>
+                <SelectItem value="unconditional">Unconditional</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
         </div>
 
         <div>

@@ -1,12 +1,17 @@
 import { useEffect, useState } from 'react';
-import { financeRequest } from '@/lib/financeRequest';
-import { useAuth } from '@/hooks/use-auth';
+import { authFetch } from '@/lib/authFetch';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { CheckCircle2, Link2, RefreshCw, Unlink, AlertCircle, Download } from 'lucide-react';
 import { QboCustomerImportDialog } from './QboCustomerImportDialog';
 
+// Connect-to-QuickBooks UI. Wave32: status/disconnect go through admin-only
+// server endpoints — the card no longer reads qboConnections/global (which
+// holds Intuit tokens) or writes it directly (rules denied that write, so
+// the old Disconnect button always failed).
+// "Connect" POSTs /api/qbo/oauth/start (admin) for the Intuit URL, which bounces
+// back to /qbo/oauth/callback (served by the api Cloud Function).
 export function QboConnectionCard() {
   const [conn, setConn] = useState<any>(null);
   const [loading, setLoading] = useState(true);
@@ -21,31 +26,46 @@ export function QboConnectionCard() {
     | null
   >(null);
 
-  const { user } = useAuth();
-  const isAdmin = user?.role?.toLowerCase() === 'admin';
-  const [error, setError] = useState('');
-
-  useEffect(() => {
-    let active = true;
-    if (!user) return;
-    financeRequest('/api/qbo/connection').then(result => { if (active) setConn(result); })
-      .catch(e => { if (active) setError(e.message); })
-      .finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
-  }, [user?.firebaseUid]);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const loadStatus = async () => {
+    try {
+      const res = await authFetch('/api/qbo/admin-status');
+      if (!res.ok) throw new Error(res.status === 403 ? 'Admin only' : `Server error ${res.status}`);
+      setConn(await res.json());
+      setStatusError(null);
+    } catch (e: any) {
+      setStatusError(e?.message || 'Failed to load connection status');
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => { loadStatus(); }, []);
 
   const connect = async () => {
+    // Wave33: admin-authed POST mints the state (the old public GET
+    // start let anyone replace the company QBO connection).
     try {
-      const result = await financeRequest<{ url: string }>('/api/qbo/oauth/start', {});
-      window.location.assign(result.url);
-    } catch (e) { setError((e as Error).message); }
+      const res = await authFetch('/api/qbo/oauth/start', { method: 'POST' });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok || !body?.url) throw new Error(body?.error || `Server error ${res.status}`);
+      window.location.href = body.url;
+    } catch (e: any) {
+      alert(`Connect failed: ${e?.message || 'unknown'}`);
+    }
   };
+
   const disconnect = async () => {
-    if (!confirm('Disconnect this QuickBooks company from SkyelineOS?')) return;
+    if (!confirm('Disconnect QuickBooks? You\'ll need to reconnect to push bills or invoices.')) return;
     try {
-      await financeRequest('/api/qbo/disconnect', {});
-      setConn({ connected: false });
-    } catch (e) { setError((e as Error).message); }
+      const res = await authFetch('/api/qbo/disconnect', { method: 'POST' });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body?.error || `Server error ${res.status}`);
+      }
+      await loadStatus();
+    } catch (e: any) {
+      alert(`Disconnect failed: ${e?.message || 'unknown'}`);
+    }
   };
 
   const isConnected = !!conn?.connected;
@@ -65,7 +85,7 @@ export function QboConnectionCard() {
               Connected
             </Badge>
           )}
-          {!isConnected && !loading && !error && (
+          {!isConnected && (
             <Badge variant="outline" className="bg-gray-50 text-gray-700">
               Not connected
             </Badge>
@@ -76,9 +96,13 @@ export function QboConnectionCard() {
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        {error && <p role="alert">{error}</p>}
         {loading ? (
           <p className="text-sm text-gray-500">Loading…</p>
+        ) : statusError ? (
+          <div className="flex items-start gap-2 p-2.5 bg-red-50 border border-red-200 rounded text-xs text-red-800">
+            <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+            <span>Could not load QuickBooks status: {statusError}</span>
+          </div>
         ) : isConnected ? (
           <div className="space-y-3">
             <div className="grid grid-cols-2 gap-3 text-sm">
@@ -98,7 +122,7 @@ export function QboConnectionCard() {
               </div>
             )}
             <div className="flex flex-wrap items-center gap-2">
-              <Button disabled={!isAdmin} onClick={connect} variant="outline" className="gap-1.5">
+              <Button onClick={connect} variant="outline" className="gap-1.5">
                 <RefreshCw className="w-3.5 h-3.5" />
                 Reconnect
               </Button>
@@ -114,7 +138,7 @@ export function QboConnectionCard() {
                 <Download className="w-3.5 h-3.5" />
                 Import from QuickBooks
               </Button>
-              <Button disabled={!isAdmin} onClick={disconnect} variant="outline" className="gap-1.5 text-red-600 border-red-200 hover:bg-red-50">
+              <Button onClick={disconnect} variant="outline" className="gap-1.5 text-red-600 border-red-200 hover:bg-red-50">
                 <Unlink className="w-3.5 h-3.5" />
                 Disconnect
               </Button>
@@ -135,7 +159,7 @@ export function QboConnectionCard() {
             <p className="text-sm text-gray-600">
               Connect Skyeline OS to QuickBooks. You'll be sent to Intuit to authorize, then bounced back here.
             </p>
-            <Button disabled={!isAdmin} onClick={connect} className="gap-1.5" style={{ backgroundColor: '#2ca01c', color: 'white' }}>
+            <Button onClick={connect} className="gap-1.5" style={{ backgroundColor: '#2ca01c', color: 'white' }}>
               <Link2 className="w-4 h-4" />
               Connect to QuickBooks
             </Button>

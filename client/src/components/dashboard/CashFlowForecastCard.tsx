@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { settingsDocId } from '../../lib/settingsDoc';
 import { collection, doc, getDoc, getDocs } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -70,7 +71,7 @@ export function CashFlowForecastCard() {
     async function load() {
       try {
         // Load overhead
-        const overheadSnap = await getDoc(doc(db, 'settings', 'overhead'));
+        const overheadSnap = await getDoc(doc(db, 'settings', settingsDocId('overhead')));
         const items: OverheadItem[] = overheadSnap.exists()
           ? (overheadSnap.data().items as OverheadItem[]) || []
           : [];

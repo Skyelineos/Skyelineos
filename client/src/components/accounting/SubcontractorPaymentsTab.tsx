@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { downloadCsv } from '@/lib/exportCsv';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -73,7 +74,7 @@ export function SubcontractorPaymentsTab() {
   });
 
   // Fetch data
-  const { data: purchaseOrders = [], isLoading: posLoading } = useQuery<PurchaseOrder[]>({
+  const { data: purchaseOrders = [], isLoading: posLoading, isError, refetch } = useQuery<PurchaseOrder[]>({
     queryKey: ['/api/purchase-orders'],
   });
 
@@ -260,11 +261,19 @@ export function SubcontractorPaymentsTab() {
           <h2 className="text-2xl font-bold text-gray-900">Subcontractor Payments</h2>
           <p className="text-gray-600">Track POs, invoices, and payments to subcontractors</p>
         </div>
-        <Button variant="outline" size="sm">
+        <Button variant="outline" size="sm" disabled={!filteredPOs.length}
+          onClick={() => downloadCsv('subcontractor-payments.csv', filteredPOs as any)}>
           <Download className="w-4 h-4 mr-2" />
           Export Report
         </Button>
       </div>
+
+      {isError && (
+        <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800 flex items-center justify-between gap-3">
+          <span>Couldn't load these records — totals below are unknown, not $0.</span>
+          <Button variant="outline" size="sm" onClick={() => refetch()}>Retry</Button>
+        </div>
+      )}
 
       {/* Summary Cards */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">

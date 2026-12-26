@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { filterRowsForActiveOrg, orgStamp } from '@/lib/settingsDoc';
+import { loadContacts } from '@/lib/contacts/loadContacts';
 import {
   collection, doc, onSnapshot, query, serverTimestamp, updateDoc, where,
 } from 'firebase/firestore';
@@ -28,43 +30,29 @@ export function MissingTradeScopesCard() {
   // Trades from Firestore
   useEffect(() => {
     const unsub = onSnapshot(collection(db, 'trades'), snap => {
-      setTrades(snap.docs.map(d => {
-        const data = d.data() as any;
-        return { id: d.id, name: String(data.name || ''), defaultScope: String(data.defaultScope || '') };
-      }));
+      setTrades(filterRowsForActiveOrg(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) })))
+        .map((data: any) => ({ id: data.id, name: String(data.name || ''), defaultScope: String(data.defaultScope || '') })));
     }, () => {});
     return () => unsub();
   }, []);
 
   // Subs/vendors so we know which trades are actually in use.
   useEffect(() => {
-    const roles = ['subcontractor', 'vendor'];
-    const unsubs = roles.map(role => {
-      const q = query(collection(db, 'contacts'), where('role', '==', role));
-      return onSnapshot(q, snap => {
-        const names = new Set<string>();
-        snap.forEach(d => {
-          const data = d.data() as any;
-          const arr: string[] = Array.isArray(data.trades) ? data.trades : [];
-          const legacy = String(data.trade || '').trim();
-          [...arr, ...(legacy ? [legacy] : [])].forEach(t => {
-            const trimmed = String(t).trim();
-            if (trimmed) names.add(trimmed);
-          });
-        });
-        setTradeNamesWithSubs(prev => {
-          // Merge in this role's contributions while keeping the others.
-          const next = new Set(prev);
-          // Drop names that no longer appear from THIS role's contacts isn't
-          // possible without remembering per-role sources, so just union for
-          // simplicity. Stale rows don't hurt — the trade row needs subs from
-          // *any* role to be relevant anyway.
-          names.forEach(n => next.add(n));
-          return next;
+    let cancelled = false;
+    loadContacts().then((rows) => {
+      if (cancelled) return;
+      const names = new Set<string>();
+      rows.filter((c: any) => c.role === 'subcontractor' || c.role === 'vendor').forEach((data: any) => {
+        const arr: string[] = Array.isArray(data.trades) ? data.trades : [];
+        const legacy = String(data.trade || '').trim();
+        [...arr, ...(legacy ? [legacy] : [])].forEach(t => {
+          const trimmed = String(t).trim();
+          if (trimmed) names.add(trimmed);
         });
       });
-    });
-    return () => unsubs.forEach(u => u());
+      setTradeNamesWithSubs(names);
+    }).catch(() => {});
+    return () => { cancelled = true; };
   }, []);
 
   const missing = trades.filter(t => t.name && !t.defaultScope && tradeNamesWithSubs.has(t.name));

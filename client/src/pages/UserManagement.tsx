@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { filterRowsForActiveOrg, orgStamp } from '@/lib/settingsDoc';
 import { collection, onSnapshot, doc, updateDoc, serverTimestamp, query, orderBy, addDoc, writeBatch, arrayUnion, arrayRemove, where } from 'firebase/firestore';
 import { db, auth } from '@/lib/firebase';
 import { AppLayout } from '@/components/layout/AppLayout';
@@ -63,6 +64,8 @@ interface ProjectLite {
   id: string;
   name: string;
   assignedUserIds: string[];
+  assignedDesignerId?: string | null;
+  designerId?: string | null;
 }
 
 // Payload returned by EditUserDialog when the admin saves.
@@ -203,7 +206,7 @@ function EditUserDialog({
     setName(user.name ?? '');
     setRole(user.role);
     setActive(user.active);
-    setJobs(new Set(projects.filter(p => p.assignedUserIds.includes(user.id)).map(p => p.id)));
+    setJobs(new Set(projects.filter(p => p.assignedUserIds.includes(user.id) || p.assignedDesignerId === user.id || p.designerId === user.id).map(p => p.id)));
   }, [user.id, open]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const toggleJob = (id: string) => {
@@ -214,7 +217,7 @@ function EditUserDialog({
     });
   };
 
-  const showJobs = isProjectManagerValue(role);
+  const showJobs = isProjectManagerValue(role) || role === 'designer';
 
   return (
     <Dialog open={open} onOpenChange={v => { if (!v) onClose(); }}>
@@ -260,7 +263,7 @@ function EditUserDialog({
                 <Briefcase className="h-3.5 w-3.5" /> Assigned jobs
               </Label>
               <p className="text-xs text-gray-500 -mt-1">
-                A Project Manager only sees the jobs you check here.
+                This user only sees the jobs you check here. Unchecking a designer also clears designer-of-record access.
               </p>
               <div className="max-h-44 overflow-y-auto border border-gray-200 rounded-lg p-2 space-y-1">
                 {projects.length === 0 && <p className="text-xs text-gray-400 px-1 py-2">No projects yet.</p>}
@@ -523,6 +526,8 @@ export default function UserManagement() {
           id: d.id,
           name: data.name || data.address || d.id,
           assignedUserIds: Array.isArray(data.assignedUserIds) ? data.assignedUserIds : [],
+          assignedDesignerId: data.assignedDesignerId || null,
+          designerId: data.designerId || null,
         };
       }));
     });
@@ -531,7 +536,7 @@ export default function UserManagement() {
   useEffect(() => {
     const q = query(collection(db, 'pendingTrades'), orderBy('createdAt', 'desc'));
     return onSnapshot(q, snap => {
-      setPendingTrades(snap.docs.map(d => ({ id: d.id, ...d.data() } as PendingTrade)).filter(t => t.status === 'pending'));
+      setPendingTrades(filterRowsForActiveOrg(snap.docs.map(d => ({ id: d.id, ...d.data() } as PendingTrade))).filter(t => t.status === 'pending'));
     });
   }, []);
 
@@ -539,7 +544,7 @@ export default function UserManagement() {
   useEffect(() => {
     const q = query(collection(db, 'pendingSubAssignments'), where('status', '==', 'pending'));
     return onSnapshot(q, snap => {
-      setPendingSubs(snap.docs.map(d => ({ id: d.id, ...d.data() } as PendingSubAssignment)));
+      setPendingSubs(filterRowsForActiveOrg(snap.docs.map(d => ({ id: d.id, ...d.data() } as PendingSubAssignment))));
     });
   }, []);
 
@@ -575,6 +580,7 @@ export default function UserManagement() {
   const approveTrade = async (trade: PendingTrade) => {
     // Add to the global trades collection
     await addDoc(collection(db, 'trades'), {
+      ...orgStamp(),
       name: trade.tradeName,
       active: true,
       createdAt: serverTimestamp(),
@@ -628,11 +634,18 @@ export default function UserManagement() {
     let changed = 0;
     projects.forEach(p => {
       const has = p.assignedUserIds.includes(uid);
+      const isDesignerOfRecord = p.assignedDesignerId === uid || p.designerId === uid;
       if (want.has(p.id) && !has) {
         batch.update(doc(db, 'projects', p.id), { assignedUserIds: arrayUnion(uid), updatedAt: serverTimestamp() });
         changed++;
-      } else if (!want.has(p.id) && has) {
-        batch.update(doc(db, 'projects', p.id), { assignedUserIds: arrayRemove(uid), updatedAt: serverTimestamp() });
+      } else if (!want.has(p.id) && (has || isDesignerOfRecord)) {
+        batch.update(doc(db, 'projects', p.id), {
+          assignedUserIds: arrayRemove(uid),
+          ...(isDesignerOfRecord
+            ? { assignedDesignerId: null, assignedDesignerName: '', designerId: null }
+            : {}),
+          updatedAt: serverTimestamp(),
+        });
         changed++;
       }
     });

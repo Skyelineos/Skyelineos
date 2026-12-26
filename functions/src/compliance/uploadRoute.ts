@@ -23,6 +23,9 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
+import { fireTriggerForMany } from '../notifications/fireTrigger';
+import { resolveAudience } from '../notifications/audienceResolvers';
 
 const MAX_BYTES = 10 * 1024 * 1024; // 10MB
 
@@ -50,6 +53,118 @@ function isMimeAllowed(mime: string): boolean {
   if (!mime) return false;
   if (ALLOWED_MIME_EXACT.has(mime)) return true;
   return ALLOWED_MIME_PREFIXES.some(p => mime.startsWith(p));
+}
+
+// ── P0 round 2 / P1: server-side Storage object verification ─────────────
+// The route used to trust the client's storagePath/fileUrl/size/mime claims
+// and record compliance (and flip the D-016 award-gate flags) even when no
+// object existed. The object is now read back with the Admin SDK and the
+// RECORDED size/mime come from Storage, not the request body.
+
+/** Strict path shape: projects/{pid}/compliance/{cid}/{type}-{ts}.{ext},
+ *  exactly what uploadComplianceDoc.ts builds. No traversal, no extra
+ *  segments, ext is the client's sanitizeExt() output ([a-z0-9]+). */
+export function isValidCompliancePath(
+  storagePath: string,
+  projectId: string,
+  subContactId: string,
+  type: string,
+): boolean {
+  if (typeof storagePath !== 'string') return false;
+  if (storagePath.includes('..') || storagePath.includes('//') || storagePath.includes('\\')) return false;
+  if (projectId.includes('/') || subContactId.includes('/')) return false;
+  const prefix = `projects/${projectId}/compliance/${subContactId}/`;
+  if (!storagePath.startsWith(prefix)) return false;
+  const leaf = storagePath.slice(prefix.length);
+  return new RegExp(`^${type}-\\d+\\.[a-z0-9]+$`).test(leaf);
+}
+
+export interface StoredObjectMeta {
+  size?: string | number;
+  contentType?: string;
+  metadata?: Record<string, any> | null; // customMetadata
+}
+
+/** Compares the real Storage object against the caller + request.
+ *  Returns null when OK, else a short client-safe reason. */
+export function checkComplianceObject(
+  meta: StoredObjectMeta | null,
+  uid: string,
+  claimedSizeBytes: number,
+): string | null {
+  if (!meta) return 'Uploaded file not found in Storage';
+  const size = Number(meta.size);
+  if (!Number.isFinite(size) || size <= 0) return 'Uploaded file is empty';
+  if (size > MAX_BYTES) return `File too large — max ${MAX_BYTES / 1024 / 1024}MB`;
+  if (size !== claimedSizeBytes) return 'Uploaded file does not match the registration (size mismatch)';
+  if (!isMimeAllowed(String(meta.contentType || ''))) return 'File type not allowed — PDF or image only';
+  // storage.rules bind uploaderUid to request.auth.uid at write time, so
+  // this proves the CALLER uploaded the object (not another sub / staff).
+  if ((meta.metadata?.uploaderUid ?? '') !== uid) return 'Uploaded file does not belong to you';
+  return null;
+}
+
+/** fileUrl must be a download URL for THIS object (not an arbitrary link). */
+export function fileUrlMatchesPath(fileUrl: string, storagePath: string): boolean {
+  try {
+    const u = new URL(fileUrl);
+    if (u.protocol !== 'https:') return false;
+    return u.pathname.endsWith(`/o/${encodeURIComponent(storagePath)}`);
+  } catch {
+    return false;
+  }
+}
+
+const DOC_KIND_LABELS: Record<ComplianceType, string> = {
+  w9: 'W-9',
+  coi: 'certificate of insurance',
+  agreement: 'subcontractor agreement',
+  contractorLicense: 'contractor license',
+};
+
+export function complianceDocKindLabel(type: ComplianceType): string {
+  return DOC_KIND_LABELS[type] ?? type;
+}
+
+/**
+ * Wave28: fire the catalog's `compliance_doc_uploaded` trigger (the
+ * route carried a TODO for this since Dispatch 6 — staff were never
+ * told a sub uploaded paperwork, so award-gate docs sat unreviewed).
+ * Audience is the same staff_on_project resolution fireTriggerRoute
+ * uses for this kind (admins + GCs + project PM, deactivated/archived
+ * dropped server-side); the uploader is excluded. Best-effort: the
+ * caller catches, a notification failure never fails the upload.
+ */
+export async function notifyComplianceDocUploaded(
+  db: admin.firestore.Firestore,
+  input: {
+    projectId: string;
+    subContactId: string;
+    subName?: string;
+    type: ComplianceType;
+    uploaderUid: string;
+  },
+): Promise<string[]> {
+  const recipients = (await resolveAudience(db, 'staff_on_project', {
+    projectId: input.projectId,
+  })).filter((uid) => uid && uid !== input.uploaderUid);
+  if (!recipients.length) return [];
+  await fireTriggerForMany(
+    {
+      db,
+      triggerKey: 'compliance_doc_uploaded',
+      audience: 'team',
+      projectId: input.projectId,
+      fromUserName: input.subName || undefined,
+      variables: {
+        subName: input.subName || 'A subcontractor',
+        docKind: complianceDocKindLabel(input.type),
+        link: `/contacts/${input.subContactId}`,
+      },
+    },
+    recipients,
+  );
+  return recipients;
 }
 
 export function registerComplianceUploadRoute(
@@ -85,11 +200,13 @@ export function registerComplianceUploadRoute(
       }
       // Server-side enforce the path shape so a tampered client can't
       // register a file that landed outside the rule's project scope.
-      const expectedPrefix = `projects/${data.projectId}/compliance/${data.subContactId}/`;
-      if (!data.storagePath.startsWith(expectedPrefix)) {
+      if (!isValidCompliancePath(data.storagePath, String(data.projectId), String(data.subContactId), data.type)) {
         return res.status(400).json({
-          error: 'storagePath must live under projects/{projectId}/compliance/{subContactId}/',
+          error: 'storagePath must be projects/{projectId}/compliance/{subContactId}/{type}-{ts}.{ext}',
         });
+      }
+      if (!fileUrlMatchesPath(String(data.fileUrl), data.storagePath)) {
+        return res.status(400).json({ error: 'fileUrl does not point at storagePath' });
       }
 
       // Type-specific required fields
@@ -112,8 +229,28 @@ export function registerComplianceUploadRoute(
         return res.status(403).json({ error: 'You can only upload compliance docs to your own contact record' });
       }
 
+      // ── Verify the actual Storage object (Admin SDK) ─────────────────
+      // Reject when the object is missing, is not the caller's upload, or
+      // does not match the claimed size / an allowed type.
+      let objMeta: StoredObjectMeta | null = null;
+      try {
+        const [m] = await admin.storage().bucket().file(data.storagePath).getMetadata();
+        objMeta = m as StoredObjectMeta;
+      } catch (e: any) {
+        if (e?.code !== 404) throw e;
+        objMeta = null;
+      }
+      const objProblem = checkComplianceObject(objMeta, uid, data.sizeBytes);
+      if (objProblem) {
+        const status = objMeta == null ? 404 : objProblem.includes('belong') ? 403 : 400;
+        return res.status(status).json({ error: objProblem });
+      }
+      // Record what Storage actually holds, not what the client claimed.
+      data.sizeBytes = Number(objMeta!.size);
+      data.mimeType = String(objMeta!.contentType);
+
       // ── Write to Firestore ────────────────────────────────────────────
-      const now = admin.firestore.FieldValue.serverTimestamp();
+      const now = FieldValue.serverTimestamp();
       const entry: Record<string, any> = {
         uploadedAt: now,
         fileUrl: data.fileUrl,
@@ -159,10 +296,20 @@ export function registerComplianceUploadRoute(
       batch.set(userRef, userMirror, { merge: true });
       await batch.commit();
 
-      // TODO Dispatch 6: fire `compliance_doc_uploaded` trigger
-      // audience=gc, projectId=data.projectId, recipient=project GC, vars={
-      //   subName: contact.name, docType: data.type, link: '/contacts/{id}'
-      // }. Suppressed until the registry lands so we don't dual-fire.
+      // Wave28: notify staff (admins/GCs/project PM) through the
+      // trigger engine. Best-effort — the upload already committed,
+      // so a notification failure must not turn it into a 500.
+      try {
+        await notifyComplianceDocUploaded(db, {
+          projectId: String(data.projectId),
+          subContactId: data.subContactId,
+          subName: contact.name || contact.companyName || undefined,
+          type: data.type,
+          uploaderUid: uid,
+        });
+      } catch (notifyErr) {
+        console.warn('[complianceUpload] notification failed (non-blocking):', notifyErr);
+      }
 
       return res.json({
         ok: true,

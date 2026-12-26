@@ -1,4 +1,5 @@
 import { UserRole } from '@/hooks/useRoleAccess';
+import { canonicalRole } from '@shared/roleNormalize';
 
 /**
  * Utility functions for role-based redirects and route access
@@ -9,19 +10,20 @@ export function getDefaultRouteForRole(role: UserRole | string, userId?: string)
   // ("sub", "gc", "project_manager") that should route the same as their
   // canonical equivalents. Without this, a sub signing up with role="sub"
   // falls through and gets stuck on a redirect loop.
-  const normalized = String(role || '').toLowerCase().replace(/_/g, '');
-  switch (normalized) {
+  // Isolation round P1: shares the canonical normalizer with useRoleAccess
+  // and RoleGuard. 'vendor' is kept as a routing-only alias (contact-card
+  // vocabulary) — it routes, it never grants a role.
+  const raw = String(role || '');
+  const canonical = raw.trim().toLowerCase() === 'vendor' ? 'sub' : canonicalRole(raw);
+  switch (canonical) {
     case 'admin':
       return '/dashboard';
     case 'gc':
-    case 'projectmanager':
+    case 'projectManager':
       return '/projects';
     case 'client':
-    case 'homeowner':
       return '/client-portal';
     case 'sub':
-    case 'subcontractor':
-    case 'vendor':
       return '/subcontractor-portal';
     case 'designer':
       return '/designer-portal';

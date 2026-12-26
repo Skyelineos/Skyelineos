@@ -8,9 +8,10 @@
 
 import {
   addDoc, collection, doc, onSnapshot, orderBy, query, serverTimestamp,
-  updateDoc, getDocs, getDoc, arrayUnion,
+  updateDoc, getDocs, getDoc, arrayUnion, where,
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { loadContacts } from '@/lib/contacts/loadContacts';
 
 export type ChannelKind = 'general' | 'design' | 'budget' | 'field' | 'trade' | 'custom';
 
@@ -58,9 +59,31 @@ const DEFAULT_CHANNELS: { name: string; kind: ChannelKind; client: boolean }[] =
   { name: 'internal', kind: 'custom',  client: false }, // team-only back-channel
 ];
 
-export function listenChannels(projectId: string, cb: (rows: Channel[]) => void) {
-  const q = query(channelsCol(projectId), orderBy('createdAt', 'asc'));
-  return onSnapshot(q, snap => cb(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }))));
+export function listenChannels(
+  projectId: string,
+  cb: (rows: Channel[]) => void,
+  opts?: { memberUid?: string; onError?: (err: unknown) => void },
+) {
+  // The channels read rule is staff OR (portal member AND uid in
+  // memberUids). An UNFILTERED list query from a designer/sub/client
+  // cannot be proven against that rule and is rejected wholesale —
+  // /messages showed an uncaught permission-denied and no channels for
+  // designer + sub (2026-12-21 role audit). Non-staff callers pass
+  // memberUid so the query shape matches the rule; sorting moves
+  // client-side (memberUids array-contains + orderBy would need a
+  // composite index).
+  const q = opts?.memberUid
+    ? query(channelsCol(projectId), where('memberUids', 'array-contains', opts.memberUid))
+    : query(channelsCol(projectId), orderBy('createdAt', 'asc'));
+  return onSnapshot(
+    q,
+    snap => {
+      const rows = snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
+      rows.sort((a: any, b: any) => (a.createdAt?.toMillis?.() ?? 0) - (b.createdAt?.toMillis?.() ?? 0));
+      cb(rows);
+    },
+    err => { opts?.onError?.(err); cb([]); },
+  );
 }
 
 export function listenMessages(projectId: string, channelId: string, cb: (rows: ChatMessage[]) => void) {
@@ -172,9 +195,8 @@ export async function loadProjectMembers(projectId: string): Promise<Member[]> {
   const members: Member[] = [];
   const seen = new Set<string>();
   try {
-    const contacts = await getDocs(collection(db, 'contacts'));
-    contacts.forEach(d => {
-      const c = d.data() as any;
+    const contacts = await loadContacts();
+    contacts.forEach((c: any) => {
       const uid = c.linkedUserId;
       if (uid && uids.has(uid) && !seen.has(uid)) {
         seen.add(uid);
@@ -207,6 +229,7 @@ export async function notifyMentions(opts: {
     title: `${opts.fromName} mentioned you in #${opts.channelName}`,
     body: opts.text.slice(0, 140),
     fromUserName: opts.fromName,
+    fromUserId: opts.fromUid,
     link: '/',
     read: false,
     createdAt: serverTimestamp(),

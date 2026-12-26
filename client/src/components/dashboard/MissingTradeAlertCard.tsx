@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { loadContacts, patchContact } from '@/lib/contacts/loadContacts';
 import {
   collection,
   doc,
@@ -29,33 +30,25 @@ export function MissingTradeAlertCard() {
   const [savingId, setSavingId] = useState<string | null>(null);
 
   useEffect(() => {
-    // No compound index needed — we run two listeners and merge.
-    const roles = ['subcontractor', 'vendor'];
-    const unsubs = roles.map(role => {
-      const q = query(collection(db, 'contacts'), where('role', '==', role));
-      return onSnapshot(q, snap => {
-        setMissing(prev => {
-          const fromOtherRole = prev.filter(c => c.role !== role);
-          const fromThisRole = snap.docs
-            .map(d => ({ id: d.id, ...(d.data() as any) }))
-            .filter(c => {
-              const arr: string[] = Array.isArray(c.trades) ? c.trades : [];
-              const legacy = String(c.trade || '').trim();
-              return arr.length === 0 && !legacy;
-            })
-            .map(c => ({ id: c.id, name: c.name || '(unnamed)', company: c.company, role }));
-          return [...fromOtherRole, ...fromThisRole];
-        });
-      });
-    });
-    return () => unsubs.forEach(u => u());
+    let cancelled = false;
+    loadContacts().then((rows) => {
+      if (cancelled) return;
+      setMissing(rows
+        .filter((c: any) => c.role === 'subcontractor' || c.role === 'vendor')
+        .filter((c: any) => {
+          const arr: string[] = Array.isArray(c.trades) ? c.trades : [];
+          return arr.length === 0 && !String(c.trade || '').trim();
+        })
+        .map((c: any) => ({ id: c.id, name: c.name || '(unnamed)', company: c.company, role: c.role })));
+    }).catch(() => {});
+    return () => { cancelled = true; };
   }, []);
 
   const setTrades = async (id: string, trades: string[]) => {
     if (trades.length === 0) return;
     setSavingId(id);
     try {
-      await updateDoc(doc(db, 'contacts', id), {
+      await patchContact(id, {
         trades,
         // Mirror first into legacy field for older readers.
         trade: trades[0],

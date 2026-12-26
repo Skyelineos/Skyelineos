@@ -1,4 +1,5 @@
 import { collection, getDocs } from 'firebase/firestore';
+import { loadContacts } from '@/lib/contacts/loadContacts';
 import { db } from '@/lib/firebase';
 
 // Duplicate-contact detection shared by the Lead channel (Sales.tsx) and the
@@ -111,12 +112,11 @@ export async function findDuplicateContacts(
   // Nothing identifiable to match on — don't scan.
   if (!nName && !nEmail && !nPhone && !nAddr) return [];
 
-  const snap = await getDocs(collection(db, 'contacts'));
+  const rows = await loadContacts();
   const matches: DuplicateMatch[] = [];
 
-  for (const docSnap of snap.docs) {
-    if (docSnap.id === opts.excludeId) continue;
-    const d = docSnap.data() as any;
+  for (const d of rows as any[]) {
+    if (d.id === opts.excludeId) continue;
 
     const dName = normalizeName(d.name || `${d.firstName || ''} ${d.lastName || ''}`.trim());
     const dEmail = normalizeEmail(d.email);
@@ -136,7 +136,7 @@ export async function findDuplicateContacts(
       matchedOn.includes('email') || matchedOn.includes('phone') ? 'strong' : 'weak';
 
     matches.push({
-      id: docSnap.id,
+      id: d.id,
       name: String(d.name || `${d.firstName || ''} ${d.lastName || ''}`.trim() || 'Unnamed contact'),
       email: String(d.email || ''),
       phone: String(d.phone || ''),

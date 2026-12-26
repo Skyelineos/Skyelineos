@@ -22,6 +22,10 @@ import {
   contractTotal, contractPaid, contractOutstanding, lineItemsTotal,
 } from '@/lib/contracts/types';
 import { useAuth } from '@/hooks/use-auth';
+import {
+  contractStatusTransitionGuard,
+  contractStatusHistoryEntry,
+} from '@/lib/trust/statusIntegrity';
 
 function fmt(n: number) {
   if (!Number.isFinite(n)) return '$0';
@@ -163,6 +167,21 @@ export function ContractEditor({ contract, newContractType, onBack, onCancel, on
 
   const isNew = !state.id;
   const update = (patch: Partial<Contract>) => setState(s => ({ ...s, ...patch }));
+
+  // Status integrity: 'Signed'/'Active' cannot be picked from the dropdown
+  // without an attached signed document (UX audit P0-13).
+  const handleStatusChange = (next: ContractStatus) => {
+    const verdict = contractStatusTransitionGuard({
+      from: contract?.status ?? 'draft',
+      to: next,
+      signedDocumentUrl: state.signedDocumentUrl,
+    });
+    if (!verdict.ok) {
+      toast({ title: 'Signed document required', description: verdict.reason, variant: 'destructive' });
+      return;
+    }
+    update({ status: next });
+  };
 
   // Signature → commencement. Fires the server-side hook that activates the
   // project, seeds tasks from the published estimate schedule, notifies awarded
@@ -318,13 +337,44 @@ export function ContractEditor({ contract, newContractType, onBack, onCancel, on
       toast({ title: 'Project required', description: 'Pick the project this contract is on.', variant: 'destructive' });
       return;
     }
+    const verdict = contractStatusTransitionGuard({
+      from: contract?.status ?? 'draft',
+      to: state.status,
+      signedDocumentUrl: state.signedDocumentUrl,
+    });
+    if (!verdict.ok) {
+      toast({ title: 'Signed document required', description: verdict.reason, variant: 'destructive' });
+      return;
+    }
+    // Stamp who set this status and how — never an anonymous dropdown flip.
+    const statusChanged = state.status !== (contract?.status ?? 'draft');
+    const toSave: Contract = statusChanged
+      ? {
+          ...state,
+          statusHistory: [
+            ...(state.statusHistory || []),
+            contractStatusHistoryEntry({
+              to: state.status,
+              signedDocumentUrl: state.signedDocumentUrl,
+              actor: {
+                uid: user?.firebaseUid || user?.id?.toString() || 'unknown',
+                name: user?.name,
+                role: user?.role,
+              },
+            }),
+          ],
+          ...(state.status === 'signed' && !state.signedAt
+            ? { signedAt: new Date().toISOString() }
+            : {}),
+        }
+      : state;
     setBusy(true);
     try {
       if (isNew && onSave) {
-        const { id, createdAt, ...rest } = state as any;
+        const { id, createdAt, ...rest } = toSave as any;
         await onSave(rest);
       } else {
-        const { id, createdAt, createdBy, ...rest } = state as any;
+        const { id, createdAt, createdBy, ...rest } = toSave as any;
         await updateContract(state.id, rest);
         toast({ title: 'Contract saved' });
         onBack?.();
@@ -369,7 +419,7 @@ export function ContractEditor({ contract, newContractType, onBack, onCancel, on
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div>
               <Label>Status</Label>
-              <Select value={state.status} onValueChange={(v) => update({ status: v as ContractStatus })}>
+              <Select value={state.status} onValueChange={(v) => handleStatusChange(v as ContractStatus)}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
                   {(['draft','sent','signed','active','completed','closed','cancelled'] as ContractStatus[]).map(s => (
@@ -377,6 +427,21 @@ export function ContractEditor({ contract, newContractType, onBack, onCancel, on
                   ))}
                 </SelectContent>
               </Select>
+              {(state.status === 'signed' || state.status === 'active') && !state.signedDocumentUrl && (
+                <p className="text-xs text-amber-700 mt-1">
+                  Marked {CONTRACT_STATUS_LABEL[state.status]} with no signed document attached — upload the signed copy below so the record proves it.
+                </p>
+              )}
+              {state.statusHistory && state.statusHistory.length > 0 && (() => {
+                const last = state.statusHistory[state.statusHistory.length - 1];
+                return (
+                  <p className="text-xs text-gray-500 mt-1">
+                    Status set by {last.actorName || last.actorUid}
+                    {last.source === 'signed_document_attached' ? ' (signed document attached)' : ' (staff, manual)'}
+                    {' · '}{new Date(last.at).toLocaleDateString()}
+                  </p>
+                );
+              })()}
               {state.type === 'client_build' && contract?.id && state.projectId &&
                 (state.status === 'signed' || state.status === 'active') && (
                 <Button

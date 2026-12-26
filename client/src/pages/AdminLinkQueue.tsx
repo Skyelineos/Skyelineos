@@ -12,6 +12,7 @@
 // Backend endpoint: POST /api/sub/link-queue/:id/resolve
 
 import { useEffect, useState } from 'react';
+import { filterRowsForActiveOrg, orgStamp } from '@/lib/settingsDoc';
 import {
   collection, query, where, orderBy, onSnapshot, Timestamp,
 } from 'firebase/firestore';
@@ -62,7 +63,7 @@ export default function AdminLinkQueue() {
     const unsub = onSnapshot(
       q,
       (snap) => {
-        setEntries(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) })));
+        setEntries(filterRowsForActiveOrg(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }))));
         setLoading(false);
       },
       (err) => {

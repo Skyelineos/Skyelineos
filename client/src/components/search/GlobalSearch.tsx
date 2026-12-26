@@ -11,6 +11,7 @@ import {
 import { Badge } from '@/components/ui/badge';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'wouter';
+import { apiRequest } from '@/lib/queryClient';
 
 interface SearchResult {
   id: string;
@@ -35,8 +36,21 @@ export function GlobalSearch({ open, onOpenChange }: GlobalSearchProps) {
   // Fetch search results
   const { data: searchResults = [], isLoading } = useQuery<SearchResult[]>({
     queryKey: ['/api/search', searchQuery],
+    queryFn: async () => {
+      const rows = await apiRequest(`/api/search?q=${encodeURIComponent(searchQuery)}`);
+      if (!Array.isArray(rows)) return [];
+      return rows.map((r: any): SearchResult => ({
+        id: String(r.id),
+        type: r.type,
+        title: r.title || r.name || r.clientName || 'Untitled',
+        subtitle: r.type === 'project' ? r.clientName : r.type === 'contact' ? (r.company || r.email) : r.status,
+        description: r.description || r.address,
+        url: r.type === 'project' ? `/projects/${r.id}` : r.type === 'contact' ? `/contacts/${r.id}` : '/schedule',
+        icon: FileText,
+      }));
+    },
     enabled: searchQuery.length >= 2,
-    staleTime: 30000, // 30 seconds
+    staleTime: 30000,
   });
 
   // Reset search when dialog opens/closes

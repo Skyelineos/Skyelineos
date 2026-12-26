@@ -24,6 +24,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { adminOnly } from './adminAuth';
 
 const ALLOWED_SOURCES = new Set(['imessage', 'icloud']);
@@ -108,7 +109,7 @@ export function registerUploadEndpoint(app: Express, db: FirebaseFirestore.Fires
             contentMime:
               typeof metadata.contentMime === 'string' ? metadata.contentMime : 'text/plain',
             attachmentRefs: Array.isArray(item.attachmentRefs) ? item.attachmentRefs : [],
-            ingestedAt: admin.firestore.FieldValue.serverTimestamp(),
+            ingestedAt: FieldValue.serverTimestamp(),
             ingestedByUid: req.user.uid,
             processedAt: null,
             processedItemId: null,
@@ -125,7 +126,7 @@ export function registerUploadEndpoint(app: Express, db: FirebaseFirestore.Fires
       }
 
       await configRef(db).set(
-        { lastUploadAt: admin.firestore.FieldValue.serverTimestamp() },
+        { lastUploadAt: FieldValue.serverTimestamp() },
         { merge: true },
       );
 

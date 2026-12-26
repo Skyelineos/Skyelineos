@@ -12,6 +12,12 @@ import type { Express, Response } from 'express';
 import type { Firestore } from 'firebase-admin/firestore';
 import { staffOnly } from '../communications/staffAuth';
 import { CALL_LOGS } from './callLogger';
+import { resolveCallerOrgId, filterFinancialRowsForOrg, requestedOrgIdFromReq, TenantAuthError, callerStaffOrgOk } from '../lib/tenantAuth';
+
+async function projectOrgMap(db: Firestore): Promise<Map<string, string | null>> {
+  const snap = await db.collection('projects').select('orgId').get();
+  return new Map(snap.docs.map((d: any) => [d.id, typeof d.data()?.orgId === 'string' ? d.data().orgId : null]));
+}
 
 export function registerVoiceAgentRoutes(app: Express, db: Firestore): void {
   // GET /api/voice/calls — recent calls, newest first
@@ -23,9 +29,13 @@ export function registerVoiceAgentRoutes(app: Express, db: Firestore): void {
       if (projectId) q = q.where('projectId', '==', projectId);
       q = q.orderBy('createdAt', 'desc').limit(limit);
       const snap = await q.get();
-      const calls = snap.docs.map((d) => ({ id: d.id, ...serializeTimestamps(d.data()) }));
+      const rows = snap.docs.map((d) => ({ id: d.id, ...serializeTimestamps(d.data()) }));
+      // Builder2: call log was unfiltered mixed-org (transcripts!).
+      const orgId = await resolveCallerOrgId(db as any, req.user?.uid, requestedOrgIdFromReq(req));
+      const calls = filterFinancialRowsForOrg(rows, orgId, await projectOrgMap(db));
       return res.json({ calls });
     } catch (err: any) {
+      if (err instanceof TenantAuthError) return res.status(403).json({ error: err.message });
       console.error('[voice/calls GET] failed:', err?.message);
       return res.status(500).json({ error: err?.message || 'list_failed' });
     }
@@ -38,8 +48,16 @@ export function registerVoiceAgentRoutes(app: Express, db: Firestore): void {
       if (!callSid) return res.status(400).json({ error: 'callSid required' });
       const snap = await db.collection(CALL_LOGS).doc(callSid).get();
       if (!snap.exists) return res.status(404).json({ error: 'call not found' });
-      return res.json({ call: { id: snap.id, ...serializeTimestamps(snap.data() as any) } });
+      const callData: any = snap.data() || {};
+      const callOrgId = typeof callData.orgId === 'string' && callData.orgId
+        ? callData.orgId
+        : (callData.projectId ? (await projectOrgMap(db)).get(String(callData.projectId)) : undefined);
+      if (!(await callerStaffOrgOk(db as any, req.user?.uid, callOrgId, { requestedOrgId: requestedOrgIdFromReq(req), denyLegacyCallerStampedOther: true }))) {
+        return res.status(403).json({ error: 'Call belongs to another organization' });
+      }
+      return res.json({ call: { id: snap.id, ...serializeTimestamps(callData) } });
     } catch (err: any) {
+      if (err instanceof TenantAuthError) return res.status(403).json({ error: err.message });
       console.error('[voice/calls/:callSid GET] failed:', err?.message);
       return res.status(500).json({ error: err?.message || 'load_failed' });
     }
@@ -51,14 +69,23 @@ export function registerVoiceAgentRoutes(app: Express, db: Firestore): void {
       const projectId = String(req.params.id || '').trim();
       if (!projectId) return res.status(400).json({ error: 'projectId required' });
       const limit = Math.min(Number(req.query.limit) || 50, 200);
+      const projSnap = await db.collection('projects').doc(projectId).get();
+      if (!projSnap.exists) return res.status(404).json({ error: 'project not found' });
+      if (!(await callerStaffOrgOk(db as any, req.user?.uid, (projSnap.data() as any)?.orgId, { requestedOrgId: requestedOrgIdFromReq(req), denyLegacyCallerStampedOther: true }))) {
+        return res.status(403).json({ error: 'Project belongs to another organization' });
+      }
       const snap = await db.collection(CALL_LOGS)
         .where('projectId', '==', projectId)
         .orderBy('createdAt', 'desc')
         .limit(limit)
         .get();
-      const calls = snap.docs.map((d) => ({ id: d.id, ...serializeTimestamps(d.data()) }));
+      const rows = snap.docs.map((d) => ({ id: d.id, ...serializeTimestamps(d.data()) }));
+      const orgId = await resolveCallerOrgId(db as any, req.user?.uid, requestedOrgIdFromReq(req));
+      const projOrg = typeof (projSnap.data() as any)?.orgId === 'string' ? (projSnap.data() as any).orgId : null;
+      const calls = filterFinancialRowsForOrg(rows, orgId, new Map([[projectId, projOrg]]));
       return res.json({ calls });
     } catch (err: any) {
+      if (err instanceof TenantAuthError) return res.status(403).json({ error: err.message });
       console.error('[projects/:id/calls GET] failed:', err?.message);
       return res.status(500).json({ error: err?.message || 'list_failed' });
     }

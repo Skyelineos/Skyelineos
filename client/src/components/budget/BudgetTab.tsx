@@ -43,20 +43,19 @@ import {
 } from 'lucide-react';
 
 const clientPaymentSchema = z.object({
-  projectId: z.number(),
+  projectId: z.string().min(1),
   amount: z.number().min(0.01, 'Amount must be greater than 0'),
   paymentDate: z.string(),
   paymentMethod: z.enum(['check', 'wire', 'ach', 'credit_card']),
   checkNumber: z.string().optional(),
   description: z.string().optional(),
   notes: z.string().optional(),
-  createdBy: z.number(),
 });
 
 type ClientPaymentFormData = z.infer<typeof clientPaymentSchema>;
 
 interface BudgetTabProps {
-  projectId: number;
+  projectId: string;
 }
 
 export default function BudgetTab({ projectId }: BudgetTabProps) {
@@ -75,23 +74,41 @@ export default function BudgetTab({ projectId }: BudgetTabProps) {
     );
   }
 
-  // Fetch budget summary
-  const { data: budgetSummary = {}, isLoading: summaryLoading } = useQuery<any>({
-    queryKey: ['/api/projects', projectId, 'budget-summary'],
-    enabled: !!projectId,
-  });
-
-  // Fetch client payments
-  const { data: clientPayments = [], isLoading: paymentsLoading } = useQuery<any>({
+  const pid = String(projectId);
+  const { data: clientPayments = [], isLoading: paymentsLoading, isError: paymentsError, refetch: refetchPayments } = useQuery<any[]>({
     queryKey: ['/api/projects', projectId, 'client-payments'],
+    queryFn: async () => {
+      const rows = await apiRequest('/api/client-payments');
+      return Array.isArray(rows) ? rows.filter((r: any) => String(r.projectId) === pid) : [];
+    },
     enabled: !!projectId,
   });
-
-  // Fetch subcontractor invoices  
-  const { data: subInvoices = [], isLoading: invoicesLoading } = useQuery<any>({
+  const { data: subInvoices = [], isLoading: invoicesLoading, isError: invoicesError, refetch: refetchInvoices } = useQuery<any[]>({
     queryKey: ['/api/projects', projectId, 'invoices'],
+    queryFn: async () => {
+      const rows = await apiRequest(`/api/invoices/project/${encodeURIComponent(pid)}`);
+      return Array.isArray(rows) ? rows : [];
+    },
     enabled: !!projectId,
   });
+  const { data: approvedEstimates = [], isLoading: summaryLoading, isError: summaryError, refetch: refetchSummary } = useQuery<any[]>({
+    queryKey: ['/api/projects', projectId, 'estimates-approved'],
+    queryFn: async () => {
+      const rows = await apiRequest(`/api/estimates/approved/${encodeURIComponent(pid)}`);
+      return Array.isArray(rows) ? rows : [];
+    },
+    enabled: !!projectId,
+  });
+  const sum = (rows: any[], f: (r: any) => number) => rows.reduce((a, r) => a + (Number(f(r)) || 0), 0);
+  const totalEstimate = sum(approvedEstimates, r => r.totalCost ?? r.total ?? r.amount);
+  const totalClientPayments = sum(clientPayments, r => r.amount);
+  const totalSubInvoices = sum(subInvoices, r => r.amount);
+  const budgetSummary = {
+    totalEstimate, totalClientPayments, totalSubInvoices,
+    remainingToInvoiceClient: totalEstimate - totalClientPayments,
+    remainingToPaySubs: totalSubInvoices - sum(subInvoices.filter((r:any)=>r.status==='paid'), r=>r.amount),
+    projectedMargin: totalEstimate - totalSubInvoices,
+  };
 
   const form = useForm<ClientPaymentFormData>({
     resolver: zodResolver(clientPaymentSchema),
@@ -103,15 +120,14 @@ export default function BudgetTab({ projectId }: BudgetTabProps) {
       checkNumber: '',
       description: '',
       notes: '',
-      createdBy: typeof user.id === 'string' ? parseInt(user.id) : user.id || 1,
     },
   });
 
   const createPaymentMutation = useMutation({
-    mutationFn: (data: ClientPaymentFormData) => apiRequest('/api/client-payments', 'POST', data),
+    mutationFn: (data: ClientPaymentFormData) => apiRequest('POST', '/api/client-payments', data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'client-payments'] });
-      queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'budget-summary'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'estimates-approved'] });
       setShowAddPayment(false);
       form.reset();
       toast({
@@ -129,11 +145,11 @@ export default function BudgetTab({ projectId }: BudgetTabProps) {
   });
 
   const updatePaymentMutation = useMutation({
-    mutationFn: ({ id, data }: { id: number; data: Partial<ClientPaymentFormData> }) => 
-      apiRequest(`/api/client-payments/${id}`, 'PUT', data),
+    mutationFn: ({ id, data }: { id: string; data: Partial<ClientPaymentFormData> }) => 
+      apiRequest('PUT', `/api/client-payments/${id}`, data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'client-payments'] });
-      queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'budget-summary'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'estimates-approved'] });
       setEditingPayment(null);
       toast({
         title: "Success",
@@ -150,10 +166,10 @@ export default function BudgetTab({ projectId }: BudgetTabProps) {
   });
 
   const deletePaymentMutation = useMutation({
-    mutationFn: (id: number) => apiRequest(`/api/client-payments/${id}`, 'DELETE'),
+    mutationFn: (id: string) => apiRequest('DELETE', `/api/client-payments/${id}`),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'client-payments'] });
-      queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'budget-summary'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/projects', projectId, 'estimates-approved'] });
       toast({
         title: "Success",
         description: "Client payment deleted successfully",
@@ -185,7 +201,7 @@ export default function BudgetTab({ projectId }: BudgetTabProps) {
     setShowAddPayment(true);
   };
 
-  const handleDelete = (id: number) => {
+  const handleDelete = (id: string) => {
     if (confirm('Are you sure you want to delete this payment?')) {
       deletePaymentMutation.mutate(id);
     }
@@ -216,8 +232,16 @@ export default function BudgetTab({ projectId }: BudgetTabProps) {
     );
   }
 
+  const budgetError = paymentsError || invoicesError || summaryError;
   return (
     <div className="space-y-6">
+      {budgetError && (
+        <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800 flex items-center justify-between gap-3">
+          <span>Couldn't load budget records — totals below are unknown, not $0.</span>
+          <button type="button" className="underline font-medium"
+            onClick={() => { refetchPayments(); refetchInvoices(); refetchSummary(); }}>Retry</button>
+        </div>
+      )}
       {/* Budget Summary Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         <Card className="bg-gray-50">

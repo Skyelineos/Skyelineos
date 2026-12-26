@@ -28,6 +28,7 @@ export async function seedStandardStyleQuiz(createdByEmail: string): Promise<{ c
     questions: STANDARD_STYLE_QUIZ,
     isStarter: true,
     isDefault: !anyDefault,
+    status: 'published', // standard seed is usable immediately (wave23 draft gate)
     createdBy: createdByEmail || null,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),

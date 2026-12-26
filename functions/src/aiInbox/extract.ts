@@ -4,6 +4,7 @@
 // mirroring the Ingestion Lab budget guardrail.
 
 import type { firestore as adminFirestore } from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 import Anthropic from '@anthropic-ai/sdk';
 import {
@@ -71,8 +72,8 @@ async function recordSpend(db: adminFirestore.Firestore, costUsd: number): Promi
   await aiInboxConfigRef(db).set(
     {
       spendDate: today,
-      spendTodayUsd: admin.firestore.FieldValue.increment(costUsd),
-      lastBrainPassAt: admin.firestore.FieldValue.serverTimestamp(),
+      spendTodayUsd: FieldValue.increment(costUsd),
+      lastBrainPassAt: FieldValue.serverTimestamp(),
     },
     { merge: true },
   );
@@ -89,6 +90,7 @@ export async function extractInboxItem(
   },
   opts: {
     extraHint?: string;
+    orgId?: string | null;
     projectIndex?: ProjectIndexEntry[];
     attachments?: ClaudeAttachment[];
   } = {},
@@ -98,7 +100,7 @@ export async function extractInboxItem(
 
   await checkBudget(db);
 
-  const projects = opts.projectIndex || (await loadProjectIndex(db));
+  const projects = opts.projectIndex || (await loadProjectIndex(db, opts.orgId ?? null));
   const knownProjectsBlock = renderKnownProjects(projects);
 
   let content = raw.content || '';

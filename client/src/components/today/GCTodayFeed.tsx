@@ -10,6 +10,8 @@ import {
   limit,
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { listenScoped } from '@/lib/projectScope';
+import { useProjectScope } from '@/hooks/useProjectScope';
 import { useAuth } from '@/hooks/use-auth';
 import { useRoleAccess } from '@/hooks/useRoleAccess';
 import { TodaySection, TodayRow, greeting, todayLabel } from './TodaySection';
@@ -67,25 +69,26 @@ export function GCTodayFeed() {
   const [newLeads, setNewLeads] = useState<any[]>([]);
 
   // Tasks due today or earlier (overdue + due-today), not done
+  // Isolation round (Dec 14 2026): PMs query per assigned project (rules
+  // reject an unfiltered PM tasks list); admin/gc keep one listener.
+  const scope = useProjectScope();
   useEffect(() => {
-    const q = query(
-      collection(db, 'tasks'),
-      where('status', 'in', ['todo', 'in_progress']),
-      orderBy('dueDate', 'asc'),
-      limit(50)
-    );
-    return onSnapshot(
-      q,
-      (snap) => {
-        const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as any);
+    return listenScoped({
+      db,
+      collectionName: 'tasks',
+      scope,
+      filters: [where('status', 'in', ['todo', 'in_progress']), limit(50)],
+      allModeConstraints: [orderBy('dueDate', 'asc')],
+      onData: (docs) => {
+        const items = docs.map((d) => ({ id: d.id, ...d.data }) as any);
+        items.sort((a, b) => String(a.dueDate || '').localeCompare(String(b.dueDate || '')));
         // Filter client-side to today-or-earlier (Firestore can't do AND on different orderBy)
         setTasksToday(
           items.filter((t) => t.dueDate && t.dueDate <= todayYMD).slice(0, 8)
         );
       },
-      () => {}
-    );
-  }, []);
+    });
+  }, [scope]);
 
   // Bills due in next 7 days, unpaid. Gated on financial access — PMs
   // won't even subscribe (rules would block read anyway, but skipping

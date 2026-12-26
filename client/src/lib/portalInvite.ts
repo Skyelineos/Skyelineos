@@ -1,4 +1,5 @@
 import { addDoc, collection, serverTimestamp } from 'firebase/firestore';
+import { orgStamp } from './settingsDoc';
 import { db } from '@/lib/firebase';
 import { authFetch } from '@/lib/authFetch';
 import {
@@ -36,6 +37,7 @@ export async function createPortalInvite(opts: CreateOpts): Promise<string> {
   const expiresAt = new Date();
   expiresAt.setDate(expiresAt.getDate() + 30);
   await addDoc(collection(db, 'portalInvites'), {
+    ...orgStamp(),
     token,
     contactId: opts.contactId,
     email: String(opts.email || '').trim().toLowerCase(),

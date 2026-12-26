@@ -22,17 +22,19 @@
 // staff-only access for the reconcile route.
 
 import type { Express, Request, Response } from 'express';
+import { effectiveRole } from '../middleware/authMiddleware';
 import type { firestore as adminFirestore } from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 import { qboRequest, getQboConnection } from './qboClient';
+import { financialOrgScope, financialRowInOrg, requestedOrgIdFromReq, TenantAuthError, singletonScope } from '../lib/tenantAuth';
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
+// Wave33: QBO finance is GC/admin only (D-001 — PM excluded).
 const STAFF_ROLES = new Set([
   'admin',
   'gc',
-  'projectmanager',
-  'pm',
   'owner',
   'superadmin',
 ]);
@@ -44,7 +46,7 @@ async function callerIsStaff(
   try {
     const snap = await db.collection('users').doc(uid).get();
     const data = (snap.data() as any) || {};
-    const role = String(data.role || '')
+    const role = String(effectiveRole(data) || '')
       .toLowerCase()
       .replace(/_/g, '');
     return STAFF_ROLES.has(role);
@@ -134,9 +136,15 @@ export function registerQboSyncRoutes(
   db: adminFirestore.Firestore,
 ): void {
   // GET /api/qbo/sync-status — connection + token + last-sync snapshot.
-  app.get('/api/qbo/sync-status', async (_req: Request, res: Response) => {
+  app.get('/api/qbo/sync-status', async (req: any, res: Response) => {
+    // Wave33: realmId + token expiry windows are staff-only.
+    if (!req.user?.uid || !(await callerIsStaff(db, req.user.uid))) {
+      res.status(403).json({ error: 'Staff role required' });
+      return;
+    }
     try {
-      const conn = await getQboConnection(db);
+      const connScope = await singletonScope(db as any, req.user.uid, requestedOrgIdFromReq(req));
+      const conn = await getQboConnection(db, connScope);
       if (!conn) {
         res.json({
           connected: false,
@@ -234,6 +242,8 @@ export function registerQboSyncRoutes(
           db,
           'GET',
           `query?query=${encodeURIComponent(queryStr)}`,
+          undefined,
+          await singletonScope(db as any, uid, requestedOrgIdFromReq(req)),
         );
         qboPurchases = Array.isArray(resp?.QueryResponse?.Purchase)
           ? resp.QueryResponse.Purchase
@@ -283,6 +293,15 @@ export function registerQboSyncRoutes(
           candidates.push({ ref: d.ref, data: ex });
         }
       }
+
+      const recScope = await financialOrgScope(db as any, uid || '', requestedOrgIdFromReq(req));
+      const scopedCandidates = candidates.filter((c) => {
+        const parts = c.ref.path.split('/');
+        const projectId = parts[0] === 'projects' ? parts[1] : c.data.projectId;
+        return financialRowInOrg({ ...c.data, projectId }, recScope.orgId, recScope.projectOrgById);
+      });
+      candidates.length = 0;
+      candidates.push(...scopedCandidates);
 
       // 3. For each QBO purchase, find the best Skyeline match.
       const matched: any[] = [];
@@ -342,8 +361,8 @@ export function registerQboSyncRoutes(
             await best.ref.update({
               status: 'reconciled',
               qboTransactionId: String(p.Id),
-              qboMatchedAt: admin.firestore.FieldValue.serverTimestamp(),
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              qboMatchedAt: FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
               updatedBy: 'qbo-reconcile',
             });
           } catch (err: any) {
@@ -390,6 +409,7 @@ export function registerQboSyncRoutes(
         unmatchedPurchases: unmatched,
       });
     } catch (err: any) {
+      if (err instanceof TenantAuthError) { res.status(403).json({ error: err.message }); return; }
       console.error('[qbo/reconcile] error:', err);
       res
         .status(500)

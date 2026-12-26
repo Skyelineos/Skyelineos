@@ -96,6 +96,7 @@ test('finance HTTP routes enforce staff read and admin actions before accessing 
   const express = require('express');
   const { registerProjectFinance } = require('../lib/projectFinance/routes');
   const app = express();
+  app.use(express.json());
   app.use((req, res, next) => {
     const role = req.get('x-test-role');
     if (role) {
@@ -105,8 +106,15 @@ test('finance HTTP routes enforce staff read and admin actions before accessing 
     next();
   });
   let reads = 0;
+  let memberships = [];
   const db = {
-    collection() {
+    collection(name) {
+      if (name === 'orgMemberships') {
+        return { where: () => ({ get: async () => ({ docs: memberships }) }) };
+      }
+      if (name === 'organizations') {
+        return { doc: () => ({ get: async () => ({ exists: true, data: () => ({ status: 'active' }) }) }) };
+      }
       reads++;
       return { doc: () => ({ get: async () => ({ data: () => undefined }) }) };
     },
@@ -137,6 +145,30 @@ test('finance HTTP routes enforce staff read and admin actions before accessing 
       );
     }
     assert.equal(reads, 0);
+    const membership = (orgId, role) => ({
+      id: orgId + '_fixture',
+      data: () => ({ orgId, role, userId: 'fixture', status: 'active' }),
+    });
+    memberships = [membership('builder-two', 'admin')];
+    for (const [route, method] of [['', 'GET'], ['/refresh', 'POST'], ['/connections', 'POST'], ['/approve', 'POST']]) {
+      const response = await fetch(url + route, {
+        method,
+        headers: { 'x-test-role': 'admin', 'Content-Type': 'application/json' },
+        body: method === 'POST' ? JSON.stringify({ invoiceId: 'fixture-invoice', projectId: 'fixture-project' }) : undefined,
+      });
+      assert.equal(response.status, 403);
+    }
+    const forgedOrg = await fetch(url, {
+      headers: { 'x-test-role': 'admin', 'X-Org-Id': 'skyeline' },
+    });
+    assert.equal(forgedOrg.status, 403);
+    memberships = [membership('skyeline', 'gc'), membership('builder-two', 'admin')];
+    assert.equal((await fetch(url + '/refresh', {
+      method: 'POST',
+      headers: { 'x-test-role': 'admin', 'X-Org-Id': 'skyeline' },
+    })).status, 403);
+    assert.equal(reads, 0);
+    memberships = [];
     const result = await fetch(url, { headers: { 'x-test-role': 'gc' } });
     assert.deepEqual(await result.json(), { connected: false });
     assert.equal(reads, 1);

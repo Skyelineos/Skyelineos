@@ -1,11 +1,13 @@
-import * as admin from 'firebase-admin';
+import { FieldValue, getFirestore } from 'firebase-admin/firestore';
+import { getStorage } from 'firebase-admin/storage';
 import { createHash } from 'crypto';
 import type { Express } from 'express';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { google } from 'googleapis';
 import { getAuthorizedClient } from '../ingestionLab/googleClient';
 import { requireAdmin, requireGcOnly } from '../middleware/rbac';
-import { getValidToken, qbo } from '../qbo/client';
+import { filterDocsForOrg, LEGACY_ORG_ID, requestedOrgIdFromReq, requireOrgAccess, resolveCallerOrgId, TenantAuthError } from '../lib/tenantAuth';
+import { getValidToken, qbo, qboConnectionDocId } from '../qbo/client';
 import { Invoice, loadInvoices, matchInvoices } from './ledger';
 
 const path = '/api/project-finance';
@@ -16,17 +18,36 @@ function companyKey(env: string, realm: string) {
     .digest('hex');
 }
 function snapshotFile(key: string) {
-  return admin
-    .storage()
+  return getStorage()
     .bucket()
     .file('project-finance/' + key + '/invoices.json');
 }
-async function currentCompany(db: DB) {
-  const doc = await db.collection('qboConnections').doc('global').get();
+function connectionRef(db: DB) {
+  return db.collection('qboConnections').doc(qboConnectionDocId(null));
+}
+function companyFromConnection(doc: FirebaseFirestore.DocumentSnapshot) {
   const conn = doc.data();
   if (!conn?.realmId || !conn.refreshToken) return null;
   const env = conn.env || process.env.QBO_ENV || 'sandbox';
   return { env, key: companyKey(env, String(conn.realmId)) };
+}
+async function currentCompany(db: DB) {
+  return companyFromConnection(await connectionRef(db).get());
+}
+async function requireLegacyFinance(db: DB, req: any, adminOnly = false) {
+  const selection = requestedOrgIdFromReq(req);
+  const orgId = await resolveCallerOrgId(db, req.user.uid, selection);
+  // The scheduled invoice feed and the Ingestion Lab connection are shared
+  // by the original Skyeline company. Other organizations use separate QBO connections.
+  if (orgId !== null && orgId !== LEGACY_ORG_ID) {
+    throw new TenantAuthError('Project receivables are available only in the Skyeline organization.');
+  }
+  if (orgId === LEGACY_ORG_ID) {
+    const { role } = await requireOrgAccess(db, req.user.uid, LEGACY_ORG_ID);
+    if (role !== 'admin' && (adminOnly || role !== 'gc')) {
+      throw new TenantAuthError('Insufficient organization permissions.');
+    }
+  }
 }
 interface Snapshot {
   asOf: string;
@@ -72,7 +93,7 @@ export const refreshProjectReceivables = onSchedule(
     secrets: ['QBO_CLIENT_ID', 'QBO_CLIENT_SECRET', 'QBO_ENV'],
   },
   async () => {
-    const db = admin.firestore();
+    const db = getFirestore();
     if (!(await currentCompany(db))) return;
     try {
       await refresh(db);
@@ -84,14 +105,15 @@ export const refreshProjectReceivables = onSchedule(
 );
 
 export function registerProjectFinance(app: Express, db: DB) {
-  app.get(path, requireGcOnly, async (_req, res) => {
+  app.get(path, requireGcOnly, async (req, res) => {
     res.set('Cache-Control', 'private, no-store');
     try {
+      await requireLegacyFinance(db, req);
       const company = await currentCompany(db);
       if (!company) return res.json({ connected: false });
       const [snapshot, jobs, reviews, links] = await Promise.all([
         readSnapshot(company.key),
-        db.collection('projects').select('name', 'qboCustomerId').get(),
+        db.collection('projects').select('name', 'qboCustomerId', 'orgId').get(),
         db
           .collection('projectFinanceReviews')
           .doc(company.key)
@@ -100,14 +122,15 @@ export function registerProjectFinance(app: Express, db: DB) {
         db
           .collection('projectFinanceReviews')
           .doc(company.key)
-          .collection('customers')
+          .collection('projectFinanceCustomerDefaults')
           .get(),
       ]);
-      const projects = jobs.docs.map((d) => ({
+      const projects = filterDocsForOrg(jobs.docs.map((d) => ({
+        orgId: d.get('orgId'),
         id: d.id,
         name: String(d.get('name') || d.id),
         customerId: String(d.get('qboCustomerId') || ''),
-      }));
+      })), LEGACY_ORG_ID).map(({ id, name, customerId }) => ({ id, name, customerId }));
       const approvals = new Map(
         reviews.docs.map((d) => [d.id, String(d.get('projectId'))] as const)
       );
@@ -126,18 +149,21 @@ export function registerProjectFinance(app: Express, db: DB) {
           )
         ),
       });
-    } catch {
+    } catch (err) {
+      if (err instanceof TenantAuthError) return res.status(403).json({ error: err.message });
       return res
         .status(503)
         .json({ error: 'Could not read the project finance dashboard.' });
     }
   });
 
-  app.post(path + '/refresh', requireAdmin, async (_req, res) => {
+  app.post(path + '/refresh', requireAdmin, async (req, res) => {
     try {
+      await requireLegacyFinance(db, req, true);
       await refresh(db);
       return res.json({ ok: true });
     } catch (err) {
+      if (err instanceof TenantAuthError) return res.status(403).json({ error: err.message });
       if (Number(err.code) === 412) return res.json({ ok: true });
       return res
         .status(503)
@@ -159,6 +185,7 @@ export function registerProjectFinance(app: Express, db: DB) {
       return res.status(400).json({ error: 'Select an invoice and project.' });
     }
     try {
+      await requireLegacyFinance(db, req, true);
       const active = await currentCompany(db);
       if (!active || active.key !== company)
         return res
@@ -173,34 +200,48 @@ export function registerProjectFinance(app: Express, db: DB) {
       const decisions = db.collection('projectFinanceReviews').doc(active.key);
       const targets = [decisions.collection('invoices').doc(invoiceId)];
       if (customerScope)
-        targets.push(decisions.collection('customers').doc(invoice.customerId));
+        targets.push(decisions.collection('projectFinanceCustomerDefaults').doc(invoice.customerId));
       const recorded = await db.runTransaction(async (tx) => {
+        const latest = companyFromConnection(await tx.get(connectionRef(db)));
+        if (latest?.key !== active.key) return 'changed';
         const project = await tx.get(db.collection('projects').doc(projectId));
-        if (!project.exists) return false;
+        if (!project.exists || !filterDocsForOrg([{ orgId: project.get('orgId') }], LEGACY_ORG_ID).length) {
+          return 'missing';
+        }
         const previous = await tx.getAll(...targets);
         const decision = {
           projectId,
           approvedBy: req.user.uid,
-          approvedAt: admin.firestore.FieldValue.serverTimestamp(),
+          approvedAt: FieldValue.serverTimestamp(),
         };
         for (const prior of previous) {
           if (prior.get('projectId') === projectId) continue;
           tx.set(prior.ref, decision);
-          tx.create(prior.ref.collection('history').doc(), decision);
+          tx.create(prior.ref.collection('projectFinanceReviewHistory').doc(), decision);
         }
         return true;
       });
-      return recorded
+      if (recorded === 'changed') {
+        return res.status(409).json({ error: 'Company changed. Reload the dashboard.' });
+      }
+      return recorded === true
         ? res.json({ ok: true })
         : res.status(404).json({ error: 'Project missing.' });
-    } catch {
+    } catch (err) {
+      if (err instanceof TenantAuthError) return res.status(403).json({ error: err.message });
       return res
         .status(503)
         .json({ error: 'Could not save this project assignment.' });
     }
   });
 
-  app.post(path + '/connections', requireAdmin, async (_req, res) => {
+  app.post(path + '/connections', requireAdmin, async (req, res) => {
+    try {
+      await requireLegacyFinance(db, req, true);
+    } catch (err) {
+      if (err instanceof TenantAuthError) return res.status(403).json({ error: err.message });
+      return res.status(503).json({ error: 'Could not verify organization access.' });
+    }
     const check = async (test: () => Promise<unknown>) => {
       try {
         await test();

@@ -1,6 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { collection, getDocs, query, where } from 'firebase/firestore';
-import { db } from '@/lib/firebase';
+import { authFetch } from '@/lib/authFetch';
 
 export interface PreferredVendor {
   id: string;
@@ -25,23 +24,11 @@ export function usePreferredVendors(category?: string) {
     enabled: !!category,
     queryFn: async () => {
       if (!category) return [];
-      const snap = await getDocs(query(
-        collection(db, 'contacts'),
-        where('preferredCategories', 'array-contains', category),
-      ));
-      const rows: PreferredVendor[] = snap.docs.map(d => {
-        const data = d.data() as any;
-        return {
-          id: d.id,
-          name: data.name || [data.firstName, data.lastName].filter(Boolean).join(' ') || data.company || 'Unnamed',
-          email: data.email,
-          phone: data.phone,
-          trade: data.trade || (Array.isArray(data.trades) ? data.trades[0] : undefined),
-          preferredCategories: data.preferredCategories || [],
-        };
-      });
-      // Only sub/vendor roles, active
-      return rows.filter(r => true);
+      // API DTO: designer cannot read contacts directly (rules isGC).
+      const res = await authFetch(`/api/contacts/preferred-vendors?category=${encodeURIComponent(category)}`);
+      if (!res.ok) throw new Error(`preferred-vendors failed (${res.status})`);
+      const rows: unknown = await res.json();
+      return Array.isArray(rows) ? (rows as PreferredVendor[]) : [];
     },
     staleTime: 60_000,
   });

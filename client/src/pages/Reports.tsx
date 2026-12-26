@@ -4,6 +4,7 @@ import { PageHeader } from '@/components/common/PageHeader';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { collection, onSnapshot, orderBy, query } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { knownProgress } from '@/lib/projectProgress';
 import {
   BarChart2, TrendingUp, TrendingDown, Briefcase,
   Target, FileSpreadsheet, ArrowUpRight,
@@ -42,14 +43,22 @@ export default function Reports() {
   const [leads, setLeads]         = useState<any[]>([]);
   const [bills, setBills]         = useState<any[]>([]);
 
+  const [loaded, setLoaded] = useState<Record<string, boolean>>({});
+  const [loadError, setLoadError] = useState<string | null>(null);
   useEffect(() => {
-    const u1 = onSnapshot(collection(db, 'contracts'), s => setContracts(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))));
-    const u2 = onSnapshot(query(collection(db, 'projects'), orderBy('createdAt', 'desc')), s => setProjects(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))));
-    const u3 = onSnapshot(collection(db, 'estimates'), s => setEstimates(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))));
-    const u4 = onSnapshot(collection(db, 'clients'),  s => setLeads(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))));
-    const u5 = onSnapshot(collection(db, 'bills'),    s => setBills(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))));
+    const ok = (k: string) => () => setLoaded(prev => ({ ...prev, [k]: true }));
+    const bad = (k: string) => (e: any) => {
+      setLoaded(prev => ({ ...prev, [k]: true }));
+      setLoadError(`Couldn't load ${k} (${e?.code || 'error'}) — figures below may be incomplete, not $0.`);
+    };
+    const u1 = onSnapshot(collection(db, 'contracts'), s => { setContracts(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))); ok('contracts')(); }, bad('contracts'));
+    const u2 = onSnapshot(query(collection(db, 'projects'), orderBy('createdAt', 'desc')), s => { setProjects(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))); ok('projects')(); }, bad('projects'));
+    const u3 = onSnapshot(collection(db, 'estimates'), s => { setEstimates(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))); ok('estimates')(); }, bad('estimates'));
+    const u4 = onSnapshot(collection(db, 'clients'),  s => { setLeads(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))); ok('leads')(); }, bad('leads'));
+    const u5 = onSnapshot(collection(db, 'bills'),    s => { setBills(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))); ok('bills')(); }, bad('bills'));
     return () => { u1(); u2(); u3(); u4(); u5(); };
   }, []);
+  const allLoaded = ['contracts','projects','estimates','leads','bills'].every(k => loaded[k]);
 
   return (
     <AppLayout>
@@ -60,6 +69,10 @@ export default function Reports() {
           icon={<BarChart2 className="w-6 h-6" />}
         />
 
+        {!allLoaded && <p className="text-sm text-gray-500">Loading report data…</p>}
+        {loadError && (
+          <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800">{loadError}</div>
+        )}
         <div className="grid grid-cols-1 lg:grid-cols-[260px_1fr] gap-6">
           <div className="space-y-1">
             {REPORTS.map(r => {
@@ -322,14 +335,16 @@ function WipReport({ projects, contracts }: { projects: any[]; contracts: Contra
       .map(p => {
         const client = contracts.find(c => c.projectId === p.id && c.type === 'client_build');
         const total = client ? contractTotal(client) : 0;
-        const pct = (p.completePct ?? p.progress ?? 0) / 100;
-        const earned = total * pct;
+        // Unknown completion is not 0%: earned/WIP cannot be computed,
+        // so they render not-set instead of a fabricated number.
+        const known = knownProgress(p.completePct ?? p.progress);
         const billed = client ? contractPaid(client) : 0;
-        const wip = earned - billed;
-        return { id: p.id, name: p.name, total, pct: pct * 100, earned, billed, wip };
+        const earned = known === null ? null : total * (known / 100);
+        const wip = earned === null ? null : earned - billed;
+        return { id: p.id, name: p.name, total, pct: known, earned, billed, wip };
       })
       .filter(r => r.total > 0)
-      .sort((a, b) => b.wip - a.wip);
+      .sort((a, b) => (b.wip ?? -Infinity) - (a.wip ?? -Infinity));
   }, [projects, contracts]);
 
   return (
@@ -359,10 +374,10 @@ function WipReport({ projects, contracts }: { projects: any[]; contracts: Contra
                   <tr key={r.id}>
                     <td className="py-2 px-2 font-medium">{r.name}</td>
                     <td className="py-2 px-2 text-right tabular-nums">{fmt(r.total)}</td>
-                    <td className="py-2 px-2 text-right tabular-nums">{fmtPct(r.pct)}</td>
-                    <td className="py-2 px-2 text-right tabular-nums">{fmt(r.earned)}</td>
+                    <td className="py-2 px-2 text-right tabular-nums">{r.pct === null ? 'Not set' : fmtPct(r.pct)}</td>
+                    <td className="py-2 px-2 text-right tabular-nums">{r.earned === null ? 'Not set' : fmt(r.earned)}</td>
                     <td className="py-2 px-2 text-right tabular-nums">{fmt(r.billed)}</td>
-                    <td className={`py-2 px-2 text-right tabular-nums font-semibold ${r.wip > 0 ? 'text-amber-700' : r.wip < 0 ? 'text-green-700' : 'text-gray-500'}`}>{fmt(r.wip)}</td>
+                    <td className={`py-2 px-2 text-right tabular-nums font-semibold ${r.wip !== null && r.wip > 0 ? 'text-amber-700' : r.wip !== null && r.wip < 0 ? 'text-green-700' : 'text-gray-500'}`}>{r.wip === null ? 'Not set' : fmt(r.wip)}</td>
                   </tr>
                 ))}
               </tbody>

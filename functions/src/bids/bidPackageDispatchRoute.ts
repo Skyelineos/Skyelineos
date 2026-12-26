@@ -18,15 +18,26 @@
 // surfaces all bids the vendor is invited to, not just the one matching the
 // token.
 //
-// Authorized: gc / projectManager / admin.
+// Authorized: admin/gc on any project; projectManager only on
+// projects they are assigned to (assignedUserIds). Everyone else
+// (client, sub, designer, missing profile) is refused — see
+// staffProjectAccess in ./pmAssignment (SKY-003 round 14 follow-up;
+// previously any projectManager could dispatch on any project).
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
+import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { Resend } from 'resend';
 import twilio from 'twilio';
 import { randomBytes } from 'crypto';
 import { toE164, isSmsOptedOut } from '../notifications/sms';
 import { loadFlowFor, renderTemplate } from '../notifications/fireTrigger';
+import { isBidsWriteSuspended, BIDS_SUSPENDED_MESSAGE } from '../lib/maintenance';
+import { staffProjectAccess } from './pmAssignment';
+import { blacklistedVendorIndexes, blacklistOrgIdForProject } from './blacklist';
+import { resolveOrgIdForWrite, requestedOrgIdFromReq } from '../lib/tenantAuth';
+import { hashBearerToken } from '../lib/tokenHash';
 
 interface DispatchPayload {
   projectId: string;
@@ -39,7 +50,12 @@ interface VendorEntry {
   vendorName: string;
   email?: string;
   phone?: string;
-  inviteToken: string;
+  // SKY-003 round 13 (Fix 6): stored vendors[] rows no longer carry
+  // an inviteToken (bearer capability — see sendBidRequestRoute).
+  // The field stays optional for rows written before the fix and for
+  // the in-memory minted token the dispatch route attaches while
+  // building the email link; it is never persisted back.
+  inviteToken?: string;
   bidStatus?: string;
 }
 
@@ -83,8 +99,6 @@ interface VendorBundle {
   bidRequestIds: string[];
 }
 
-const STAFF_ROLES = new Set(['gc', 'admin', 'projectManager']);
-
 // base64url token (no +, /, =), matching sendBidRequestRoute.
 function generateInviteToken(): string {
   return randomBytes(18).toString('base64url');
@@ -107,6 +121,15 @@ function escapeHtml(s: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+/** Stored URLs go into vendor email href/src: https-only + escaped,
+ *  so a stored '"><a href=evil>' cannot break out of the attribute. */
+function safeHref(raw: unknown): string {
+  try {
+    const u = new URL(String(raw || ''));
+    return u.protocol === 'https:' ? escapeHtml(u.href) : '#';
+  } catch { return '#'; }
 }
 
 function buildPackageEmailHtml(args: {
@@ -139,7 +162,7 @@ function buildPackageEmailHtml(args: {
     const plansHtml = td.plans && td.plans.length > 0
       ? `<div style="margin:12px 0 4px 0;">
           <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.6px;color:#8a6a2c;margin-bottom:6px;">Plans / Documents (${td.plans.length})</div>
-          ${td.plans.map(p => `<div style="margin:0 0 6px 0;"><a href="${p.url}" style="display:inline-block;background:#ffffff;border:1px solid #C9A96E;color:#141414;text-decoration:none;padding:8px 14px;border-radius:4px;font-size:13px;font-weight:500;">⬇ ${escapeHtml(p.name)}${typeof p.size === 'number' && p.size > 0 ? ` <span style="color:#888;font-weight:400;">(${formatBytes(p.size)})</span>` : ''}</a></div>`).join('')}
+          ${td.plans.map(p => `<div style="margin:0 0 6px 0;"><a href="${safeHref(p.url)}" style="display:inline-block;background:#ffffff;border:1px solid #C9A96E;color:#141414;text-decoration:none;padding:8px 14px;border-radius:4px;font-size:13px;font-weight:500;">⬇ ${escapeHtml(p.name)}${typeof p.size === 'number' && p.size > 0 ? ` <span style="color:#888;font-weight:400;">(${formatBytes(p.size)})</span>` : ''}</a></div>`).join('')}
         </div>`
       : '';
     // Selections table — surfaces what the client picked so subs bid against
@@ -154,7 +177,7 @@ function buildPackageEmailHtml(args: {
               ${td.selections.map(s => `
                 <tr>
                   <td style="vertical-align:top;padding:6px 8px 6px 0;width:64px;">
-                    ${s.imageUrl ? `<img src="${s.imageUrl}" alt="${escapeHtml(s.productName || s.category || 'Selection')}" style="width:56px;height:56px;object-fit:cover;border-radius:4px;border:1px solid #e5e3da;display:block;" />` : `<div style="width:56px;height:56px;border-radius:4px;border:1px solid #e5e3da;background:#FAFAF6;"></div>`}
+                    ${s.imageUrl ? `<img src="${safeHref(s.imageUrl)}" alt="${escapeHtml(s.productName || s.category || 'Selection')}" style="width:56px;height:56px;object-fit:cover;border-radius:4px;border:1px solid #e5e3da;display:block;" />` : `<div style="width:56px;height:56px;border-radius:4px;border:1px solid #e5e3da;background:#FAFAF6;"></div>`}
                   </td>
                   <td style="vertical-align:top;padding:6px 0;">
                     <div style="font-size:13px;font-weight:600;color:#141414;">${escapeHtml(s.productName || s.category || 'Selection')}</div>
@@ -165,7 +188,7 @@ function buildPackageEmailHtml(args: {
                       ${s.category && s.description ? ' · ' : ''}
                       ${s.description ? `<span>${escapeHtml(s.description)}</span>` : ''}
                     </div>
-                    ${s.productUrl ? `<div style="margin-top:4px;"><a href="${s.productUrl}" style="font-size:12px;color:#8a6a2c;text-decoration:underline;">View product</a></div>` : ''}
+                    ${s.productUrl ? `<div style="margin-top:4px;"><a href="${safeHref(s.productUrl)}" style="font-size:12px;color:#8a6a2c;text-decoration:underline;">View product</a></div>` : ''}
                   </td>
                 </tr>
               `).join('')}
@@ -300,17 +323,42 @@ export function registerBidPackageDispatchRoute(
         return res.status(401).json({ error: 'Sign in required' });
       }
       const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+      // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+      // inside this handler too — it verifies its own token, so it must
+      // not depend on the global /api middleware having run first. A
+      // pre-cutoff session is rejected with 401 before any role check
+      // or write.
+      if (!isSessionAfterCutoff(decoded)) {
+        return res.status(401).json({ error: 'Session expired — please sign in again' });
+      }
       const senderUid = decoded.uid;
 
-      const userSnap = await db.collection('users').doc(senderUid).get();
-      const role = userSnap.exists ? (userSnap.data() as any).role : null;
-      if (!role || !STAFF_ROLES.has(String(role))) {
-        return res.status(403).json({ error: 'Only staff can dispatch bid packages' });
+      // SKY-003 round 13 (Fix 4): production write suspension — see
+      // submitBidRoute.ts. 503 before any write while the flag is on.
+      if (await isBidsWriteSuspended(db)) {
+        return res.status(503).json({ error: BIDS_SUSPENDED_MESSAGE });
       }
 
       const data = (req.body || {}) as DispatchPayload;
       if (!data.projectId || !data.bidPackageId) {
         return res.status(400).json({ error: 'Missing projectId or bidPackageId' });
+      }
+
+      // SKY-003 round 14 follow-up (Claude round-14 verification):
+      // assignment-scope the staff gate, mirroring the send route
+      // (round 14 Fix 5). Previously any projectManager could
+      // dispatch invitations — mint bearer tokens and email/SMS
+      // vendors — on ANY project, assigned or not, while submit /
+      // record-manual / award / send all scope PMs to assigned
+      // projects. admin/gc anywhere; projectManager only when
+      // assignedUserIds contains their uid; everyone else (client,
+      // sub, designer — no designer flow calls dispatch — missing
+      // profile) is refused. Checked after payload validation
+      // (the projectId is needed) and before the package is loaded,
+      // any token minted, or any email/SMS sent.
+      const senderAccess = await staffProjectAccess(db, senderUid, data.projectId, { requestedOrgId: requestedOrgIdFromReq(req) });
+      if (!senderAccess.allowed) {
+        return res.status(403).json({ error: 'Only staff assigned to this project can dispatch bid packages' });
       }
 
       // Load the bidPackage parent
@@ -334,10 +382,20 @@ export function registerBidPackageDispatchRoute(
       }
 
       // Group vendors across trades. Dedup by contactId (preferred) or email.
-      // The package's bidRequests are written client-side and don't always
-      // carry an inviteToken — without one the magic link is dead. Mint and
-      // persist a token (+ its public lookup doc) whenever it's missing.
-      const tokenExpiresAt = admin.firestore.Timestamp.fromDate(new Date(Date.now() + 90 * 86_400_000));
+      // SKY-003 round 13 (Fix 6): invite tokens are bearer capabilities
+      // for the public magic-link endpoint and must NOT be stored on
+      // the bidRequest document — any invited sub reading the request
+      // would read every other vendor's token. Stored vendors[] rows
+      // no longer carry one, so a token is minted in memory whenever
+      // the row lacks one, its public lookup doc is written, and the
+      // token is used for the email link. It is NEVER written back
+      // onto the vendors[] array. A resend therefore mints a fresh
+      // token each time; earlier tokens stay valid via their lookup
+      // docs until expiry (90 days).
+      const tokenExpiresAt = Timestamp.fromDate(new Date(Date.now() + 90 * 86_400_000));
+      const tokenOrgId = await resolveOrgIdForWrite(db as any, { projectId: data.projectId, uid: senderUid });
+      // Builder 2: only the project org's blacklist applies.
+      const blacklistOrgId = await blacklistOrgIdForProject(db, data.projectId);
       const tokenWrites: Promise<any>[] = [];
       const bundles = new Map<string, VendorBundle>();
       for (const doc of reqSnap.docs) {
@@ -345,25 +403,77 @@ export function registerBidPackageDispatchRoute(
         const trade = String(br.trade || '').trim();
         if (!trade) continue;
         const vendors = (br.vendors as VendorEntry[]) || [];
-        let vendorsMutated = false;
+        // Sub blacklist (Tyler, Dec 17, 2026): a sub blacklisted after
+        // the package was drafted still gets nothing — no token, no
+        // email, no SMS.
+        const blockedIdx = await blacklistedVendorIndexes(db, vendors, blacklistOrgId);
         for (let i = 0; i < vendors.length; i++) {
+          if (blockedIdx.has(i)) continue;
           const v = vendors[i];
           let token = String(v.inviteToken || '').trim();
-          if (!token) {
-            token = generateInviteToken();
-            v.inviteToken = token;
-            vendorsMutated = true;
+          if (!token) token = generateInviteToken();
+          {
+            // Wave34 hash-at-rest + legacy migration; Wave35: a reused
+            // token whose lookup doc is revoked is never resurrected —
+            // mint a fresh token instead. The write is transactional:
+            // hashed doc set + legacy plaintext doc deleted (only if
+            // it is truly the plaintext doc for this token), so a
+            // resend actually removes plaintext from storage.
+            const reusedHash = hashBearerToken(token);
+            const [hashedSnap, legacySnap] = await Promise.all([
+              db.collection('bidInviteTokens').doc(reusedHash).get(),
+              db.collection('bidInviteTokens').doc(token).get(),
+            ]);
+            const hd0 = hashedSnap.exists ? (hashedSnap.data() as any) : null;
+            const ld0 = legacySnap.exists ? (legacySnap.data() as any) : null;
+            const revoked = (hd0?.status === 'revoked')
+              || (ld0?.token === token && ld0?.status === 'revoked');
+            // A reused token already bound to a different request/
+            // vendor must never be overwritten to point here (the old
+            // emailed link would silently retarget) — mint fresh.
+            const boundElsewhere =
+              (hd0 && (hd0.projectId !== data.projectId || hd0.bidRequestId !== doc.id || hd0.vendorIndex !== i))
+              || (ld0?.token === token && !ld0?.tokenHash
+                && (ld0.projectId !== data.projectId || ld0.bidRequestId !== doc.id || ld0.vendorIndex !== i));
+            const replacedToken = token;
+            if (revoked || boundElsewhere) token = generateInviteToken();
+            if (token !== replacedToken && ld0?.token === replacedToken && !ld0?.tokenHash) {
+              // Remove the replaced token's legacy plaintext doc.
+              tokenWrites.push(db.collection('bidInviteTokens').doc(replacedToken).delete().then(() => true));
+            }
+            const finalToken = token;
+            const finalHash = hashBearerToken(finalToken);
             tokenWrites.push(
-              db.collection('bidInviteTokens').doc(token).set({
-                token,
-                projectId: data.projectId,
-                bidRequestId: doc.id,
-                vendorIndex: i,
-                vendorName: v.vendorName,
-                contactId: v.contactId || null,
-                vendorEmail: v.email || null,
-                expiresAt: tokenExpiresAt,
-                createdAt: admin.firestore.FieldValue.serverTimestamp(),
+              db.runTransaction(async (tx: any) => {
+                const hashedRef = db.collection('bidInviteTokens').doc(finalHash);
+                const legacyRef = db.collection('bidInviteTokens').doc(finalToken);
+                const [h, l] = await Promise.all([tx.get(hashedRef), tx.get(legacyRef)]);
+                const hd = h.exists ? (h.data() as any) : null;
+                const ld = l.exists ? (l.data() as any) : null;
+                if (hd?.status === 'revoked'
+                  || (hd && (hd.projectId !== data.projectId || hd.bidRequestId !== doc.id || hd.vendorIndex !== i))
+                  || (ld?.token === finalToken && ld?.status === 'revoked')) {
+                  // Revoked/retargeted between pre-read and tx: signal
+                  // failure so dispatch aborts BEFORE emailing a dead
+                  // or wrong link (was: silent return, email sent).
+                  return false;
+                }
+                tx.set(hashedRef, {
+                  ...(tokenOrgId ? { orgId: tokenOrgId } : {}),
+                  tokenHash: finalHash,
+                  projectId: data.projectId,
+                  bidRequestId: doc.id,
+                  vendorIndex: i,
+                  vendorName: v.vendorName,
+                  contactId: v.contactId || null,
+                  vendorEmail: v.email || null,
+                  expiresAt: tokenExpiresAt,
+                  createdAt: FieldValue.serverTimestamp(),
+                });
+                if (l.exists && (l.data() as any)?.token === finalToken && !(l.data() as any)?.tokenHash) {
+                  tx.delete(legacyRef);
+                }
+                return true;
               }),
             );
           }
@@ -415,15 +525,22 @@ export function registerBidPackageDispatchRoute(
           }
           if (!bundle.bidRequestIds.includes(doc.id)) bundle.bidRequestIds.push(doc.id);
         }
-        // Persist newly-minted tokens back onto the bidRequest's vendors array.
-        if (vendorsMutated) tokenWrites.push(doc.ref.update({ vendors }));
+        // SKY-003 round 13 (Fix 6): newly-minted tokens are written
+        // to the bidInviteTokens lookup docs ONLY — never back onto
+        // the bidRequest's vendors[] array (see the comment above).
       }
       // Tokens must be resolvable before we email their links.
       if (tokenWrites.length) {
         try {
-          await Promise.all(tokenWrites);
+          const outcomes = await Promise.all(tokenWrites);
+          if (outcomes.some((o) => o === false)) {
+            console.error('[bidPackageDispatch] token revoked/retargeted during dispatch; aborting before send');
+            return res.status(409).json({ error: 'An invitation link changed during dispatch. Please retry.' });
+          }
         } catch (e: any) {
+          // Never email links whose lookup docs did not persist.
           console.error('[bidPackageDispatch] token persistence failed:', e?.message || e);
+          return res.status(500).json({ error: 'Invitation links could not be saved. Please retry.' });
         }
       }
 
@@ -516,7 +633,7 @@ export function registerBidPackageDispatchRoute(
       // Channel governance: honor the admin's 'bid_invitation' (audience: sub)
       // config — whether email/SMS are enabled and the SMS template. The branded
       // magic-link email HTML is preserved; config only gates it on/off.
-      const inviteFlow = await loadFlowFor(db, 'bid_invitation', 'sub');
+      const inviteFlow = await loadFlowFor(db, 'bid_invitation', 'sub', data.projectId);
       const inviteStep = inviteFlow.steps?.[0];
       const allowInviteEmail = inviteFlow.enabled !== false && inviteStep?.channels?.email !== false;
       const allowInviteSms = inviteFlow.enabled !== false && inviteStep?.channels?.sms === true;
@@ -604,7 +721,7 @@ export function registerBidPackageDispatchRoute(
 
       // Persist dispatch summary on the bidPackage doc for audit / dashboard.
       await pkgRef.set({
-        dispatchedAt: admin.firestore.FieldValue.serverTimestamp(),
+        dispatchedAt: FieldValue.serverTimestamp(),
         dispatchedBy: senderUid,
         dispatchSummary: {
           uniqueVendors: bundles.size,

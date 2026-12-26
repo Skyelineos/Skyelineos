@@ -168,7 +168,7 @@ export function ProjectChat({ projectId }: { projectId: string }) {
         setChannels(visible);
         setActiveId(prev => prev || visible[0]?.id || '');
         setLoading(false);
-      });
+      }, isStaff ? undefined : { memberUid: uid });
     })();
     return () => unsub();
   }, [projectId, uid, isStaff]);

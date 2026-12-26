@@ -1,4 +1,4 @@
-// Google Calendar event stub
+// Google Calendar task events
 // ==========================
 //
 // The full Calendar REST call is wired up so we can flip
@@ -23,7 +23,7 @@
 //   • happy path → return the event id (also logged for traceability)
 
 import type { ProjectTask } from './projectTaskEngine';
-import type { Firestore } from 'firebase-admin/firestore';
+import { Timestamp, type Firestore } from 'firebase-admin/firestore';
 
 const CALENDAR_API_BASE = 'https://www.googleapis.com/calendar/v3/calendars/primary/events';
 
@@ -77,18 +77,19 @@ export async function getServerCalendarToken(db: Firestore): Promise<string | nu
     }
     const tokens: any = await res.json();
     const newExpiresAt = now + (tokens.expires_in ?? 3600) * 1_000;
-    // Persist refreshed token back to Firestore.
-    await db.collection('ingestion_lab').doc('config').set(
-      {
-        calendar: {
-          accessToken: tokens.access_token,
-          expiresAt: { toMillis: () => newExpiresAt, seconds: Math.floor(newExpiresAt / 1000), nanoseconds: 0 },
-          refreshToken: tokens.refresh_token ?? cal.refreshToken,
-          updatedAt: new Date().toISOString(),
-        },
-      },
-      { merge: true },
-    );
+    // Persist refreshed token back to Firestore. Dot-path update, not
+    // set({calendar:{...}},{merge:true}): merge is top-level only, so
+    // the old write replaced the whole calendar map — wiping email /
+    // scope / orgId / connectedByUid the OAuth flow stamped — and its
+    // expiresAt was a plain object carrying a toMillis *function*,
+    // which Firestore rejects, so the refresh threw and the caller got
+    // null even though Google had issued a token.
+    await db.collection('ingestion_lab').doc('config').update({
+      'calendar.accessToken': tokens.access_token,
+      'calendar.expiresAt': Timestamp.fromMillis(newExpiresAt),
+      'calendar.refreshToken': tokens.refresh_token ?? cal.refreshToken,
+      'calendar.updatedAt': new Date().toISOString(),
+    });
     return tokens.access_token as string;
   } catch (err: any) {
     console.error('[calendarService] getServerCalendarToken error:', err?.message);

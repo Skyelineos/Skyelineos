@@ -25,19 +25,23 @@ import { useToast } from '@/hooks/use-toast';
 import { apiRequest } from '@/lib/queryClient';
 import { User, Calendar, Mail, Shield, RefreshCw } from 'lucide-react';
 
-// Role configuration
+// Role configuration — canonical server vocabulary
+// (functions/src/auth/adminUsersRoute.ts ADMIN_USER_ROLES). The old
+// 'accountant'/'subcontractor' values were rejected by the server.
 const ROLES = [
   { value: 'admin', label: 'Administrator', description: 'Full system access', color: 'bg-red-100 text-red-800' },
-  { value: 'projectManager', label: 'Project Manager', description: 'Runs projects end-to-end; no billing/settings access', color: 'bg-blue-100 text-blue-800' },
-  { value: 'accountant', label: 'Accountant', description: 'Financial management access', color: 'bg-green-100 text-green-800' },
-  { value: 'client', label: 'Client', description: 'View project progress', color: 'bg-purple-100 text-purple-800' },
-  { value: 'subcontractor', label: 'Subcontractor', description: 'Bid on projects and manage tasks', color: 'bg-orange-100 text-orange-800' },
+  { value: 'gc', label: 'Skyeline Team', description: 'GC-level access to projects, billing, and settings', color: 'bg-blue-100 text-blue-800' },
+  { value: 'projectManager', label: 'Project Manager', description: 'Runs projects end-to-end; no billing/settings access', color: 'bg-sky-100 text-sky-800' },
+  { value: 'client', label: 'Home Owner', description: 'View project progress', color: 'bg-purple-100 text-purple-800' },
+  { value: 'sub', label: 'Subcontractor', description: 'Bid on projects and manage tasks', color: 'bg-orange-100 text-orange-800' },
   { value: 'designer', label: 'Designer', description: 'Design and document management', color: 'bg-pink-100 text-pink-800' },
+  { value: 'pending_gc', label: 'Pending Approval', description: 'Signed up; waiting for admin approval', color: 'bg-yellow-100 text-yellow-800' },
 ];
 
 // User type definition
 interface UserData {
-  id: number;
+  // Firebase Auth uid string (users/{uid} doc id), not a numeric id.
+  id: string;
   email: string;
   fullName: string | null;
   username: string | null;
@@ -71,27 +75,51 @@ export function EditUserModal({ open, onOpenChange, user }: EditUserModalProps) 
         fullName: user.fullName || '',
         username: user.username || '',
         role: user.role,
-        isActive: user.isActive,
+        isActive: user.isActive !== false,
       });
     }
   }, [user]);
 
-  // Update user mutation
+  // One sequential submit: profile, then role, then status. The old
+  // code fired three mutations in parallel, so a role/status failure
+  // could land after the success toast (and the modal closed on the
+  // profile leg alone). Now the first failure stops the rest, the
+  // modal stays open, and the list is refreshed either way because an
+  // earlier leg may already have applied.
   const updateUserMutation = useMutation({
-    mutationFn: async (updateData: Partial<typeof formData>) => {
+    mutationFn: async () => {
       if (!user) throw new Error('No user selected');
-      
-      return apiRequest(`/api/admin/users/${user.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify(updateData),
-        headers: { 'Content-Type': 'application/json' },
-      });
+      const profile: { fullName?: string; username?: string | null } = {};
+      if (formData.fullName !== (user.fullName || '')) profile.fullName = formData.fullName;
+      if (formData.username !== (user.username || '')) {
+        profile.username = formData.username || null;
+      }
+      if (Object.keys(profile).length > 0) {
+        await apiRequest(`/api/admin/users/${user.id}`, {
+          method: 'PATCH',
+          // Explicit: a string body otherwise relies on apiRequest's
+          // default JSON content-type (verified in queryClient.ts).
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(profile),
+        });
+      }
+      if (formData.role !== user.role) {
+        await apiRequest(`/api/admin/users/${user.id}/role`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ role: formData.role }),
+        });
+      }
+      if (formData.isActive !== (user.isActive !== false)) {
+        await apiRequest(`/api/admin/users/${user.id}/status`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ isActive: formData.isActive }),
+        });
+      }
     },
     onSuccess: () => {
-      toast({
-        title: 'Success',
-        description: 'User updated successfully',
-      });
+      toast({ title: 'Success', description: 'User updated successfully' });
       queryClient.invalidateQueries({ queryKey: ['/api/admin/users'] });
       handleClose();
     },
@@ -101,70 +129,14 @@ export function EditUserModal({ open, onOpenChange, user }: EditUserModalProps) 
         description: error.message || 'Failed to update user',
         variant: 'destructive',
       });
-    },
-  });
-
-  // Update user role mutation (separate for specific role changes)
-  const updateRoleMutation = useMutation({
-    mutationFn: async (role: string) => {
-      if (!user) throw new Error('No user selected');
-      
-      return apiRequest(`/api/admin/users/${user.id}/role`, {
-        method: 'PATCH',
-        body: JSON.stringify({ role }),
-        headers: { 'Content-Type': 'application/json' },
-      });
-    },
-    onSuccess: () => {
-      toast({
-        title: 'Success',
-        description: 'User role updated successfully',
-      });
       queryClient.invalidateQueries({ queryKey: ['/api/admin/users'] });
     },
-    onError: (error: any) => {
-      toast({
-        title: 'Error',
-        description: error.message || 'Failed to update user role',
-        variant: 'destructive',
-      });
-    },
   });
 
-  // Update user status mutation (separate for status changes)
-  const updateStatusMutation = useMutation({
-    mutationFn: async (isActive: boolean) => {
-      if (!user) throw new Error('No user selected');
-      
-      return apiRequest(`/api/admin/users/${user.id}/status`, {
-        method: 'PATCH',
-        body: JSON.stringify({ isActive }),
-        headers: { 'Content-Type': 'application/json' },
-      });
-    },
-    onSuccess: (_, isActive) => {
-      toast({
-        title: 'Success',
-        description: `User ${isActive ? 'activated' : 'deactivated'} successfully`,
-      });
-      queryClient.invalidateQueries({ queryKey: ['/api/admin/users'] });
-    },
-    onError: (error: any) => {
-      toast({
-        title: 'Error',
-        description: error.message || 'Failed to update user status',
-        variant: 'destructive',
-      });
-    },
-  });
-
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    
     if (!user) return;
-
-    // Basic validation
-    if (!formData.fullName || !formData.role) {
+    if (!formData.fullName.trim() || !formData.role) {
       toast({
         title: 'Validation Error',
         description: 'Please fill in all required fields',
@@ -172,39 +144,16 @@ export function EditUserModal({ open, onOpenChange, user }: EditUserModalProps) 
       });
       return;
     }
-
-    // Prepare update data (only changed fields)
-    const updateData: Partial<typeof formData> = {};
-    
-    if (formData.fullName !== (user.fullName || '')) {
-      updateData.fullName = formData.fullName;
-    }
-    
-    if (formData.username !== (user.username || '')) {
-      updateData.username = formData.username || undefined;
-    }
-
-    // Update general fields if they changed
-    if (Object.keys(updateData).length > 0) {
-      updateUserMutation.mutate(updateData);
-    }
-
-    // Update role separately if changed
-    if (formData.role !== user.role) {
-      updateRoleMutation.mutate(formData.role);
-    }
-
-    // Update status separately if changed
-    if (formData.isActive !== user.isActive) {
-      updateStatusMutation.mutate(formData.isActive);
-    }
-
-    // If no changes, just close
-    if (Object.keys(updateData).length === 0 && 
-        formData.role === user.role && 
-        formData.isActive === user.isActive) {
+    const unchanged =
+      formData.fullName === (user.fullName || '') &&
+      formData.username === (user.username || '') &&
+      formData.role === user.role &&
+      formData.isActive === (user.isActive !== false);
+    if (unchanged) {
       handleClose();
+      return;
     }
+    updateUserMutation.mutate();
   };
 
   const handleClose = () => {
@@ -224,7 +173,7 @@ export function EditUserModal({ open, onOpenChange, user }: EditUserModalProps) 
 
   const currentRoleConfig = getRoleConfig(user.role);
   const selectedRoleConfig = getRoleConfig(formData.role);
-  const isSubmitting = updateUserMutation.isPending || updateRoleMutation.isPending || updateStatusMutation.isPending;
+  const isSubmitting = updateUserMutation.isPending;
 
   return (
     <Dialog open={open} onOpenChange={handleClose}>
@@ -363,7 +312,7 @@ export function EditUserModal({ open, onOpenChange, user }: EditUserModalProps) 
             </div>
 
             {/* Status Change Warning */}
-            {formData.isActive !== user.isActive && (
+            {formData.isActive !== (user.isActive !== false) && (
               <Card className={formData.isActive ? "bg-green-50 border-green-200" : "bg-red-50 border-red-200"}>
                 <CardContent className="p-3">
                   <div className="text-sm">

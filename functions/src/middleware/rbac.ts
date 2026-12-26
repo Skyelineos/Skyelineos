@@ -16,8 +16,10 @@
 //   requireStaff   → admin, gc, projectManager       (project-operational staff)
 //   requireGcOnly  → admin, gc                       (billing/settings/admin — PM excluded)
 //   requireAdmin   → admin                           (role management, destructive)
-//   requireFinance → admin, gc, projectManager       (invoices/expenses/change orders)
-//     [same as staff — accountant role not yet defined; treat as staff for now]
+//   requireFinance → admin, gc                       (global + GC-level finance)
+//   requireProjectFinance → admin, gc, projectManager (+ requireProjectAccess:
+//                            PM only on assigned projects — expense capture)
+//   requireProjectFinanceRead → admin, gc, client     (+ requireProjectAccess)
 //   requireBidsStaff → admin, gc, projectManager     (bid management is staff-operational)
 //
 // See docs/decisions.md §D-001 for why projectManager is included in GC-level
@@ -86,12 +88,37 @@ export const requireGcOnly = requireRole('admin', 'gc');
 export const requireAdmin = requireRole('admin');
 
 /**
- * Finance-adjacent routes (invoices, expenses, change-order approval).
- * Per the audit recommendation this maps to admin/gc/projectManager today
- * (no dedicated 'accountant' role exists yet in the role vocab). If an
- * accountant role is added later, extend this list in one place.
+ * Finance routes — GLOBAL and GC-level finance (company financial summaries,
+ * invoices, client payments, cash flow, change-order creation, draw
+ * submit/mark-paid/reconcile, expense reconcile).
+ *
+ * Isolation round (Dec 14 2026, P0 #4): this used to be
+ * admin/gc/projectManager with NO project check, so a PM could read the
+ * whole company's invoices, payments, cash flow, and profitability — the
+ * exact "PM shouldn't have the financials" line D-001 draws, and wider than
+ * the Firestore rules (which read-block PMs on invoices/financials/expenses/
+ * draws/budgetItems). Now admin + gc only.
  */
-export const requireFinance = requireRole('admin', 'gc', 'projectManager');
+export const requireFinance = requireRole('admin', 'gc');
+
+/**
+ * Project-scoped finance OPERATIONS a PM may perform on an assigned project
+ * (on-site receipt capture + confirming the captured expense). MUST be
+ * paired with requireProjectAccess (or requireExpenseProjectAccess), which
+ * limits a PM to projects whose assignedUserIds contains them. Mirrors the
+ * expenses Firestore rule (create: staff; read: GC-only).
+ */
+export const requireProjectFinance = requireRole('admin', 'gc', 'projectManager');
+
+/**
+ * Project finance READS (expense list, draw-period statements): GC/admin
+ * plus the project's homeowner (their draw statement). PM, sub, and
+ * designer are excluded — matches the Firestore read-block on
+ * expenses/draws for PMs (D-001) and closes the sub/designer read the old
+ * route allowed via requireProjectAccess alone. MUST be paired with
+ * requireProjectAccess so the client is limited to their own project.
+ */
+export const requireProjectFinanceRead = requireRole('admin', 'gc', 'client');
 
 /** Bid management (create/edit/delete, award, PO send). */
 export const requireBidsStaff = requireRole('admin', 'gc', 'projectManager');

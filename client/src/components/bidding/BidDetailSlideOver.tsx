@@ -18,7 +18,7 @@ import { useEffect, useState } from 'react';
 import {
   collection, query, where, getDocs,
 } from 'firebase/firestore';
-import { db } from '@/lib/firebase';
+import { db, auth } from '@/lib/firebase';
 import { useAuth } from '@/hooks/use-auth';
 import { useToast } from '@/hooks/use-toast';
 import {
@@ -76,6 +76,7 @@ export function BidDetailSlideOver({ open, projectId, bidRequestId, tradeLabel, 
   const [idx, setIdx] = useState(0);                   // which bid is displayed
   const [awardingBid, setAwardingBid] = useState<PortalBid | null>(null);
   const [sharing, setSharing] = useState(false);
+  const [deselecting, setDeselecting] = useState(false);
   const [budgetChannelId, setBudgetChannelId] = useState<string | null>(null);
 
   // Load bids whenever the panel opens / bidRequestId changes.
@@ -151,11 +152,43 @@ export function BidDetailSlideOver({ open, projectId, bidRequestId, tradeLabel, 
     }
   }
 
-  function handleRequestRevision() {
-    toast({
-      title: 'Revision request sent',
-      description: `${bid?.subName} will be notified to update their bid.`,
-    });
+  // Deselect / un-award (GC/admin only; server enforces). Releases the
+  // pending-paperwork hold, voids unsigned POs, reopens the request.
+  const canDeselect = ['gc', 'admin'].includes((user?.role || '').toLowerCase())
+    && (bid?.status === 'awarded' || bid?.status === 'selected_pending_paperwork');
+  async function handleDeselect() {
+    if (!bid) return;
+    if (!window.confirm(`Deselect ${bid.subName}? The bid request reopens and any unsigned purchase order for this bid is voided.`)) return;
+    setDeselecting(true);
+    try {
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) throw new Error('Not signed in');
+      const res = await fetch('/api/bids/deselect', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${idToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bidId: bid.id, projectId }),
+      });
+      const data = await res.json().catch(() => ({} as any));
+      if (!res.ok || !data.ok) throw new Error(data?.error || `Deselect failed (status ${res.status})`);
+      toast({ title: 'Bid deselected', description: 'The bid request is open again.' });
+      onClose();
+    } catch (e: any) {
+      toast({ title: 'Deselect failed', description: e?.message || String(e), variant: 'destructive' });
+    } finally {
+      setDeselecting(false);
+    }
+  }
+
+  async function handleRequestRevision() {
+    try {
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) throw new Error('Not signed in');
+      const res = await fetch('/api/bids/request-revision', { method:'POST', headers:{Authorization:`Bearer ${idToken}`,'Content-Type':'application/json'}, body:JSON.stringify({bidId:bid?.id,projectId}) });
+      const data = await res.json().catch(()=>({} as any));
+      if (!res.ok || !data.ok) throw new Error(data?.error || 'Revision request failed');
+      toast({ title:'Revision requested', description:`${bid?.subName}'s bid is marked revision requested.` });
+      onClose();
+    } catch(e:any){ toast({title:'Revision request failed',description:e?.message||String(e),variant:'destructive'}); }
   }
 
   return (
@@ -233,6 +266,9 @@ export function BidDetailSlideOver({ open, projectId, bidRequestId, tradeLabel, 
                       {bid.status === 'awarded' && (
                         <Badge className="text-[11px] bg-green-600 text-white border-0">Awarded</Badge>
                       )}
+                      {bid.status === 'selected_pending_paperwork' && (
+                        <Badge className="text-[11px] bg-amber-500 text-white border-0">Selected — pending paperwork</Badge>
+                      )}
                       {bids.length > 1 && idx === 0 && bid.status !== 'awarded' && (
                         <Badge className="text-[11px] border-0" style={{ backgroundColor: '#C9A96E', color: '#fff' }}>
                           Lowest
@@ -268,7 +304,7 @@ export function BidDetailSlideOver({ open, projectId, bidRequestId, tradeLabel, 
                 {bid.pricing && (
                   <div>
                     <div className="text-xs uppercase tracking-wide text-gray-400 mb-2">Pricing Breakdown</div>
-                    <div className="grid grid-cols-3 gap-2">
+                    <div className="grid grid-cols-1 min-[480px]:grid-cols-3 gap-2">
                       {[
                         { label: 'Overhead', value: bid.pricing.overheadPct },
                         { label: 'Profit', value: bid.pricing.markupPct },
@@ -398,6 +434,30 @@ export function BidDetailSlideOver({ open, projectId, bidRequestId, tradeLabel, 
                   </div>
                 )}
 
+                {/* ── Takeoff measurements attached by sub ─────── */}
+                {bid.attachedMeasurements && bid.attachedMeasurements.length > 0 && (
+                  <div>
+                    <div className="text-xs uppercase tracking-wide text-gray-400 mb-2">Takeoff Measurements</div>
+                    <div className="rounded-lg border border-gray-100 bg-white divide-y">
+                      {bid.attachedMeasurements.map(m => (
+                        <div key={m.id} className="flex items-center justify-between gap-2 px-3 py-2 text-sm">
+                          <span className="min-w-0">
+                            <span className="block truncate text-[#141414]">{m.label}</span>
+                            <span className="block text-xs text-gray-400 truncate">
+                              {[m.planName, m.pageNumber ? `p.${m.pageNumber}` : null,
+                                m.type !== 'count' && m.scaleVerified !== undefined ? (m.scaleVerified ? 'scale verified (sub-reported)' : 'scale NOT verified') : null,
+                              ].filter(Boolean).join(' · ')}
+                            </span>
+                          </span>
+                          <span className="font-mono text-xs flex-shrink-0">
+                            {Number(m.value).toLocaleString()} {m.unit}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {/* ── Attachments ───────────────────────────────── */}
                 {bid.attachments && bid.attachments.length > 0 && (
                   <div>
@@ -433,7 +493,7 @@ export function BidDetailSlideOver({ open, projectId, bidRequestId, tradeLabel, 
                   onClick={() => setAwardingBid(bid)}
                 >
                   <Award className="w-4 h-4" />
-                  Award Bid
+                  {bid.status === 'selected_pending_paperwork' ? 'Finalize Award' : 'Award Bid'}
                 </Button>
               )}
               {bid.status === 'awarded' && (
@@ -441,6 +501,23 @@ export function BidDetailSlideOver({ open, projectId, bidRequestId, tradeLabel, 
                   <CheckCircle2 className="w-4 h-4" />
                   This bid has been awarded
                 </div>
+              )}
+              {bid.status === 'selected_pending_paperwork' && (
+                <div className="flex items-center justify-center gap-2 text-sm text-amber-700 font-medium py-1">
+                  <CheckCircle2 className="w-4 h-4" />
+                  Selected — waiting on paperwork
+                </div>
+              )}
+              {canDeselect && (
+                <Button
+                  variant="outline"
+                  className="w-full gap-2 text-red-700 border-red-200 hover:bg-red-50 h-10"
+                  onClick={handleDeselect}
+                  disabled={deselecting}
+                >
+                  <XCircle className="w-4 h-4" />
+                  {deselecting ? 'Deselecting…' : bid.status === 'awarded' ? 'Deselect (un-award) bid' : 'Deselect bid'}
+                </Button>
               )}
 
               {/* Secondary actions */}

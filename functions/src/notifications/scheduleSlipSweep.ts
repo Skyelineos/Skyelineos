@@ -28,6 +28,7 @@ function toneFor(target: Date, status: string): { tone: Tone; days: number } {
 export const scheduleSlipSweep = onSchedule(
   {
     schedule: '30 7 * * *', // 7:30am every day (after dueSweep at 7am)
+    memory: '512MiB',
     timeZone: 'America/Denver',
   },
   async () => {

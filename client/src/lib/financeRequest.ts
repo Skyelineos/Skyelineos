@@ -1,16 +1,13 @@
-import { auth } from '@/lib/firebase';
+import { authFetch } from '@/lib/authFetch';
 
 export async function financeRequest<T>(
   url: string,
   body?: object
 ): Promise<T> {
-  const user = auth.currentUser;
-  if (!user) throw new Error('Sign in to SkyelineOS.');
-  const response = await fetch(url, {
+  const response = await authFetch(url, {
     method: body ? 'POST' : 'GET',
     cache: 'no-store',
     headers: {
-      Authorization: 'Bearer ' + (await user.getIdToken()),
       'Content-Type': 'application/json',
     },
     body: body ? JSON.stringify(body) : undefined,

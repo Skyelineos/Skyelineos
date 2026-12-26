@@ -22,12 +22,12 @@ export default function PaymentDashboard({ projectId }: PaymentDashboardProps) {
   const [statusFilter, setStatusFilter] = useState('all');
 
   // Fetch invoices for the project
-  const { data: invoices = [], isLoading: invoicesLoading } = useQuery<any>({
+  const { data: invoices = [], isLoading: invoicesLoading, isError: invoicesError, refetch: refetchInvoices } = useQuery<any>({
     queryKey: [`/api/invoices/project/${projectId}`]
   });
 
   // Fetch purchase orders for the project
-  const { data: purchaseOrders = [], isLoading: posLoading } = useQuery<any>({
+  const { data: purchaseOrders = [], isLoading: posLoading, isError: posError, refetch: refetchPos } = useQuery<any>({
     queryKey: [`/api/purchase-orders/project/${projectId}`]
   });
 
@@ -75,6 +75,15 @@ export default function PaymentDashboard({ projectId }: PaymentDashboardProps) {
     return (
       <div className="flex items-center justify-center h-64">
         <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-accent"></div>
+      </div>
+    );
+  }
+
+  if (invoicesError || posError) {
+    return (
+      <div className="rounded-md border border-red-200 bg-red-50 p-4 text-sm text-red-800 flex items-center justify-between gap-3">
+        <span>Couldn't load payments — totals are unknown, not $0.</span>
+        <Button variant="outline" size="sm" onClick={() => { refetchInvoices(); refetchPos(); }}>Retry</Button>
       </div>
     );
   }

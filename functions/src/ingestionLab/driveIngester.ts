@@ -18,6 +18,7 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { google } from 'googleapis';
 import { PDFParse } from 'pdf-parse';
 import { adminOnly } from './adminAuth';
@@ -90,7 +91,7 @@ export function registerDriveIngester(app: Express, db: FirebaseFirestore.Firest
               content,
               contentMime,
               attachmentRefs: [],
-              ingestedAt: admin.firestore.FieldValue.serverTimestamp(),
+              ingestedAt: FieldValue.serverTimestamp(),
               ingestedByUid: req.user.uid,
               processedAt: null,
               processedItemId: null,
@@ -113,7 +114,7 @@ export function registerDriveIngester(app: Express, db: FirebaseFirestore.Firest
       }
 
       await configRef(db).set(
-        { lastDriveIngestAt: admin.firestore.FieldValue.serverTimestamp() },
+        { lastDriveIngestAt: FieldValue.serverTimestamp() },
         { merge: true },
       );
 

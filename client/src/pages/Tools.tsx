@@ -45,30 +45,33 @@ const TOOLS: ToolDef[] = [
   },
   {
     id: 'tile',
-    title: 'Tile Designer',
-    blurb: 'Design showers + spaces, get accurate tile counts',
+    title: 'Tile Calculator',
+    blurb: 'Area + tile size → tile, grout, thinset counts',
     description:
-      'Lay out shower walls, floors, and tile patterns. Calculates tile, bullnose, grout, and waste — ready to hand to your supplier.',
+      'Enter the area (or length x width minus openings), tile size, and grout joint. Calculates tiles, boxes, grout pounds, and thinset bags with waste — copy or print the summary for your supplier.',
     icon: Grid3X3,
-    status: 'coming-soon',
+    href: '/tools/tile',
+    status: 'available',
   },
   {
     id: 'millwork',
-    title: 'Millwork Studio',
-    blurb: '3D rooms, client material picker, takeoffs',
+    title: 'Millwork Takeoff',
+    blurb: 'Run lengths → boxes, doors, drawer fronts, trim',
     description:
-      'Build 3D rooms from your plans, apply Interior Works materials, let clients doodle their own ideas, and pull a millwork order out the other side.',
+      'Quantity takeoff from base, upper, and tall run lengths: cabinet boxes, doors, drawer fronts, crown, toe-kick, and filler. A calculator, not a 3D room designer or client material picker.',
     icon: Box,
-    status: 'coming-soon',
+    href: '/tools/millwork',
+    status: 'available',
   },
   {
     id: 'concrete',
     title: 'Concrete Calculator',
     blurb: 'Footings, foundation walls, slabs',
     description:
-      'Geometry-driven concrete yardage for footings, foundation walls, and flatwork. Includes rebar takeoff and pour-day planning notes.',
+      'Concrete yardage for slabs and footing/wall runs, with waste, order quantity rounded up to the nearest half yard, bag equivalents, and a rebar grid takeoff.',
     icon: Calculator,
-    status: 'coming-soon',
+    href: '/tools/concrete',
+    status: 'available',
   },
 ];
 

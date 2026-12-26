@@ -24,6 +24,7 @@ import {
   limit,
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { knownProgress } from '@/lib/projectProgress';
 import {
   CheckCircle2,
   Clock,
@@ -261,7 +262,7 @@ export default function ClientTimeline({ projectId }: ClientTimelineProps) {
   useEffect(() => {
     if (!projectId) return;
     const unsub = onSnapshot(
-      query(collection(db, 'tasks'), where('projectId', '==', projectId)),
+      query(collection(db, 'tasks'), where('projectId', '==', projectId), where('visibleToClient', '==', true)),
       snap => setTasks(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }))),
       () => {}
     );
@@ -350,7 +351,7 @@ export default function ClientTimeline({ projectId }: ClientTimelineProps) {
 
   const currentPhase = project?.currentPhase;
   const currentIdx = currentPhase ? CLIENT_PHASES.indexOf(currentPhase) : -1;
-  const progress = project?.progress ?? 0;
+  const progress = knownProgress(project?.progress); // null = not set
   const estCompletion = project?.estimatedCompletion;
   const daysLeft = daysUntil(estCompletion);
   const completed = !!project?.actualCompletion;
@@ -413,7 +414,7 @@ export default function ClientTimeline({ projectId }: ClientTimelineProps) {
                   {currentIdx >= 0 && (
                     <p className="text-sm text-gray-400 mt-2">
                       Phase {currentIdx + 1} of {CLIENT_PHASES.length}
-                      {progress > 0 ? ` · ${progress}% overall complete` : ''}
+                      {progress !== null ? ` · ${progress}% overall complete` : ' · progress not set yet'}
                     </p>
                   )}
                 </div>
@@ -444,7 +445,7 @@ export default function ClientTimeline({ projectId }: ClientTimelineProps) {
               </div>
 
               {/* Overall progress bar */}
-              {progress > 0 && (
+              {progress !== null && (
                 <div className="mt-5">
                   <div className="h-2 bg-white/10 rounded-full overflow-hidden">
                     <div

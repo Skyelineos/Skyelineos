@@ -7,7 +7,7 @@ import { FastScheduleCard, FastUrgentCard, FastProjectsCard } from '@/components
 import { CashFlowForecastCard } from '@/components/dashboard/CashFlowForecastCard';
 import { FinancialPositionCard } from '@/components/dashboard/FinancialPositionCard';
 import { ArApRollupCard } from '@/components/dashboard/ArApRollupCard';
-import { BidFollowUpCard } from '@/components/dashboard/BidFollowUpCard';
+import { ActionCenterCard } from '@/components/dashboard/ActionCenterCard';
 import { ScheduleSlipAlarmCard } from '@/components/dashboard/ScheduleSlipAlarmCard';
 import { GCTodayFeed } from '@/components/today/GCTodayFeed';
 import { MissingTradeAlertCard } from '@/components/dashboard/MissingTradeAlertCard';
@@ -62,15 +62,20 @@ export default function Dashboard() {
         ) : (
           /* GC / admin: Today feed first — what matters today */
           <>
-            <TeamAccessRequestsCard />
+            {/* Action Center first: one ranked exception list (payables,
+                bids, selections, COs, estimates). It supersedes the old
+                Bid Follow-Up card, whose unanswered-bid rows live here
+                now with a consequence and a deep link. */}
+            <ActionCenterCard showFinancials={showFinancials} />
+            {showFinancials && <TeamAccessRequestsCard />}
             <RemindersCard />
-            <PendingReviewsCard />
+            {showFinancials && <PendingReviewsCard />}
             <SignoffQueueCard />
             <UnsignedSchedulesCard />
             <MissingTasksAlertCard />
             <MissingTradeAlertCard />
             <MissingTradeScopesCard />
-            <GCTodayFeed />
+            {showFinancials && <GCTodayFeed />}
           </>
         )}
 
@@ -95,10 +100,7 @@ export default function Dashboard() {
           {/* 6. AR/AP Rollup — GC/admin only (Stream 5). */}
           {showFinancials && <ArApRollupCard />}
 
-          {/* 7. Bid Follow-Up Needed — operational, all team members (Stream 5). */}
-          <BidFollowUpCard />
-
-          {/* 8. Schedule-Slip Alarm — operational, all team members (Stream 5). */}
+          {/* 7. Schedule-Slip Alarm — operational, all team members (Stream 5). */}
           <ScheduleSlipAlarmCard />
 
           {/* Weather card removed pending real API wire-up (was hardcoded mock data) */}

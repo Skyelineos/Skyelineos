@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
+import { filterRowsForActiveOrg, orgStamp } from '@/lib/settingsDoc';
 import { useLocation } from 'wouter';
 import {
   collection, addDoc, updateDoc, deleteDoc, doc, onSnapshot,
@@ -26,18 +27,20 @@ import { EstimateScheduleTab } from '@/components/estimates/EstimateScheduleTab'
 import { LineDescriptionButton } from '@/components/estimates/LineDescriptionButton';
 import { SubPickerButton } from '@/components/estimates/SubPickerButton';
 import { SendEstimateModal, type SendEstimateModalEstimate } from '@/components/estimates/SendEstimateModal';
+import { ProposalSignLinkDialog } from '@/components/estimates/ProposalSignLinkDialog';
 import {
   Plus, Search, MoreVertical, ChevronDown, ChevronRight,
   Trash2, Edit2, FileText, DollarSign, User, Send,
   CheckCircle2, XCircle, Clock, Copy, X, Building2, Mail,
   Hammer, Zap, Droplets, Paintbrush, Thermometer, Package,
   TreePine, Layers, Grid3X3, ShieldCheck, Ruler, Scissors,
-  Palette, AlertCircle, SlidersHorizontal, Lock, Eye, TrendingUp,
+  Palette, AlertCircle, Lock, Eye, TrendingUp,
   Check, FileSignature, Upload,
 } from 'lucide-react';
 import { lazy, Suspense } from 'react';
 import { MinimalSpinner } from '@/components/layout/MinimalSpinner';
 import { buildEstimateTemplate, TEMPLATE_SECTIONS } from '@/data/estimateTemplate';
+import { mergeTakeoffLines, takeoffItemsToEstimateLines } from '@/lib/takeoff/pushToEstimateLines';
 
 const TakeoffStudio = lazy(() => import('@/components/takeoff/TakeoffStudio'));
 const PortalBidsPanel = lazy(() =>
@@ -819,13 +822,14 @@ function LineItemRow({
 
 // ─── Kanban Card ──────────────────────────────────────────────────────────────
 
-function KanbanCard({ est, onEdit, onDelete, onMoveTo, isOrphan, onCreateLead }: {
+function KanbanCard({ est, onEdit, onDelete, onMoveTo, isOrphan, onCreateLead, onSignLink }: {
   est: Estimate;
   onEdit: () => void;
   onDelete: () => void;
   onMoveTo: (stage: PipelineStage) => void;
   isOrphan?: boolean;
   onCreateLead?: () => void;
+  onSignLink?: () => void;
 }) {
   const currentStage = getPipelineStage(est);
   return (
@@ -855,6 +859,12 @@ function KanbanCard({ est, onEdit, onDelete, onMoveTo, isOrphan, onCreateLead }:
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-52" onClick={e => e.stopPropagation()}>
             <DropdownMenuItem onClick={onEdit}><Edit2 className="h-4 w-4 mr-2" /> Edit</DropdownMenuItem>
+            {/* Sign link only for a sent proposal (API enforces the same). */}
+            {est.status === 'sent' && onSignLink && (
+              <DropdownMenuItem onClick={onSignLink}>
+                <FileSignature className="h-4 w-4 mr-2" /> Create sign link
+              </DropdownMenuItem>
+            )}
             {isOrphan && onCreateLead && (
               <>
                 <DropdownMenuSeparator />
@@ -881,12 +891,13 @@ function KanbanCard({ est, onEdit, onDelete, onMoveTo, isOrphan, onCreateLead }:
   );
 }
 
-function KanbanColumn({ stage, label, accent, estimates, onEdit, onDelete, onMoveTo, isOrphan, onCreateLead }: {
+function KanbanColumn({ stage, label, accent, estimates, onEdit, onDelete, onMoveTo, isOrphan, onCreateLead, onSignLink }: {
   stage: PipelineStage; label: string; accent: string; estimates: Estimate[];
   onEdit: (est: Estimate) => void; onDelete: (est: Estimate) => void;
   onMoveTo: (est: Estimate, stage: PipelineStage) => void;
   isOrphan?: (est: Estimate) => boolean;
   onCreateLead?: (est: Estimate) => void;
+  onSignLink?: (est: Estimate) => void;
 }) {
   return (
     <div className="flex flex-col min-w-[220px] w-[220px] flex-shrink-0">
@@ -904,6 +915,7 @@ function KanbanColumn({ stage, label, accent, estimates, onEdit, onDelete, onMov
             onMoveTo={s => onMoveTo(est, s)}
             isOrphan={isOrphan?.(est)}
             onCreateLead={onCreateLead ? () => onCreateLead(est) : undefined}
+            onSignLink={onSignLink ? () => onSignLink(est) : undefined}
           />
         ))}
         {estimates.length === 0 && (
@@ -972,14 +984,15 @@ function EstimateModal({
   const [lineStatusFilter, setLineStatusFilter] = useState<'all' | 'inc' | 'allow' | 'not-incl'>('all');
   const [saving, setSaving]         = useState(false);
   const [sendModalOpen, setSendModalOpen] = useState(false);
+  const [signLinkOpen, setSignLinkOpen] = useState(false);
   const [expandedTrades, setExpandedTrades] = useState<Set<string>>(new Set(FALLBACK_TRADES));
   // Live trade list from Firestore (same source as Contacts → Trades)
   const [firestoreTrades, setFirestoreTrades] = useState<string[]>([]);
   useEffect(() => {
     getDocs(query(collection(db, 'trades'), orderBy('name'))).then(snap => {
-      const names = snap.docs
-        .filter(d => (d.data() as any).isActive !== false)
-        .map(d => (d.data() as any).name as string)
+      const names = filterRowsForActiveOrg(snap.docs.map(d => d.data() as any))
+        .filter((d: any) => d.isActive !== false)
+        .map((d: any) => d.name as string)
         .filter(Boolean);
       if (names.length) setFirestoreTrades(names);
     }).catch(() => {});
@@ -1246,7 +1259,18 @@ function EstimateModal({
               <TakeoffStudio
                 projectId={editing.projectId || 'default'}
                 projectName={editing.title}
-                onPushToEstimate={() => { setActiveTab('details'); }}
+                onPushToEstimate={(pushItems) => {
+                  // Merge into THIS modal's line items (saved with the
+                  // estimate on Save) — writing Firestore directly here
+                  // would be clobbered by the modal's stale local state.
+                  const merged = mergeTakeoffLines(items as any[], takeoffItemsToEstimateLines(pushItems));
+                  setItems(merged.lineItems as LineItem[]);
+                  toast({
+                    title: 'Pushed to estimate',
+                    description: `${merged.added} line(s) added, ${merged.updated} updated. Add unit costs, then Save.`,
+                  });
+                  setActiveTab('details');
+                }}
               />
             </Suspense>
           </div>
@@ -1668,6 +1692,18 @@ function EstimateModal({
               <Send className="w-4 h-4 mr-1.5" /> Send to Client
             </Button>
           )}
+          {/* Sign link — sent proposals only (API 409s otherwise). The
+              link binds to the saved proposal; dialog says save first. */}
+          {editing && editing.id && status === 'sent' && (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setSignLinkOpen(true)}
+              disabled={saving}
+            >
+              <FileSignature className="w-4 h-4 mr-1.5" /> Sign link
+            </Button>
+          )}
           <Button
             onClick={handleSave}
             disabled={saving || !title.trim()}
@@ -1741,6 +1777,10 @@ function EstimateModal({
                   changeItem(measuringItemId, 'description', first.description);
                 }
                 changeItem(measuringItemId, 'takeoffMeasurementId', first.sourceMeasurementId);
+                toast({
+                  title: 'Quantity applied from takeoff',
+                  description: `${first.qty} ${first.unit} — save the estimate to keep it.`,
+                });
                 // Recalc total
                 const item = items.find(i => i.id === measuringItemId);
                 if (item) changeItem(measuringItemId, 'total', first.qty * item.unitCost);
@@ -1904,6 +1944,21 @@ function EstimateModal({
           : null
       }
     />
+    <ProposalSignLinkDialog
+      open={signLinkOpen}
+      onClose={() => setSignLinkOpen(false)}
+      estimate={
+        editing && editing.id
+          ? {
+              id: editing.id,
+              title: title.trim() || editing.title,
+              status,
+              clientName: editing.clientName || clients.find(c => c.id === clientId)?.name,
+              clientEmail: clients.find(c => c.id === clientId)?.email,
+            }
+          : null
+      }
+    />
     </>
   );
 }
@@ -1930,6 +1985,7 @@ export function EstimateBuilderContent({ projectId, projectName, embedded = fals
   const [gmailOpen, setGmailOpen]   = useState(false);
   const [importPdfOpen, setImportPdfOpen] = useState(false);
   const [importTarget, setImportTarget] = useState<Estimate | null>(null);
+  const [signLinkEst, setSignLinkEst] = useState<Estimate | null>(null);
   const [viewMode, setViewMode]     = useState<'pipeline' | 'list'>('pipeline');
 
   // ── Load estimates (optionally scoped to a project) ───────────────────────
@@ -2188,9 +2244,6 @@ export function EstimateBuilderContent({ projectId, projectName, embedded = fals
                   viewMode === 'list' ? 'bg-gray-900 text-white' : 'bg-white text-gray-600 hover:bg-gray-50'
                 }`}>List</button>
             </div>
-            <Button variant="outline" className="flex items-center gap-1.5 px-3">
-              <SlidersHorizontal className="h-4 w-4" /> Filter
-            </Button>
             <Button onClick={() => { setEditing(null); setModalOpen(true); }}
               className="flex items-center gap-2"
               style={{ backgroundColor: '#C9A96E', color: '#141414', borderColor: '#C9A96E' }}>
@@ -2212,7 +2265,8 @@ export function EstimateBuilderContent({ projectId, projectName, embedded = fals
                   onDelete={handleDelete}
                   onMoveTo={handleMoveTo}
                   isOrphan={isEstimateOrphan}
-                  onCreateLead={createLeadFromEstimate} />
+                  onCreateLead={createLeadFromEstimate}
+                  onSignLink={setSignLinkEst} />
               ))}
             </div>
           </div>
@@ -2307,6 +2361,11 @@ export function EstimateBuilderContent({ projectId, projectName, embedded = fals
                         <DropdownMenuItem onClick={() => handleGenerateContract(est)}>
                           <FileSignature className="h-4 w-4 mr-2 text-[#C9A96E]" />Generate contract
                         </DropdownMenuItem>
+                        {est.status === 'sent' && (
+                          <DropdownMenuItem onClick={() => setSignLinkEst(est)}>
+                            <FileSignature className="h-4 w-4 mr-2" />Create sign link
+                          </DropdownMenuItem>
+                        )}
                         <DropdownMenuItem onClick={() => { setImportTarget(est); setGmailOpen(true); }}>
                           <Mail className="h-4 w-4 mr-2 text-red-500" />Add bids from Gmail
                         </DropdownMenuItem>
@@ -2352,6 +2411,24 @@ export function EstimateBuilderContent({ projectId, projectName, embedded = fals
         clients={clients}
         onSave={handleSave}
         prefillProject={prefillProject}
+      />
+
+      <ProposalSignLinkDialog
+        open={!!signLinkEst}
+        onClose={() => setSignLinkEst(null)}
+        estimate={
+          signLinkEst
+            ? {
+                id: signLinkEst.id,
+                title: signLinkEst.title,
+                status: signLinkEst.status,
+                clientName: signLinkEst.clientName,
+                clientEmail: signLinkEst.clientId
+                  ? clients.find(c => c.id === signLinkEst.clientId)?.email
+                  : undefined,
+              }
+            : null
+        }
       />
 
       <GmailBidImporter

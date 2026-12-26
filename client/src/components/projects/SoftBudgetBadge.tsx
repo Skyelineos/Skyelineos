@@ -23,6 +23,10 @@ export function SoftBudgetBadge({ projectId, lastDesignChangeAt }: {
         const contracts = snap.docs.map(d => ({ id: d.id, ...(d.data() as any) })) as Contract[];
         setReadiness(computeBudgetReadiness({ projectId, contracts, lastDesignChangeAt }));
       },
+      // Contracts are GC/admin-scoped; a PM listener is denied. Degrade
+      // to no badge instead of an uncaught permission-denied on the
+      // project overview (2026-12-21 role audit follow-up).
+      () => setReadiness(null),
     );
     return () => unsub();
   }, [projectId, lastDesignChangeAt]);

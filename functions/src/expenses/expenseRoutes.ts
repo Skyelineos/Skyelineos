@@ -16,14 +16,21 @@
 
 import type { Express } from 'express';
 import * as admin from 'firebase-admin';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import Anthropic from '@anthropic-ai/sdk';
-import { assignExpenseToDrawPeriod } from './drawRoutes';
+import { assignExpenseToDrawPeriod, removeExpenseFromAnyOpenDrawPeriod } from './drawRoutes';
 import { pushExpenseToQbo } from '../qbo/expenseSync';
-import { requireFinance } from '../middleware/rbac';
+import {
+  requireFinance,
+  requireProjectFinance,
+  requireProjectFinanceRead,
+} from '../middleware/rbac';
 import {
   requireProjectAccess,
   requireExpenseProjectAccess,
 } from '../middleware/requireProjectAccess';
+import { requireAuthorizedStoragePath } from '../middleware/projectScope';
+import { resolveOrgIdForWrite, requestedOrgIdFromReq } from '../lib/tenantAuth';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -44,6 +51,7 @@ interface ExpenseLineItem {
 
 interface ExpenseRecord {
   id: string;
+  orgId?: string;
   projectId: string;
   projectName: string;
   vendor: string;
@@ -57,11 +65,11 @@ interface ExpenseRecord {
   receiptStoragePath: string | null;
   status: ExpenseStatus;
   qboTransactionId: string | null;
-  qboMatchedAt: admin.firestore.Timestamp | null;
+  qboMatchedAt: Timestamp | null;
   qboSynced: boolean;
   qboSyncError: string | null;
   capturedBy: string;
-  capturedAt: admin.firestore.Timestamp;
+  capturedAt: Timestamp;
   notes: string;
   lineItems: ExpenseLineItem[];
 }
@@ -244,7 +252,19 @@ export function registerExpenseRoutes(
   //
   // Audit fix (2026-07-05): finance role (admin/gc/pm) AND project access.
   // Uses requireProjectAccess which reads req.body.projectId via extractProjectId.
-  app.post('/api/expenses/capture', requireFinance, requireProjectAccess, async (req: any, res: any) => {
+  // Isolation round (Dec 14 2026): PM capture stays allowed but ONLY on an
+  // assigned project (requireProjectAccess); global finance is GC-only.
+  //
+  // P0-5 (isolation round 2b): a pre-uploaded storagePath used to be read
+  // verbatim with the Admin SDK (and then handed back as a 7-day signed
+  // URL), so a PM assigned to project A could pull ANY bucket object —
+  // project B's files, bid packages, compliance docs — by passing
+  // projectId=A + an arbitrary path. requireAuthorizedStoragePath
+  // ('expenseReceipt') runs AFTER requireProjectAccess and requires the
+  // path to live under expenses/{projectId}/ or a non-sensitive
+  // projects/{projectId}/ folder of THAT (already access-checked) project.
+  // Optional: the inline-base64 capture path has no storagePath.
+  app.post('/api/expenses/capture', requireProjectFinance, requireProjectAccess, requireAuthorizedStoragePath('expenseReceipt', { optional: true }), async (req: any, res: any) => {
     try {
       const uid: string = req.user?.uid;
       if (!uid) {
@@ -272,7 +292,9 @@ export function registerExpenseRoutes(
       //   (a) a pre-uploaded Storage path (storagePath), or
       //   (b) an inline base64 image we upload to Storage ourselves.
       // Either way we run Claude vision on the bytes.
-      let receiptStoragePath: string | null = body.storagePath || null;
+      // Only the path vetted by requireAuthorizedStoragePath — never the
+      // raw body value.
+      let receiptStoragePath: string | null = req.authorizedStoragePath || null;
       let receiptImageUrl: string | null = null;
       let extraction: ReceiptExtraction | null = null;
 
@@ -378,7 +400,9 @@ export function registerExpenseRoutes(
           ? extraction.lineItems
           : [];
 
+      const expenseOrgId = await resolveOrgIdForWrite(db as any, { uid, projectId, requestedOrgId: requestedOrgIdFromReq(req) });
       const docData: Omit<ExpenseRecord, 'id'> = {
+        ...(expenseOrgId ? { orgId: expenseOrgId } : {}),
         projectId,
         projectName,
         vendor,
@@ -396,7 +420,7 @@ export function registerExpenseRoutes(
         qboSynced: false,
         qboSyncError: null,
         capturedBy: uid,
-        capturedAt: admin.firestore.FieldValue.serverTimestamp() as any,
+        capturedAt: FieldValue.serverTimestamp() as any,
         notes,
         lineItems,
       };
@@ -465,8 +489,11 @@ export function registerExpenseRoutes(
   });
 
   // GET /api/projects/:projectId/expenses — list expenses for a project
-  // Any project member can read — expenses show up in the client's draw statement.
-  app.get('/api/projects/:projectId/expenses', requireProjectAccess, async (req: any, res: any) => {
+  // GC/admin + the project's homeowner (expenses show up in the client's
+  // draw statement). Isolation round (Dec 14 2026): subs, designers, and
+  // PMs are no longer admitted just for being on the project — matches the
+  // Firestore expenses read rule (GC-only) plus the client statement.
+  app.get('/api/projects/:projectId/expenses', requireProjectFinanceRead, requireProjectAccess, async (req: any, res: any) => {
     try {
       const projectId = String(req.params.projectId || '').trim();
       if (!projectId) {
@@ -498,7 +525,7 @@ export function registerExpenseRoutes(
   // Audit fix (2026-07-05): finance role AND resolved-project access. The
   // expense middleware handles the case where the client didn't hint the
   // projectId by looking it up via collectionGroup.
-  app.patch('/api/expenses/:expenseId', requireFinance, requireExpenseProjectAccess, async (req: any, res: any) => {
+  app.patch('/api/expenses/:expenseId', requireProjectFinance, requireExpenseProjectAccess, async (req: any, res: any) => {
     try {
       const uid: string = req.user?.uid;
       if (!uid) {
@@ -542,7 +569,7 @@ export function registerExpenseRoutes(
         res.status(400).json({ error: 'Invalid status' });
         return;
       }
-      update.updatedAt = admin.firestore.FieldValue.serverTimestamp();
+      update.updatedAt = FieldValue.serverTimestamp();
       update.updatedBy = uid;
 
       const ref = db
@@ -555,9 +582,40 @@ export function registerExpenseRoutes(
         res.status(404).json({ error: 'Expense not found' });
         return;
       }
+      const before = snap.data() as any;
       await ref.update(update);
+
+      // Void/un-void must move the draw with it: a voided expense still in
+      // an open draw was billing the client. Closed draws are never
+      // mutated — reported back so the sent draw can be corrected by hand.
+      let drawSync: any = null;
+      try {
+        if (update.status === 'void' && before.status !== 'void') {
+          drawSync = await removeExpenseFromAnyOpenDrawPeriod(
+            db, projectId, expenseId, Number(before.amount) || 0,
+          );
+          if (drawSync.some((d: any) => d.result === 'not-open')) {
+            console.warn(`[expenses/patch] voided ${expenseId} sits in a closed draw — manual correction needed`);
+          }
+          await ref.update({ drawPeriodId: null });
+        } else if (before.status === 'void' && update.status && update.status !== 'void') {
+          const amount = Number(update.amount ?? before.amount) || 0;
+          const date = String(update.date || before.date || '');
+          if (date) {
+            const assignment = await assignExpenseToDrawPeriod(
+              db, projectId, expenseId, date, amount, before.projectName,
+            );
+            drawSync = assignment;
+            await ref.update({ drawPeriodId: assignment.periodId });
+          }
+        }
+      } catch (drawErr: any) {
+        console.error('[expenses/patch] draw sync on void failed:', drawErr?.message);
+        drawSync = { error: drawErr?.message || 'draw sync failed' };
+      }
+
       const after = await ref.get();
-      res.json(serializeExpense(after.id, after.data()));
+      res.json({ ...serializeExpense(after.id, after.data()), drawSync });
     } catch (err: any) {
       console.error('[expenses/patch] error:', err);
       res
@@ -605,8 +663,8 @@ export function registerExpenseRoutes(
         await ref.update({
           status: 'reconciled',
           qboTransactionId,
-          qboMatchedAt: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          qboMatchedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
           updatedBy: uid,
         });
         const after = await ref.get();

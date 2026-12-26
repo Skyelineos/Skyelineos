@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { loadContacts, createContact } from '@/lib/contacts/loadContacts';
 import { collection, addDoc, getDocs, orderBy, query as fsQuery, serverTimestamp } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { Input } from '@/components/ui/input';
@@ -49,14 +50,13 @@ export function Step2Clients({ draft, onChange }: Props) {
   useEffect(() => {
     (async () => {
       try {
-        const snap = await getDocs(fsQuery(collection(db, 'contacts'), orderBy('name', 'asc')));
+        const rows = await loadContacts();
         const list: ClientContact[] = [];
-        snap.docs.forEach(d => {
-          const data = d.data() as any;
+        rows.forEach((data: any) => {
           const role = (data.role || data.type || '').toLowerCase();
           if (role === 'client' || role === 'homeowner') {
             list.push({
-              id: d.id,
+              id: data.id,
               name: data.name || '',
               email: data.email,
               phone: data.phone,
@@ -109,7 +109,7 @@ export function Step2Clients({ draft, onChange }: Props) {
     }
     setSavingNew(true);
     try {
-      const ref = await addDoc(collection(db, 'contacts'), {
+      const ref = await createContact({
         name: newName.trim(),
         email: newEmail.trim() || null,
         phone: newPhone.trim() || null,

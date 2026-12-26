@@ -2,7 +2,7 @@
 // Refines the client's direction and stores each result for future AI scoring.
 // (Scoring isn't built yet; this captures the comparison data + UX structure.)
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { heroImageUrl, type StyleOption } from '@/data/standardStyleQuiz';
 import { StyleImagePlaceholder } from '@/components/style/StyleImagePlaceholder';
@@ -22,7 +22,11 @@ export function StylePairwise({ projectId, clientId, styleOptions, selectedIds, 
   const [results, setResults] = useState<StyleComparison[]>([]);
   const [busy, setBusy] = useState(false);
 
-  if (pairs.length === 0) { onDone([]); return null; }
+  const doneRef = useRef(false);
+  useEffect(() => {
+    if (pairs.length === 0 && !doneRef.current) { doneRef.current = true; onDone([]); }
+  }, [pairs.length, onDone]);
+  if (pairs.length === 0) return null;
 
   const [a, b] = pairs[idx];
 

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { settingsDocId } from '../../lib/settingsDoc';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import * as z from 'zod';
@@ -91,7 +92,7 @@ export function NewClientModal({
     if (!isOpen) return;
     (async () => {
       try {
-        const snap = await getDoc(doc(db, 'settings', 'pipeline'));
+        const snap = await getDoc(doc(db, 'settings', settingsDocId('pipeline')));
         const data = snap.exists() ? snap.data() : null;
         if (data?.stages && Array.isArray(data.stages) && data.stages.length > 0) {
           setStages(data.stages);

@@ -2,7 +2,6 @@ import { Switch, Route, Redirect } from 'wouter';
 import { queryClient } from './lib/queryClient';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { Toaster } from '@/components/ui/toaster';
-// import { TooltipProvider } from "@/components/ui/tooltip"; // Temporarily disabled due to React hook error
 import { useAuth } from '@/auth/AuthContext';
 import { ThemeProvider } from '@/contexts/ThemeContext';
 import { UserPreferencesProvider } from '@/contexts/UserPreferencesContext';
@@ -14,6 +13,8 @@ import { NotificationCenter } from '@/components/notifications/NotificationCente
 import { PushNotificationPrompt } from '@/components/notifications/PushNotificationPrompt';
 import { QuickExpenseFAB } from '@/components/expenses/QuickExpenseFAB';
 import { FeedbackButton } from '@/components/FeedbackButton';
+import OnboardingTour from '@/components/OnboardingTour';
+import { EnvironmentBanner } from '@/components/layout/EnvironmentBanner';
 import ProtectedRoute from '@/auth/ProtectedRoute';
 import { RoleGuard } from '@/components/auth/RoleGuard';
 import { RoleBasedRedirect } from '@/components/auth/RoleBasedRedirect';
@@ -32,6 +33,7 @@ const ProjectDetail = lazy(() => import('@/pages/ProjectDetail'));
 const ProjectOverview = lazy(() => import('@/pages/ProjectOverview'));
 const ProjectDesigner = lazy(() => import('@/pages/ProjectDesigner'));
 const ProjectSetup = lazy(() => import('@/pages/ProjectSetup'));
+const Onboarding = lazy(() => import('@/pages/Onboarding'));
 const ProjectEstimates = lazy(() => import('@/pages/ProjectEstimates'));
 const ProjectBids = lazy(() => import('@/pages/ProjectBids'));
 const ProjectSchedule = lazy(() => import('@/pages/ProjectSchedule'));
@@ -40,9 +42,9 @@ const ProjectDocuments = lazy(() => import('@/pages/ProjectDocuments'));
 const ProjectPhotos = lazy(() => import('@/pages/ProjectPhotos'));
 const Schedule = lazy(() => import('@/pages/Schedule'));
 const GlobalSchedule = lazy(() => import('@/pages/GlobalSchedule'));
-const FullscreenTimeline = lazy(() => import('@/pages/FullscreenTimeline'));
 const Financials = lazy(() => import('@/pages/Financials'));
 const Messages = lazy(() => import('@/pages/Messages'));
+const Notifications = lazy(() => import('@/pages/Notifications'));
 const CommunicationCenter = lazy(() => import('@/pages/CommunicationCenter'));
 const Settings = lazy(() => import('@/pages/Settings'));
 const Contacts = lazy(() => import('@/pages/Contacts'));
@@ -51,7 +53,6 @@ const AdminPortal = lazy(() => import('@/pages/AdminPortal'));
 const SkyelineClientPortal = lazy(() => import('@/pages/SkyelineClientPortal'));
 const SubcontractorPortal = lazy(() => import('@/pages/SubcontractorPortal'));
 const DesignerPortal = lazy(() => import('@/pages/DesignerPortal'));
-const PortalLogin = lazy(() => import('@/pages/PortalLogin'));
 const SignIn = lazy(() => import('@/pages/SignIn'));
 const BidRespond = lazy(() => import('@/pages/BidRespond'));
 const AdminLinkQueue = lazy(() => import('@/pages/AdminLinkQueue'));
@@ -61,8 +62,10 @@ const Unauthorized = lazy(() => import('@/pages/Unauthorized'));
 const AuthTestPage = lazy(() => import('@/tests/AuthTestPage'));
 const QuickAuthTests = lazy(() => import('@/tests/QuickAuthTests'));
 const Sales = lazy(() => import('@/pages/Sales'));
+const Marketing = lazy(() => import('@/pages/Marketing'));
 const EstimateBuilder = lazy(() => import('@/pages/EstimateBuilder'));
 const UserManagement = lazy(() => import('@/pages/UserManagement'));
+const HiringHR = lazy(() => import('@/pages/HiringHR'));
 const ProjectDesign = lazy(() => import('@/pages/ProjectDesign'));
 const ProjectTakeoff = lazy(() => import('@/pages/ProjectTakeoff'));
 // MVP AUDIT (2026-07-04): moved to future-features/pages/. Non-MVP for a
@@ -77,6 +80,8 @@ const SmsPrivacy = lazy(() => import('@/pages/SmsPrivacy'));
 const SmsTerms = lazy(() => import('@/pages/SmsTerms'));
 const Bills = lazy(() => import('@/pages/Bills'));
 const AccountsPayable = lazy(() => import('@/pages/AccountsPayable'));
+const InvoiceReviewQueue = lazy(() => import('@/pages/InvoiceReviewQueue'));
+const ProposalSign = lazy(() => import('@/pages/ProposalSign'));
 // MVP AUDIT: moved to future-features/pages/ContentStudio.tsx
 // const ContentStudio = lazy(() => import('@/pages/ContentStudio'));
 const SiteLog = lazy(() => import('@/pages/SiteLog'));
@@ -88,6 +93,7 @@ const Safety = lazy(() => import('@/pages/Safety'));
 const GlobalDocuments = lazy(() => import('@/pages/GlobalDocuments'));
 const Catalogs = lazy(() => import('@/pages/Catalogs'));
 const CostCodes = lazy(() => import('@/pages/CostCodes'));
+const LearnedRates = lazy(() => import('@/pages/LearnedRates'));
 const Reports = lazy(() => import('@/pages/Reports'));
 const Expenses = lazy(() => import('@/pages/Expenses'));
 const CommsLog = lazy(() => import('@/pages/CommsLog'));
@@ -115,6 +121,7 @@ const ProjectMoveInBinder = lazy(() => import('@/pages/ProjectMoveInBinder'));
 const Tools = lazy(() => import('@/pages/Tools'));
 const LumberTakeoff = lazy(() => import('@/pages/LumberTakeoff'));
 const BidCompareTool = lazy(() => import('@/pages/BidCompareTool'));
+const ToolCalculator = lazy(() => import('@/pages/ToolCalculator'));
 // MVP AUDIT: moved to future-features/pages/
 // const IngestionLab = lazy(() => import('@/pages/IngestionLab'));
 // const AiInbox = lazy(() => import('@/pages/AiInbox'));
@@ -142,6 +149,20 @@ function Router() {
       <Route path="/bid/respond/:token">
         <Suspense fallback={<MinimalSpinner title="Loading bid request" />}>
           <BidRespond />
+        </Suspense>
+      </Route>
+
+      {/* Public proposal e-sign — no auth wrapper; the single-use token
+          is the auth (GET/POST /api/proposals/sign/:token). /sign/:token
+          is an alias for links issued before the canonical path. */}
+      <Route path="/proposals/sign/:token">
+        <Suspense fallback={<MinimalSpinner title="Loading proposal" />}>
+          <ProposalSign />
+        </Suspense>
+      </Route>
+      <Route path="/sign/:token">
+        <Suspense fallback={<MinimalSpinner title="Loading proposal" />}>
+          <ProposalSign />
         </Suspense>
       </Route>
 
@@ -188,7 +209,7 @@ function Router() {
       <Route path="/admin/link-queue">
         <ProtectedRoute>
           <RoleGuard
-            allowedRoles={['admin', 'gc', 'projectManager']}
+            allowedRoles={['admin', 'gc']}
             showNotAuthorized
           >
             <Suspense fallback={<MinimalSpinner title="Loading link queue" />}>
@@ -230,7 +251,7 @@ function Router() {
       <Route path="/projects/setup">
         <ProtectedRoute>
           <RoleGuard
-            allowedRoles={['admin', 'gc', 'projectManager']}
+            allowedRoles={['admin', 'gc']}
             showNotAuthorized
           >
             <Suspense
@@ -244,13 +265,25 @@ function Router() {
       <Route path="/projects/setup/:draftId">
         <ProtectedRoute>
           <RoleGuard
-            allowedRoles={['admin', 'gc', 'projectManager']}
+            allowedRoles={['admin', 'gc']}
             showNotAuthorized
           >
             <Suspense
               fallback={<MinimalSpinner title="Loading Project Setup" />}
             >
               <ProjectSetup />
+            </Suspense>
+          </RoleGuard>
+        </ProtectedRoute>
+      </Route>
+
+      {/* Onboarding v1 — staff-only setup checklist (admin/gc, mirrors
+          isGCOnly() in firestore.rules). Not multi-tenancy. */}
+      <Route path="/onboarding">
+        <ProtectedRoute>
+          <RoleGuard allowedRoles={['admin', 'gc']} showNotAuthorized>
+            <Suspense fallback={<MinimalSpinner title="Loading Onboarding" />}>
+              <Onboarding />
             </Suspense>
           </RoleGuard>
         </ProtectedRoute>
@@ -344,10 +377,62 @@ function Router() {
       </Route>
 
       <Route path="/tools/bid-compare">
-        <Suspense fallback={<MinimalSpinner title="Loading Bid Leveling" />}>
-          <BidCompareTool />
-        </Suspense>
+        <ProtectedRoute>
+          <RoleGuard
+            allowedRoles={['admin', 'gc', 'projectManager']}
+            showNotAuthorized
+          >
+            <Suspense fallback={<MinimalSpinner title="Loading Bid Leveling" />}>
+              <BidCompareTool />
+            </Suspense>
+          </RoleGuard>
+        </ProtectedRoute>
       </Route>
+      <Route path="/tools/concrete">
+        <ProtectedRoute>
+          <RoleGuard
+            allowedRoles={['admin', 'gc', 'projectManager']}
+            showNotAuthorized
+          >
+            <Suspense
+              fallback={<MinimalSpinner title="Loading Concrete Calculator" />}
+            >
+              <ToolCalculator mode="concrete" />
+            </Suspense>
+          </RoleGuard>
+        </ProtectedRoute>
+      </Route>
+
+      <Route path="/tools/tile">
+        <ProtectedRoute>
+          <RoleGuard
+            allowedRoles={['admin', 'gc', 'projectManager']}
+            showNotAuthorized
+          >
+            <Suspense
+              fallback={<MinimalSpinner title="Loading Tile Calculator" />}
+            >
+              <ToolCalculator mode="tile" />
+            </Suspense>
+          </RoleGuard>
+        </ProtectedRoute>
+      </Route>
+
+      <Route path="/tools/millwork">
+        <ProtectedRoute>
+          <RoleGuard
+            allowedRoles={['admin', 'gc', 'projectManager']}
+            showNotAuthorized
+          >
+            <Suspense
+              fallback={<MinimalSpinner title="Loading Millwork Takeoff" />}
+            >
+              <ToolCalculator mode="millwork" />
+            </Suspense>
+          </RoleGuard>
+        </ProtectedRoute>
+      </Route>
+
       <Route path="/tools/lumber">
         <ProtectedRoute>
           <RoleGuard
@@ -446,10 +531,22 @@ function Router() {
         </ProtectedRoute>
       </Route>
 
+      {/* AI invoice review queue — approve/reject/edit before anything
+          becomes a payable. Admin/GC only, matching the API. */}
+      <Route path="/ap/review-queue">
+        <ProtectedRoute>
+          <RoleGuard allowedRoles={['admin', 'gc']} showNotAuthorized>
+            <Suspense fallback={<MinimalSpinner title="Loading Invoice Review" />}>
+              <InvoiceReviewQueue />
+            </Suspense>
+          </RoleGuard>
+        </ProtectedRoute>
+      </Route>
+
       <Route path="/expenses">
         <ProtectedRoute>
           <RoleGuard
-            allowedRoles={['admin', 'gc', 'projectManager']}
+            allowedRoles={['admin', 'gc']}
             showNotAuthorized
           >
             <Suspense fallback={<MinimalSpinner title="Loading Expenses" />}>
@@ -700,17 +797,10 @@ function Router() {
         </ProtectedRoute>
       </Route>
 
+      {/* Retired wave22: legacy timeline was fake (NaN project, dead
+          endpoints). Canonical schedule is /schedule + project gantt. */}
       <Route path="/timeline">
-        <ProtectedRoute>
-          <RoleGuard
-            allowedRoles={['admin', 'gc', 'projectManager']}
-            showNotAuthorized
-          >
-            <Suspense fallback={<MinimalSpinner title="Loading Timeline" />}>
-              <FullscreenTimeline />
-            </Suspense>
-          </RoleGuard>
-        </ProtectedRoute>
+        <Redirect to="/schedule" />
       </Route>
 
       <Route path="/financials/:tab?">
@@ -733,6 +823,11 @@ function Router() {
         </ProtectedRoute>
       </Route>
 
+      <Route path="/hiring">
+        <ProtectedRoute><RoleGuard allowedRoles={['admin', 'gc']} showNotAuthorized>
+          <Suspense fallback={<MinimalSpinner title="Loading Hiring" />}><HiringHR /></Suspense>
+        </RoleGuard></ProtectedRoute>
+      </Route>
       <Route path="/users">
         <ProtectedRoute>
           <RoleGuard allowedRoles={['admin']} showNotAuthorized>
@@ -758,6 +853,29 @@ function Router() {
           >
             <Suspense fallback={<MinimalSpinner title="Loading Messages" />}>
               <Messages />
+            </Suspense>
+          </RoleGuard>
+        </ProtectedRoute>
+      </Route>
+
+      {/* Own notification inbox. ProjectActivityFeed's "All
+          notifications" button has always pointed here; the route
+          itself was missing and fell through to the catch-all. */}
+      <Route path="/notifications">
+        <ProtectedRoute>
+          <RoleGuard
+            allowedRoles={[
+              'admin',
+              'gc',
+              'projectManager',
+              'designer',
+              'subcontractor',
+              'client',
+            ]}
+            showNotAuthorized
+          >
+            <Suspense fallback={<MinimalSpinner title="Loading Notifications" />}>
+              <Notifications />
             </Suspense>
           </RoleGuard>
         </ProtectedRoute>
@@ -809,7 +927,7 @@ function Router() {
       <Route path="/contracts">
         <ProtectedRoute>
           <RoleGuard
-            allowedRoles={['admin', 'gc', 'projectManager']}
+            allowedRoles={['admin', 'gc']}
             showNotAuthorized
           >
             <Suspense fallback={<MinimalSpinner title="Loading Contracts" />}>
@@ -925,23 +1043,26 @@ function Router() {
         </ProtectedRoute>
       </Route>
 
+      {/* Legacy portal login called dead /api/portal-login; real auth is /sign-in */}
       <Route path="/portal-login">
-        <Suspense fallback={<MinimalSpinner title="Loading Portal Login" />}>
-          <PortalLogin />
-        </Suspense>
+        <Redirect to="/sign-in" />
       </Route>
 
-      <Route path="/auth-test">
-        <Suspense fallback={<MinimalSpinner title="Loading Auth Tests" />}>
-          <AuthTestPage />
-        </Suspense>
-      </Route>
+      {import.meta.env.DEV && (
+        <Route path="/auth-test">
+          <Suspense fallback={<MinimalSpinner title="Loading Auth Tests" />}>
+            <AuthTestPage />
+          </Suspense>
+        </Route>
+      )}
 
-      <Route path="/quick-tests">
-        <Suspense fallback={<MinimalSpinner title="Loading Quick Tests" />}>
-          <QuickAuthTests />
-        </Suspense>
-      </Route>
+      {import.meta.env.DEV && (
+        <Route path="/quick-tests">
+          <Suspense fallback={<MinimalSpinner title="Loading Quick Tests" />}>
+            <QuickAuthTests />
+          </Suspense>
+        </Route>
+      )}
 
       <Route path="/unauthorized">
         <Suspense fallback={<MinimalSpinner title="Loading" />}>
@@ -958,11 +1079,24 @@ function Router() {
       <Route path="/sales">
         <ProtectedRoute>
           <RoleGuard
-            allowedRoles={['admin', 'gc', 'projectManager']}
+            allowedRoles={['admin', 'gc']}
             showNotAuthorized
           >
             <Suspense fallback={<MinimalSpinner title="Loading Sales" />}>
               <Sales />
+            </Suspense>
+          </RoleGuard>
+        </ProtectedRoute>
+      </Route>
+
+      {/* In-app marketing v1: staff-only planning (campaigns, content
+          calendar, post drafts). Admin/GC only to match firestore.rules
+          isGCOnly() on marketingCampaigns/marketingContent — PM excluded. */}
+      <Route path="/marketing">
+        <ProtectedRoute>
+          <RoleGuard allowedRoles={['admin', 'gc']} showNotAuthorized>
+            <Suspense fallback={<MinimalSpinner title="Loading Marketing" />}>
+              <Marketing />
             </Suspense>
           </RoleGuard>
         </ProtectedRoute>
@@ -997,7 +1131,7 @@ function Router() {
       <Route path="/daily">
         <ProtectedRoute>
           <RoleGuard
-            allowedRoles={['admin', 'gc', 'projectManager']}
+            allowedRoles={['admin', 'gc']}
             showNotAuthorized
           >
             <Suspense
@@ -1088,6 +1222,19 @@ function Router() {
           <RoleGuard allowedRoles={['admin', 'gc']} showNotAuthorized>
             <Suspense fallback={<MinimalSpinner title="Loading Cost Codes" />}>
               <CostCodes />
+            </Suspense>
+          </RoleGuard>
+        </ProtectedRoute>
+      </Route>
+
+      {/* Learned rates — price book from awarded/manual bids, human-approved
+          only. Staff-only admin/gc (PM excluded, mirrors firestore.rules
+          learnedRates isGCOnly). */}
+      <Route path="/learned-rates">
+        <ProtectedRoute>
+          <RoleGuard allowedRoles={['admin', 'gc']} showNotAuthorized>
+            <Suspense fallback={<MinimalSpinner title="Loading Learned Rates" />}>
+              <LearnedRates />
             </Suspense>
           </RoleGuard>
         </ProtectedRoute>
@@ -1237,6 +1384,7 @@ function AppContent() {
       <PushNotificationPrompt />
       <QuickExpenseFAB />
       <FeedbackButton />
+      <OnboardingTour />
     </>
   );
 }
@@ -1255,6 +1403,7 @@ export default function App() {
             <BrandingProvider>
               <AdminViewProvider>
                 <ConfirmProvider>
+                  <EnvironmentBanner />
                   <AppContent />
                   <Toaster />
                 </ConfirmProvider>

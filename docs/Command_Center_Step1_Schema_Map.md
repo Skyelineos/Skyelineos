@@ -22,7 +22,7 @@ whose `source` enum already includes `'ingestion'`, and an
 processor (`functions/src/voice/postCallProcessor.ts`).
 
 This means the Command Center is **not** building a parallel collection. It is
-becoming the *single front door* that lands inbound email / SMS / Telegram /
+becoming the *single front door* that lands inbound email / SMS /
 portal / call transcripts into `communications/{threadId}/messages/{id}` with a
 verified record. The "no parallel DB" rule is satisfied by extending — not
 forking — what is already shipped.
@@ -483,10 +483,10 @@ visibility‑gated reads from `communications/{threadId}/…` (mirror the
 | Field | Type | Notes |
 |---|---|---|
 | `rawId` | string (doc ID) | Deterministic: `${channel}__${sourceRef}` so retries are idempotent. |
-| `channel` | `'email' \| 'sms' \| 'voice' \| 'telegram' \| 'portal' \| 'webform'` | |
+| `channel` | `'email' \| 'sms' \| 'voice' \| 'portal' \| 'webform'` | |
 | `direction` | `'inbound'` | Outbound goes through existing notify infra. |
 | `sourceRef` | string | Provider's ID — Gmail msg ID / Twilio MessageSid / etc. |
-| `sender.address` | string | Email or E.164 or Telegram chat id. |
+| `sender.address` | string | Email or E.164. |
 | `sender.displayName` | string (optional) | |
 | `sender.normalized` | string | Lowercased email / E.164 phone — the field we'll query against. |
 | `recipient.address` | string | Which mailbox / phone number received. |
@@ -610,7 +610,7 @@ After those land, **Step 2** is: build the ingestion endpoint that writes
 ## H. Out of scope for this doc (by design)
 
 - The actual ingestion endpoint code.
-- Which channel adapters to build first (email/SMS/voice/Telegram order).
+- Which channel adapters to build first (email/SMS/voice order).
 - Daily exec briefing assembly (Tier 3+ work).
 - Multi‑provider gateways (rule #5 — Anthropic API only).
 - A parallel database (rule #4 — Firestore is the SOT).

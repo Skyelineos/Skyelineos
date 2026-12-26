@@ -1,7 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import {
   collection,
-  query,
   orderBy,
   onSnapshot,
   addDoc,
@@ -11,6 +10,8 @@ import {
   serverTimestamp,
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { listenScoped, tsMillis, type ProjectScope } from '@/lib/projectScope';
+import { useProjectScope, useScopedProjectList } from '@/hooks/useProjectScope';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { PageHeader } from '@/components/common/PageHeader';
 import { Button } from '@/components/ui/button';
@@ -204,7 +205,6 @@ export function TasksContent({
   const meName = user?.name || '';
 
   const [tasks, setTasks] = useState<Task[]>([]);
-  const [projects, setProjects] = useState<Project[]>([]);
   const [users, setUsers] = useState<AppUser[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
@@ -233,33 +233,39 @@ export function TasksContent({
   const [isSaving, setIsSaving] = useState(false);
 
   // Subscribe to tasks
+  // Isolation round (Dec 14 2026): PMs subscribe per assigned project (the
+  // tasks rule rejects an unfiltered PM list); admin/gc keep one listener.
+  const roleScope = useProjectScope();
+  // Embedded on a project page (projectId prop) → that project only, for
+  // every role; otherwise the caller's company-wide scope.
+  const scope: ProjectScope = useMemo(
+    () => (scopedProjectId ? { kind: 'projects', projectIds: [scopedProjectId] } : roleScope),
+    [scopedProjectId, roleScope],
+  );
   useEffect(() => {
-    const q = query(collection(db, 'tasks'), orderBy('createdAt', 'desc'));
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        setTasks(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Task));
+    return listenScoped({
+      db,
+      collectionName: 'tasks',
+      scope,
+      allModeConstraints: [orderBy('createdAt', 'desc')],
+      onData: (docs) => {
+        const rows = docs.map((d) => ({ id: d.id, ...d.data }) as Task);
+        rows.sort((a: any, b: any) => tsMillis(b.createdAt) - tsMillis(a.createdAt));
+        setTasks(rows);
         setIsLoading(false);
       },
-      () => setIsLoading(false)
-    );
-    return unsub;
-  }, []);
-
-  // Subscribe to projects
-  useEffect(() => {
-    const unsub = onSnapshot(collection(db, 'projects'), (snap) => {
-      setProjects(
-        snap.docs.map((d) => ({
-          id: d.id,
-          name: (d.data() as { name: string }).name,
-        }))
-      );
+      onError: () => setIsLoading(false),
     });
-    return unsub;
-  }, []);
+  }, [scope]);
 
-  // Subscribe to users
+  // Project list via scoped hook: PMs cannot read projects/{id} directly
+  // (rules dropped PM read; financial/client fields) — the hook uses the
+  // sanitized API for PMs and assignment queries for designers.
+  const projects = useScopedProjectList() as Project[];
+
+  // Subscribe to users. Rules only let admin list users (others read own
+  // doc), so PMs get permission-denied here — degrade to no assignee list
+  // instead of an uncaught listener error (role audit 2026-12-21).
   useEffect(() => {
     const unsub = onSnapshot(collection(db, 'users'), (snap) => {
       setUsers(
@@ -268,7 +274,7 @@ export function TasksContent({
           return { id: d.id, name: data.name, role: data.role };
         })
       );
-    });
+    }, () => setUsers([]));
     return unsub;
   }, []);
 
@@ -1119,11 +1125,6 @@ function TaskActions({
           onClick={() => onStatusChange(task.id, 'in_progress')}
         >
           Mark In Progress
-        </DropdownMenuItem>
-        <DropdownMenuItem
-          onClick={() => onStatusChange(task.id, 'awaiting_signoff')}
-        >
-          Mark Ready for Review
         </DropdownMenuItem>
         <DropdownMenuItem onClick={() => onStatusChange(task.id, 'done')}>
           Mark Done

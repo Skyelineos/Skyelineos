@@ -20,7 +20,7 @@ export default function ProjectBids() {
   if (isLoading) {
     return (
       <ProjectLayout projectId={projectId!} projectName="Loading...">
-        <div className="p-6">
+        <div className="p-3 sm:p-6 min-w-0 max-w-full overflow-x-clip">
           <ProjectDetailSkeleton />
         </div>
       </ProjectLayout>
@@ -30,7 +30,7 @@ export default function ProjectBids() {
   if (error || !transformedProject) {
     return (
       <ProjectLayout projectId={projectId!} projectName="Project Not Found">
-        <div className="p-6">
+        <div className="p-3 sm:p-6 min-w-0 max-w-full overflow-x-clip">
           <div className="text-center">
             <h2 className="text-2xl font-bold text-red-600 mb-2">Project Not Found</h2>
             <p className="text-gray-600 mb-4">
@@ -50,14 +50,14 @@ export default function ProjectBids() {
 
   return (
     <ProjectLayout projectId={projectId!} projectName={transformedProject.name}>
-      <div className="p-6">
-        <Tabs defaultValue="bid-packages" className="space-y-6">
+      <div className="p-3 sm:p-6 min-w-0 max-w-full overflow-x-clip">
+        <Tabs defaultValue="bid-packages" className="space-y-4 sm:space-y-6 min-w-0 max-w-full">
           {/* ── Tab bar ────────────────────────────────────────────────── */}
-          <TabsList className="h-auto bg-transparent border-b border-gray-200 rounded-none p-0 gap-0 w-full justify-start">
+          <TabsList className="h-auto bg-transparent border-b border-gray-200 rounded-none p-0 gap-0 w-full max-w-full justify-start overflow-x-auto flex-nowrap">
             <TabsTrigger
               value="bid-packages"
               className="
-                relative rounded-none px-5 py-3 text-sm font-medium text-gray-500
+                relative rounded-none px-3 sm:px-5 py-3 shrink-0 text-sm font-medium text-gray-500
                 border-b-2 border-transparent
                 data-[state=active]:text-[#C9A96E]
                 data-[state=active]:border-[#C9A96E]
@@ -73,7 +73,7 @@ export default function ProjectBids() {
             <TabsTrigger
               value="find-contractors"
               className="
-                relative rounded-none px-5 py-3 text-sm font-medium text-gray-500
+                relative rounded-none px-3 sm:px-5 py-3 shrink-0 text-sm font-medium text-gray-500
                 border-b-2 border-transparent
                 data-[state=active]:text-[#C9A96E]
                 data-[state=active]:border-[#C9A96E]
@@ -89,7 +89,7 @@ export default function ProjectBids() {
           </TabsList>
 
           {/* ── Tab 1: Trusted sub bid flow ────────────────────────────── */}
-          <TabsContent value="bid-packages" className="space-y-6 mt-0">
+          <TabsContent value="bid-packages" className="space-y-4 sm:space-y-6 mt-0 min-w-0 max-w-full">
             {/* Step 0 – Bid set must be approved before inviting subs */}
             <BidSetGatePanel projectId={projectId!} />
 
@@ -110,7 +110,7 @@ export default function ProjectBids() {
           </TabsContent>
 
           {/* ── Tab 2: Contractor discovery / solicitation ─────────────── */}
-          <TabsContent value="find-contractors" className="mt-0">
+          <TabsContent value="find-contractors" className="mt-0 min-w-0 max-w-full">
             <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3">
               <p className="text-sm text-amber-900">
                 <strong className="font-semibold">Find new subs for your network.</strong>{' '}

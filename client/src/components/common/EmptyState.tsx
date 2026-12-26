@@ -20,6 +20,12 @@ interface EmptyStateProps {
   action?: ReactNode;
   secondaryAction?: ReactNode;
   className?: string;
+  /**
+   * 'page' (default) is the full empty-page panel. 'compact' is the
+   * in-card version — dashboard cards, tab panels, filtered lists —
+   * same cream/gold language at half the height.
+   */
+  size?: 'page' | 'compact';
 }
 
 export function EmptyState({
@@ -29,16 +35,30 @@ export function EmptyState({
   action,
   secondaryAction,
   className,
+  size = 'page',
 }: EmptyStateProps) {
+  const compact = size === 'compact';
   return (
     <Card className={cn('bg-brand-beige border-brand-light-gray-blue', className)}>
-      <CardContent className="text-center py-14 px-6">
+      <CardContent
+        className={cn('text-center px-6', compact ? 'py-6' : 'py-14')}
+      >
         {icon ? (
-          <div className="mx-auto mb-5 flex h-14 w-14 items-center justify-center rounded-full bg-white text-brand-gold">
+          <div
+            className={cn(
+              'mx-auto flex items-center justify-center rounded-full bg-white text-brand-gold',
+              compact ? 'mb-3 h-10 w-10' : 'mb-5 h-14 w-14',
+            )}
+          >
             {icon}
           </div>
         ) : null}
-        <h3 className="font-heading text-xl font-semibold text-brand-black">
+        <h3
+          className={cn(
+            'font-heading font-semibold text-brand-black',
+            compact ? 'text-base' : 'text-xl',
+          )}
+        >
           {title}
         </h3>
         {description ? (
@@ -47,7 +67,12 @@ export function EmptyState({
           </p>
         ) : null}
         {(action || secondaryAction) ? (
-          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+          <div
+            className={cn(
+              'flex flex-wrap items-center justify-center gap-3',
+              compact ? 'mt-4' : 'mt-6',
+            )}
+          >
             {action}
             {secondaryAction}
           </div>

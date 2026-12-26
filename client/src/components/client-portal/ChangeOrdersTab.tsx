@@ -1,3 +1,4 @@
+import { authFetch } from '@/lib/authFetch';
 import { useEffect, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { collection, onSnapshot, where, query as fsQuery } from 'firebase/firestore';
@@ -14,6 +15,7 @@ const STATUS_CONFIG: Record<string, { label: string; color: string; icon: any }>
   pending:  { label: 'Awaiting Approval', color: 'bg-amber-100 text-amber-700',  icon: Clock },
   approved: { label: 'Approved',          color: 'bg-green-100 text-green-700',  icon: CheckCircle2 },
   declined: { label: 'Declined',          color: 'bg-red-100 text-red-700',      icon: XCircle },
+  voided:   { label: 'Voided',            color: 'bg-gray-100 text-gray-500',    icon: XCircle },
   void:     { label: 'Void',              color: 'bg-gray-100 text-gray-500',    icon: XCircle },
 };
 
@@ -55,10 +57,12 @@ export default function ChangeOrdersTab({ projectId, clientId, projectBudget = 0
 
   const decisionMutation = useMutation({
     mutationFn: async ({ coId, decision }: { coId: string; decision: 'approved' | 'declined' }) => {
-      const res = await fetch(`/api/projects/${projectId}/change-orders/${coId}/decision`, {
+      // P0 round 5: authenticated; decidedBy is stamped server-side from
+      // the auth token, never sent by the client.
+      const res = await authFetch(`/api/projects/${projectId}/change-orders/${coId}/decision`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ decision, decidedBy: clientId, note: declineNote }),
+        body: JSON.stringify({ decision, note: declineNote }),
       });
       if (!res.ok) throw new Error('Failed');
       return res.json();
@@ -77,10 +81,12 @@ export default function ChangeOrdersTab({ projectId, clientId, projectBudget = 0
 
   const pending = changeOrders.filter((c: any) => c.status === 'pending');
   const resolved = changeOrders.filter((c: any) => c.status !== 'pending');
+  // Credit COs store a positive amount; they subtract from the contract.
+  const signed = (c: any) => (c.type === 'credit' ? -Math.abs(c.amount || 0) : (c.amount || 0));
   const approvedTotal = changeOrders
     .filter((c: any) => c.status === 'approved')
-    .reduce((sum: number, c: any) => sum + (c.amount || 0), 0);
-  const pendingTotal = pending.reduce((sum: number, c: any) => sum + (c.amount || 0), 0);
+    .reduce((sum: number, c: any) => sum + signed(c), 0);
+  const pendingTotal = pending.reduce((sum: number, c: any) => sum + signed(c), 0);
 
   if (isLoading) return <div className="p-6 text-center text-gray-400">Loading change orders...</div>;
 
@@ -106,7 +112,7 @@ export default function ChangeOrdersTab({ projectId, clientId, projectBudget = 0
               <p className="text-xs text-gray-500">Approved Changes</p>
             </div>
             <p className={`text-lg font-bold ${approvedTotal > 0 ? 'text-orange-600' : 'text-gray-900'}`}>
-              {approvedTotal > 0 ? `+$${approvedTotal.toLocaleString()}` : '$0'}
+              {approvedTotal !== 0 ? `${approvedTotal > 0 ? '+' : '-'}$${Math.abs(approvedTotal).toLocaleString()}` : '$0'}
             </p>
           </CardContent>
         </Card>
@@ -140,8 +146,8 @@ export default function ChangeOrdersTab({ projectId, clientId, projectBudget = 0
                     )}
                   </div>
                   <div className="text-right flex-shrink-0">
-                    <p className={`text-xl font-bold ${co.amount > 0 ? 'text-orange-600' : 'text-green-600'}`}>
-                      {co.amount > 0 ? `+$${co.amount.toLocaleString()}` : `-$${Math.abs(co.amount).toLocaleString()}`}
+                    <p className={`text-xl font-bold ${signed(co) > 0 ? 'text-orange-600' : 'text-green-600'}`}>
+                      {signed(co) > 0 ? `+$${signed(co).toLocaleString()}` : `-$${Math.abs(signed(co)).toLocaleString()}`}
                     </p>
                     <p className="text-xs text-gray-400">to contract</p>
                   </div>
@@ -185,12 +191,17 @@ export default function ChangeOrdersTab({ projectId, clientId, projectBudget = 0
                   <Icon className={`h-4 w-4 mt-0.5 flex-shrink-0 ${co.status === 'approved' ? 'text-green-500' : 'text-red-400'}`} />
                   <div>
                     <p className="text-sm font-medium text-gray-900">{co.title}</p>
-                    <p className="text-xs text-gray-500 mt-0.5">{co.createdAt ? new Date(co.createdAt).toLocaleDateString() : ''}</p>
+                    <p className="text-xs text-gray-500 mt-0.5">
+                      {co.createdAt ? new Date(co.createdAt).toLocaleDateString() : ''}
+                      {co.status === 'approved' && co.drawPeriodLabel
+                        ? ` · Billed in ${co.drawPeriodLabel} draw`
+                        : ''}
+                    </p>
                   </div>
                 </div>
                 <div className="flex items-center gap-3 flex-shrink-0">
                   <span className={`text-sm font-semibold ${co.status === 'approved' ? 'text-orange-600' : 'text-gray-400 line-through'}`}>
-                    {co.amount > 0 ? `+$${co.amount.toLocaleString()}` : `-$${Math.abs(co.amount || 0).toLocaleString()}`}
+                    {signed(co) > 0 ? `+$${signed(co).toLocaleString()}` : `-$${Math.abs(signed(co)).toLocaleString()}`}
                   </span>
                   <Badge className={cfg.color}>{cfg.label}</Badge>
                 </div>

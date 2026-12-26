@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'wouter';
-import { useAuth } from '@/hooks/use-auth';
+import { useAuth } from '@/auth/AuthContext';
 import { financeRequest } from '@/lib/financeRequest';
 import { Button } from '@/components/ui/button';
 
@@ -36,17 +36,22 @@ function money(value: number | null, currency: string) {
 
 const base = '/api/project-finance';
 export function ProjectFinanceAgent() {
-  const { user } = useAuth();
+  const { user, activeOrgId } = useAuth();
+  return <ProjectFinancePanel key={JSON.stringify([user?.firebaseUid, activeOrgId])} />;
+}
+
+function ProjectFinancePanel() {
+  const { user, activeOrgId } = useAuth();
   const isAdmin = user?.role?.toLowerCase() === 'admin';
   const report = useQuery<Report>({
-    queryKey: [base, user?.firebaseUid],
+    queryKey: [base, user?.firebaseUid, activeOrgId],
     queryFn: () => financeRequest(base),
     retry: false,
     enabled: !!user,
     staleTime: 0,
   });
   const payables = useQuery<{ pendingCount: number; unpaidCount: number }>({
-    queryKey: ['/api/ap/summary', user?.firebaseUid],
+    queryKey: ['/api/ap/summary', user?.firebaseUid, activeOrgId],
     queryFn: () => financeRequest('/api/ap/summary'),
     retry: false,
     enabled: !!user,

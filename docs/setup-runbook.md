@@ -358,42 +358,21 @@ You'll start in sandbox. To switch to production: go through Intuit's app submis
 
 ---
 
-## J. Stripe — payment processing (currently broken)
+## J. Stripe — ACH bank payments (built, disabled by default)
 
-### What it is
-Was meant to power `PaymentProcessingCenter.tsx` (client/sub payments). Frontend uses Stripe Elements; calls `/api/create-payment-intent` which **does not exist** on the Cloud Functions side.
+Homeowners paying draws by bank (ACH Direct Debit, `us_bank_account`):
+0.8% capped at $5/payment, ~4 business days to settle. Server, webhook,
+invoice recording, and the staff checklist (Settings → Integrations,
+admin/gc only) are built and tested; no account/keys exist yet and ACH is
+OFF until Tyler completes the go-live steps. Bank-detail collection UI
+(Stripe Elements) is the remaining build slice.
 
-### Public key (frontend bundle)
-`VITE_STRIPE_PUBLIC_KEY` — public, in `.env`.
-
-### Secret keys (would be server-side if implemented)
-- `STRIPE_SECRET_KEY` (not currently used)
-- `STRIPE_WEBHOOK_SECRET` (not currently used)
-
-### Current status
-🔴 **Half-built and broken.** The UI calls an endpoint that doesn't exist. See `open-questions.md` §I2 — decide kill or finish.
-
-### If you decide to kill
-1. Delete or comment-out `client/src/components/financial/PaymentProcessingCenter.tsx`.
-2. Drop `VITE_STRIPE_PUBLIC_KEY` from `.env.example`.
-3. Drop `@stripe/stripe-js` from package.json deps.
-
-### If you decide to finish
-1. https://dashboard.stripe.com → sign up / sign in.
-2. Developers → API keys:
-   - **Publishable key** (`pk_test_...` or `pk_live_...`) → `.env` as `VITE_STRIPE_PUBLIC_KEY`.
-   - **Secret key** (`sk_test_...` or `sk_live_...`) → Secret Manager:
-     ```bash
-     firebase functions:secrets:set STRIPE_SECRET_KEY --project skyelineos
-     ```
-3. Build the `/api/create-payment-intent` route in `functions/src/index.ts`. Pattern: extract amount + customer info from body, call `stripe.paymentIntents.create({...})`, return the client_secret. Also build a webhook endpoint for `payment_intent.succeeded` events.
-4. Webhook → Developers → Webhooks → Add endpoint → `https://skyelineos.web.app/api/stripe/webhook` → events: `payment_intent.succeeded`, `payment_intent.payment_failed`, `charge.refunded` → copy the **signing secret** (`whsec_...`) → Secret Manager:
-   ```bash
-   firebase functions:secrets:set STRIPE_WEBHOOK_SECRET --project skyelineos
-   ```
-
-### Recommendation
-Kill for now. ACH or wire is the actual payment method for $1M custom homes. Stripe processes 2.9% + $0.30 per transaction — that's $29,000 fees on a $1M payment. Real custom-home GCs don't use Stripe for the contract payment.
+**Exact steps: `docs/STRIPE_ACH_GO_LIVE.md`** — do not improvise from this
+section. Config names (Secret Manager only, values never in repo/chat/UI):
+`STRIPE_ACH_ENABLED` (exactly `true` = on), `STRIPE_SECRET_KEY`,
+`STRIPE_PUBLISHABLE_KEY`, `STRIPE_WEBHOOK_SECRET`. The publishable key is
+served to the portal by the server probe; `VITE_STRIPE_PUBLIC_KEY` is NOT
+used by the ACH flow.
 
 ---
 
@@ -596,8 +575,7 @@ VITE_FIREBASE_APP_CHECK_DEBUG_TOKEN=""  # local dev only; leave blank in committ
 # Frontend-only OAuth for Gmail bid importer (separate from server-side Google client)
 VITE_GOOGLE_CLIENT_ID="...apps.googleusercontent.com"
 
-# Stripe (only if Stripe is alive — see §J)
-VITE_STRIPE_PUBLIC_KEY="pk_live_..."
+# Stripe ACH keys live in Secret Manager, NOT here — see §J / docs/STRIPE_ACH_GO_LIVE.md
 
 # Sentry (recommended for production)
 VITE_SENTRY_DSN="https://...@sentry.io/..."
@@ -659,7 +637,7 @@ Sit down with a coffee. In one ~90-minute sitting, you can have everything provi
 - [ ] **I — QBO** (only if Q I3 says yes) — 15 min
 - [ ] **K — Meta** (only if you want IG publishing now) — 15 min
 - [ ] **L + M — OpenAI + Replicate** (only if Q C3 says yes) — 10 min
-- [ ] **J — Stripe** (KILL unless Q I2 says yes — see §J) — 10 min
+- [ ] **J — Stripe ACH** (built, OFF by default; Tyler go-live in docs/STRIPE_ACH_GO_LIVE.md)
 - [ ] **Rewrite .env.example** (it's still labeled "Odyssey") — 10 min
 - [ ] **Final deploy**: `npm run deploy:functions && npm run deploy:hosting` — 5 min
 - [ ] **Smoke test**: send a real bid request, watch it land via SendGrid + Twilio — 5 min

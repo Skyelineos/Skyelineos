@@ -19,6 +19,7 @@
 import { onDocumentCreated } from 'firebase-functions/v2/firestore';
 import * as admin from 'firebase-admin';
 import { fireTriggerForMany } from '../notifications/fireTrigger';
+import { isDeactivatedProfile } from '../middleware/authMiddleware';
 
 if (!admin.apps.length) admin.initializeApp();
 
@@ -41,7 +42,16 @@ function sourceLabel(source?: string, detail?: string): string {
   return detail ? `${base} — ${detail}` : base;
 }
 
-export const newLeadAlert = onDocumentCreated('clients/{clientId}', async (event) => {
+export const newLeadAlert = onDocumentCreated(
+  {
+    document: 'clients/{clientId}',
+    // 512MiB: default 256MiB container failed Cloud Run healthcheck on
+    // Dec 17 deploy (same startup-OOM class as dispatchNotification Dec 15);
+    // that failure skipped hosting for the whole push.
+    memory: '512MiB',
+    timeoutSeconds: 120,
+  },
+  async (event) => {
   const snap = event.data;
   if (!snap) return;
   const lead = snap.data() as any;
@@ -81,7 +91,8 @@ export const newLeadAlert = onDocumentCreated('clients/{clientId}', async (event
   };
   await fireTriggerForMany(
     { db, triggerKey: 'lead_created', audience: 'team', variables, projectId: undefined },
-    adminsSnap.docs.map(d => d.id),
+    adminsSnap.docs.filter(d => !isDeactivatedProfile(d.data())).map(d => d.id),
   );
   console.log(`[newLeadAlert] lead ${event.params.clientId} (${where}) → ${adminsSnap.size} admin(s) via fireTrigger`);
-});
+  },
+);

@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Estimate, EstimateItem } from '@shared/types';
+import { authFetch } from '@/lib/authFetch';
 
 export function useEstimates() {
   const queryClient = useQueryClient();
@@ -13,7 +14,7 @@ export function useEstimates() {
     refetchOnReconnect: true,
     queryFn: async () => {
       // Development logging removed
-      const response = await fetch('/api/estimates');
+      const response = await authFetch('/api/estimates');
       if (!response.ok) throw new Error(`${response.status}: ${response.statusText}`);
       const data = await response.json();
       // Development logging removed

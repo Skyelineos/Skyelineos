@@ -23,6 +23,8 @@ const STATUS_COLORS: Record<string, string> = {
   approved: 'bg-emerald-100 text-emerald-700',
   ordered: 'bg-indigo-100 text-indigo-700',
   installed: 'bg-emerald-100 text-emerald-800',
+  proposed: 'bg-amber-100 text-amber-700',
+  delivered: 'bg-teal-100 text-teal-700',
   // decision / item status
   pending: 'bg-amber-100 text-amber-700',
   rejected: 'bg-red-100 text-red-700',
@@ -35,6 +37,8 @@ const STATUS_LABELS: Record<string, string> = {
   approved: 'Approved',
   ordered: 'Ordered',
   installed: 'Installed',
+  proposed: 'Proposed',
+  delivered: 'Delivered',
   pending: 'Pending',
   rejected: 'Rejected',
   needsRevision: 'Needs Revision',

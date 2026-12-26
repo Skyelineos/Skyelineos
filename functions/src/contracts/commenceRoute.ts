@@ -16,8 +16,13 @@
 // Authorized: gc / projectManager / admin.
 
 import type { Express } from 'express';
+import { requestedOrgIdFromReq } from '../lib/tenantAuth';
+import { effectiveRole } from '../middleware/authMiddleware';
 import * as admin from 'firebase-admin';
+import { FieldValue } from 'firebase-admin/firestore';
+import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { fireTrigger } from '../notifications/fireTrigger';
+import { staffProjectAccess } from '../bids/pmAssignment';
 
 const STAFF_ROLES = new Set(['gc', 'admin', 'projectManager']);
 
@@ -69,11 +74,19 @@ export function registerCommenceRoute(
         return res.status(401).json({ error: 'Sign in required' });
       }
       const decoded = await admin.auth().verifyIdToken(authHeader.substring(7));
+      // SKY-003 round 9 (Issue 2): enforce the emergency session cutoff
+      // inside this handler too — it verifies its own token, so it must
+      // not depend on the global /api middleware having run first. A
+      // pre-cutoff session is rejected with 401 before any role check
+      // or write.
+      if (!isSessionAfterCutoff(decoded)) {
+        return res.status(401).json({ error: 'Session expired — please sign in again' });
+      }
       const reviewerUid = decoded.uid;
 
       const reviewerSnap = await db.collection('users').doc(reviewerUid).get();
       const reviewer = reviewerSnap.exists ? (reviewerSnap.data() as any) : null;
-      if (!reviewer || !STAFF_ROLES.has(String(reviewer.role))) {
+      if (!reviewer || !STAFF_ROLES.has(effectiveRole(reviewer))) {
         return res.status(403).json({ error: 'Only Skyeline staff can commence a project' });
       }
 
@@ -91,6 +104,10 @@ export function registerCommenceRoute(
       const projectSnap = await projectRef.get();
       if (!projectSnap.exists) return res.status(404).json({ error: 'Project not found' });
       const project = projectSnap.data() as any;
+
+      // Wave33: PM must be assigned to this project.
+      const access = await staffProjectAccess(db, reviewerUid, String(projectId), { requestedOrgId: requestedOrgIdFromReq(req) });
+      if (!access.allowed) return res.status(403).json({ error: 'Not assigned to this project' });
 
       // ── Idempotency guard ──────────────────────────────────────────────────
       if (project.commencedAt) {
@@ -111,7 +128,7 @@ export function registerCommenceRoute(
         project.estimatedScheduleStartDate || schedule?.startDate ||
         new Date().toISOString().slice(0, 10);
 
-      const now = admin.firestore.FieldValue.serverTimestamp();
+      const now = FieldValue.serverTimestamp();
 
       // ── 1 + 2: activate and seed tasks (atomic) ────────────────────────────
       const batch = db.batch();
