@@ -6,6 +6,7 @@ import {
   addDoc, collection, getDocs, query, serverTimestamp, where,
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { orgStamp } from '@/lib/settingsDoc';
 
 interface JackClient {
   name: string;
@@ -110,6 +111,7 @@ export async function importJackPipeline(createdBy: string): Promise<JackImportR
     if (existingContacts.has(key)) { result.contacts.skipped += 1; continue; }
     try {
       await addDoc(collection(db, 'contacts'), {
+        ...orgStamp(),
         name: c.name,
         email: c.email || '',
         phone: c.phone || '',
@@ -137,6 +139,7 @@ export async function importJackPipeline(createdBy: string): Promise<JackImportR
     if (existingClients.has(key)) { result.leads.skipped += 1; continue; }
     try {
       await addDoc(collection(db, 'clients'), {
+        ...orgStamp(),
         name: l.name,
         stage: l.stage,
         budget: l.budget || 0,
