@@ -8,6 +8,7 @@ import { useToast } from '@/hooks/use-toast';
 import { collection, doc, writeBatch, serverTimestamp } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { parseVcards, type ParsedVCard } from '@/lib/contacts/vcard';
+import { orgStamp } from '@/lib/settingsDoc';
 
 export interface SinglePrefill {
   firstName: string;
@@ -245,6 +246,7 @@ export function VcardImportZone({ defaultStage, onSinglePrefill }: Props) {
             const clientRef = doc(collection(db, 'clients'));
             const contactRef = doc(collection(db, 'contacts'));
             batch.set(clientRef, {
+              ...orgStamp(),
               name: fullName,
               email: c.email || '',
               phone: c.phone || '',
@@ -262,6 +264,7 @@ export function VcardImportZone({ defaultStage, onSinglePrefill }: Props) {
               updatedAt: serverTimestamp(),
             });
             batch.set(contactRef, {
+              ...orgStamp(),
               name: fullName,
               email: c.email || '',
               phone: c.phone || '',
@@ -280,6 +283,7 @@ export function VcardImportZone({ defaultStage, onSinglePrefill }: Props) {
           } else {
             const contactRef = doc(collection(db, 'contacts'));
             batch.set(contactRef, {
+              ...orgStamp(),
               name: fullName,
               email: c.email || '',
               phone: c.phone || '',

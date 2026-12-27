@@ -21,6 +21,7 @@ import { FieldValue } from 'firebase-admin/firestore';
 import { isSessionAfterCutoff } from '../middleware/authMiddleware';
 import { roleFromContactRole } from './postSignupLinkRoute';
 import { isUsableContact } from '../contacts/archivedContact';
+import { resolveOrgIdForWrite, requestedOrgIdFromReq } from '../lib/tenantAuth';
 
 type ResolverAction = 'link' | 'new_contact' | 'no_match';
 
@@ -203,8 +204,16 @@ export function registerLinkQueueResolveRoute(
         const cleanRole = roleFromContactRole(rawNew.role);
         if (cleanRole) cleanNew.role = cleanRole;
         const newContactData = { ...seed, ...cleanNew };
+        // Builder2: stamp the reviewer's org (validated membership /
+        // X-Org-Id selection, same helper as POST /api/contacts).
+        // Legacy reviewer with no membership stays unstamped.
+        const contactOrgId = await resolveOrgIdForWrite(db as any, {
+          uid: reviewerUid,
+          requestedOrgId: requestedOrgIdFromReq(req),
+        });
         const contactRef = await db.collection('contacts').add({
           ...newContactData,
+          ...(contactOrgId ? { orgId: contactOrgId } : {}),
           linkedUserId: subUid,
           linkedVia: 'staff_approved',
           createdAt: now,

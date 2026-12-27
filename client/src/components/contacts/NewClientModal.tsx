@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { settingsDocId } from '../../lib/settingsDoc';
+import { settingsDocId, orgStamp } from '../../lib/settingsDoc';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import * as z from 'zod';
@@ -182,12 +182,14 @@ export function NewClientModal({
 
       batch.set(contactRef, {
         ...contactData,
+        ...orgStamp(),
         salesClientId: clientRef.id,
         ...(projectRef ? { primaryProjectId: projectRef.id } : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
       batch.set(clientRef, {
+        ...orgStamp(),
         name: form.name,
         email: form.email,
         phone: form.phone || '',
@@ -203,6 +205,7 @@ export function NewClientModal({
       });
       if (projectRef) {
         batch.set(projectRef, {
+          ...orgStamp(),
           name: (form.projectName || '').trim(),
           clientName: form.name,
           clientId: contactRef.id,
