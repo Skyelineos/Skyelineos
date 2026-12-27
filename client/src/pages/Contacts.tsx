@@ -485,6 +485,7 @@ export default function Contacts() {
         const fullName =
           `${formSnapshot.firstName} ${formSnapshot.lastName}`.trim();
         batch.set(contactRef, {
+          ...orgStamp(),
           firstName: formSnapshot.firstName,
           lastName: formSnapshot.lastName,
           name: fullName,
@@ -505,6 +506,7 @@ export default function Contacts() {
           updatedAt: serverTimestamp(),
         });
         batch.set(clientRef, {
+          ...orgStamp(),
           name: fullName,
           email: formSnapshot.email,
           phone: formSnapshot.phone,

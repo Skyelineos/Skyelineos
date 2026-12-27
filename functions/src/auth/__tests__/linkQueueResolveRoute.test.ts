@@ -102,6 +102,13 @@ function makeDb(seedDocs: Record<string, any> = {}) {
     }),
     collection: (name: string) => ({
       doc: (id: string) => docRef(`${name}/${id}`),
+      where: (field: string, _op: string, value: any) => ({
+        get: async () => ({
+          docs: [...store.entries()]
+            .filter(([path, data]) => path.startsWith(`${name}/`) && data?.[field] === value)
+            .map(([path, data]) => ({ id: path.split('/').pop(), data: () => data })),
+        }),
+      }),
       add: async (data: any) => {
         addCounter += 1;
         const id = `new-contact-${addCounter}`;
@@ -287,6 +294,32 @@ describe('POST /api/sub/link-queue/:id/resolve', () => {
     await handler(req, res);
     expect(res._get().statusCode).toBe(409);
     expect(db.store.get('users/sub-uid-1').role).toBe('client');
+  });
+
+  // Builder2: a reviewer with an active org membership stamps the new
+  // contact with that org — unstamped, it would fall into the legacy
+  // org under dual-read and escape the builder's own org-scoped lists
+  // and blacklist gate. A legacy reviewer (no membership) leaves the
+  // contact unstamped, exactly as before.
+  test("'new_contact' stamps reviewer orgId when reviewer has a membership", async () => {
+    const { db, handler } = setup({
+      ...defaultSeedDocs,
+      'orgMemberships/orgB_gc-uid-1': {
+        orgId: 'orgB', userId: 'gc-uid-1', role: 'gc', status: 'active',
+      },
+    });
+    const { req, res } = makeReqRes({ action: 'new_contact' }, 'Bearer x', 'queue-1');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    expect(db.store.get('contacts/new-contact-1').orgId).toBe('orgB');
+  });
+
+  test("'new_contact' leaves legacy reviewer contact unstamped", async () => {
+    const { db, handler } = setup();
+    const { req, res } = makeReqRes({ action: 'new_contact' }, 'Bearer x', 'queue-1');
+    await handler(req, res);
+    expect(res._get().statusCode).toBe(200);
+    expect(db.store.get('contacts/new-contact-1')).not.toHaveProperty('orgId');
   });
 
   // SKY-003 round 9 (Issue 2): the handler verifies its own token and

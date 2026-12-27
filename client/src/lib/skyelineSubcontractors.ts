@@ -483,6 +483,7 @@ export async function seedSkyelineSubcontractors(createdBy?: string): Promise<Se
     }
     try {
       await addDoc(collection(db, 'contacts'), {
+        ...orgStamp(),
         name: c.name,
         company: c.company,
         email: c.email,

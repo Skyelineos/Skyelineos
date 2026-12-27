@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { settingsDocId } from '../lib/settingsDoc';
+import { settingsDocId, orgStamp } from '../lib/settingsDoc';
 import { useLocation } from 'wouter';
 import {
   collection,
@@ -2514,11 +2514,13 @@ export default function Sales() {
       const batch = writeBatch(db);
       batch.set(clientRef, {
         ...data,
+        ...orgStamp(),
         contactId: contactRef.id,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
       batch.set(contactRef, {
+        ...orgStamp(),
         name: data.name || '',
         email: data.email || '',
         phone: data.phone || '',

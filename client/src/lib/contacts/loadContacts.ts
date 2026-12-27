@@ -3,6 +3,7 @@ import { canonicalRole } from '@shared/roleNormalize';
 import { auth, db } from '@/lib/firebase';
 import { authFetch } from '@/lib/authFetch';
 import { isArchivedContact } from '@shared/contactArchive';
+import { orgStamp } from '../settingsDoc';
 
 /**
  * Wave 11 PM contacts migration: a project manager must never direct-read
@@ -81,6 +82,10 @@ export async function createContact(data: Record<string, any>): Promise<{ id: st
     return { id: String(row?.id || '') };
   }
   const { addDoc } = await import('firebase/firestore');
-  const ref = await addDoc(collection(db, 'contacts'), data as any);
+  // Builder2: stamp the active org (empty in legacy mode). Caller
+  // orgId is dropped first, mirroring POST /api/contacts, so it can
+  // never override the active org or smuggle a stamp in legacy mode.
+  const { orgId: _callerOrgId, ...rest } = data;
+  const ref = await addDoc(collection(db, 'contacts'), { ...rest, ...orgStamp() } as any);
   return { id: ref.id };
 }
