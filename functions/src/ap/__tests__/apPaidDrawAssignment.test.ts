@@ -404,3 +404,34 @@ describe('Action Center inline payment log', () => {
     expect((await log(app, { date: '2026-12-20', payer: 'cousin', amount: 1 })).statusCode).toBe(400);
   });
 });
+
+describe('payment log payer guards (Claude review)', () => {
+  const log = (app: any, paymentLog: any) => markPaid(app, { paymentLog });
+  test('split homeowner+skyeline bills only skyeline share', async () => {
+    const { db, app } = setup();
+    await log(app, { date: '2026-12-20', payer: 'homeowner', amount: 250.5 });
+    const r = await log(app, { date: '2026-12-27', payer: 'skyeline', amount: 1000 });
+    expect(r.statusCode).toBe(200);
+    expect(db.store.get('projects/proj-1/expenses/ap-inv-1').amount).toBe(1000);
+  });
+  test('skyeline partial + homeowner completes bills skyeline share', async () => {
+    const { db, app } = setup();
+    await log(app, { date: '2026-12-20', payer: 'skyeline', amount: 250.5 });
+    await log(app, { date: '2026-12-27', payer: 'homeowner', amount: 1000 });
+    expect(db.store.get('projects/proj-1/expenses/ap-inv-1').amount).toBe(250.5);
+  });
+  test('homeowner-paid assigned a job later creates no expense', async () => {
+    const { db, app } = setup({ 'ap_invoices/inv-1': { ...INVOICE, jobName: null, paymentStatus: 'paid', paidAmount: 1250.5, paymentPayer: 'homeowner', skyelinePaidAmount: 0 } });
+    const r = await markPaid(app, { jobName: 'Gardanier Residence' });
+    expect(r.statusCode).toBe(200);
+    expect(db.store.get('projects/proj-1/expenses/ap-inv-1')).toBeUndefined();
+  });
+  test('PM cannot log paid without waiver; GC needs notes', async () => {
+    const { app } = setup({ 'ap_invoices/inv-1': { ...INVOICE, lienWaiverReceived: false } });
+    const pm = await invoke(app, { user: { uid: 'pm-1' }, userProfile: { role: 'projectManager' }, params: { id: 'inv-1' }, query: {}, headers: {},
+      body: { paymentLog: { date: '2026-12-20', payer: 'skyeline', amount: 10, notes: 'paid', waiverMissingAcknowledged: true } } });
+    expect(pm.statusCode).toBe(422);
+    const noNotes = await log(app, { date: '2026-12-20', payer: 'skyeline', amount: 10, waiverMissingAcknowledged: true });
+    expect(noNotes.statusCode).toBe(422);
+  });
+});

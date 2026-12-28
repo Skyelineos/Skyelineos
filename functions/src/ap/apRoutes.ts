@@ -277,6 +277,7 @@ export function registerApRoutes(
       // an unstamped invoice with an unambiguous jobName gets stamped.
       const inv0 = snap.data() as any;
       let effectivePaymentStatus: string | undefined = paymentStatus;
+      let skyelinePaidTotal: number | null = null;
       if (log) {
         const scope = await financialOrgScope(db as any, req.user?.uid || '', requestedOrgIdFromReq(req));
         if (!financialRowInOrg({ id, ...inv0 }, scope.orgId, scope.projectOrgById)) {
@@ -293,12 +294,28 @@ export function registerApRoutes(
         if (log.amount > outstanding + 0.005) {
           return res.status(422).json({ error: `Payment exceeds the ${outstanding.toFixed(2)} still outstanding` });
         }
-        if (inv0.lienWaiverReceived !== true && !log.waiverMissingAcknowledged) {
-          return res.status(422).json({
-            error: 'Lien waiver is still missing — acknowledge that logging this payment does not record a waiver.',
-            code: 'LIEN_WAIVER_MISSING_ACK_REQUIRED',
-          });
+        if (inv0.lienWaiverReceived !== true) {
+          if (!log.waiverMissingAcknowledged) {
+            return res.status(422).json({
+              error: 'Lien waiver is still missing — acknowledge that logging this payment does not record a waiver.',
+              code: 'LIEN_WAIVER_MISSING_ACK_REQUIRED',
+            });
+          }
+          // Same control as the mark-paid override: GC/admin only, with a
+          // recorded reason (the notes), never a bare checkbox by a PM.
+          if (!isGcOrAdmin(req.userProfile?.role || req.user?.role) || !log.notes) {
+            return res.status(422).json({
+              error: 'Lien waiver required before payment — record the waiver first, or GC/admin log it with notes explaining why.',
+              code: 'LIEN_WAIVER_REQUIRED',
+            });
+          }
         }
+        const priorLogs = Array.isArray(inv0.paymentLogs) ? inv0.paymentLogs : [];
+        skyelinePaidTotal = Math.round((priorLogs
+          .filter((e: any) => e?.payer === 'skyeline')
+          .reduce((sum: number, e: any) => sum + (Number(e?.amount) || 0), 0)
+          + (log.payer === 'skyeline' ? log.amount : 0)) * 100) / 100;
+        patch.skyelinePaidAmount = skyelinePaidTotal;
         const cumulative = Math.round((priorPaid + log.amount) * 100) / 100;
         effectivePaymentStatus = cumulative >= invoiceAmount - 0.005 ? 'paid' : 'partial';
         const entry = {
@@ -535,8 +552,19 @@ export function registerApRoutes(
       // Writes to projects/{projectId}/expenses/ap-{id} so it shows up in job
       // financials AND assigns it to its draw period — before Dec 17, 2026
       // AP-paid invoices created an expense that no draw ever billed.
-      let expenseWarning: string | null = log && effectivePaymentStatus === 'paid' && log.payer !== 'skyeline' ? `Paid by ${log.payer === 'homeowner' ? 'the homeowner' : 'someone other than Skyeline'} — logged on the invoice; no Skyeline expense or draw billing was created.` : null;
-      if ((effectivePaymentStatus === 'paid' && (!log || log.payer === 'skyeline')) || billNow) {
+      const storedPayer = patch.paymentPayer ?? inv0.paymentPayer ?? null;
+      const storedSkyelineTotal = skyelinePaidTotal
+        ?? (typeof inv0.skyelinePaidAmount === 'number' ? inv0.skyelinePaidAmount : null);
+      // Homeowner/other-paid (stored or just logged) never creates a
+      // Skyeline expense/draw — not via log, job assignment, or re-mark.
+      // Split payments bill only Skyeline's logged share.
+      const billableSkyeline = storedSkyelineTotal != null
+        ? storedSkyelineTotal
+        : (storedPayer && storedPayer !== 'skyeline' ? 0 : null);
+      let expenseWarning: string | null = effectivePaymentStatus === 'paid' && billableSkyeline === 0
+        ? `Paid by ${storedPayer === 'homeowner' ? 'the homeowner' : 'someone other than Skyeline'} — logged on the invoice; no Skyeline expense or draw billing was created.`
+        : null;
+      if ((effectivePaymentStatus === 'paid' || billNow) && billableSkyeline !== 0) {
         const inv = snap.data() as any;
         // Stamped/explicit project wins; a name alone only resolves when
         // unambiguous (attribution above). The old limit(1) name query
@@ -553,7 +581,7 @@ export function registerApRoutes(
           try {
             const effectiveJobName = attributionJobName || projectId;
             {
-              const effectiveAmount = Number(log ? inv.amount : (paidAmount || inv.amount || 0));
+              const effectiveAmount = Number(billableSkyeline != null && billableSkyeline > 0 ? billableSkyeline : (paidAmount || inv.amount || 0));
               const effectiveTrade  = (trade !== undefined ? trade : inv.trade) as string || 'Other';
               // Map AP trade to expense category
               const tradeToCategory: Record<string, string> = {

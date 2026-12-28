@@ -184,6 +184,7 @@ function LogPaymentForm({ item, onDone, onCancel }: {
     if (!date) return setError('Pick the date it was paid.');
     if (!Number.isFinite(amt) || amt <= 0) return setError('Enter an amount greater than $0.');
     if (waiverMissing && !ack) return setError('Confirm the lien waiver is still missing — logging payment does not record one.');
+    if (waiverMissing && !notes.trim()) return setError('Notes are required when the waiver is missing — say how you know it was paid.');
     setSaving(true); setError('');
     try {
       const res = await authFetch(`${API_BASE}/api/ap/invoices/${item.apInvoiceId}`, {
@@ -215,7 +216,7 @@ function LogPaymentForm({ item, onDone, onCancel }: {
         <label className="font-sans text-xs text-brand-dark-gray-blue">Amount $
           <input type="number" min="0" step="0.01" className={inputCls} value={amount} onChange={(e) => setAmount(e.target.value)} />
         </label>
-        <label className="font-sans text-xs text-brand-dark-gray-blue">Notes
+        <label className="font-sans text-xs text-brand-dark-gray-blue">Notes{waiverMissing ? ' (required — waiver missing)' : ''}
           <input type="text" className={inputCls} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Check #, how you know…" />
         </label>
       </div>
