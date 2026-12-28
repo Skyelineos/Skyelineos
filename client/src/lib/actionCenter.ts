@@ -55,6 +55,10 @@ export interface ActionItem {
   ageDays: number;
   score: number;
   severity: ActionSeverity;
+  /** AP rows only: invoice id + waiver state for inline payment logging. */
+  apInvoiceId?: string;
+  lienWaiverReceived?: boolean;
+  apPaymentStatus?: string;
 }
 
 /** Anything Firestore hands back for a date field. */
@@ -78,6 +82,8 @@ export interface ApInvoiceLike {
   paymentStatus?: string; // unpaid | paid | partial | unknown
   lienWaiverReceived?: boolean;
   jobName?: string | null;
+  paidDate?: DateLike;
+  paymentPayer?: string | null;
 }
 
 export interface BidRequestLike {
@@ -257,8 +263,28 @@ function apItems(invoices: ApInvoiceLike[], now: Date): ActionItem[] {
   const out: ActionItem[] = [];
   for (const inv of invoices) {
     const payment = String(inv.paymentStatus || '').toLowerCase();
-    if (payment === 'paid') continue;
     if (String(inv.status || '').toLowerCase() === 'rejected') continue;
+    const vendor0 = inv.vendor || 'Vendor';
+    const job0 = inv.jobName ? ` · ${inv.jobName}` : '';
+    // Paid in full but waiver still missing: payment logging must never
+    // fake the waiver, so the chase row stays until the real one lands.
+    if (payment === 'paid') {
+      if (inv.lienWaiverReceived === true) continue;
+      const paidAmt = Number(inv.paidAmount ?? inv.amount ?? 0);
+      const ageDays = ageInDays(parseDateLike(inv.paidDate) ?? parseDateLike(inv.invoiceDate), now);
+      const score = scoreItem('ap_waiver', { daysOverdue: 0, ageDays, amount: paidAmt, bonus: 20 });
+      const payer = inv.paymentPayer === 'homeowner' ? ' by the homeowner'
+        : inv.paymentPayer === 'skyeline' ? ' by Skyeline'
+        : inv.paymentPayer === 'other' ? ' by someone else' : '';
+      out.push({
+        id: `ap_waiver:${inv.id}`, kind: 'ap_waiver',
+        title: `Get lien waiver from ${vendor0}${job0}`,
+        consequence: `${fmtMoney(paidAmt)} paid${payer}, but no lien waiver is on file. Logging the payment did not record a waiver — chase the signed waiver so the job is protected.`,
+        href: '/ap', amount: paidAmt, daysOverdue: 0, ageDays, score,
+        severity: severityForScore(score), apInvoiceId: inv.id, lienWaiverReceived: false, apPaymentStatus: 'paid',
+      });
+      continue;
+    }
     const outstanding = Math.max(
       0,
       Number(inv.amount ?? 0) - Number(inv.paidAmount ?? 0),
@@ -301,6 +327,9 @@ function apItems(invoices: ApInvoiceLike[], now: Date): ActionItem[] {
         ageDays,
         score,
         severity: severityForScore(score),
+        apInvoiceId: inv.id,
+        lienWaiverReceived: !waiverMissing,
+        apPaymentStatus: payment,
       });
     } else if (
       waiverMissing &&
@@ -327,6 +356,9 @@ function apItems(invoices: ApInvoiceLike[], now: Date): ActionItem[] {
         ageDays,
         score,
         severity: severityForScore(score),
+        apInvoiceId: inv.id,
+        lienWaiverReceived: false,
+        apPaymentStatus: payment,
       });
     }
   }

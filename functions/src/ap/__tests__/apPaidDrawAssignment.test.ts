@@ -27,6 +27,14 @@ jest.mock('firebase-admin', () => ({
     Timestamp: { now: () => 'NOW' },
   }),
 }));
+jest.mock('firebase-admin/firestore', () => ({
+  FieldValue: {
+    serverTimestamp: () => 'SERVER_TIMESTAMP',
+    arrayUnion: (v: any) => ({ __arrayUnion: v }),
+    delete: () => ({ __delete: true }),
+  },
+  Timestamp: { now: () => 'NOW' },
+}));
 jest.mock('../invoiceEmailScanner', () => ({ scanInvoices: jest.fn() }));
 jest.mock('../pdfExtractor', () => ({ extractInvoiceFromStoragePath: jest.fn() }));
 jest.mock('resend', () => ({ Resend: class {} }));
@@ -100,6 +108,7 @@ function makeDb(seed: Record<string, any> = {}) {
     });
     return {
       doc: (id: string) => docRef(`${path}/${id}`),
+      select: () => collectionRef(path),
       where: (field: string, op: string, value: any) => query([[field, value]], null),
       get: () => query([], null).get(),
     };
@@ -345,5 +354,53 @@ describe('lien-waiver pay gate', () => {
       body: { paymentStatus: 'paid', lienWaiverOverrideReason: 'trust me' },
     });
     expect(r.statusCode).toBe(422);
+  });
+});
+
+describe('Action Center inline payment log', () => {
+  const log = (app: any, paymentLog: any) => markPaid(app, { paymentLog });
+  test('homeowner paid in full, waiver missing: logged, waiver NOT faked, no expense/draw', async () => {
+    const { db, app } = setup({ 'ap_invoices/inv-1': { ...INVOICE, lienWaiverReceived: false } });
+    const r = await log(app, { date: '2026-12-20', payer: 'homeowner', amount: 1250.5, notes: 'Owner paid direct, check 1042', waiverMissingAcknowledged: true });
+    expect(r.statusCode).toBe(200);
+    expect(r.payload.warning).toContain('homeowner');
+    const inv = db.store.get('ap_invoices/inv-1');
+    expect(inv.paymentStatus).toBe('paid');
+    expect(inv.paidAmount).toBe(1250.5);
+    expect(inv.paidDate).toBe('2026-12-20');
+    expect(inv.paymentPayer).toBe('homeowner');
+    expect(inv.paymentNotes).toContain('check 1042');
+    expect(inv.lienWaiverReceived).toBe(false);
+    expect(inv.lienWaiverMissingAcknowledgedBy).toBe('tyler-1');
+    expect(inv.paymentLogs).toHaveLength(1);
+    expect(inv.paymentLogs[0].recordedBy).toBe('tyler-1');
+    expect(db.store.get('projects/proj-1/expenses/ap-inv-1')).toBeUndefined();
+  });
+  test('waiver missing without acknowledgment → 422, unchanged', async () => {
+    const { db, app } = setup({ 'ap_invoices/inv-1': { ...INVOICE, lienWaiverReceived: false } });
+    const r = await log(app, { date: '2026-12-20', payer: 'skyeline', amount: 1250.5 });
+    expect(r.statusCode).toBe(422);
+    expect(r.payload.code).toBe('LIEN_WAIVER_MISSING_ACK_REQUIRED');
+    expect(db.store.get('ap_invoices/inv-1').paymentStatus).toBe('unpaid');
+  });
+  test('skyeline partial then completes: cumulative, expense+draw once', async () => {
+    const { db, app } = setup();
+    let r = await log(app, { date: '2026-12-20', payer: 'skyeline', amount: 250.5, notes: 'deposit' });
+    expect(r.statusCode).toBe(200);
+    expect(db.store.get('ap_invoices/inv-1').paymentStatus).toBe('partial');
+    expect(db.store.get('projects/proj-1/expenses/ap-inv-1')).toBeUndefined();
+    r = await log(app, { date: '2026-12-27', payer: 'skyeline', amount: 1000 });
+    expect(r.statusCode).toBe(200);
+    const inv = db.store.get('ap_invoices/inv-1');
+    expect(inv.paymentStatus).toBe('paid');
+    expect(inv.paidAmount).toBe(1250.5);
+    expect(inv.paymentLogs).toHaveLength(2);
+    expect(db.store.get('projects/proj-1/expenses/ap-inv-1').amount).toBe(1250.5);
+  });
+  test('overpayment and bad payer/date rejected', async () => {
+    const { app } = setup();
+    expect((await log(app, { date: '2026-12-20', payer: 'skyeline', amount: 9999 })).statusCode).toBe(422);
+    expect((await log(app, { date: '2026-02-30', payer: 'skyeline', amount: 1 })).statusCode).toBe(400);
+    expect((await log(app, { date: '2026-12-20', payer: 'cousin', amount: 1 })).statusCode).toBe(400);
   });
 });
