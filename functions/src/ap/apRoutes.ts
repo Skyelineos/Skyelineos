@@ -175,7 +175,7 @@ export function registerApRoutes(
   app.patch('/api/ap/invoices/:id', requireApStaff, async (req: any, res: any) => {
     const { id } = req.params;
     const { jobName, projectId: projectIdInput, trade, status, notes, paymentStatus, paidDate, paidAmount,
-      lienWaiverReceived, lienWaiverRef, lienWaiverOverrideReason, poId: poIdInput } = req.body || {};
+      lienWaiverReceived, lienWaiverRef, lienWaiverOverrideReason, poId: poIdInput, paymentLog } = req.body || {};
     // PO match: a project-subcollection PO id, or null to unmatch.
     // Matching decrements the PO's remaining commitment
     // (budget/poBudget.ts); the invoice must be assigned to the PO's
@@ -187,6 +187,31 @@ export function registerApRoutes(
     if (projectIdInput !== undefined && projectIdInput !== null
       && (typeof projectIdInput !== 'string' || !projectIdInput.trim())) {
       return res.status(400).json({ error: 'projectId must be a non-empty string or null (null unassigns)' });
+    }
+
+    // Inline Action Center payment log: a historical fact (who actually
+    // paid, when, how much), not a new payment authorization. It never
+    // sets lienWaiverReceived — a missing waiver stays missing and keeps
+    // surfacing until the real waiver arrives.
+    let log: { date: string; payer: 'skyeline' | 'homeowner' | 'other'; amount: number; notes: string; waiverMissingAcknowledged: boolean } | null = null;
+    if (paymentLog !== undefined) {
+      if (paymentStatus !== undefined || paidDate !== undefined || paidAmount !== undefined || lienWaiverReceived !== undefined) {
+        return res.status(400).json({ error: 'Send paymentLog on its own — not with paymentStatus/paidDate/paidAmount/lienWaiverReceived' });
+      }
+      const date = String(paymentLog?.date || '').trim();
+      const payer = String(paymentLog?.payer || '').trim().toLowerCase();
+      const amount = Number(paymentLog?.amount);
+      const notes = String(paymentLog?.notes || '').trim().slice(0, 1000);
+      const dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+      const realDate = dm && (() => { const d = new Date(Date.UTC(+dm[1], +dm[2] - 1, +dm[3])); return d.getUTCFullYear() === +dm[1] && d.getUTCMonth() === +dm[2] - 1 && d.getUTCDate() === +dm[3]; })();
+      if (!realDate) return res.status(400).json({ error: 'paymentLog.date must be a real YYYY-MM-DD date' });
+      if (!['skyeline', 'homeowner', 'other'].includes(payer)) {
+        return res.status(400).json({ error: 'paymentLog.payer must be skyeline, homeowner, or other' });
+      }
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return res.status(400).json({ error: 'paymentLog.amount must be greater than 0' });
+      }
+      log = { date, payer: payer as any, amount: Math.round(amount * 100) / 100, notes, waiverMissingAcknowledged: paymentLog?.waiverMissingAcknowledged === true };
     }
 
     const patch: Record<string, any> = { updatedAt: FieldValue.serverTimestamp() };
@@ -234,7 +259,7 @@ export function registerApRoutes(
       else if (paymentStatus === 'unpaid') patch.paidAmount = null;
     }
 
-    if (Object.keys(patch).length <= 1 && projectIdInput === undefined && poIdInput === undefined) {
+    if (Object.keys(patch).length <= 1 && projectIdInput === undefined && poIdInput === undefined && !log) {
       return res.status(400).json({ error: 'Nothing to update' });
     }
 
@@ -251,6 +276,76 @@ export function registerApRoutes(
       // syncs jobName to the project's current name (rename-proof), and
       // an unstamped invoice with an unambiguous jobName gets stamped.
       const inv0 = snap.data() as any;
+      if (paymentStatus === 'unpaid') {
+        // Undo clears payer/share so a later mark-paid bills correctly;
+        // log history is preserved as voided, never counted again.
+        patch.paymentPayer = null;
+        patch.skyelinePaidAmount = null;
+        patch.paymentNotes = null;
+        patch.lastPayment = null;
+        const priorLogs = Array.isArray(inv0.paymentLogs) ? inv0.paymentLogs : [];
+        if (priorLogs.length) patch.voidedPaymentLogs = FieldValue.arrayUnion(...priorLogs);
+        patch.paymentLogs = [];
+      }
+      let effectivePaymentStatus: string | undefined = paymentStatus;
+      let skyelinePaidTotal: number | null = null;
+      if (log) {
+        const scope = await financialOrgScope(db as any, req.user?.uid || '', requestedOrgIdFromReq(req));
+        if (!financialRowInOrg({ id, ...inv0 }, scope.orgId, scope.projectOrgById)) {
+          return res.status(403).json({ error: 'Invoice is outside your organization' });
+        }
+        const invoiceAmount = Number(inv0.amount);
+        if (!Number.isFinite(invoiceAmount) || invoiceAmount <= 0) {
+          return res.status(422).json({ error: 'Invoice amount is unknown — set it before logging a payment' });
+        }
+        const priorPaid = inv0.paymentStatus === 'paid' && inv0.paidAmount == null
+          ? invoiceAmount : Math.max(0, Number(inv0.paidAmount) || 0);
+        const outstanding = Math.round((invoiceAmount - priorPaid) * 100) / 100;
+        if (outstanding <= 0) return res.status(409).json({ error: 'Invoice is already paid in full' });
+        if (log.amount > outstanding + 0.005) {
+          return res.status(422).json({ error: `Payment exceeds the ${outstanding.toFixed(2)} still outstanding` });
+        }
+        if (inv0.lienWaiverReceived !== true) {
+          if (!log.waiverMissingAcknowledged) {
+            return res.status(422).json({
+              error: 'Lien waiver is still missing — acknowledge that logging this payment does not record a waiver.',
+              code: 'LIEN_WAIVER_MISSING_ACK_REQUIRED',
+            });
+          }
+          // Same control as the mark-paid override: GC/admin only, with a
+          // recorded reason (the notes), never a bare checkbox by a PM.
+          if (!isGcOrAdmin(req.userProfile?.role || req.user?.role) || !log.notes) {
+            return res.status(422).json({
+              error: 'Lien waiver required before payment — record the waiver first, or GC/admin log it with notes explaining why.',
+              code: 'LIEN_WAIVER_REQUIRED',
+            });
+          }
+        }
+        const priorLogs = Array.isArray(inv0.paymentLogs) ? inv0.paymentLogs : [];
+        skyelinePaidTotal = Math.round((priorLogs
+          .filter((e: any) => e?.payer === 'skyeline')
+          .reduce((sum: number, e: any) => sum + (Number(e?.amount) || 0), 0)
+          + (log.payer === 'skyeline' ? log.amount : 0)) * 100) / 100;
+        patch.skyelinePaidAmount = skyelinePaidTotal;
+        const cumulative = Math.round((priorPaid + log.amount) * 100) / 100;
+        effectivePaymentStatus = cumulative >= invoiceAmount - 0.005 ? 'paid' : 'partial';
+        const entry = {
+          date: log.date, payer: log.payer, amount: log.amount, notes: log.notes || null,
+          recordedBy: req.user?.uid || null, recordedAt: Timestamp.now(),
+          source: 'action_center',
+        };
+        patch.paymentStatus = effectivePaymentStatus;
+        patch.paidAmount = cumulative;
+        patch.paidDate = inv0.paidDate && String(inv0.paidDate) > log.date ? inv0.paidDate : log.date;
+        patch.paymentPayer = log.payer;
+        patch.paymentNotes = log.notes || null;
+        patch.lastPayment = entry;
+        patch.paymentLogs = FieldValue.arrayUnion(entry);
+        if (inv0.lienWaiverReceived !== true) {
+          patch.lienWaiverMissingAcknowledgedBy = req.user?.uid || null;
+          patch.lienWaiverMissingAcknowledgedAt = FieldValue.serverTimestamp();
+        }
+      }
       let effectiveProjectId: string | null =
         typeof inv0.projectId === 'string' && inv0.projectId.trim()
           ? inv0.projectId.trim() : null;
@@ -360,7 +455,7 @@ export function registerApRoutes(
       // No invoice transitions to paid (or partial) without a lien waiver
       // on file. GC/admin may override with a recorded reason; the
       // override is stamped on the invoice, never silent.
-      if (paymentStatus === 'paid' || paymentStatus === 'partial') {
+      if (!log && (paymentStatus === 'paid' || paymentStatus === 'partial')) {
         const waiverOnFile = patch.lienWaiverReceived === true
           || (patch.lienWaiverReceived === undefined && inv0.lienWaiverReceived === true);
         if (!waiverOnFile) {
@@ -468,8 +563,19 @@ export function registerApRoutes(
       // Writes to projects/{projectId}/expenses/ap-{id} so it shows up in job
       // financials AND assigns it to its draw period — before Dec 17, 2026
       // AP-paid invoices created an expense that no draw ever billed.
-      let expenseWarning: string | null = null;
-      if (paymentStatus === 'paid' || billNow) {
+      const storedPayer = patch.paymentPayer ?? inv0.paymentPayer ?? null;
+      const storedSkyelineTotal = skyelinePaidTotal
+        ?? (typeof inv0.skyelinePaidAmount === 'number' ? inv0.skyelinePaidAmount : null);
+      // Homeowner/other-paid (stored or just logged) never creates a
+      // Skyeline expense/draw — not via log, job assignment, or re-mark.
+      // Split payments bill only Skyeline's logged share.
+      const billableSkyeline = storedSkyelineTotal != null
+        ? storedSkyelineTotal
+        : (storedPayer && storedPayer !== 'skyeline' ? 0 : null);
+      let expenseWarning: string | null = effectivePaymentStatus === 'paid' && billableSkyeline === 0
+        ? `Paid by ${storedPayer === 'homeowner' ? 'the homeowner' : 'someone other than Skyeline'} — logged on the invoice; no Skyeline expense or draw billing was created.`
+        : null;
+      if ((effectivePaymentStatus === 'paid' || billNow) && billableSkyeline !== 0) {
         const inv = snap.data() as any;
         // Stamped/explicit project wins; a name alone only resolves when
         // unambiguous (attribution above). The old limit(1) name query
@@ -486,7 +592,7 @@ export function registerApRoutes(
           try {
             const effectiveJobName = attributionJobName || projectId;
             {
-              const effectiveAmount = Number(paidAmount || inv.amount || 0);
+              const effectiveAmount = Number(billableSkyeline != null && billableSkyeline > 0 ? billableSkyeline : (paidAmount || inv.amount || 0));
               const effectiveTrade  = (trade !== undefined ? trade : inv.trade) as string || 'Other';
               // Map AP trade to expense category
               const tradeToCategory: Record<string, string> = {
@@ -505,7 +611,7 @@ export function registerApRoutes(
                 .collection('projects').doc(projectId)
                 .collection('expenses');
               const effectiveDate =
-                paidDate || inv.paidDate || inv.invoiceDate ||
+                log?.date || paidDate || inv.paidDate || inv.invoiceDate ||
                 new Date().toISOString().slice(0, 10);
 
               // Idempotency: deterministic expense id `ap-{invoiceId}` so a
@@ -557,7 +663,7 @@ export function registerApRoutes(
                       qboSyncError: null,
                       capturedBy: req.user?.uid || 'ap_auto',
                       capturedAt: Timestamp.now(),
-                      notes: `Auto-created from AP invoice ${id}`,
+                      notes: `Auto-created from AP invoice ${id}${log ? `; payment logged from Action Center (${log.payer})${log.notes ? `: ${log.notes}` : ''}` : ''}`,
                       lineItems: [],
                       source: 'ap_invoice',
                     });

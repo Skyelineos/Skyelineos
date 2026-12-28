@@ -18,6 +18,8 @@ import {
 } from '@/lib/designer/materioCsv';
 import {
   assigneeCapacity,
+  flattenGanttTasks,
+  mergeGlobalTasks,
   normalizeTask,
   summarizeCrossJob,
 } from '@/lib/schedule/crossJob';
@@ -267,5 +269,23 @@ describe('client portal nav', () => {
     expect(n.decisionsPending).toBe(1);
     expect(n.total).toBe(3);
     expect(countNeedsYou({}).total).toBe(0);
+  });
+});
+
+describe('project Gantt appears on global schedule', () => {
+  test('flatten nested Gantt + dedupe against top-level tasks', () => {
+    const gantt = flattenGanttTasks('g1', 'Gardanier', [
+      { id: 'framing', name: 'Finish framing', startDate: '2026-12-28', endDate: '2027-01-01', progress: 80,
+        children: [{ id: 'win', name: 'Install windows and exterior doors', startDate: '2026-12-28', endDate: '2027-01-01', progress: 20 }] },
+      { id: 'roof', name: 'Install roofing', startDate: '2027-01-04', endDate: '2027-01-08', progress: 0 },
+    ]);
+    expect(gantt).toHaveLength(3);
+    expect(gantt[0].status).toBe('in_progress');
+    const merged = mergeGlobalTasks(
+      [{ id: 't1', title: 'Finish framing', projectId: 'g1', startDate: '2026-12-28', endDate: '2027-01-01' }],
+      gantt,
+    );
+    expect(merged).toHaveLength(3); // top-level wins the duplicate
+    expect(merged.map((t) => t.title)).toContain('Install roofing');
   });
 });

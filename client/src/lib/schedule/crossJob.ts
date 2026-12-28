@@ -248,3 +248,62 @@ export function assigneeCapacity(
       b.openTasks - a.openTasks
   );
 }
+
+// ── Project Gantt → global schedule ─────────────────────────────────────────
+// Gantt tasks live in schedules/{projectId}.tasks (nested WbsTask[]), while
+// the global calendar historically read only top-level `tasks` — so a job's
+// Gantt never appeared globally. Flatten + merge here (pure, tested); the
+// fetch lives in lib/schedule/globalTasks.ts. A top-level task wins a
+// duplicate (same project + title + dates) because it is drag-editable.
+export interface GanttTaskLike {
+  id?: string;
+  name?: string;
+  startDate?: string;
+  endDate?: string;
+  progress?: number;
+  status?: string;
+  children?: GanttTaskLike[];
+  [key: string]: unknown;
+}
+
+export function flattenGanttTasks(
+  projectId: string,
+  projectName: string | null,
+  tasks: GanttTaskLike[] | null | undefined,
+): RawTask[] {
+  const out: RawTask[] = [];
+  const walk = (rows: GanttTaskLike[]) => {
+    for (const t of rows || []) {
+      const progress = Number(t.progress) || 0;
+      out.push({
+        id: `gantt:${projectId}:${t.id || t.name || out.length}`,
+        title: t.name || 'Untitled task',
+        name: t.name || 'Untitled task',
+        projectId,
+        projectName,
+        startDate: t.startDate || null,
+        endDate: t.endDate || null,
+        progress,
+        status: progress >= 100 ? 'done'
+          : t.status === 'delayed' ? 'blocked'
+          : progress > 0 ? 'in_progress' : 'todo',
+        source: 'gantt',
+      } as RawTask);
+      if (Array.isArray(t.children)) walk(t.children);
+    }
+  };
+  walk(tasks || []);
+  return out;
+}
+
+const mergeKey = (t: RawTask) => [
+  String(t.projectId ?? ''),
+  String(t.title || t.name || '').trim().toLowerCase(),
+  String(t.startDate ?? '').slice(0, 10),
+  String(t.endDate ?? t.dueDate ?? '').slice(0, 10),
+].join('|');
+
+export function mergeGlobalTasks(topLevel: RawTask[], gantt: RawTask[]): RawTask[] {
+  const seen = new Set(topLevel.map(mergeKey));
+  return [...topLevel, ...gantt.filter((t) => !seen.has(mergeKey(t)))];
+}

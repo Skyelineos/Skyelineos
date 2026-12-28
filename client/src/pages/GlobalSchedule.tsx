@@ -11,8 +11,8 @@ import {
 } from '../components/ui/card';
 import { Calendar, Users, Clock, AlertCircle, HelpCircle } from 'lucide-react';
 import { AppLayout } from '../components/layout/AppLayout';
-import { db } from '@/lib/firebase';
-import { getScopedDocs, scopeKey } from '@/lib/projectScope';
+import { scopeKey } from '@/lib/projectScope';
+import { fetchGlobalTasks } from '@/lib/schedule/globalTasks';
 import { useProjectScope, useScopedProjectList } from '@/hooks/useProjectScope';
 import {
   assigneeCapacity,
@@ -20,7 +20,7 @@ import {
   summarizeCrossJob,
 } from '@/lib/schedule/crossJob';
 
-// Cross-job schedule: every number below is computed from the real `tasks`
+// Cross-job schedule: every number below is computed from real `tasks` + project Gantts
 // collection under the caller's project scope. Unknowns (tasks with no date,
 // no project, or no assignee; crew capacity we have no data for) are shown
 // as unknown — never replaced with a plausible-looking number.
@@ -36,11 +36,8 @@ export default function GlobalSchedule() {
     error,
   } = useQuery<any[]>({
     queryKey: ['/api/tasks/all-active', scopeKey(scope)],
-    enabled: scope.kind !== 'loading',
-    queryFn: async () => {
-      const docs = await getScopedDocs({ db, collectionName: 'tasks', scope });
-      return docs.map((d) => ({ id: d.id, ...d.data }));
-    },
+    enabled: scope.kind !== 'loading' && projectList.length > 0,
+    queryFn: async () => fetchGlobalTasks(scope, projectList),
     retry: 2,
     staleTime: 2 * 60 * 1000,
     refetchInterval: 60 * 1000,

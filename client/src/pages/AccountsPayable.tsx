@@ -108,6 +108,8 @@ interface ApInvoice {
   paidDate: string | null;
   paidAmount: number | null;
   lienWaiverReceived?: boolean;
+  paymentPayer?: string | null;
+  paymentNotes?: string | null;
   matchedPoId?: string | null;
   matchedProjectId?: string | null;
   aiNotes: string;
@@ -1001,6 +1003,14 @@ export default function AccountsPayable() {
                                   amount={inv.amount}
                                   paidDate={inv.paidDate}
                                 />
+                                {(inv.paymentStatus === 'paid' || inv.paymentStatus === 'partial') && (
+                                  <div className="text-xs text-gray-600">
+                                    {inv.paidDate ? `${inv.paidDate} · ` : ''}
+                                    {inv.paymentPayer === 'homeowner' ? 'Homeowner paid' : inv.paymentPayer === 'skyeline' ? 'Skyeline paid' : inv.paymentPayer === 'other' ? 'Paid by other' : ''}
+                                    {inv.paymentNotes ? <div className="max-w-[180px] whitespace-normal">{inv.paymentNotes}</div> : null}
+                                    {!inv.lienWaiverReceived && <div className="font-semibold text-red-700">Lien waiver missing</div>}
+                                  </div>
+                                )}
                                 {(inv.paymentStatus !== 'paid') && (
                                   <button
                                     className="text-xs px-2 py-0.5 rounded border font-medium transition-colors hover:bg-green-50"

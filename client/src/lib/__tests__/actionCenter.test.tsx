@@ -77,10 +77,17 @@ describe('AP exceptions', () => {
     expect(
       buildActionItems({ apInvoices: [{ ...base, lienWaiverReceived: true }] }, NOW).items,
     ).toHaveLength(0);
-    // Paid → gone even if overdue.
+    // Paid but waiver missing → waiver chase stays (logging payment
+    // never fakes a waiver); paid + waiver → gone.
     expect(
       buildActionItems(
         { apInvoices: [{ ...base, dueDate: ymd(-3), paymentStatus: 'paid' }] },
+        NOW,
+      ).items[0].kind,
+    ).toBe('ap_waiver');
+    expect(
+      buildActionItems(
+        { apInvoices: [{ ...base, dueDate: ymd(-3), paymentStatus: 'paid', lienWaiverReceived: true }] },
         NOW,
       ).items,
     ).toHaveLength(0);
@@ -367,5 +374,28 @@ describe('ranking', () => {
 
   it('empty input is an empty, honest list', () => {
     expect(buildActionItems({}, NOW)).toEqual({ items: [], total: 0 });
+  });
+});
+
+describe('paid but waiver missing stays flagged', () => {
+  it('paid homeowner invoice without waiver becomes waiver chase, not gone', () => {
+    const { items } = buildActionItems({ apInvoices: [{
+      id: 'inv9', vendor: 'Beckstead Metals', amount: 10918, paidAmount: 10918,
+      paymentStatus: 'paid', paidDate: ymd(-2), paymentPayer: 'homeowner',
+      lienWaiverReceived: false, jobName: 'Joseph Remodel',
+    }] }, NOW);
+    expect(items).toHaveLength(1);
+    expect(items[0].kind).toBe('ap_waiver');
+    expect(items[0].apPaymentStatus).toBe('paid');
+    expect(items[0].consequence).toContain('by the homeowner');
+    expect(items[0].consequence).toContain('did not record a waiver');
+  });
+  it('unpaid due row carries invoice id for inline log', () => {
+    const { items } = buildActionItems({ apInvoices: [{
+      id: 'inv10', vendor: 'V', amount: 500, dueDate: ymd(-1),
+      paymentStatus: 'unpaid', lienWaiverReceived: false,
+    }] }, NOW);
+    expect(items[0].apInvoiceId).toBe('inv10');
+    expect(items[0].lienWaiverReceived).toBe(false);
   });
 });
