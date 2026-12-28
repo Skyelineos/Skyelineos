@@ -63,6 +63,16 @@ beforeAll(async () => {
     await setDoc(doc(db, 'inspiration/inspA'), { clientContactId: 'cClient', clientUid: 'uClient', orgId: 'orgA', imageUrl: 'x' });
     await setDoc(doc(db, 'inspiration/inspB'), { clientContactId: 'cOther', clientUid: 'uOther', orgId: 'orgB', imageUrl: 'x' });
     await setDoc(doc(db, 'projects/pOrgA'), { name: 'P', orgId: 'orgA', assignedUserIds: [] });
+    // Night Dec 27: contacts/projects create-rule alignment fixtures —
+    // GC memberships that pass the old inline check (exists/active/match)
+    // but must fail orgIdCreateOk (suspended org, unallowlisted role,
+    // underscore orgId = membership-id collision charset).
+    await setDoc(doc(db, 'organizations/orgSusp'), { name: 'S', slug: 's', status: 'suspended' });
+    await setDoc(doc(db, 'orgMemberships/orgSusp_uGc'), { orgId: 'orgSusp', userId: 'uGc', role: 'gc', status: 'active' });
+    await setDoc(doc(db, 'organizations/orgRole'), { name: 'R', slug: 'r', status: 'active' });
+    await setDoc(doc(db, 'orgMemberships/orgRole_uGc'), { orgId: 'orgRole', userId: 'uGc', role: 'owner', status: 'active' });
+    await setDoc(doc(db, 'organizations/org_under'), { name: 'U', slug: 'u', status: 'active' });
+    await setDoc(doc(db, 'orgMemberships/org_under_uGc'), { orgId: 'org_under', userId: 'uGc', role: 'gc', status: 'active' });
     for (const uid of ['uA', 'uB', 'uShared', 'uRemoved', 'uNone', 'uDisabled', 'uInvited']) {
       await setDoc(doc(db, `users/${uid}`), { role: 'sub' });
     }
@@ -238,5 +248,25 @@ describe('two-org wave23: list queries + write authority (Claude P0)', () => {
     await assertFails(updateDoc(doc(as('uClient'), 'templates/tplA'), { name: 'hacked' }));
     await assertFails(updateDoc(doc(as('uGc'), 'templates/tplA'), { orgId: 'orgB' }));
     await assertFails(updateDoc(doc(as('uGc'), 'templates/tplA/jobTasks/j1'), { orgId: 'orgB' }));
+  });
+});
+
+describe('two-org night Dec 27: contacts/projects create uses orgIdCreateOk', () => {
+  test('suspended-org stamp denied on project + contact create', async () => {
+    await assertFails(setDoc(doc(as('uGc'), 'projects/pSusp'), { name: 'X', orgId: 'orgSusp', assignedUserIds: [] }));
+    await assertFails(setDoc(doc(as('uGc'), 'contacts/cSusp'), { name: 'X', orgId: 'orgSusp' }));
+  });
+  test('unallowlisted membership role stamp denied on project + contact create', async () => {
+    await assertFails(setDoc(doc(as('uGc'), 'projects/pRole'), { name: 'X', orgId: 'orgRole', assignedUserIds: [] }));
+    await assertFails(setDoc(doc(as('uGc'), 'contacts/cRole'), { name: 'X', orgId: 'orgRole' }));
+  });
+  test('underscore orgId stamp denied on project + contact create', async () => {
+    await assertFails(setDoc(doc(as('uGc'), 'projects/pUnder'), { name: 'X', orgId: 'org_under', assignedUserIds: [] }));
+    await assertFails(setDoc(doc(as('uGc'), 'contacts/cUnder'), { name: 'X', orgId: 'org_under' }));
+  });
+  test('legacy unstamped + own active org creates still succeed', async () => {
+    await assertSucceeds(setDoc(doc(as('uGc'), 'projects/pLegacy27'), { name: 'L', assignedUserIds: [] }));
+    await assertSucceeds(setDoc(doc(as('uGc'), 'projects/pOwn27'), { name: 'Y', orgId: 'orgA', assignedUserIds: [] }));
+    await assertSucceeds(setDoc(doc(as('uGc'), 'contacts/cOwn27'), { name: 'Y', orgId: 'orgA' }));
   });
 });
