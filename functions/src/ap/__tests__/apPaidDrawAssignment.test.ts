@@ -435,3 +435,21 @@ describe('payment log payer guards (Claude review)', () => {
     expect(noNotes.statusCode).toBe(422);
   });
 });
+
+describe('undo clears payer state', () => {
+  test('homeowner log → undo → mark paid creates expense, logs voided', async () => {
+    const { db, app } = setup();
+    await markPaid(app, { paymentLog: { date: '2026-12-20', payer: 'homeowner', amount: 1250.5 } });
+    expect(db.store.get('projects/proj-1/expenses/ap-inv-1')).toBeUndefined();
+    await markPaid(app, { paymentStatus: 'unpaid' });
+    let inv = db.store.get('ap_invoices/inv-1');
+    expect(inv.paymentPayer).toBeNull();
+    expect(inv.skyelinePaidAmount).toBeNull();
+    expect(inv.paymentLogs).toEqual([]);
+    expect(inv.voidedPaymentLogs).toHaveLength(1);
+    await markPaid(app);
+    inv = db.store.get('ap_invoices/inv-1');
+    expect(inv.paymentStatus).toBe('paid');
+    expect(db.store.get('projects/proj-1/expenses/ap-inv-1').amount).toBe(1250.5);
+  });
+});

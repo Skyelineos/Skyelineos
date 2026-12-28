@@ -276,6 +276,17 @@ export function registerApRoutes(
       // syncs jobName to the project's current name (rename-proof), and
       // an unstamped invoice with an unambiguous jobName gets stamped.
       const inv0 = snap.data() as any;
+      if (paymentStatus === 'unpaid') {
+        // Undo clears payer/share so a later mark-paid bills correctly;
+        // log history is preserved as voided, never counted again.
+        patch.paymentPayer = null;
+        patch.skyelinePaidAmount = null;
+        patch.paymentNotes = null;
+        patch.lastPayment = null;
+        const priorLogs = Array.isArray(inv0.paymentLogs) ? inv0.paymentLogs : [];
+        if (priorLogs.length) patch.voidedPaymentLogs = FieldValue.arrayUnion(...priorLogs);
+        patch.paymentLogs = [];
+      }
       let effectivePaymentStatus: string | undefined = paymentStatus;
       let skyelinePaidTotal: number | null = null;
       if (log) {
