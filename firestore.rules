@@ -497,15 +497,9 @@ service cloud.firestore {
         || (isDesigner() && (request.auth.uid in resource.data.get('assignedUserIds', []) || resource.data.get('assignedDesignerId','') == request.auth.uid))
         || (isSub() && request.auth.uid in resource.data.assignedUserIds);
       // Only admin/GC create new projects (D-001: PMs can't create/delete).
-      // Tenancy prep: a client-written orgId must match an active own
-      // membership; absent orgId = legacy shape (dual-read).
-      allow create: if isGCOnly()
-        && (!('orgId' in request.resource.data)
-          || (request.resource.data.orgId is string
-            && exists(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid))
-            && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.status == 'active'
-            && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.orgId == request.resource.data.orgId
-            && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.userId == request.auth.uid));
+      // Tenancy: orgIdCreateOk (charset, role allowlist, org not
+      // suspended/archived); absent orgId = legacy shape (dual-read).
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
       // Admin/GC may edit any project field except orgId (immutable;
       // backfill/reassignment is server-only).
       allow update: if isGCOnly()
@@ -592,16 +586,10 @@ service cloud.firestore {
         && request.auth.token.email is string
         && resource.data.get('email', '') is string
         && resource.data.get('email', '').lower() == request.auth.token.email.lower();
-      // Tenancy wave 3: orgId, when present, must match an active own
-      // membership on create and is immutable on update (absent = legacy
+      // Tenancy: orgIdCreateOk on create (charset, role allowlist, org
+      // not suspended/archived), immutable on update (absent = legacy
       // dual-read; read enforcement is a later Tyler-gated wave).
-      allow create: if isGCOnly()
-        && (!('orgId' in request.resource.data)
-          || (request.resource.data.orgId is string
-            && exists(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid))
-            && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.status == 'active'
-            && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.orgId == request.resource.data.orgId
-            && get(/databases/$(database)/documents/orgMemberships/$(request.resource.data.orgId + '_' + request.auth.uid)).data.userId == request.auth.uid));
+      allow create: if isGCOnly() && orgIdCreateOk(request.resource.data);
       allow update: if isGCOnly()
         && (!('orgId' in request.resource.data.diff(resource.data).affectedKeys()));
       allow delete: if isAdmin();
