@@ -4,6 +4,8 @@ import {
 import { db } from '@/lib/firebase';
 import { STARTER_SCHEDULE_TEMPLATES } from '@/data/skyelineStarterTemplates';
 import { TYPE_SCHEDULE_TEMPLATES } from '@/data/scheduleTemplatesByType';
+import { filterRowsForActiveOrg } from './settingsDoc';
+import { orgHeaderValue } from './orgHeader';
 
 // Seeds starter schedule templates into `scheduleTemplates` so they show up in
 // Templates → Schedule and auto-attach to new jobs by project type.
@@ -36,20 +38,33 @@ interface SeedItem {
 // Skip the legacy skeletons that the typed templates replace.
 const REPLACED_KEYS = new Set(['basement_finish', 'pool_build', 'house_remodel']);
 
+// Builder2: only a template belonging to the active org counts as
+// "existing" (unstamped = legacy org only, dual-read). Without this a
+// Builder 2 admin seeding from onboarding matched the legacy starter
+// first and refreshed/overwrote Skyeline's template in place instead
+// of creating their own org's copy.
+function ownDoc(docs: any[]) {
+  const own = filterRowsForActiveOrg(
+    docs.map((d) => ({ orgId: (d.data() as any).orgId, doc: d })),
+  );
+  return own.length ? own[0].doc : null;
+}
+
 async function findExisting(item: SeedItem) {
   // 1) stable key
   const byKey = await getDocs(query(
     collection(db, 'scheduleTemplates'),
     where('starterKey', '==', item.key),
   ));
-  if (!byKey.empty) return byKey.docs[0];
+  const keyMatch = ownDoc(byKey.docs);
+  if (keyMatch) return keyMatch;
   // 2) current name or any alias (Firestore `in` supports up to 10 values)
   const names = [item.name, ...(item.aliases || [])].slice(0, 10);
   const byName = await getDocs(query(
     collection(db, 'scheduleTemplates'),
     where('name', 'in', names),
   ));
-  return byName.empty ? null : byName.docs[0];
+  return ownDoc(byName.docs);
 }
 
 export async function seedStarterScheduleTemplates(createdBy?: string): Promise<{
@@ -92,7 +107,12 @@ export async function seedStarterScheduleTemplates(createdBy?: string): Promise<
       }
       continue;
     }
+    // Stamp non-legacy orgs so the seeded copy lands in that org's
+    // template list (Templates.tsx queries orgId for Builder 2);
+    // legacy/no-org keeps the unstamped dual-read shape.
+    const activeOrgId = orgHeaderValue();
     await addDoc(collection(db, 'scheduleTemplates'), {
+      ...(activeOrgId && activeOrgId !== 'skyeline' ? { orgId: activeOrgId } : {}),
       name: item.name,
       description: item.description,
       tasks: item.tasks,
