@@ -21,6 +21,8 @@ import {
   type ActionSeverity,
 } from '@/lib/actionCenter';
 import { ArrowRight, CheckCircle2, ListChecks } from 'lucide-react';
+import { useToast } from '@/hooks/use-toast';
+import type { ActionItem } from '@/lib/actionCenter';
 
 /**
  * Action Center — the dashboard's one ranked exception list.
@@ -93,8 +95,9 @@ function useFirestoreRows<T extends Record<string, unknown>>(
 const projectIdFromPath = (path: string) => path.split('/')[1];
 
 /** AP invoices: live listener, API fallback (see header note). */
-function useApInvoices(enabled: boolean): SourceState<Record<string, unknown>> {
+function useApInvoices(enabled: boolean): SourceState<Record<string, unknown>> & { refresh: () => void } {
   const [state, setState] = useState<SourceState<Record<string, unknown>>>(loading);
+  const refreshRef = useState(() => ({ current: () => {} }))[0];
   useEffect(() => {
     if (!enabled) {
       setState({ status: 'ok', rows: [] });
@@ -140,13 +143,14 @@ function useApInvoices(enabled: boolean): SourceState<Record<string, unknown>> {
       },
     );
     window.addEventListener('focus', onFocus);
+    refreshRef.current = () => { if (fallback) void fetchViaApi(); };
     return () => {
       cancelled = true;
       unsub();
       window.removeEventListener('focus', onFocus);
     };
   }, [enabled]);
-  return state;
+  return { ...state, refresh: () => refreshRef.current() };
 }
 
 const SEVERITY_TONE: Record<ActionSeverity, 'bad' | 'waiting' | 'neutral'> = {
@@ -155,6 +159,87 @@ const SEVERITY_TONE: Record<ActionSeverity, 'bad' | 'waiting' | 'neutral'> = {
   medium: 'neutral',
 };
 
+
+const todayLocal = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
+function LogPaymentForm({ item, onDone, onCancel }: {
+  item: ActionItem;
+  onDone: (warning?: string) => void;
+  onCancel: () => void;
+}) {
+  const [date, setDate] = useState(todayLocal());
+  const [payer, setPayer] = useState<'skyeline' | 'homeowner' | 'other'>('skyeline');
+  const [amount, setAmount] = useState(item.amount != null ? String(item.amount) : '');
+  const [notes, setNotes] = useState('');
+  const [ack, setAck] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const waiverMissing = item.lienWaiverReceived !== true;
+  const inputCls = 'w-full rounded-md border border-brand-light-gray-blue bg-white px-2 py-1.5 font-sans text-sm text-brand-black';
+  const save = async () => {
+    const amt = Number(amount);
+    if (!date) return setError('Pick the date it was paid.');
+    if (!Number.isFinite(amt) || amt <= 0) return setError('Enter an amount greater than $0.');
+    if (waiverMissing && !ack) return setError('Confirm the lien waiver is still missing — logging payment does not record one.');
+    if (waiverMissing && !notes.trim()) return setError('Notes are required when the waiver is missing — say how you know it was paid.');
+    setSaving(true); setError('');
+    try {
+      const res = await authFetch(`${API_BASE}/api/ap/invoices/${item.apInvoiceId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paymentLog: { date, payer, amount: amt, notes: notes.trim(), waiverMissingAcknowledged: ack } }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+      onDone(data?.warning);
+    } catch (e: any) {
+      setError(e?.message || 'Could not log the payment.');
+    } finally { setSaving(false); }
+  };
+  return (
+    <div className="mb-3 ml-9 rounded-lg border border-brand-light-gray-blue bg-brand-beige/60 p-3" aria-label="Log payment">
+      <p className="font-sans text-sm font-semibold text-brand-black">Log payment — {item.title.replace(/^Pay /, '').replace(/^Get lien waiver from /, '')}</p>
+      <div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-4">
+        <label className="font-sans text-xs text-brand-dark-gray-blue">Date paid
+          <input type="date" className={inputCls} value={date} onChange={(e) => setDate(e.target.value)} />
+        </label>
+        <label className="font-sans text-xs text-brand-dark-gray-blue">Who paid?
+          <select className={inputCls} value={payer} onChange={(e) => setPayer(e.target.value as any)}>
+            <option value="skyeline">We paid (Skyeline)</option>
+            <option value="homeowner">Homeowner paid</option>
+            <option value="other">Someone else</option>
+          </select>
+        </label>
+        <label className="font-sans text-xs text-brand-dark-gray-blue">Amount $
+          <input type="number" min="0" step="0.01" className={inputCls} value={amount} onChange={(e) => setAmount(e.target.value)} />
+        </label>
+        <label className="font-sans text-xs text-brand-dark-gray-blue">Notes{waiverMissing ? ' (required — waiver missing)' : ''}
+          <input type="text" className={inputCls} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Check #, how you know…" />
+        </label>
+      </div>
+      {payer !== 'skyeline' && (
+        <p className="mt-2 font-sans text-xs text-brand-dark-gray-blue">Paid by {payer === 'homeowner' ? 'the homeowner' : 'someone else'}: logged on the invoice only — no Skyeline expense or draw billing is created, so they are not billed twice.</p>
+      )}
+      {waiverMissing && (
+        <label className="mt-2 flex items-start gap-2 font-sans text-xs text-[#8C3226]">
+          <input type="checkbox" className="mt-0.5" checked={ack} onChange={(e) => setAck(e.target.checked)} />
+          <span>Lien waiver is still missing. Logging this payment does <strong>not</strong> record a waiver — this row stays as a waiver chase until the signed waiver is on file.</span>
+        </label>
+      )}
+      {error && <p className="mt-2 font-sans text-xs text-[#8C3226]" role="alert">{error}</p>}
+      <div className="mt-3 flex gap-2">
+        <button type="button" disabled={saving} onClick={save} className="rounded-md bg-brand-black px-3 py-1.5 font-sans text-sm font-semibold text-brand-gold disabled:opacity-50">
+          {saving ? 'Saving…' : 'Save payment'}
+        </button>
+        <button type="button" disabled={saving} onClick={onCancel} className="rounded-md border border-brand-light-gray-blue px-3 py-1.5 font-sans text-sm text-brand-black">Cancel</button>
+      </div>
+    </div>
+  );
+}
+
 export function ActionCenterCard({
   showFinancials,
 }: {
@@ -162,6 +247,8 @@ export function ActionCenterCard({
   showFinancials: boolean;
 }) {
   const ap = useApInvoices(showFinancials);
+  const { toast } = useToast();
+  const [logOpenId, setLogOpenId] = useState<string | null>(null);
   const bidRequests = useFirestoreRows(
     () => query(collectionGroup(db, 'bidRequests'), where('status', '==', 'open')),
     (id, data, path) => ({ id, projectId: projectIdFromPath(path), ...data }),
@@ -280,9 +367,10 @@ export function ActionCenterCard({
           <ol className="divide-y divide-brand-light-gray-blue">
             {items.map((item, idx) => (
               <li key={item.id}>
+                <div className="flex items-start">
                 <Link
                   href={item.href}
-                  className="group flex items-start gap-3 py-3 min-w-0 rounded-md px-1 -mx-1 hover:bg-brand-beige/70 transition-colors"
+                  className="group flex flex-1 items-start gap-3 py-3 min-w-0 rounded-md px-1 -mx-1 hover:bg-brand-beige/70 transition-colors"
                 >
                   <span className="mt-0.5 flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-brand-black font-sans text-xs font-semibold text-brand-gold tabular-nums">
                     {idx + 1}
@@ -309,6 +397,32 @@ export function ActionCenterCard({
                   )}
                   <ArrowRight className="mt-1 h-4 w-4 flex-shrink-0 text-brand-gold-dark opacity-0 transition-opacity group-hover:opacity-100" />
                 </Link>
+                {showFinancials && item.apInvoiceId && (item.kind === 'ap_due' || item.kind === 'ap_waiver') && item.apPaymentStatus !== 'paid' && (
+                  <button
+                    type="button"
+                    onClick={() => setLogOpenId(logOpenId === item.id ? null : item.id)}
+                    className="mt-3 ml-2 flex-shrink-0 rounded-md border border-brand-gold-dark px-2.5 py-1 font-sans text-xs font-semibold text-brand-black hover:bg-brand-beige"
+                  >
+                    Log payment
+                  </button>
+                )}
+                </div>
+                {logOpenId === item.id && item.apInvoiceId && (
+                  <LogPaymentForm
+                    item={item}
+                    onCancel={() => setLogOpenId(null)}
+                    onDone={(warning) => {
+                      setLogOpenId(null);
+                      ap.refresh();
+                      toast({
+                        title: 'Payment logged',
+                        description: warning || (item.lienWaiverReceived !== true
+                          ? 'Recorded on the invoice. Lien waiver is still missing and stays flagged.'
+                          : 'Recorded on the invoice.'),
+                      });
+                    }}
+                  />
+                )}
               </li>
             ))}
           </ol>

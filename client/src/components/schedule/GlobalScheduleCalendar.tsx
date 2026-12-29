@@ -4,11 +4,12 @@ import dayGridPlugin from '@fullcalendar/daygrid';
 import timeGridPlugin from '@fullcalendar/timegrid';
 import interactionPlugin from '@fullcalendar/interaction';
 import { useQuery } from '@tanstack/react-query';
-import { collection, getDocs, query as fsQuery, where, doc as fsDoc, updateDoc, serverTimestamp } from 'firebase/firestore';
+import { doc as fsDoc, updateDoc, serverTimestamp } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
-import { getScopedDocs, scopeKey } from '@/lib/projectScope';
+import { scopeKey } from '@/lib/projectScope';
 import { useProjectScope, useScopedProjectList } from '@/hooks/useProjectScope';
 import { normalizeTask } from '@/lib/schedule/crossJob';
+import { fetchGlobalTasks } from '@/lib/schedule/globalTasks';
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/card';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
@@ -51,18 +52,10 @@ export function GlobalScheduleCalendar({ projectId }: GlobalScheduleCalendarProp
   const projectList = useScopedProjectList();
   const { data: tasks = [], isLoading, error } = useQuery<any>({
     queryKey: projectId ? [`/api/projects/${projectId}/schedule`] : ['/api/tasks/all-active', scopeKey(scope)],
-    enabled: !!projectId || scope.kind !== 'loading',
-    queryFn: async () => {
-      if (projectId) {
-        const snap = await getDocs(fsQuery(
-          collection(db, 'tasks'),
-          where('projectId', '==', projectId),
-        ));
-        return snap.docs.map(d => ({ id: d.id, ...d.data() } as any));
-      }
-      const docs = await getScopedDocs({ db, collectionName: 'tasks', scope });
-      return docs.map(d => ({ id: d.id, ...d.data } as any));
-    },
+    enabled: scope.kind !== 'loading' && projectList.length > 0,
+    // Top-level tasks + every scoped project's Gantt tasks, deduped —
+    // a job's Gantt now shows on the global schedule.
+    queryFn: async () => fetchGlobalTasks(scope, projectList, projectId),
     retry: 2,
     staleTime: 2 * 60 * 1000,
     refetchInterval: 60 * 1000,
@@ -149,7 +142,11 @@ export function GlobalScheduleCalendar({ projectId }: GlobalScheduleCalendarProp
           id: task.id.toString(),
           title: `${task.title || task.name || 'Task'}${names.get(String(task.projectId)) ? ` — ${names.get(String(task.projectId))}` : ''}`,
           start: task.startDate,
-          end: task.endDate,
+          // Gantt end dates are inclusive; FullCalendar ends are exclusive.
+          end: task.source === 'gantt' && task.endDate
+            ? new Date(new Date(`${String(task.endDate).slice(0, 10)}T12:00:00`).getTime() + 86400000).toISOString().slice(0, 10)
+            : task.endDate,
+          editable: task.source !== 'gantt',
           projectId: task.projectId,
           status: task.status,
           priority: task.priority,
