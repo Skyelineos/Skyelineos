@@ -56,6 +56,10 @@ describe('seedStarterScheduleTemplates org isolation', () => {
     expect(mockAddDoc).toHaveBeenCalledTimes(1);
     expect(mockAddDoc.mock.calls[0][1]).toMatchObject({ orgId: 'orgB', starterKey: 'house_build' });
     expect(r).toMatchObject({ created: 1, refreshed: 0 });
+    // Lookup queries themselves are org-filtered for Builder 2.
+    for (const call of mockGetDocs.mock.calls) {
+      expect(call[0].rest).toContainEqual({ field: 'orgId', op: '==', value: 'orgB' });
+    }
   });
 
   test('legacy seed still refreshes the unstamped starter in place, creates nothing', async () => {

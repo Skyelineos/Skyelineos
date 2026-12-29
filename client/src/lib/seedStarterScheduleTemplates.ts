@@ -51,10 +51,18 @@ function ownDoc(docs: any[]) {
 }
 
 async function findExisting(item: SeedItem) {
+  // Builder 2 queries carry the org filter in the query itself, so
+  // rules never reject the whole lookup over another org's stamped
+  // starter. Legacy keeps the historic unfiltered lookup (unstamped
+  // docs cannot be queried directly) and filters client-side.
+  const activeOrgId = orgHeaderValue();
+  const orgFilter = activeOrgId && activeOrgId !== 'skyeline'
+    ? [where('orgId', '==', activeOrgId)] : [];
   // 1) stable key
   const byKey = await getDocs(query(
     collection(db, 'scheduleTemplates'),
     where('starterKey', '==', item.key),
+    ...orgFilter,
   ));
   const keyMatch = ownDoc(byKey.docs);
   if (keyMatch) return keyMatch;
@@ -63,6 +71,7 @@ async function findExisting(item: SeedItem) {
   const byName = await getDocs(query(
     collection(db, 'scheduleTemplates'),
     where('name', 'in', names),
+    ...orgFilter,
   ));
   return ownDoc(byName.docs);
 }
