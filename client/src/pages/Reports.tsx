@@ -61,7 +61,7 @@ export default function Reports() {
     }
     if (orgStatus !== 'legacy' && orgStatus !== 'active') return;
     const scopeOrgId = orgStatus === 'legacy' ? 'skyeline' : activeOrgId;
-    const scoped = (s: any) => filterRowsForActiveOrg(s.docs.map((d: any) => ({ id: d.id, ...(d.data() as any) })), scopeOrgId);
+    const scoped = (s: any): any[] => filterRowsForActiveOrg<any>(s.docs.map((d: any) => ({ id: d.id, ...(d.data() as any) })), scopeOrgId);
     const ok = (k: string) => () => setLoaded(prev => ({ ...prev, [k]: true }));
     const bad = (k: string) => (e: any) => {
       setLoaded(prev => ({ ...prev, [k]: true }));
