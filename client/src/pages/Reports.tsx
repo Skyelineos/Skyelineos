@@ -4,6 +4,8 @@ import { PageHeader } from '@/components/common/PageHeader';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { collection, onSnapshot, orderBy, query } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { useAuth } from '@/hooks/use-auth';
+import { filterRowsForActiveOrg } from '@/lib/settingsDoc';
 import { knownProgress } from '@/lib/projectProgress';
 import {
   BarChart2, TrendingUp, TrendingDown, Briefcase,
@@ -45,19 +47,33 @@ export default function Reports() {
 
   const [loaded, setLoaded] = useState<Record<string, boolean>>({});
   const [loadError, setLoadError] = useState<string | null>(null);
+  const { activeOrgId, orgStatus } = useAuth();
   useEffect(() => {
+    // Builder2 isolation: money lists are org-filtered (dual-read) so a
+    // non-legacy org never aggregates legacy rows and stamped other-org
+    // rows never pollute legacy totals. Null org is NOT legacy —
+    // needs-selection/deny see nothing; unknown is still resolving.
+    setContracts([]); setProjects([]); setEstimates([]); setLeads([]); setBills([]);
+    setLoaded({}); setLoadError(null);
+    if (orgStatus === 'needs-selection' || orgStatus === 'deny') {
+      setLoaded({ contracts: true, projects: true, estimates: true, leads: true, bills: true });
+      return;
+    }
+    if (orgStatus !== 'legacy' && orgStatus !== 'active') return;
+    const scopeOrgId = orgStatus === 'legacy' ? 'skyeline' : activeOrgId;
+    const scoped = (s: any): any[] => filterRowsForActiveOrg<any>(s.docs.map((d: any) => ({ id: d.id, ...(d.data() as any) })), scopeOrgId);
     const ok = (k: string) => () => setLoaded(prev => ({ ...prev, [k]: true }));
     const bad = (k: string) => (e: any) => {
       setLoaded(prev => ({ ...prev, [k]: true }));
       setLoadError(`Couldn't load ${k} (${e?.code || 'error'}) — figures below may be incomplete, not $0.`);
     };
-    const u1 = onSnapshot(collection(db, 'contracts'), s => { setContracts(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))); ok('contracts')(); }, bad('contracts'));
-    const u2 = onSnapshot(query(collection(db, 'projects'), orderBy('createdAt', 'desc')), s => { setProjects(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))); ok('projects')(); }, bad('projects'));
-    const u3 = onSnapshot(collection(db, 'estimates'), s => { setEstimates(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))); ok('estimates')(); }, bad('estimates'));
-    const u4 = onSnapshot(collection(db, 'clients'),  s => { setLeads(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))); ok('leads')(); }, bad('leads'));
-    const u5 = onSnapshot(collection(db, 'bills'),    s => { setBills(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))); ok('bills')(); }, bad('bills'));
+    const u1 = onSnapshot(collection(db, 'contracts'), s => { setContracts(scoped(s)); ok('contracts')(); }, bad('contracts'));
+    const u2 = onSnapshot(query(collection(db, 'projects'), orderBy('createdAt', 'desc')), s => { setProjects(scoped(s)); ok('projects')(); }, bad('projects'));
+    const u3 = onSnapshot(collection(db, 'estimates'), s => { setEstimates(scoped(s)); ok('estimates')(); }, bad('estimates'));
+    const u4 = onSnapshot(collection(db, 'clients'),  s => { setLeads(scoped(s)); ok('leads')(); }, bad('leads'));
+    const u5 = onSnapshot(collection(db, 'bills'),    s => { setBills(scoped(s)); ok('bills')(); }, bad('bills'));
     return () => { u1(); u2(); u3(); u4(); u5(); };
-  }, []);
+  }, [activeOrgId, orgStatus]);
   const allLoaded = ['contracts','projects','estimates','leads','bills'].every(k => loaded[k]);
 
   return (
