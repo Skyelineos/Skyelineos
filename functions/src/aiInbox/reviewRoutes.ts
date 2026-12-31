@@ -15,7 +15,7 @@ import type { firestore as adminFirestore } from 'firebase-admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import * as admin from 'firebase-admin';
 import { adminOnly } from '../ingestionLab/adminAuth';
-import { extractInboxItem } from './extract';
+import { extractInboxItem, aiInboxConfigRef as configRef } from './extract';
 import { resolveAiInboxLane, AiInboxExtraction, IntakeMailbox, MAX_INTAKE_MAILBOXES } from './types';
 import { syncApprovedItemToQbo } from './qboSync';
 import { qboConnectionStatus } from '../qbo/client';
@@ -24,11 +24,6 @@ import { singletonScope, requestedOrgIdFromReq, callerStaffOrgOk, TenantAuthErro
 
 function itemsRef(db: adminFirestore.Firestore) {
   return db.collection('ai_inbox_items');
-}
-
-function configRef(db: adminFirestore.Firestore, scope?: string | null) {
-  // Builder2 singleton: legacy keeps 'global', other orgs own doc.
-  return db.collection('ai_inbox_config').doc(scope || 'global');
 }
 
 async function itemOrgGate(db: adminFirestore.Firestore, req: any, item: any): Promise<boolean> {

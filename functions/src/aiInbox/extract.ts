@@ -1,7 +1,10 @@
 // AI Inbox brain — runs one item through Claude and returns a normalized
 // extraction. Shared by the /reprocess route and any future ingest paths.
-// Enforces a rolling daily spend cap stored in ai_inbox_config/global,
-// mirroring the Ingestion Lab budget guardrail.
+// Enforces a rolling daily spend cap stored in ai_inbox_config/global for
+// the legacy org and ai_inbox_config/<orgId> for any other org (the same
+// doc the mailboxes config already uses), mirroring the Ingestion Lab
+// budget guardrail and the Communication Center brain. One org's spend
+// must never exhaust another org's cap.
 
 import type { firestore as adminFirestore } from 'firebase-admin';
 import { FieldValue } from 'firebase-admin/firestore';
@@ -27,8 +30,15 @@ const INPUT_USD_PER_TOKEN = 3 / 1_000_000;
 const OUTPUT_USD_PER_TOKEN = 15 / 1_000_000;
 const DEFAULT_DAILY_BUDGET_USD = 10;
 
-export function aiInboxConfigRef(db: adminFirestore.Firestore) {
-  return db.collection('ai_inbox_config').doc('global');
+// Builder2 singleton: legacy (no org / 'skyeline') keeps 'global'; any
+// other org gets its own budget doc, matching reviewRoutes' configRef and
+// aiBrain's scopeForOrg.
+export function aiInboxBudgetScope(orgId: unknown): string | null {
+  return typeof orgId === 'string' && orgId && orgId !== 'skyeline' ? orgId : null;
+}
+
+export function aiInboxConfigRef(db: adminFirestore.Firestore, scope?: string | null) {
+  return db.collection('ai_inbox_config').doc(scope || 'global');
 }
 
 export class BudgetExceededError extends Error {
@@ -51,15 +61,15 @@ export interface ExtractResult {
 
 // Budget check + roll. Throws BudgetExceededError if today's spend is already
 // at/over cap. Returns the current dailyBudget so callers can report it.
-async function checkBudget(db: adminFirestore.Firestore): Promise<number> {
+async function checkBudget(db: adminFirestore.Firestore, scope?: string | null): Promise<number> {
   const today = new Date().toISOString().slice(0, 10);
-  const snap = await aiInboxConfigRef(db).get();
+  const snap = await aiInboxConfigRef(db, scope).get();
   const cfg: any = snap.data() || {};
   const dailyBudgetUsd = typeof cfg.dailyBudgetUsd === 'number' ? cfg.dailyBudgetUsd : DEFAULT_DAILY_BUDGET_USD;
   const sameDay = cfg.spendDate === today;
   const spendStart = sameDay ? Number(cfg.spendTodayUsd || 0) : 0;
   if (!sameDay) {
-    await aiInboxConfigRef(db).set({ spendDate: today, spendTodayUsd: 0, dailyBudgetUsd }, { merge: true });
+    await aiInboxConfigRef(db, scope).set({ spendDate: today, spendTodayUsd: 0, dailyBudgetUsd }, { merge: true });
   }
   if (spendStart >= dailyBudgetUsd) {
     throw new BudgetExceededError(spendStart, dailyBudgetUsd);
@@ -67,9 +77,9 @@ async function checkBudget(db: adminFirestore.Firestore): Promise<number> {
   return dailyBudgetUsd;
 }
 
-async function recordSpend(db: adminFirestore.Firestore, costUsd: number): Promise<void> {
+async function recordSpend(db: adminFirestore.Firestore, costUsd: number, scope?: string | null): Promise<void> {
   const today = new Date().toISOString().slice(0, 10);
-  await aiInboxConfigRef(db).set(
+  await aiInboxConfigRef(db, scope).set(
     {
       spendDate: today,
       spendTodayUsd: FieldValue.increment(costUsd),
@@ -98,7 +108,8 @@ export async function extractInboxItem(
   const apiKey = (process.env.ANTHROPIC_API_KEY || '').trim();
   if (!apiKey) throw new Error('ANTHROPIC_API_KEY not bound to this function.');
 
-  await checkBudget(db);
+  const budgetScope = aiInboxBudgetScope(opts.orgId);
+  await checkBudget(db, budgetScope);
 
   const projects = opts.projectIndex || (await loadProjectIndex(db, opts.orgId ?? null));
   const knownProjectsBlock = renderKnownProjects(projects);
@@ -133,7 +144,7 @@ export async function extractInboxItem(
   const inputTokens = response.usage?.input_tokens || 0;
   const outputTokens = response.usage?.output_tokens || 0;
   const costUsd = inputTokens * INPUT_USD_PER_TOKEN + outputTokens * OUTPUT_USD_PER_TOKEN;
-  await recordSpend(db, costUsd);
+  await recordSpend(db, costUsd, budgetScope);
 
   const extraction = normalizeExtraction(out, raw, projects);
   return { extraction, modelUsed: MODEL, inputTokens, outputTokens, costUsd };

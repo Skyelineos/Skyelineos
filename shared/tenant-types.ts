@@ -56,7 +56,9 @@ export const COLLECTION_TENANT_SCOPE: Record<string, TenantScope> = {
   subscriptions: 'organization', lots: 'organization', permits: 'project',
   schedules: 'project', playbookEntries: 'organization',
   styleLibrary: 'organization', inspiration: 'organization',
-  ai_inbox_config: 'system', ai_inbox_items: 'organization',
+  // ai_inbox_config is doc-id scoped: 'global' = legacy, <orgId> = that org
+  // (mailboxes + extraction budget) — not a shared system singleton.
+  ai_inbox_config: 'organization', ai_inbox_items: 'organization',
   automations: 'organization', catalogs: 'organization',
   clientActivity: 'project', commsLog: 'project', contentDrafts: 'organization',
   contracts: 'project', databases: 'system', designSelections: 'project',
