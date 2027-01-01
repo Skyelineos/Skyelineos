@@ -52,9 +52,12 @@ export async function getProjectDefaults(): Promise<ProjectDefaults> {
 // versa once a second org marks its own defaults).
 function ownDefaultTemplateDoc(docs: Array<{ id: string; data: () => any }>) {
   const own = filterRowsForActiveOrg(
-    docs.map((d) => ({ orgId: (d.data() as any).orgId, doc: d })),
+    docs.map((d) => {
+      const data = d.data() as any;
+      return { orgId: data.orgId, isDefault: data.isDefault === true, doc: d };
+    }),
   );
-  return own.find((r) => (r.doc.data() as any).isDefault === true)?.doc;
+  return own.find((r) => r.isDefault)?.doc;
 }
 
 async function defaultScheduleTemplateId(settings: ProjectDefaults): Promise<string | undefined> {
@@ -252,13 +255,13 @@ async function seedEstimate(projectId: string, projectName: string, defaults: Pr
     const t = def?.data() as any;
     if (t && Array.isArray(t.lineItems) && t.lineItems.length > 0) {
       await addDoc(collection(db, 'estimates'), {
-        ...orgStamp(),
         projectId,
         projectName,
         title: t.name ? `${t.name}` : 'Estimate',
         lineItems: t.lineItems,
         taxPct: t.taxPct ?? 0,
         seededFromTemplateId: def!.id,
+        ...orgStamp(),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -272,7 +275,6 @@ async function seedEstimate(projectId: string, projectName: string, defaults: Pr
   if (!tmplSnap.exists()) return;
   const t = tmplSnap.data() as any;
   const newRef = await addDoc(collection(db, 'estimates'), {
-    ...orgStamp(),
     projectId, projectName,
     title: t.title ? `${t.title} (from template)` : 'Estimate',
     lineItems: Array.isArray(t.lineItems) ? t.lineItems : [],
@@ -280,6 +282,7 @@ async function seedEstimate(projectId: string, projectName: string, defaults: Pr
     markupPct: t.markupPct ?? null,
     taxPct: t.taxPct ?? 0,
     seededFromTemplateId: defaults.estimateTemplateId,
+    ...orgStamp(),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
