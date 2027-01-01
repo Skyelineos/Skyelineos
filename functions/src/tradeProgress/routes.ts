@@ -69,8 +69,7 @@ export function registerTradeProgressPublic(app:Express,db:admin.firestore.Fires
         tx.update(tokenRef,{usedAt:FieldValue.serverTimestamp()});
         tx.set(pRef.collection('tradeProgressHistory').doc(),{type:'submitted',submissionId:subRef.id,assignmentId:t.assignmentId,
           reportedPct:v.fields.reportedPct,byName:a.subName||'',at:FieldValue.serverTimestamp()});
-        const pmIds=[...new Set([p.assignedProjectManager,p.projectManagerId,
-          ...(Array.isArray(p.assignedUserIds)?p.assignedUserIds:[])].filter(Boolean))];
+        const pmIds=[...new Set([p.assignedProjectManager,p.projectManagerId].filter(Boolean))];
         for(const pm of pmIds) tx.set(db.collection('notifications').doc(),{userId:pm,kind:'trade_progress_pending',
           title:'Progress report to review',body:`${a.subName||'Subcontractor'} reported ${v.fields.reportedPct}% on ${a.tradeLabel||a.tradeKey} (${p.name||'project'})`,
           emailSubject:'Progress report to review',emailBody:`${a.subName||'Subcontractor'} reported ${v.fields.reportedPct}% on ${a.tradeLabel||a.tradeKey} (${p.name||'project'}). Review it in SkyelineOS.`,
@@ -97,13 +96,13 @@ export async function issueRequest(db:any,projectId:string,assignmentId:string,o
   const dedupe=`${projectId}_${assignmentId}_${period}${opts.reminder?'-r'+(a.reminderCount||0):''}`;
   const reqRef=db.collection('tradeProgressRequests').doc(dedupe);
   if((await reqRef.get()).exists) return {ok:false,skipped:'duplicate'};
+  if(opts.dryRun) return {ok:true,dryRun:true,link:`${BASE()}/progress/<token>`};
   const token=randomBytes(32).toString('base64url'), hash=hashBearerToken(token);
   const link=`${BASE()}/progress/${token}`;
   await db.collection('tradeProgressTokens').doc(hash).set({tokenHash:hash,projectId,assignmentId,
     expiresAt:Timestamp.fromMillis(Date.now()+7*864e5),createdAt:FieldValue.serverTimestamp(),...(p.orgId?{orgId:p.orgId}:{})});
   await reqRef.set({projectId,assignmentId,period,reminder:!!opts.reminder,status:opts.dryRun?'dry_run':'queued',
     createdAt:FieldValue.serverTimestamp(),...(p.orgId?{orgId:p.orgId}:{})});
-  if(opts.dryRun) return {ok:true,dryRun:true,link};
   const sent=await sendSms(db,{to:phone,body:smsBody({subName:a.subName||'there',projectName:p.name||'your project',link,reminder:opts.reminder}),
     projectId,contactId:a.subContactId||null,skipBrandPrefix:true} as any);
   await reqRef.update({status:sent.ok?'sent':'failed',error:(sent as any).error||null,sentAt:FieldValue.serverTimestamp()});
