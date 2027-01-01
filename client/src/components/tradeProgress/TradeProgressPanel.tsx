@@ -19,7 +19,7 @@ const fmtDate=(v:any)=>{ if(!v) return '—'; const d=v?.toDate?v.toDate():new D
 export function TradeProgressPanel({projectId}:{projectId:string}){
   const [project,setProject]=useState<any>(null); const [draws,setDraws]=useState<any[]>([]);
   const [assigns,setAssigns]=useState<Assignment[]>([]); const [feeDrawnCents,setFeeDrawnCents]=useState(0);
-  const [settings,setSettings]=useState<any>(null); const [slots,setSlots]=useState<any[]>([]); const [invLines,setInvLines]=useState<any[]>([]); const [form,setForm]=useState({tradeKey:'',subName:'',phone:'',scope:''});
+  const [settings,setSettings]=useState<any>(null); const [invLines,setInvLines]=useState<any[]>([]); const [form,setForm]=useState({tradeKey:'',subName:'',phone:'',scope:''});
   const {toast}=useToast();
   useEffect(()=>onSnapshot(doc(db,'projects',projectId),s=>setProject(s.data()||{})),[projectId]);
   useEffect(()=>onSnapshot(query(collection(db,'projects',projectId,'draws'),orderBy('createdAt','desc')),
@@ -33,28 +33,20 @@ export function TradeProgressPanel({projectId}:{projectId:string}){
     const lines:any[]=[]; s.docs.forEach(d=>{const v:any=d.data();
       if(['submitted','approved','paid'].includes(v.status)) (v.snapshot?.lines||[]).forEach((l:any)=>lines.push(l));});
     setInvLines(lines);},()=>{}),[projectId]);
-  useEffect(()=>onSnapshot(collection(db,'projects',projectId,'tradeBudgets'),
-    s=>setSlots(s.docs.map(d=>({id:d.id,...d.data()}))),()=>{}),[projectId]);
   useEffect(()=>{authFetch(`/api/projects/${projectId}/trade-progress/settings`).then(r=>r.json()).then(setSettings).catch(()=>{});},[projectId]);
 
   const rows=useMemo(()=>{
     const base=tradeProgress(project?.budget,draws).map(p=>({trade:p.trade,tradeLabel:p.tradeLabel,
       budget:p.budgetAmount,drawn:p.drawsTotal,pendingDrawn:p.drawsPending}));
-    const byKey=new Map(base.map(b=>[b.trade.toLowerCase(),b]));
-    // Internal budget slots (60-line Gardanier shape) join the chart;
-    // client-invoice lines are drawn source when milestone draws absent.
-    for(const sl of slots){
-      const key=String(sl.trade||'').toLowerCase(); if(!key) continue;
-      const budget=((sl.awardedCents??sl.baselineCents)||0)/100;
-      const invDrawn=invLines.filter(l=>String(l.trade||'').toLowerCase()===key)
+    // Client-invoice lines are a drawn source when milestone draws absent
+    // (max, never sum — avoids double-counting the same billed cost).
+    for(const b of base){
+      const invDrawn=invLines.filter(l=>String(l.trade||'').toLowerCase()===b.trade.toLowerCase())
         .reduce((sum,l)=>sum+((l.amountCents||0)/100),0);
-      const ex=byKey.get(key);
-      if(ex){ ex.budget=Math.max(ex.budget,budget); ex.drawn=Math.max(ex.drawn,invDrawn); }
-      else { const row={trade:sl.trade,tradeLabel:sl.trade,budget,drawn:invDrawn,pendingDrawn:0};
-        base.push(row); byKey.set(key,row); }
+      b.drawn=Math.max(b.drawn,invDrawn);
     }
     return buildChartRows(base,assigns);
-  },[project,draws,assigns,slots,invLines]);
+  },[project,draws,assigns,invLines]);
   const tradeBudget=rows.reduce((s,r)=>s+r.budget,0), tradeDrawn=rows.reduce((s,r)=>s+r.drawn,0);
   const fee=feeTotals({tradeBudget,tradeDrawn,feePct:project?.contractorFeePct??project?.projectMetadata?.contractorFeePercent??null,
     feeFixedCents:project?.contractorFeeCents??null,feeDrawnCents,adminCents:project?.adminFeeCents||0,discountCents:project?.discountCents||0});
