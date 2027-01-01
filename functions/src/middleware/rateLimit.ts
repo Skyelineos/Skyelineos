@@ -61,6 +61,7 @@ export const RATE_LIMIT_BUCKETS: RateLimitBucket[] = [
     test: (_m, p) =>
       /^\/api\/bid-requests\/by-token\//.test(p) ||
       /^\/api\/proposals\/sign\//.test(p) ||
+      /^\/api\/trade-progress\/by-token\//.test(p) ||
       p === '/api/portal-invites/resolve',
   },
   {

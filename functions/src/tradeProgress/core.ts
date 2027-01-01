@@ -23,7 +23,8 @@ export function canReview(opts:{uid:string;role:string;project:any;assignment:an
   if(opts.role!=='projectManager') return false;
   const pm=opts.project?.assignedProjectManager||opts.project?.projectManagerId
     ||opts.project?.projectMetadata?.assignedProjectManager;
-  return !!pm && pm===opts.uid;
+  const assigned=Array.isArray(opts.project?.assignedUserIds)?opts.project.assignedUserIds:[];
+  return pm===opts.uid || assigned.includes(opts.uid);
 }
 export function reviewOutcome(action:ReviewAction,reportedPct:number,adjustedPct?:unknown){
   if(action==='approve') return {status:'approved',approvedPct:reportedPct};

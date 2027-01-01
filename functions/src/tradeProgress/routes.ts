@@ -69,8 +69,9 @@ export function registerTradeProgressPublic(app:Express,db:admin.firestore.Fires
         tx.update(tokenRef,{usedAt:FieldValue.serverTimestamp()});
         tx.set(pRef.collection('tradeProgressHistory').doc(),{type:'submitted',submissionId:subRef.id,assignmentId:t.assignmentId,
           reportedPct:v.fields.reportedPct,byName:a.subName||'',at:FieldValue.serverTimestamp()});
-        const pm=p.assignedProjectManager||p.projectManagerId||p.projectMetadata?.assignedProjectManager;
-        if(pm) tx.set(db.collection('notifications').doc(),{userId:pm,kind:'trade_progress_pending',
+        const pmIds=[...new Set([p.assignedProjectManager,p.projectManagerId,
+          ...(Array.isArray(p.assignedUserIds)?p.assignedUserIds:[])].filter(Boolean))];
+        for(const pm of pmIds) tx.set(db.collection('notifications').doc(),{userId:pm,kind:'trade_progress_pending',
           title:'Progress report to review',body:`${a.subName||'Subcontractor'} reported ${v.fields.reportedPct}% on ${a.tradeLabel||a.tradeKey} (${p.name||'project'})`,
           emailSubject:'Progress report to review',emailBody:`${a.subName||'Subcontractor'} reported ${v.fields.reportedPct}% on ${a.tradeLabel||a.tradeKey} (${p.name||'project'}). Review it in SkyelineOS.`,
           smsBody:`SkyelineOS: progress report to review — ${a.tradeLabel||a.tradeKey} ${v.fields.reportedPct}%`,
@@ -145,6 +146,20 @@ export function registerTradeProgressStaff(app:Express,db:admin.firestore.Firest
     // Manual request: PM only on own project (requireProjectAccess), GC/admin anywhere.
     const r=await issueRequest(db,req.params.projectId,String(req.body?.assignmentId||''),{manual:true,dryRun:req.body?.dryRun===true});
     res.status(r.ok?200:409).json(r);
+  });
+  app.get('/api/trade-progress/pending',staff,async(req:any,res:any)=>{
+    const role=normalizeRole(req.userProfile?.role);
+    const snap=await db.collectionGroup('tradeProgressSubmissions').where('status','==','pending_review').limit(200).get();
+    let items=snap.docs.map(d=>({id:d.id,...d.data()})) as any[];
+    if(role==='projectManager'){
+      const mine=new Set<string>();
+      for(const pid of [...new Set(items.map(i=>i.projectId))]){
+        const p=(await proj(db,pid).get()).data()||{};
+        if(p.assignedProjectManager===req.user.uid||(p.assignedUserIds||[]).includes(req.user.uid)) mine.add(pid);
+      }
+      items=items.filter(i=>mine.has(i.projectId));
+    }
+    res.json({items});
   });
   app.post('/api/projects/:projectId/trade-progress/submissions/:submissionId/review',staff,requireProjectAccess,async(req:any,res:any)=>{
     const {projectId,submissionId}=req.params, action=req.body?.action;
