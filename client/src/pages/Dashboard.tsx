@@ -18,6 +18,7 @@ import { SignoffQueueCard } from '@/components/dashboard/SignoffQueueCard';
 import { MissingTasksAlertCard } from '@/components/dashboard/MissingTasksAlertCard';
 import { UnsignedSchedulesCard } from '@/components/dashboard/UnsignedSchedulesCard';
 import { TeamAccessRequestsCard } from '@/components/dashboard/TeamAccessRequestsCard';
+import { PendingProgressApprovals } from '@/components/tradeProgress/PendingProgressApprovals';
 
 export default function Dashboard() {
   const [, setLocation] = useLocation();
@@ -70,6 +71,7 @@ export default function Dashboard() {
             {showFinancials && <TeamAccessRequestsCard />}
             <RemindersCard />
             {showFinancials && <PendingReviewsCard />}
+            <PendingProgressApprovals />
             <SignoffQueueCard />
             <UnsignedSchedulesCard />
             <MissingTasksAlertCard />

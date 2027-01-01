@@ -4,6 +4,7 @@ import BudgetTab from '@/components/budget/BudgetTab';
 import { useOptimizedProject } from '@/hooks/useOptimizedProjects';
 import { ProjectDetailSkeleton } from '@/components/projects/ProjectSkeleton';
 import { TradeDrawsPanel } from '@/components/draws/TradeDrawsPanel';
+import { TradeProgressPanel } from '@/components/tradeProgress/TradeProgressPanel';
 import DrawSchedulePanel from '@/components/expenses/DrawSchedulePanel';
 import InternalBudgetBaselinePanel from '@/components/budget/InternalBudgetBaselinePanel';
 
@@ -48,6 +49,7 @@ export default function ProjectBudget() {
             PM see-not-edit, everyone else sees nothing) */}
         <InternalBudgetBaselinePanel projectId={projectId!} />
         {/* Budget snapshot + per-trade draws (new — driven by signed contract budget) */}
+        <TradeProgressPanel projectId={projectId!} />
         <TradeDrawsPanel projectId={projectId!} />
         {/* Legacy BudgetTab kept for backward compatibility with existing data */}
         <BudgetTab projectId={projectId!} />

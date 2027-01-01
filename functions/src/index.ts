@@ -120,6 +120,7 @@ const PUBLIC_API_PATHS = [
   /^\/api\/health$/, /^\/api\/contact$/, /^\/api\/feedback\/guest$/,
   /^\/api\/sms\/(inbound|webhook)$/, /^\/api\/voice\//,
   /^\/api\/bid-requests\/by-token\//, /^\/api\/proposals\/sign\//,
+  /^\/api\/trade-progress\/by-token\//,
   /^\/api\/leads\/(intake|public-intake)$/,
   /^\/api\/portal-invites\/resolve$/,
   /^\/api\/(qbo|stripe)\/webhook$/,
@@ -130,7 +131,8 @@ app.use((req: any, res: any, next: any) => {
   const isPublic = PUBLIC_API_PATHS.some((re) => re.test(path));
   if (isPublic && req.method === 'POST') {
     const len = Number(req.headers?.['content-length'] || 0);
-    if (len > 256 * 1024) return res.status(413).json({ error: 'Request body too large' });
+    const cap = /^\/api\/trade-progress\/by-token\//.test(path) ? 8 * 1024 * 1024 : 256 * 1024;
+    if (len > cap) return res.status(413).json({ error: 'Request body too large' });
     return next();
   }
   if (path.startsWith('/api/') && !isPublic && req.method !== 'OPTIONS') {
@@ -201,6 +203,8 @@ registerSmsInboundRoute(app, admin.firestore());
 registerSmsWebhookRoute(app, admin.firestore());
 registerVoiceRoutes(app, admin.firestore());
 registerBidTokenEndpoint(app, admin.firestore());
+import { registerTradeProgressPublic, registerTradeProgressStaff } from './tradeProgress/routes';
+registerTradeProgressPublic(app, admin.firestore()); // GET/POST /api/trade-progress/by-token/:token
 // Proposal e-sign (feat/70-ai): public token view/sign — token is the auth,
 // hashed at rest, single-use. Staff link issue/revoke register after gate.
 import { registerProposalSignPublicRoutes, registerProposalSignStaffRoutes } from './estimates/proposalSignRoutes';
@@ -1674,6 +1678,7 @@ registerChangeOrderRoutes(app, db);
 // designer/client/sub none; writes GC/admin only. See
 // budget/tradeBudgetRoutes.ts + docs/internal-budget-baseline.md.
 registerTradeBudgetRoutes(app, db);
+registerTradeProgressStaff(app, db); // settings/assignments/request/review (staff, PM-assigned review)
 // POs tied to budget: committed vs actual vs remaining per trade line
 // (staff-only; vendor pricing). See budget/poBudget.ts.
 registerPoBudgetRoutes(app, db);
@@ -2999,6 +3004,7 @@ export { newLeadAlert } from './leads/newLeadAlert';
 
 // ── Phase 3: Scheduled due-date sweep (7am MT daily) ─────────────────────────
 export { dueSweep } from './notifications/scheduledDueSweep';
+export { tradeProgressHourlySweep } from './tradeProgress/sweep';
 
 // ── Wave-2: Schedule slip sweep (7:30am MT daily). Fires schedule_slip for any
 //    active project that transitioned into amber/red since yesterday. Idempotent

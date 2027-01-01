@@ -2378,6 +2378,36 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
+    // Trade progress (sub-reported % + PM approval). All writes are
+    // Cloud-Function only: public token submission and assigned-PM/
+    // admin review are enforced server-side; history is permanent.
+    match /projects/{projectId}/tradeProgressAssignments/{assignmentId} {
+      allow read: if isProjectScopedStaff(projectId);
+      allow create, update, delete: if false;
+    }
+    match /projects/{projectId}/tradeProgressSubmissions/{submissionId} {
+      allow read: if isProjectScopedStaff(projectId);
+      allow create, update, delete: if false;
+    }
+    match /projects/{projectId}/tradeProgressHistory/{historyId} {
+      allow read: if isProjectScopedStaff(projectId);
+      allow create, update, delete: if false;
+    }
+    match /projects/{projectId}/tradeProgressSettings/{settingId} {
+      allow read: if isProjectScopedStaff(projectId);
+      allow create, update, delete: if false;
+    }
+    match /{path=**}/tradeProgressSubmissions/{submissionId} {
+      allow read: if isGCOnly();
+      allow create, update, delete: if false;
+    }
+    match /tradeProgressTokens/{token} {
+      allow read, write: if false;
+    }
+    match /tradeProgressRequests/{requestId} {
+      allow read, write: if false;
+    }
+
     // Bid-award purchase orders — vendor pricing + budget commitment
     // (amountCents, invoicedCents, remainingCommitmentCents, plus the
     // staff-only budgetCheck/budgetOverride; see budget/poBudget.ts).
