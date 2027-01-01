@@ -55,6 +55,7 @@ const SubcontractorPortal = lazy(() => import('@/pages/SubcontractorPortal'));
 const DesignerPortal = lazy(() => import('@/pages/DesignerPortal'));
 const SignIn = lazy(() => import('@/pages/SignIn'));
 const BidRespond = lazy(() => import('@/pages/BidRespond'));
+const TradeProgressSubmit = lazy(() => import('@/pages/TradeProgressSubmit'));
 const AdminLinkQueue = lazy(() => import('@/pages/AdminLinkQueue'));
 const NotFound = lazy(() => import('@/pages/not-found'));
 const NotAuthorized = lazy(() => import('@/pages/NotAuthorized'));
@@ -155,6 +156,11 @@ function Router() {
       {/* Public proposal e-sign — no auth wrapper; the single-use token
           is the auth (GET/POST /api/proposals/sign/:token). /sign/:token
           is an alias for links issued before the canonical path. */}
+      <Route path="/progress/:token">
+        <Suspense fallback={<MinimalSpinner title="Loading progress update" />}>
+          <TradeProgressSubmit />
+        </Suspense>
+      </Route>
       <Route path="/proposals/sign/:token">
         <Suspense fallback={<MinimalSpinner title="Loading proposal" />}>
           <ProposalSign />
