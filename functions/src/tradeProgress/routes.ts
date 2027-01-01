@@ -38,7 +38,7 @@ export function registerTradeProgressPublic(app:Express,db:admin.firestore.Fires
   });
   app.post('/api/trade-progress/by-token/:token',async(req:any,res:any)=>{
     const v=validateSubmission(req.body);
-    if(!v.ok) return res.status(400).json({error:v.error});
+    if(!v.ok) return res.status(400).json({error:(v as any).error});
     const t=await loadToken(db,req.params.token);
     if(!t) return res.status(404).json({error:'Link not found'});
     if(t.expired) return res.status(410).json({error:'Link expired or already used'});
@@ -53,7 +53,7 @@ export function registerTradeProgressPublic(app:Express,db:admin.firestore.Fires
       photoPaths.push(path);
     }
     try{
-      const subId=await db.runTransaction(async(tx)=>{
+      const subId=await db.runTransaction(async(tx:any)=>{
         const [tSnap,aSnap,pSnap]=await Promise.all([tx.get(tokenRef),tx.get(aRef),tx.get(pRef)]);
         if(!tSnap.exists||tSnap.data()?.usedAt) throw Object.assign(new Error('already used'),{status:409});
         if(!aSnap.exists||!pSnap.exists) throw Object.assign(new Error('not found'),{status:404});
@@ -151,7 +151,7 @@ export function registerTradeProgressStaff(app:Express,db:admin.firestore.Firest
     if(!['approve','adjust','reject','request_info'].includes(action)) return res.status(400).json({error:'bad action'});
     const pRef=proj(db,projectId), sRef=pRef.collection('tradeProgressSubmissions').doc(submissionId);
     try{
-      const out=await db.runTransaction(async(tx)=>{
+      const out=await db.runTransaction(async(tx:any)=>{
         const [pSnap,sSnap]=await Promise.all([tx.get(pRef),tx.get(sRef)]);
         if(!pSnap.exists||!sSnap.exists) throw Object.assign(new Error('not found'),{status:404});
         const p=pSnap.data() as any,s=sSnap.data() as any;
