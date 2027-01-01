@@ -13,7 +13,7 @@ import {
   collection, doc, getDoc, getDocs, query, where, limit, writeBatch,
   serverTimestamp, addDoc,
 } from 'firebase/firestore';
-import { settingsDocId } from './settingsDoc';
+import { settingsDocId, filterRowsForActiveOrg, orgStamp } from './settingsDoc';
 import { db } from '@/lib/firebase';
 import { applyJobTemplate } from '@/lib/applyJobTemplate';
 import { STARTER_SCHEDULE_TEMPLATES, type StarterScheduleTask } from '@/data/skyelineStarterTemplates';
@@ -44,10 +44,29 @@ export async function getProjectDefaults(): Promise<ProjectDefaults> {
 // Templates tab (isDefault === true) — that's the single source of truth, so
 // editing/creating + publishing a template there changes what new projects get.
 // Falls back to the legacy settings/projectDefaults id, then to built-in starters.
+//
+// Builder2: only the active org's own default counts (unstamped = legacy
+// org only, dual-read). Without this a Builder 2 project's seed picked
+// whichever org's default came first — seeding Skyeline's schedule, task
+// list, estimate, or selections into another builder's project (and vice
+// versa once a second org marks its own defaults).
+function ownDefaultTemplateDoc(docs: Array<{ id: string; data: () => any }>) {
+  const own = filterRowsForActiveOrg(
+    docs.map((d) => {
+      const data = d.data() as any;
+      return { orgId: data.orgId, isDefault: data.isDefault === true, doc: d };
+    }),
+  );
+  return own.find((r) => r.isDefault)?.doc;
+}
+
 async function defaultScheduleTemplateId(settings: ProjectDefaults): Promise<string | undefined> {
   try {
-    const snap = await getDocs(query(collection(db, 'scheduleTemplates'), where('isDefault', '==', true), limit(1)));
-    if (!snap.empty) return snap.docs[0].id;
+    // No limit(1): the first default overall may be another org's; scan
+    // all defaults and take the active org's own.
+    const snap = await getDocs(query(collection(db, 'scheduleTemplates'), where('isDefault', '==', true)));
+    const def = ownDefaultTemplateDoc(snap.docs);
+    if (def) return def.id;
   } catch { /* index/permission — fall through */ }
   return settings.scheduleTemplateId;
 }
@@ -57,7 +76,7 @@ async function defaultJobTemplateId(settings: ProjectDefaults): Promise<string |
     // Job templates carry the structured task list. Filter isDefault client-side
     // to avoid a composite index.
     const snap = await getDocs(query(collection(db, 'templates'), where('category', '==', 'job')));
-    const def = snap.docs.find(d => (d.data() as any).isDefault === true);
+    const def = ownDefaultTemplateDoc(snap.docs);
     if (def) return def.id;
   } catch { /* fall through */ }
   return settings.jobTaskTemplateId;
@@ -232,7 +251,7 @@ async function seedEstimate(projectId: string, projectName: string, defaults: Pr
   // 1) Structured estimate template from the Templates tab (preferred).
   try {
     const snap = await getDocs(query(collection(db, 'templates'), where('category', '==', 'estimate')));
-    const def = snap.docs.find(d => (d.data() as any).isDefault === true);
+    const def = ownDefaultTemplateDoc(snap.docs);
     const t = def?.data() as any;
     if (t && Array.isArray(t.lineItems) && t.lineItems.length > 0) {
       await addDoc(collection(db, 'estimates'), {
@@ -242,6 +261,7 @@ async function seedEstimate(projectId: string, projectName: string, defaults: Pr
         lineItems: t.lineItems,
         taxPct: t.taxPct ?? 0,
         seededFromTemplateId: def!.id,
+        ...orgStamp(),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -262,6 +282,7 @@ async function seedEstimate(projectId: string, projectName: string, defaults: Pr
     markupPct: t.markupPct ?? null,
     taxPct: t.taxPct ?? 0,
     seededFromTemplateId: defaults.estimateTemplateId,
+    ...orgStamp(),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
@@ -298,7 +319,7 @@ async function seedSelections(projectId: string, defaults: ProjectDefaults) {
 
   try {
     const snap = await getDocs(query(collection(db, 'templates'), where('category', '==', 'selections')));
-    const def = snap.docs.find(d => (d.data() as any).isDefault === true);
+    const def = ownDefaultTemplateDoc(snap.docs);
     const items = (def?.data() as any)?.items;
     if (Array.isArray(items) && items.length > 0) rows = items;
   } catch (e) { console.warn('[projectDefaults] selections template lookup failed', e); }

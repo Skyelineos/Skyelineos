@@ -188,6 +188,11 @@ function makeDb(seedDocs: Record<string, any> = {}) {
   };
 }
 
+// Relative expiries: hardcoded 'future' dates time-bombed this suite
+// when 2027-01-01 passed (CI verify failed Jan 1, 2027 UTC).
+const FUTURE_EXPIRY = new Date(Date.now() + 30 * 86400000).toISOString();
+const PAST_EXPIRY = new Date(Date.now() - 30 * 86400000).toISOString();
+
 const defaultSeedDocs: Record<string, any> = {
   'users/sub-uid-1': { role: 'client', email: 'sub@test.local' },
   'users/sub-uid-9': { role: 'client', email: 'nine@test.local' },
@@ -206,7 +211,7 @@ const defaultSeedDocs: Record<string, any> = {
     email: 'nine@test.local',
     role: 'subcontractor',
     status: 'pending',
-    expiresAt: '2027-01-01T00:00:00Z',
+    expiresAt: FUTURE_EXPIRY,
   },
   'portalInvites/invite-used': {
     token: 'invite-token-used',
@@ -214,7 +219,7 @@ const defaultSeedDocs: Record<string, any> = {
     email: 'nine@test.local',
     role: 'subcontractor',
     status: 'used',
-    expiresAt: '2027-01-01T00:00:00Z',
+    expiresAt: FUTURE_EXPIRY,
   },
   'portalInvites/invite-expired': {
     token: 'invite-token-expired',
@@ -222,14 +227,14 @@ const defaultSeedDocs: Record<string, any> = {
     email: 'nine@test.local',
     role: 'subcontractor',
     status: 'pending',
-    expiresAt: '2026-01-01T00:00:00Z',
+    expiresAt: PAST_EXPIRY,
   },
   'portalInvites/invite-no-email': {
     token: 'invite-token-no-email',
     contactId: 'contact-9',
     role: 'subcontractor',
     status: 'pending',
-    expiresAt: '2027-01-01T00:00:00Z',
+    expiresAt: FUTURE_EXPIRY,
     // NOTE (SKY-003 round 6, P2c): deliberately NO email field — the
     // old fail-open check treated a missing invite email as a match.
   },
@@ -241,7 +246,7 @@ const defaultSeedDocs: Record<string, any> = {
     status: 'pending',
     // Firestore-Timestamp-shaped expiry in the past: the old check only
     // evaluated string expiries, so this never expired.
-    expiresAt: { toMillis: () => Date.parse('2026-01-01T00:00:00Z') },
+    expiresAt: { toMillis: () => Date.parse(PAST_EXPIRY) },
   },
   'portalInvites/invite-ts-future': {
     token: 'invite-token-ts-future',
@@ -249,7 +254,7 @@ const defaultSeedDocs: Record<string, any> = {
     email: 'nine@test.local',
     role: 'subcontractor',
     status: 'pending',
-    expiresAt: { toMillis: () => Date.parse('2027-06-01T00:00:00Z') },
+    expiresAt: { toMillis: () => Date.parse(FUTURE_EXPIRY) },
   },
   'portalInvites/invite-no-expiry': {
     token: 'invite-token-no-expiry',
@@ -637,7 +642,7 @@ describe('POST /api/sub/post-signup-link', () => {
         email: 'nine@test.local',
         role: 'subcontractor',
         status: 'pending',
-        expiresAt: '2027-01-01T00:00:00Z',
+        expiresAt: FUTURE_EXPIRY,
         // NOTE: deliberately NO contactId — the contact is resolved
         // by the email fallback.
       },
@@ -719,7 +724,7 @@ describe('POST /api/sub/post-signup-link', () => {
         email: 'nine@test.local',
         role: 'subcontractor',
         status: 'pending',
-        expiresAt: '2027-01-01T00:00:00Z',
+        expiresAt: FUTURE_EXPIRY,
       },
     };
     const { db, handler } = setup(seedDocs);
