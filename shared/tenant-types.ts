@@ -70,6 +70,8 @@ export const COLLECTION_TENANT_SCOPE: Record<string, TenantScope> = {
   pendingSubAssignments: 'project', pendingTrades: 'organization',
   projectReviews: 'project', proposalSignTokens: 'project', qa_runs: 'system',
   qbExports: 'organization', qboConnections: 'organization',
+  projectFinanceReviews: 'organization', projectFinanceCustomerDefaults: 'organization',
+  projectFinanceReviewHistory: 'organization',
   qboOAuthStates: 'system', siteLogs: 'project', sms_opt_outs: 'system',
   socialPosts: 'organization', styleProfiles: 'project',
   // Wave29 Import Center: take-offs and warranty claims belong to a

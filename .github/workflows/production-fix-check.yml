@@ -4,6 +4,7 @@ on:
     paths:
       - 'client/src/**'
       - 'functions/src/**'
+      - 'functions/test/**'
       - '.github/workflows/production-fix-check.yml'
       # SKY-003 (Dec 8, 2026): the verify job never ran on rules-only PRs —
       # a PR touching only these files triggered NO check at all, so the
@@ -65,6 +66,8 @@ jobs:
       - name: Compile Firebase Functions
         working-directory: functions
         run: npm run build
+      - name: Project finance tests
+        run: node --test functions/test/projectFinance.test.cjs
       - name: Bid submission security tests
         # functions/jest.config.cjs (node env, mocked firebase-admin). Runs
         # here — not in the listener workflow — because it needs the

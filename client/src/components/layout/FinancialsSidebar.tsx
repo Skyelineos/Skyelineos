@@ -34,6 +34,7 @@ const financialTabs = [
   { label: 'Cash Position', path: 'cash-flow',     icon: TrendingUp },
   { label: 'Payments',      path: 'payments',      icon: CreditCard },
   { label: 'Cost Tracking', path: 'cost-tracking', icon: Calculator },
+  { label: 'Project Receivables', path: 'project-agent', icon: Receipt },
   { label: 'Settings',      path: 'settings',      icon: Settings },
 ];
 

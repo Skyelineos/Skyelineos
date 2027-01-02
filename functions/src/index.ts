@@ -315,6 +315,9 @@ registerInvoiceReviewRoutes(app, db); // /api/ap/review-queue{,/:id,/approve,/re
 registerProposalSignStaffRoutes(app, db); // POST /api/estimates/:id/sign-link{,/revoke}
 import { registerCostLedgerRoutes } from './financial/costLedgerRoutes';
 registerCostLedgerRoutes(app, db);  // GET /api/financial/cost-ledger + /api/projects/:id/cost-ledger (finance, read-only)
+import { registerProjectFinance } from './projectFinance/routes';
+export { refreshProjectReceivables } from './projectFinance/routes';
+registerProjectFinance(app, db);
 import { registerCashflowForecastRoutes } from './financial/cashflowRoutes';
 registerCashflowForecastRoutes(app, db);  // GET /api/financial/cashflow-forecast (finance, read-only)
 import { registerQbExportRoutes } from './qbo/exportRoutes';

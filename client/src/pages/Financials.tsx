@@ -12,6 +12,7 @@ import CashWipCard from '@/components/financial/CashWipCard';
 import CashflowForecastCard from '@/components/financial/CashflowForecastCard';
 import { QbExportCard } from '@/components/financial/QbExportCard';
 import { QboConnectionCard } from '@/components/settings/QboConnectionCard';
+import { ProjectFinanceAgent } from '@/components/finance/ProjectFinanceAgent';
 
 // Only tabs backed by real records are shown. Budget Analysis, Invoices,
 // Purchase Orders, and Reports were removed Dec 16, 2026: they called
@@ -33,6 +34,9 @@ export default function Financials() {
 
   let content: React.ReactNode;
   switch (currentTab) {
+    case 'project-agent':
+      content = <ProjectFinanceAgent />;
+      break;
     case 'cash-flow':
       content = shell(
         'Cash Position',
