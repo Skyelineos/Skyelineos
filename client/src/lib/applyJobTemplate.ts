@@ -3,6 +3,7 @@ import {
   writeBatch, serverTimestamp,
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { orgStamp } from './settingsDoc';
 
 interface JobTask {
   id: string;
@@ -63,6 +64,9 @@ export async function applyJobTemplate(
 
   const batch = writeBatch(db);
   const tasksCol = collection(db, 'tasks');
+  // Builder2: read the active org once so a mid-batch org switch can
+  // never split seeded tasks across orgs (empty in legacy mode).
+  const stamp = orgStamp();
 
   for (const task of tasks) {
     const due = resolveDue(task);
@@ -87,6 +91,10 @@ export async function applyJobTemplate(
       sourceTaskId: task.id,
       createdAt: serverTimestamp(),
       visibleToClient: task.assigneeRole === 'client',
+      // Stamped last so seeded tasks are never mistaken for legacy-org
+      // rows. Rules already gate creates with orgIdCreateOk +
+      // orgIdImmutable.
+      ...stamp,
     });
   }
 
